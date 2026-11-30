@@ -4,7 +4,9 @@ description = "Rust types for the IEEE 1516.1-2025 Federate Protocol messages (A
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-publish.workspace = true
+readme = "README.md"
+keywords.workspace = true
+categories.workspace = true
 license.workspace = true
 repository.workspace = true
 

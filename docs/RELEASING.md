@@ -25,8 +25,9 @@ happen in a minor release, to a Rust version that is at least six months old, an
 
 ## Making a release
 
-1. Set the new version in `[workspace.package]` of `Cargo.toml` and run `cargo check` so that
-   `Cargo.lock` follows.
+1. Set the new version in `[workspace.package]` of `Cargo.toml` and in the `version` of each internal
+   crate under `[workspace.dependencies]` (crates.io needs both the path and the version), then run
+   `cargo check` so that `Cargo.lock` follows.
 2. In `CHANGELOG.md`, rename the `Unreleased` section to `## [X.Y.Z] - YYYY-MM-DD` and open a new empty
    `Unreleased` section above it.
 3. Run the three gates (`cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets
@@ -38,3 +39,18 @@ The `Release` workflow then checks that the tag matches the workspace version, b
 binaries of `microrti` and `microrti-cli` for x86-64 and ARM64, and publishes a GitHub release with the
 archives, their SHA-256 sums and the changelog section of that version. Running the workflow by hand
 builds the same archives without publishing anything.
+
+## Publishing the crates
+
+Every crate except `microrti-examples` can be published on crates.io. A published version is permanent:
+it can be yanked, not deleted.
+
+```sh
+cargo package --workspace --exclude microrti-examples    # builds each package on its own, uploads nothing
+cargo publish --workspace --exclude microrti-examples    # uploads, in dependency order
+```
+
+`microrti-proto` and `microrti-fom` package the IEEE files they need through links into `proto/` and
+`fom/` (`crates/microrti-proto/proto`, `crates/microrti-fom/mim`), and every crate links `LICENSE` and
+`NOTICE` from the root. The tests of a packaged crate that read other files of `fom/` only run from the
+repository.

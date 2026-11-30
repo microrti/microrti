@@ -4,7 +4,9 @@ description = "Shared HLA 4 building blocks: RTI exceptions and the standardized
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-publish.workspace = true
+readme = "README.md"
+keywords.workspace = true
+categories.workspace = true
 license.workspace = true
 repository.workspace = true
 

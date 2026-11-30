@@ -11,7 +11,7 @@ use crate::merge::MergeReport;
 use crate::model::*;
 
 /// The standard MIM of IEEE 1516.1-2025 (Annex G), embedded in the crate.
-pub const STANDARD_MIM_XML: &[u8] = include_bytes!("../../../fom/HLAstandardMIM-2025.xml");
+pub const STANDARD_MIM_XML: &[u8] = include_bytes!("../mim/HLAstandardMIM-2025.xml");
 
 /// A directed interaction an object class can receive (declared or inherited, see 5.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

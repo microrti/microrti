@@ -4,7 +4,9 @@ description = "HLA 4 FOM modules: OMT DIF XML parser, module merging, merged FDD
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-publish.workspace = true
+readme = "README.md"
+keywords.workspace = true
+categories.workspace = true
 license.workspace = true
 repository.workspace = true
 
