@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/microrti.svg" width="96" height="96" alt="microrti logo"></p>
+
 # microrti
 
 microrti is an implementation of IEEE Std 1516.1-2025, the Federate Interface Specification of the High
