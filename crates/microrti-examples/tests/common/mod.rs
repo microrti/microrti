@@ -355,6 +355,30 @@ pub fn run(program: impl AsRef<OsStr>, arguments: &[&str]) -> Finished {
     Process::spawn(program, arguments).finish()
 }
 
+/// Builds one target with cargo, for the profile of this test, and returns the executable cargo names.
+///
+/// The path comes from cargo's own report (`--message-format=json`), not from the place of the test
+/// executable: the layout of the target directory is not the same in every cargo version.
+pub fn cargo_built(selection: &[&str], name: &str) -> PathBuf {
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let mut build = Command::new(cargo);
+    build.args(["build", "--quiet", "--message-format=json"]).args(selection);
+    if !cfg!(debug_assertions) {
+        build.arg("--release");
+    }
+    let output = build.current_dir(env!("CARGO_MANIFEST_DIR")).output().expect("run cargo build");
+    assert!(output.status.success(), "cargo build failed:\n{}", String::from_utf8_lossy(&output.stderr));
+    let executable = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|message| message["reason"] == "compiler-artifact" && message["target"]["name"] == name)
+        .filter_map(|message| message["executable"].as_str().map(PathBuf::from))
+        .next_back();
+    let executable = executable.unwrap_or_else(|| panic!("cargo build reported no executable named {name}"));
+    assert!(executable.is_file(), "{} is missing after cargo build", executable.display());
+    executable
+}
+
 /// The `microrti` binary of the server crate, built for the profile of this test.
 ///
 /// Cargo hands a test the binaries of its own package only, so the RTI is built here, once per test
@@ -362,26 +386,7 @@ pub fn run(program: impl AsRef<OsStr>, arguments: &[&str]) -> Finished {
 pub fn microrti_binary() -> PathBuf {
     static BINARY: OnceLock<PathBuf> = OnceLock::new();
     BINARY
-        .get_or_init(|| {
-            // target/<profile>/deps/<test>-<hash>
-            let test = std::env::current_exe().expect("path of the test executable");
-            let profile = test.parent().and_then(Path::parent).expect("target/<profile>/deps").to_path_buf();
-            let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-            let mut build = Command::new(cargo);
-            build.args(["build", "--quiet", "--package", "microrti-server", "--bin", "microrti"]);
-            if profile.file_name() == Some(OsStr::new("release")) {
-                build.arg("--release");
-            }
-            let output = build.current_dir(env!("CARGO_MANIFEST_DIR")).output().expect("run cargo build");
-            assert!(
-                output.status.success(),
-                "cargo build failed:\n{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            let binary = profile.join(format!("microrti{}", std::env::consts::EXE_SUFFIX));
-            assert!(binary.is_file(), "{} is missing after cargo build", binary.display());
-            binary
-        })
+        .get_or_init(|| cargo_built(&["--package", "microrti-server", "--bin", "microrti"], "microrti"))
         .clone()
 }
 

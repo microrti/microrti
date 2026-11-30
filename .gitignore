@@ -1,4 +1,4 @@
-/target
+target/
 /wt
 *.swp
 .DS_Store

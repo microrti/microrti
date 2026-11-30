@@ -5,7 +5,7 @@ mod common;
 
 use std::path::Path;
 
-use common::{CHAT, Process, TestRti, run};
+use common::{CHAT, Process, TestRti, cargo_built, run};
 use microrti_server::TransportKind;
 use microrti_server::settings::Rid;
 
@@ -66,11 +66,17 @@ fn the_quick_start_names_what_exists() {
     }
 }
 
-/// The example binary, which cargo builds next to the tests: `target/<profile>/examples/`.
+/// The example binary, built by cargo for the profile of this test.
 fn example_binary() -> std::path::PathBuf {
-    let test = std::env::current_exe().expect("path of the test executable");
-    let profile = test.parent().and_then(Path::parent).expect("target/<profile>/deps");
-    profile.join("examples").join(format!("minimal_federate{}", std::env::consts::EXE_SUFFIX))
+    static BINARY: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    BINARY
+        .get_or_init(|| {
+            cargo_built(
+                &["--package", "microrti-examples", "--example", "minimal_federate"],
+                "minimal_federate",
+            )
+        })
+        .clone()
 }
 
 #[test]
