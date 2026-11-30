@@ -1,0 +1,100 @@
+//! The README of the repository stays true: its federate is the example that the gates build and that
+//! runs here against a real RTI, and its RID is one the server accepts.
+
+mod common;
+
+use std::path::Path;
+
+use common::{CHAT, Process, TestRti, run};
+use microrti_server::TransportKind;
+use microrti_server::settings::Rid;
+
+const README: &str = include_str!("../../../README.md");
+const EXAMPLE: &str = include_str!("../examples/minimal_federate.rs");
+
+/// The content of the first fenced block of the README that is marked with `language`.
+fn block(language: &str) -> &'static str {
+    let start = format!("```{language}\n");
+    let from =
+        README.find(&start).unwrap_or_else(|| panic!("no {language} block in the README")) + start.len();
+    let length = README[from..].find("\n```").expect("the end of the block") + 1;
+    &README[from..from + length]
+}
+
+#[test]
+fn the_federate_of_the_readme_is_the_example_file() {
+    assert_eq!(block("rust"), EXAMPLE, "copy examples/minimal_federate.rs into the README again");
+    let statements = EXAMPLE.lines().filter(|line| line.trim_end().ends_with([';', '{', '}'])).count();
+    assert!(statements <= 40, "{statements} lines of code are no longer about thirty");
+}
+
+#[test]
+fn the_rid_of_the_readme_is_accepted_by_the_server() {
+    let rid = Rid::from_toml(block("toml")).expect("the RID of the README");
+    let listeners = rid.listeners.expect("listeners");
+    let transports: Vec<&str> = listeners.iter().map(|listener| listener.transport.as_str()).collect();
+    assert_eq!(transports, ["tcp", "tls", "wss"]);
+    assert_eq!((rid.rti_timeout_heart, rid.rti_timeout_purge), (Some(60.0), Some(300.0)));
+    assert_eq!(rid.authorization.enabled, Some(true));
+    assert_eq!(rid.authorization.password_env.as_deref(), Some("MICRORTI_PASSWORD"));
+}
+
+#[test]
+fn the_quick_start_names_what_exists() {
+    for command in [
+        "cargo run -p microrti-server --bin microrti -- --listen tcp://127.0.0.1:15164",
+        "cargo run -p microrti-examples --bin chat -- --name alice",
+        "cargo run -p microrti-examples --bin chat -- --name bob",
+        "cargo run -p microrti-examples --bin microrti-cli -- monitor Chat --fom crates/microrti-examples/fom/Chat.xml",
+        "cargo run -p microrti-examples --example minimal_federate",
+        "docs/COMPLIANCE.md",
+        "NOTICE",
+    ] {
+        assert!(README.contains(command), "`{command}` is missing in the README");
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    for file in [
+        "crates/microrti-examples/fom/Chat.xml",
+        "crates/microrti-examples/examples/minimal_federate.rs",
+        "crates/microrti-examples/src/bin/chat.rs",
+        "crates/microrti-server/microrti.example.toml",
+        "docs/ARCHITECTURE.md",
+        "docs/CONTRIBUTING.md",
+        "NOTICE",
+    ] {
+        assert!(README.contains(file) && root.join(file).is_file(), "{file}");
+    }
+}
+
+/// The example binary, which cargo builds next to the tests: `target/<profile>/examples/`.
+fn example_binary() -> std::path::PathBuf {
+    let test = std::env::current_exe().expect("path of the test executable");
+    let profile = test.parent().and_then(Path::parent).expect("target/<profile>/deps");
+    profile.join("examples").join(format!("minimal_federate{}", std::env::consts::EXE_SUFFIX))
+}
+
+#[test]
+fn the_federate_of_the_readme_talks_to_a_chat_participant() {
+    let rti = TestRti::start();
+    let tcp = rti.address(TransportKind::Tcp);
+    let mut alice = Process::spawn(CHAT, &["--rti", &tcp, "--name", "alice"]);
+    alice.expect_line("alice in the room", |line| line.starts_with("* alice joined Chat at "));
+
+    let mut minimal = Process::spawn(example_binary(), &[&tcp, "3"]);
+    alice.expect_line("the hello of the example", |line| line == "<minimal> hello from thirty lines of Rust");
+    alice.say("welcome");
+    minimal.expect_line("what alice answered", |line| line == "<alice> welcome");
+    let minimal = minimal.finish().success();
+    assert_eq!((minimal.stdout.len(), minimal.stderr.as_str()), (1, ""), "{:?}", minimal.stdout);
+
+    alice.close_input();
+    alice.finish().success();
+    // Without an RTI the example ends with the exception, not with a panic.
+    let alone = run(example_binary(), &["tcp://127.0.0.1:1"]);
+    assert!(!alone.status.success());
+    assert!(
+        alone.stderr.contains("ConnectionFailed") && !alone.stderr.contains("panicked"),
+        "{}",
+        alone.stderr
+    );
+}

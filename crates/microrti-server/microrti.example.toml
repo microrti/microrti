@@ -1,0 +1,81 @@
+# microrti RID (RTI initialization data) - example with every setting.
+#
+#   microrti --config microrti.toml          start the RTI with this file
+#   microrti check-config microrti.toml      validate it and print the effective settings
+#
+# Every setting is optional; a commented-out line below shows the default. Command line options
+# (microrti --help) take precedence over this file. Relative paths are relative to the directory of
+# this file. A key that the RTI does not know is an error, so that a misspelt setting is noticed.
+# Clause and table numbers refer to IEEE Std 1516.1-2025.
+
+# Verbosity of the log (standard error): "error", "warn", "info", "debug" or "trace".
+# "info" reports listeners, sessions opened / closed / lost, federation executions created / destroyed,
+# federates joined / resigned; "debug" adds every service call that raises an exception.
+# log_level = "info"
+
+# Period, in milliseconds, of the RTI's wall-clock driven work (1 to 60000).
+# tick_period_ms = 100
+
+# Directory of the MOM service report logs (11.5.2): while the Send Service Reports To File Switch of
+# a federate is enabled, its service reports are written to a file of its own in this directory instead
+# of being sent to the subscribers of HLAreportServiceInvocation. The MOM attribute HLAreportServiceFile
+# of the federate gives the path of the file. The directory is created when the first log is opened.
+# service_report_directory = "microrti-service-reports"
+
+# Largest Federate Protocol message accepted from a federate, in bytes, header included
+# (1024 to 4294967295). The default is 64 MiB.
+# max_message_size = 67108864
+
+# Federate Protocol settings of Table 31, in seconds (fractions are accepted).
+# RTI_TIMEOUT_HEART: a session whose federate sent nothing for this long is declared inactive; its
+# connection is closed and the federate may reconnect and resume the session.
+# RTI_TIMEOUT_PURGE: a session that stayed inactive for this long is purged; its federate is then lost
+# for the federation execution (4.1.6).
+# The upper-case names of the standard are accepted as well.
+# rti_timeout_heart = 180
+# rti_timeout_purge = 600
+
+# TLS (12.13.5.1), needed by the "tls" and "wss" listeners. Either a certificate chain (leaf
+# certificate first) with its private key (PKCS#8, PKCS#1 or SEC1), both PEM files:
+# tls_certificate_chain = "certs/rti-chain.pem"
+# tls_private_key = "certs/rti-key.pem"
+# or a self-signed certificate generated at every start, for encryption without authentication of
+# the RTI (federates cannot validate it; they must connect in their encryption-only mode):
+# tls_self_signed = true
+
+# Listeners: any number of [[listener]] tables. transport is "tcp", "tls", "ws" (WebSocket) or "wss"
+# (secure WebSocket). address is the IP address to bind, with an optional port: "0.0.0.0:15164",
+# "[::]:15164", "127.0.0.1", "localhost:15164". A missing port is the standard port of the transport
+# (tcp 15164, tls 15165, ws 80, wss 443); port 0 lets the system choose.
+#
+# Without any [[listener]] the RTI listens for TCP on 0.0.0.0:15164 and, when a TLS certificate is
+# configured, for TLS on 0.0.0.0:15165.
+
+[[listener]]
+transport = "tcp"
+address = "0.0.0.0:15164"
+
+# [[listener]]
+# transport = "tls"
+# address = "0.0.0.0:15165"
+
+# [[listener]]
+# transport = "ws"
+# address = "0.0.0.0:8080"
+
+# [[listener]]
+# transport = "wss"
+# address = "0.0.0.0:8443"
+
+# Authorization of Connect, Create / Destroy Federation Execution and Join Federation Execution
+# (4.1.7, 12.5). The predefined authorization service "HLAauthorizer" (12.6) accepts the credentials
+# "HLAplainTextPassword" carrying one global password.
+[authorization]
+enabled = false
+# authorizer = "HLAauthorizer"
+
+# The password, when authorization is enabled. Give it in exactly one of three ways; the last two keep
+# it out of this file:
+# password = "change me"                      # in the RID itself
+# password_env = "MICRORTI_PASSWORD"          # in this environment variable of the RTI process
+# password_file = "/run/secrets/microrti"     # in this file (a line end at its end is not part of it)

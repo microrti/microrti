@@ -1,0 +1,21 @@
+[package]
+name = "microrti-fom"
+description = "HLA 4 FOM modules: OMT DIF XML parser, module merging, merged FDD model and FDD writer."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+microrti-core.workspace = true
+roxmltree.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+postcard.workspace = true
+
+[lints]
+workspace = true

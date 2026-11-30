@@ -1,0 +1,59 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- FOM module of the chat example: one object class for the people in the room and one interaction
+     class for what they say. The automatic resign action makes the RTI delete the participant object of
+     a federate that vanishes without resigning (IEEE 1516.1-2025, 4.1.6). -->
+<objectModel xmlns="http://standards.ieee.org/IEEE1516-2025">
+  <modelIdentification>
+    <name>Chat</name>
+    <type>FOM</type>
+    <version>1.0</version>
+    <description>Object model of the microrti chat example</description>
+  </modelIdentification>
+  <objects>
+    <objectClass>
+      <name>HLAobjectRoot</name>
+      <objectClass>
+        <name>Participant</name>
+        <sharing>PublishSubscribe</sharing>
+        <semantics>Somebody taking part in the chat</semantics>
+        <attribute>
+          <name>Name</name>
+          <dataType>HLAunicodeString</dataType>
+          <updateType>Static</updateType>
+          <updateCondition>NA</updateCondition>
+          <valueRequired>true</valueRequired>
+          <ownership>NoTransfer</ownership>
+          <sharing>PublishSubscribe</sharing>
+          <transportation>HLAreliable</transportation>
+          <order>Receive</order>
+          <semantics>The name the participant goes by</semantics>
+        </attribute>
+      </objectClass>
+    </objectClass>
+  </objects>
+  <interactions>
+    <interactionClass>
+      <name>HLAinteractionRoot</name>
+      <interactionClass>
+        <name>Communication</name>
+        <sharing>PublishSubscribe</sharing>
+        <transportation>HLAreliable</transportation>
+        <order>Receive</order>
+        <semantics>One line said by a participant</semantics>
+        <parameter>
+          <name>Sender</name>
+          <dataType>HLAunicodeString</dataType>
+          <semantics>Name of the participant who says it</semantics>
+        </parameter>
+        <parameter>
+          <name>Message</name>
+          <dataType>HLAunicodeString</dataType>
+          <semantics>What is said</semantics>
+        </parameter>
+      </interactionClass>
+    </interactionClass>
+  </interactions>
+  <switches>
+    <automaticResignAction resignAction="CancelThenDeleteThenDivest"/>
+  </switches>
+</objectModel>

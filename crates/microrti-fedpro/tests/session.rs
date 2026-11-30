@@ -1,0 +1,656 @@
+//! Complete sessions between the federate side and the RTI side over the four transports, heartbeats,
+//! TLS modes, session limits, shutdown and the blocking facade.
+
+mod common;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use common::*;
+use microrti_fedpro::frame::{Message, NO_SESSION_ID, NewSessionStatus, ResumeStatus};
+use microrti_fedpro::{
+    ClientSession, CloseReason, Endpoint, FedProError, ListenerConfig, LossCause, ServerConfig, SessionState,
+    TlsMode, TransportKind, TrustAnchors, blocking,
+};
+use microrti_proto::{CallRequest, callback_response};
+
+/// Runs a whole session over one transport: calls, concurrent calls, callbacks with both kinds of
+/// response, a burst of callbacks, a large message and the termination.
+async fn exercise_session(listener: ListenerConfig, endpoint: impl FnOnce(u16) -> Endpoint) {
+    let kind = listener.kind;
+    let server = TestServer::start(ServerConfig::new(vec![listener])).await;
+    let endpoint = endpoint(server.addr().port());
+    assert_eq!(endpoint.kind, kind);
+    let (session, mut callbacks) = ClientSession::connect(client_config(endpoint)).await.expect("connect");
+    assert_eq!(session.state(), SessionState::Connected);
+    assert_ne!(session.session_id(), NO_SESSION_ID);
+    let sessions: Vec<u64> = server.handle.sessions().iter().map(|id| id.get()).collect();
+    assert_eq!(sessions, vec![session.session_id()]);
+
+    // One call and its response.
+    assert_eq!(session.call(echo_request("first")).await, Ok(echo_response("first")));
+
+    // Many calls in flight at the same time: each gets its own response.
+    let mut tasks = Vec::new();
+    for index in 0..64 {
+        let session = session.clone();
+        tasks.push(tokio::spawn(async move {
+            let name = format!("slow-{index}");
+            let response = session.call(echo_request(&name)).await.expect("response");
+            (name, echoed(&response))
+        }));
+    }
+    for task in tasks {
+        let (name, answer) = task.await.expect("task");
+        assert_eq!(name, answer);
+    }
+
+    // Calls sent without waiting are executed in the order they were sent.
+    let pending: Vec<_> =
+        (0..10).map(|index| session.start_call(&echo_request(&format!("pipelined-{index}")))).collect();
+    for (index, call) in pending.into_iter().enumerate() {
+        assert_eq!(echoed(&call.wait().await.expect("response")), format!("pipelined-{index}"));
+    }
+    let pipelined: Vec<String> =
+        server.service.calls().into_iter().filter(|name| name.starts_with("pipelined-")).collect();
+    assert_eq!(pipelined, (0..10).map(|index| format!("pipelined-{index}")).collect::<Vec<_>>());
+
+    // A callback answered with success.
+    session.call(reserve_request("alpha")).await.expect("response");
+    let callback = callbacks.next().await.expect("callback");
+    assert_eq!(callback_name(&callback.request), "alpha");
+    callback.succeed();
+    wait_until("the first callback response", || server.service.callback_response_count() == 1).await;
+    assert!(callback_succeeded(&server.service.recorded().callback_responses[0].1));
+
+    // A callback answered with a failure.
+    session.call(reserve_request("beta")).await.expect("response");
+    let callback = callbacks.next().await.expect("callback");
+    assert_eq!(callback_name(&callback.request), "beta");
+    callback.fail("FederateInternalError", "beta refused");
+    wait_until("the second callback response", || server.service.callback_response_count() == 2).await;
+    match &server.service.recorded().callback_responses[1].1.callback_response {
+        Some(callback_response::CallbackResponse::CallbackFailed(exception)) => {
+            assert_eq!(exception.exception_name, "FederateInternalError");
+            assert_eq!(exception.details, "beta refused");
+        }
+        other => panic!("expected a failure, got {other:?}"),
+    }
+
+    // A burst of callbacks arrives in order, and one at a time: the next one is only delivered after
+    // the previous one was answered.
+    assert_eq!(session.call(echo_request("burst:20")).await, Ok(echo_response("burst:20")));
+    let first = callbacks.next().await.expect("callback");
+    assert_eq!(callback_name(&first.request), "burst-0");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(callbacks.try_next().is_none(), "second callback delivered before the first was answered");
+    let (request, responder) = first.into_parts();
+    assert_eq!(callback_name(&request), "burst-0");
+    responder.succeed();
+    for index in 1..20 {
+        let callback = callbacks.next().await.expect("callback");
+        assert_eq!(callback_name(&callback.request), format!("burst-{index}"));
+        callback.succeed();
+    }
+    wait_until("the burst responses", || server.service.callback_response_count() == 22).await;
+
+    // A callback dropped without an answer is reported to the RTI as failed.
+    session.call(reserve_request("dropped")).await.expect("response");
+    drop(callbacks.next().await.expect("callback"));
+    wait_until("the response to the dropped callback", || server.service.callback_response_count() == 23)
+        .await;
+    assert!(!callback_succeeded(&server.service.recorded().callback_responses[22].1));
+    // Every answer names its callback request: the position in the order the service pushed them.
+    assert_eq!(server.service.recorded().callback_positions, (0..23).collect::<Vec<u64>>());
+
+    // A large message in both directions (far beyond one read and one TLS record).
+    let large = "0123456789abcdef".repeat(200_000);
+    let response = session.call(echo_request(&large)).await.expect("response");
+    assert!(echoed(&response) == large, "the large message was altered");
+
+    // An empty request is carried as well.
+    let response = session.call(CallRequest::default()).await.expect("response");
+    assert_eq!(exception_of(&response).expect("exception").exception_name, "RTIinternalError");
+
+    // Termination.
+    let mut events = session.subscribe();
+    assert_eq!(session.terminate().await, Ok(()));
+    assert_eq!(events.next().await, Some(SessionState::Terminated));
+    assert_eq!(session.state(), SessionState::Terminated);
+    assert_eq!(session.closed().await, SessionState::Terminated);
+    assert!(callbacks.next().await.is_none(), "the callback stream ends with the session");
+    assert_eq!(session.call(echo_request("late")).await, Err(FedProError::Closed));
+    assert_eq!(session.terminate().await, Ok(()), "terminating twice is harmless");
+    wait_until("the session to be closed", || server.service.closed().len() == 1).await;
+    assert_eq!(server.service.close_reasons(), vec![CloseReason::Terminated]);
+    assert_eq!(server.handle.session_count(), 0);
+    assert_eq!(server.service.violations(), Vec::<String>::new());
+    assert!(!server.service.calls().contains(&"late".to_owned()));
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn full_session_over_tcp() {
+    bounded(exercise_session(ListenerConfig::tcp(loopback()), |port| Endpoint::tcp("127.0.0.1", port))).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn full_session_over_tls() {
+    let certificate = TestCertificate::generate();
+    let listener = ListenerConfig::tls(loopback(), certificate.server_tls());
+    bounded(exercise_session(listener, |port| Endpoint::tls("127.0.0.1", port, certificate.trusted()))).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn full_session_over_websocket() {
+    let endpoint = |port| Endpoint::ws("127.0.0.1", port).with_path("/hla/fedpro");
+    bounded(exercise_session(ListenerConfig::ws(loopback()), endpoint)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn full_session_over_secure_websocket() {
+    let certificate = TestCertificate::generate();
+    let listener = ListenerConfig::wss(loopback(), certificate.server_tls());
+    bounded(exercise_session(listener, |port| Endpoint::wss("127.0.0.1", port, certificate.trusted()))).await;
+}
+
+#[tokio::test]
+async fn full_session_on_a_single_threaded_runtime_from_a_parsed_endpoint() {
+    bounded(exercise_session(ListenerConfig::tcp(loopback()), |port| {
+        format!("tcp://127.0.0.1:{port}").parse().expect("endpoint")
+    }))
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_server_serves_several_transports_and_sessions() {
+    bounded(async {
+        let certificate = TestCertificate::generate();
+        let listeners = vec![
+            ListenerConfig::tcp(loopback()),
+            ListenerConfig::tls(loopback(), certificate.server_tls()),
+            ListenerConfig::ws(loopback()),
+            ListenerConfig::wss(loopback(), certificate.server_tls()),
+        ];
+        let server = TestServer::start(ServerConfig::new(listeners)).await;
+        let ports: Vec<u16> = server.addrs.iter().map(|addr| addr.port()).collect();
+        assert!(ports.iter().all(|port| *port != 0));
+        let endpoints = [
+            Endpoint::tcp("127.0.0.1", ports[0]),
+            Endpoint::tls("127.0.0.1", ports[1], TlsMode::EncryptionOnly),
+            Endpoint::ws("127.0.0.1", ports[2]),
+            Endpoint::wss("127.0.0.1", ports[3], certificate.trusted()),
+        ];
+        let mut sessions = Vec::new();
+        for endpoint in endpoints {
+            sessions.push(ClientSession::connect(client_config(endpoint)).await.expect("connect"));
+        }
+        assert_eq!(server.handle.session_count(), 4);
+        let mut ids: Vec<u64> = sessions.iter().map(|(session, _)| session.session_id()).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), 4, "session identifiers are unique");
+        for (index, (session, _)) in sessions.iter().enumerate() {
+            let name = format!("transport-{index}");
+            assert_eq!(echoed(&session.call(echo_request(&name)).await.expect("response")), name);
+        }
+        // Each session gets the callbacks of its own calls only.
+        for (index, (session, callbacks)) in sessions.iter_mut().enumerate() {
+            let name = format!("own-{index}");
+            session.call(reserve_request(&name)).await.expect("response");
+            let callback = callbacks.next().await.expect("callback");
+            assert_eq!(callback_name(&callback.request), name);
+            callback.succeed();
+        }
+        for (session, _) in &sessions {
+            assert_eq!(session.terminate().await, Ok(()));
+        }
+        wait_until("all sessions to be closed", || server.service.closed().len() == 4).await;
+        assert!(server.service.close_reasons().iter().all(|reason| *reason == CloseReason::Terminated));
+        assert_eq!(server.service.violations(), Vec::<String>::new());
+        server.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn heartbeats_keep_an_idle_session_alive() {
+    bounded(async {
+        let mut config = tcp_server_config();
+        config.rti_timeout_heart = Duration::from_millis(600);
+        let server = TestServer::start(config).await;
+        let mut client = client_config(server.endpoint());
+        client.fed_int_heart = Duration::from_millis(50);
+        client.fed_timeout_heart = Duration::from_millis(600);
+        let (session, _callbacks) = ClientSession::connect(client).await.expect("connect");
+        let mut events = session.subscribe();
+        // Idle for more than twice both silence timeouts: only heartbeats travel.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(session.state(), SessionState::Connected);
+        assert_eq!(
+            session.call(echo_request("after the idle period")).await,
+            Ok(echo_response("after the idle period"))
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), events.next()).await.is_err(),
+            "the session never left the connected state"
+        );
+        assert!(server.service.closed().is_empty());
+        assert_eq!(session.terminate().await, Ok(()));
+        server.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_silent_federate_becomes_inactive_and_resumes() {
+    bounded(async {
+        let mut config = tcp_server_config();
+        config.rti_timeout_heart = Duration::from_millis(150);
+        let server = TestServer::start(config).await;
+        // Default FED_INT_HEART of 60 s: no heartbeat is sent during the test.
+        let (session, _callbacks) =
+            ClientSession::connect(client_config(server.endpoint())).await.expect("connect");
+        let mut events = session.subscribe();
+        // The RTI closes the silent connection after RTI_TIMEOUT_HEART but keeps the session. The federate
+        // stays silent after a resume, so this repeats: when the first fault came before the subscription
+        // (a test slower than RTI_TIMEOUT_HEART), the events start with the end of that first cycle.
+        let mut event = events.next().await;
+        if event == Some(SessionState::Resumed) {
+            event = events.next().await;
+        }
+        assert_eq!(event, Some(SessionState::Reconnecting));
+        assert_eq!(events.next().await, Some(SessionState::Resumed));
+        assert_eq!(server.handle.session_count(), 1);
+        assert!(server.service.closed().is_empty(), "the session was not ended");
+        assert_eq!(session.call(echo_request("resumed")).await, Ok(echo_response("resumed")));
+        assert_eq!(server.service.recorded().opened.len(), 1, "still the same session");
+        drop(session);
+        server.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tls_modes() {
+    bounded(async {
+        let certificate = TestCertificate::generate();
+        let other = TestCertificate::generate();
+        let listener = ListenerConfig::tls(loopback(), certificate.server_tls());
+        let server = TestServer::start(ServerConfig::new(vec![listener])).await;
+        let port = server.addr().port();
+        let connect = |endpoint: Endpoint| async move {
+            let (session, _callbacks) = ClientSession::connect(client_config(endpoint)).await?;
+            let answer = echoed(&session.call(echo_request("over TLS")).await?);
+            session.terminate().await?;
+            Ok::<String, FedProError>(answer)
+        };
+
+        // 12.13.5.1 b): validation against a trusted certificate held in memory.
+        assert_eq!(
+            connect(Endpoint::tls("127.0.0.1", port, certificate.trusted())).await,
+            Ok("over TLS".to_owned())
+        );
+
+        // Trust anchors read from a PEM file, certificate matched against an explicit server name.
+        let path =
+            std::env::temp_dir().join(format!("microrti-fedpro-test-{}-{port}.pem", std::process::id()));
+        std::fs::write(&path, &certificate.certificate_pem).expect("write trust anchors");
+        let from_file =
+            Endpoint::tls("127.0.0.1", port, TlsMode::ServerAuth(TrustAnchors::PemFile(path.clone())))
+                .with_server_name("localhost");
+        assert_eq!(connect(from_file).await, Ok("over TLS".to_owned()));
+        std::fs::remove_file(&path).expect("remove trust anchors");
+
+        // An untrusted certificate is rejected.
+        let untrusted = connect(Endpoint::tls("127.0.0.1", port, other.trusted())).await;
+        assert!(
+            matches!(&untrusted, Err(FedProError::Transport(text)) if text.contains("TLS")),
+            "{untrusted:?}"
+        );
+
+        // A trusted certificate for another name is rejected.
+        let wrong_name =
+            Endpoint::tls("127.0.0.1", port, certificate.trusted()).with_server_name("rti.invalid");
+        let rejected = connect(wrong_name).await;
+        assert!(
+            matches!(&rejected, Err(FedProError::Transport(text)) if text.contains("TLS")),
+            "{rejected:?}"
+        );
+
+        // 12.13.5.1 a): encryption only accepts any certificate.
+        assert_eq!(
+            connect(Endpoint::tls("127.0.0.1", port, TlsMode::EncryptionOnly)).await,
+            Ok("over TLS".to_owned())
+        );
+        let parsed: Endpoint = format!("tls://127.0.0.1:{port}").parse().expect("endpoint");
+        assert_eq!(parsed.tls, TlsMode::EncryptionOnly);
+        assert_eq!(connect(parsed).await, Ok("over TLS".to_owned()));
+
+        // Unusable trust anchors are a configuration error.
+        let missing = Endpoint::tls("127.0.0.1", port, TlsMode::ServerAuth(TrustAnchors::PemFile(path)));
+        assert!(matches!(connect(missing).await, Err(FedProError::Config(_))));
+        let empty =
+            Endpoint::tls("127.0.0.1", port, TlsMode::ServerAuth(TrustAnchors::Pem(b"no pem here".to_vec())));
+        assert!(matches!(connect(empty).await, Err(FedProError::Config(_))));
+
+        // A plain TCP federate cannot open a session on the TLS port.
+        assert!(connect(Endpoint::tcp("127.0.0.1", port)).await.is_err());
+
+        wait_until("the four sessions to be closed", || server.service.closed().len() == 4).await;
+        assert!(server.service.close_reasons().iter().all(|reason| *reason == CloseReason::Terminated));
+        server.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tls_older_than_1_3_is_refused() {
+    bounded(async {
+        let certificate = TestCertificate::generate();
+        let listener = ListenerConfig::tls(loopback(), certificate.server_tls());
+        let server = TestServer::start(ServerConfig::new(vec![listener])).await;
+
+        let mut roots = rustls::RootCertStore::empty();
+        for parsed in rustls_pemfile::certs(&mut certificate.certificate_pem.as_bytes()) {
+            roots.add(parsed.expect("certificate")).expect("trust anchor");
+        }
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let connector = |versions: &[&'static rustls::SupportedProtocolVersion]| {
+            let config = rustls::ClientConfig::builder_with_provider(provider.clone())
+                .with_protocol_versions(versions)
+                .expect("protocol versions")
+                .with_root_certificates(roots.clone())
+                .with_no_client_auth();
+            tokio_rustls::TlsConnector::from(Arc::new(config))
+        };
+        let name = rustls::pki_types::ServerName::try_from("localhost").expect("server name");
+
+        let tcp = tokio::net::TcpStream::connect(server.addr()).await.expect("tcp");
+        let refused = connector(&[&rustls::version::TLS12]).connect(name.clone(), tcp).await;
+        assert!(refused.is_err(), "a TLS 1.2 handshake must fail");
+
+        let tcp = tokio::net::TcpStream::connect(server.addr()).await.expect("tcp");
+        let accepted =
+            connector(&[&rustls::version::TLS13]).connect(name, tcp).await.expect("TLS 1.3 handshake");
+        let (_, connection) = accepted.get_ref();
+        assert_eq!(connection.protocol_version(), Some(rustls::ProtocolVersion::TLSv1_3));
+        server.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_limit_is_reported_as_out_of_resources() {
+    bounded(async {
+        let mut config = tcp_server_config();
+        config.max_sessions = 1;
+        let server = TestServer::start(config).await;
+        let (first, _callbacks) =
+            ClientSession::connect(client_config(server.endpoint())).await.expect("connect");
+        let second = ClientSession::connect(client_config(server.endpoint())).await;
+        assert_eq!(second.err(), Some(FedProError::SessionRefused(NewSessionStatus::OutOfResources)));
+        assert_eq!(server.handle.session_count(), 1);
+        // The slot is free again once the first session is terminated.
+        assert_eq!(first.terminate().await, Ok(()));
+        wait_until("the first session to be closed", || server.handle.session_count() == 0).await;
+        let (third, _callbacks) =
+            ClientSession::connect(client_config(server.endpoint())).await.expect("connect");
+        assert_eq!(third.call(echo_request("third")).await, Ok(echo_response("third")));
+        assert_eq!(third.terminate().await, Ok(()));
+        server.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connection_refused_is_reported() {
+    bounded(async {
+        // Bind and release a port so that nothing listens on it.
+        let listener = tokio::net::TcpListener::bind(loopback()).await.expect("bind");
+        let port = listener.local_addr().expect("address").port();
+        drop(listener);
+        let result = ClientSession::connect(client_config(Endpoint::tcp("127.0.0.1", port))).await;
+        assert!(
+            matches!(result.err(), Some(FedProError::Transport(text)) if text.contains("cannot connect"))
+        );
+        let mut invalid = client_config(Endpoint::tcp("127.0.0.1", port));
+        invalid.fed_timeout_heart = Duration::ZERO;
+        assert!(matches!(ClientSession::connect(invalid).await.err(), Some(FedProError::Config(_))));
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failing_service_call_is_answered_with_an_internal_error() {
+    bounded(async {
+        let server = TestServer::start(tcp_server_config()).await;
+        let (session, _callbacks) =
+            ClientSession::connect(client_config(server.endpoint())).await.expect("connect");
+        let response = session.call(echo_request("panic")).await.expect("response");
+        assert_eq!(exception_of(&response).expect("exception").exception_name, "RTIinternalError");
+        // The session keeps working.
+        assert_eq!(session.call(echo_request("still alive")).await, Ok(echo_response("still alive")));
+        assert_eq!(session.terminate().await, Ok(()));
+        server.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropping_the_last_handle_terminates_the_session() {
+    bounded(async {
+        let server = TestServer::start(tcp_server_config()).await;
+        let (session, callbacks) =
+            ClientSession::connect(client_config(server.endpoint())).await.expect("connect");
+        let clone = session.clone();
+        drop(session);
+        assert_eq!(clone.call(echo_request("clone")).await, Ok(echo_response("clone")));
+        drop(clone);
+        drop(callbacks);
+        wait_until("the session to be closed", || server.service.closed().len() == 1).await;
+        assert_eq!(server.service.close_reasons(), vec![CloseReason::Terminated]);
+        server.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn calls_received_before_the_termination_are_answered() {
+    bounded(async {
+        let server = TestServer::start(tcp_server_config()).await;
+        let (session, _callbacks) =
+            ClientSession::connect(client_config(server.endpoint())).await.expect("connect");
+        let pending: Vec<_> =
+            (0..20).map(|index| session.start_call(&echo_request(&format!("slow-{index}")))).collect();
+        assert_eq!(session.terminate().await, Ok(()));
+        for (index, call) in pending.into_iter().enumerate() {
+            assert_eq!(call.wait().await, Ok(echo_response(&format!("slow-{index}"))));
+        }
+        wait_until("the session to be closed", || server.service.closed().len() == 1).await;
+        assert_eq!(server.service.calls().len(), 20);
+        assert_eq!(server.service.violations(), Vec::<String>::new());
+        server.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn server_shutdown_ends_the_sessions() {
+    bounded(async {
+        let server = TestServer::start(tcp_server_config()).await;
+        let mut client = client_config(server.endpoint());
+        client.fed_timeout_reconnect = Duration::from_millis(300);
+        let (session, mut callbacks) = ClientSession::connect(client).await.expect("connect");
+        assert_eq!(session.call(echo_request("before")).await, Ok(echo_response("before")));
+        let sender = server.service.only_sender();
+        assert!(!sender.is_closed());
+        let service = server.stop().await;
+        assert_eq!(service.close_reasons(), vec![CloseReason::Lost(LossCause::Shutdown)]);
+        assert!(sender.is_closed());
+        assert_eq!(sender.send(named_callback("too late")), Err(FedProError::Closed));
+        // The federate tries to resume until FED_TIMEOUT_RECONNECT, then gives the session up.
+        let lost = session.closed().await;
+        let SessionState::Lost(reason) = lost else { panic!("expected a lost session, got {lost:?}") };
+        let FedProError::Timeout(text) = &reason else { panic!("expected a time-out, got {reason:?}") };
+        assert!(text.contains("FED_TIMEOUT_RECONNECT"), "{text}");
+        assert_eq!(session.call(echo_request("after")).await, Err(reason.clone()));
+        assert_eq!(session.terminate().await, Err(reason));
+        assert!(callbacks.next().await.is_none());
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_oversized_message_is_fatal_and_recovery_fails() {
+    bounded(async {
+        let large = "x".repeat(200 * 1024);
+
+        // RTI side (12.13.4.6 a) 8): the RTI closes the socket and aborts the session; the federate tries
+        // to resume and is refused.
+        let mut config = tcp_server_config();
+        config.max_message_size = 64 * 1024;
+        let server = TestServer::start(config).await;
+        let (session, _callbacks) =
+            ClientSession::connect(client_config(server.endpoint())).await.expect("connect");
+        assert_eq!(session.call(echo_request("small")).await, Ok(echo_response("small")));
+        let refused = FedProError::ResumeFailed(ResumeStatus::InvalidSession);
+        assert_eq!(session.call(echo_request(&large)).await.err(), Some(refused.clone()));
+        assert_eq!(session.state(), SessionState::Lost(refused));
+        wait_until("the session to be closed", || server.service.closed().len() == 1).await;
+        let reason = server.service.close_reasons().remove(0);
+        assert!(
+            matches!(&reason, CloseReason::Lost(LossCause::BadMessage(detail)) if detail.contains("exceeds")),
+            "{reason:?}"
+        );
+        assert_eq!(server.service.calls(), vec!["small".to_owned()]);
+        server.stop().await;
+
+        // Federate side: a response larger than the federate accepts is a bad message, fatal at once.
+        let server = TestServer::start(tcp_server_config()).await;
+        let mut config = client_config(server.endpoint());
+        config.max_message_size = 64 * 1024;
+        let (session, _callbacks) = ClientSession::connect(config).await.expect("connect");
+        let failure = session.call(echo_request(&large)).await.err();
+        assert!(
+            matches!(&failure, Some(FedProError::Protocol(detail)) if detail.contains("exceeds")),
+            "{failure:?}"
+        );
+        assert!(matches!(session.state(), SessionState::Lost(FedProError::Protocol(_))));
+        assert_eq!(server.service.calls().len(), 1, "the call itself was executed");
+        server.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_flood_of_pipelined_calls_is_served_in_order() {
+    bounded(async {
+        const CALLS: usize = 3000;
+        let server = TestServer::start(tcp_server_config()).await;
+        let (session, _callbacks) =
+            ClientSession::connect(client_config(server.endpoint())).await.expect("connect");
+        // Far more calls than the RTI side queues for the service: it stops reading until it caught up.
+        let pending: Vec<_> =
+            (0..CALLS).map(|index| session.start_call(&echo_request(&format!("flood-{index}")))).collect();
+        for (index, call) in pending.into_iter().enumerate() {
+            assert_eq!(echoed(&call.wait().await.expect("response")), format!("flood-{index}"));
+        }
+        let expected: Vec<String> = (0..CALLS).map(|index| format!("flood-{index}")).collect();
+        assert_eq!(server.service.calls(), expected);
+        assert_eq!(server.service.violations(), Vec::<String>::new());
+        assert_eq!(session.terminate().await, Ok(()));
+        server.stop().await;
+    })
+    .await;
+}
+
+#[test]
+fn blocking_facade() {
+    let runtime =
+        tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("runtime");
+    let server = runtime.block_on(TestServer::start(tcp_server_config()));
+    let session = blocking::ClientSession::connect(client_config(server.endpoint())).expect("connect");
+    assert_eq!(session.state(), SessionState::Connected);
+    assert_ne!(session.session_id(), NO_SESSION_ID);
+    assert_eq!(session.call(echo_request("blocking")), Ok(echo_response("blocking")));
+
+    // Calls from several threads at once.
+    std::thread::scope(|scope| {
+        for thread in 0..4 {
+            let session = &session;
+            scope.spawn(move || {
+                for index in 0..10 {
+                    let name = format!("thread-{thread}-{index}");
+                    assert_eq!(session.call(echo_request(&name)), Ok(echo_response(&name)));
+                }
+            });
+        }
+    });
+    let pending = session.start_call(&echo_request("pending"));
+    assert_eq!(pending.wait_blocking(), Ok(echo_response("pending")));
+
+    // Callbacks are pulled with a timeout.
+    assert!(matches!(session.next_callback(Duration::from_millis(30)), Ok(None)));
+    session.call(reserve_request("pulled")).expect("response");
+    let callback = session.next_callback(Duration::from_secs(5)).expect("session alive").expect("callback");
+    assert_eq!(callback_name(&callback.request), "pulled");
+    callback.succeed();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while server.service.callback_response_count() != 1 {
+        assert!(std::time::Instant::now() < deadline, "no callback response");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // State observation and termination.
+    assert_eq!(session.wait_for_state(Duration::from_millis(20), |state| !state.is_active()), None);
+    let mut watcher = session.subscribe().expect("watcher");
+    assert_eq!(watcher.next(Duration::from_millis(20)), None);
+    assert_eq!(session.terminate(), Ok(()));
+    assert_eq!(watcher.next(Duration::from_secs(5)), Some(SessionState::Terminated));
+    assert_eq!(session.state(), SessionState::Terminated);
+    assert_eq!(
+        session.wait_for_state(Duration::from_secs(5), |state| !state.is_active()),
+        Some(SessionState::Terminated)
+    );
+    assert_eq!(session.call(echo_request("late")), Err(FedProError::Closed));
+    assert!(matches!(session.next_callback(Duration::from_millis(30)), Err(FedProError::Closed)));
+    drop(session);
+
+    let service = runtime.block_on(server.stop());
+    assert_eq!(service.close_reasons(), vec![CloseReason::Terminated]);
+    assert_eq!(service.violations(), Vec::<String>::new());
+}
+
+#[test]
+fn blocking_facade_reports_a_lost_session() {
+    let runtime =
+        tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("runtime");
+    let server = runtime.block_on(TestServer::start(tcp_server_config()));
+    let mut config = client_config(server.endpoint());
+    config.fed_timeout_reconnect = Duration::from_millis(200);
+    let session = blocking::ClientSession::connect(config).expect("connect");
+    assert_eq!(session.call(echo_request("alive")), Ok(echo_response("alive")));
+    runtime.block_on(server.stop());
+    let lost =
+        session.wait_for_state(Duration::from_secs(10), |state| !state.is_active()).expect("final state");
+    let SessionState::Lost(reason) = lost else { panic!("expected a lost session, got {lost:?}") };
+    assert!(matches!(reason, FedProError::Timeout(_)));
+    assert_eq!(session.call(echo_request("dead")), Err(reason.clone()));
+    assert_eq!(session.next_callback(Duration::from_millis(30)).err(), Some(reason.clone()));
+    assert_eq!(session.terminate(), Err(reason));
+    // Dropping a lost session does not block.
+    let started = std::time::Instant::now();
+    drop(session);
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+#[test]
+fn transport_kinds_have_the_standard_default_ports() {
+    assert_eq!(TransportKind::Tcp.default_port(), 15164);
+    assert_eq!(TransportKind::Tls.default_port(), 15165);
+    assert_eq!(TransportKind::WebSocket.default_port(), 80);
+    assert_eq!(TransportKind::WebSocketSecure.default_port(), 443);
+    let message = Message::NewSessionStatus { status: NewSessionStatus::Success };
+    assert_eq!(message.payload_len(), 4);
+}

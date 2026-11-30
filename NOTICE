@@ -1,0 +1,13 @@
+microrti - an IEEE 1516-2025 (HLA 4) Run-Time Infrastructure and federate client library in Rust.
+Copyright 2026 The microrti authors. Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+The files in proto/ (datatypes.proto, RTIambassador.proto, FederateAmbassador.proto) and the HLA
+standard MIM, schemas and sample FOM modules in fom/ are IEEE material, used under the royalty-free
+licence stated in each file:
+
+  Reprinted with permission from IEEE 1516.1(TM)-2025
+  Reprinted with permission from IEEE 1516.2(TM)-2025
+
+The Rust API of this project (service names, argument names, exception names, enumerations) is a
+derivative work of the IEEE 1516.1-2025 Java, C++ and Federate Protocol APIs:
+Reprinted with permission from IEEE 1516.1(TM)-2025.

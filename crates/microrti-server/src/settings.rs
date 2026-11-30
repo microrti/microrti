@@ -1,0 +1,1201 @@
+//! The RID (RTI initialization data) of the server: a TOML file plus overrides, resolved into
+//! [`ServerSettings`].
+//!
+//! [`Rid`] is the RID as written: every setting is optional. Command line options are a second [`Rid`]
+//! merged over the one read from the file ([`Rid::merge`]). [`Rid::resolve`] fills in the defaults, reads
+//! the password from where the RID says it is, and validates the result. The settings of the engine
+//! ([`RtiConfig`]) are part of the same file: every key the engine knows is accepted and handed to it.
+//!
+//! The file `microrti.example.toml` in this crate documents every setting.
+
+use std::collections::BTreeSet;
+use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::time::Duration;
+
+use microrti_engine::RtiConfig;
+use microrti_fedpro::frame::DEFAULT_MAX_MESSAGE_SIZE;
+use microrti_fedpro::{
+    ListenerConfig, RTI_TIMEOUT_HEART, RTI_TIMEOUT_PURGE, ServerConfig, ServerTls, TransportKind,
+};
+use serde::Deserialize;
+
+/// Default period of the engine tick.
+pub const DEFAULT_TICK_PERIOD: Duration = Duration::from_millis(100);
+
+/// Smallest accepted value of `max_message_size`, in bytes.
+pub const MIN_MESSAGE_SIZE: usize = 1024;
+
+/// Largest accepted value of `max_message_size`: what the 4-byte packet size of the protocol header can
+/// express (12.13.4.5).
+pub const MAX_MESSAGE_SIZE: usize = u32::MAX as usize;
+
+/// Default of `service_report_directory`, relative to the working directory.
+pub const DEFAULT_SERVICE_REPORT_DIRECTORY: &str = "microrti-service-reports";
+
+/// The top-level RID keys that belong to the server; every other accepted key belongs to the engine.
+const SERVER_KEYS: [&str; 12] = [
+    "listener",
+    "tls_certificate_chain",
+    "tls_private_key",
+    "tls_self_signed",
+    "rti_timeout_heart",
+    "RTI_TIMEOUT_HEART",
+    "rti_timeout_purge",
+    "RTI_TIMEOUT_PURGE",
+    "max_message_size",
+    "tick_period_ms",
+    "service_report_directory",
+    "log_level",
+];
+
+/// The keys of the `[authorization]` table that the server resolves before the engine sees the table.
+const PASSWORD_SOURCE_KEYS: [&str; 2] = ["password_env", "password_file"];
+
+/// A RID that cannot be used.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum SettingsError {
+    /// A file named by the RID or on the command line cannot be read.
+    #[error("cannot read {}: {reason}", .path.display())]
+    Read {
+        /// The file.
+        path: PathBuf,
+        /// What the system reported.
+        reason: String,
+    },
+    /// The RID is not valid TOML, or a value has the wrong type; the message says where.
+    #[error("{origin}: {message}")]
+    Syntax {
+        /// The file name, or a description of where the text came from.
+        origin: String,
+        /// The parser's message, with line and column.
+        message: String,
+    },
+    /// A setting has a value the RTI cannot work with.
+    #[error("invalid setting `{key}`: {message}")]
+    Invalid {
+        /// The RID key, for example `rti_timeout_heart` or `authorization.password_env`.
+        key: String,
+        /// What is wrong and what is accepted.
+        message: String,
+    },
+}
+
+fn invalid(key: impl Into<String>, message: impl Into<String>) -> SettingsError {
+    SettingsError::Invalid { key: key.into(), message: message.into() }
+}
+
+/// Verbosity of the log.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LogLevel {
+    /// Failures only.
+    Error,
+    /// Failures and anomalies.
+    Warn,
+    /// Listeners, sessions, federation executions, joins and resigns (the default).
+    #[default]
+    Info,
+    /// Every service call that fails, protocol details.
+    Debug,
+    /// Everything.
+    Trace,
+}
+
+impl LogLevel {
+    /// The level as written in the RID.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            LogLevel::Error => "error",
+            LogLevel::Warn => "warn",
+            LogLevel::Info => "info",
+            LogLevel::Debug => "debug",
+            LogLevel::Trace => "trace",
+        }
+    }
+}
+
+impl fmt::Display for LogLevel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for LogLevel {
+    type Err = SettingsError;
+
+    fn from_str(text: &str) -> Result<Self, SettingsError> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "error" => Ok(LogLevel::Error),
+            "warn" | "warning" => Ok(LogLevel::Warn),
+            "info" => Ok(LogLevel::Info),
+            "debug" => Ok(LogLevel::Debug),
+            "trace" => Ok(LogLevel::Trace),
+            other => Err(invalid(
+                "log_level",
+                format!("`{other}` is not a log level (error, warn, info, debug or trace)"),
+            )),
+        }
+    }
+}
+
+/// One listening address of the RTI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ListenerSettings {
+    /// Transport spoken on the address (12.13.5).
+    pub transport: TransportKind,
+    /// Address to bind; port 0 lets the system choose.
+    pub address: SocketAddr,
+}
+
+impl ListenerSettings {
+    /// A listener.
+    pub const fn new(transport: TransportKind, address: SocketAddr) -> Self {
+        ListenerSettings { transport, address }
+    }
+
+    /// A listener on the loopback interface with a port chosen by the system.
+    pub const fn loopback(transport: TransportKind) -> Self {
+        ListenerSettings::new(transport, SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+    }
+
+    /// Parses the two values of a `[[listener]]` table: the transport (`tcp`, `tls`, `ws`, `wss`) and the
+    /// bind address (`IP[:port]`, an IPv6 address in brackets when a port follows, or `localhost[:port]`).
+    /// A missing port is the default port of the transport.
+    pub fn parse(transport: &str, address: &str) -> Result<Self, SettingsError> {
+        let kind = match transport.trim().to_ascii_lowercase().as_str() {
+            "tcp" => TransportKind::Tcp,
+            "tls" => TransportKind::Tls,
+            "ws" => TransportKind::WebSocket,
+            "wss" => TransportKind::WebSocketSecure,
+            other => {
+                return Err(invalid(
+                    "listener.transport",
+                    format!("`{other}` is not a transport (tcp, tls, ws or wss)"),
+                ));
+            }
+        };
+        let text = address.trim();
+        let (host, port) = match text.strip_prefix("localhost") {
+            Some("") => ("127.0.0.1".to_owned(), ""),
+            Some(port) if port.starts_with(':') => ("127.0.0.1".to_owned(), port),
+            _ => (text.to_owned(), ""),
+        };
+        let candidate = format!("{host}{port}");
+        if let Ok(address) = candidate.parse::<SocketAddr>() {
+            return Ok(ListenerSettings::new(kind, address));
+        }
+        let bare = candidate.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')).unwrap_or(&candidate);
+        if let Ok(ip) = bare.parse::<IpAddr>() {
+            return Ok(ListenerSettings::new(kind, SocketAddr::new(ip, kind.default_port())));
+        }
+        Err(invalid(
+            "listener.address",
+            format!(
+                "`{text}` is not a bind address; write an IP address with an optional port, for example \
+                 0.0.0.0:{}, [::]:{} or 127.0.0.1",
+                kind.default_port(),
+                kind.default_port()
+            ),
+        ))
+    }
+
+    /// The textual form `transport://address:port`, which is also an RTI address for federates when the
+    /// address is not the unspecified one.
+    pub fn url(&self) -> String {
+        format!("{}://{}", self.transport.scheme(), self.address)
+    }
+}
+
+impl fmt::Display for ListenerSettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.url())
+    }
+}
+
+/// Where the certificate of the `tls` and `wss` listeners comes from.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum TlsSettings {
+    /// No certificate: the RTI cannot have `tls` or `wss` listeners.
+    #[default]
+    None,
+    /// A certificate chain (leaf first) and its private key, each in a PEM file.
+    PemFiles {
+        /// The certificate chain.
+        certificate_chain: PathBuf,
+        /// The private key (PKCS#8, PKCS#1 or SEC1).
+        private_key: PathBuf,
+    },
+    /// A certificate chain and its private key held in memory.
+    Pem(ServerTls),
+    /// A self-signed certificate generated at every start, for the encryption-only mode of 12.13.5.1:
+    /// federates cannot validate it.
+    SelfSigned,
+}
+
+impl TlsSettings {
+    /// `true` unless no certificate is configured.
+    pub fn is_configured(&self) -> bool {
+        !matches!(self, TlsSettings::None)
+    }
+
+    /// Reads or generates the certificate and checks that it is usable PEM.
+    fn load(&self, listeners: &[ListenerSettings]) -> Result<Option<ServerTls>, SettingsError> {
+        let read = |path: &Path| {
+            std::fs::read(path)
+                .map_err(|error| SettingsError::Read { path: path.to_owned(), reason: error.to_string() })
+        };
+        let (tls, chain_origin, key_origin) = match self {
+            TlsSettings::None => return Ok(None),
+            TlsSettings::PemFiles { certificate_chain, private_key } => (
+                ServerTls::from_pem(read(certificate_chain)?, read(private_key)?),
+                certificate_chain.display().to_string(),
+                private_key.display().to_string(),
+            ),
+            TlsSettings::Pem(tls) => (tls.clone(), "the PEM text".to_owned(), "the PEM text".to_owned()),
+            TlsSettings::SelfSigned => return self_signed(listeners).map(Some),
+        };
+        let mut reader: &[u8] = &tls.certificate_chain_pem;
+        let certificates = rustls_pemfile::certs(&mut reader)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| invalid("tls_certificate_chain", format!("{chain_origin}: {error}")))?;
+        if certificates.is_empty() {
+            return Err(invalid("tls_certificate_chain", format!("{chain_origin} holds no PEM certificate")));
+        }
+        let mut reader: &[u8] = &tls.private_key_pem;
+        match rustls_pemfile::private_key(&mut reader) {
+            Ok(Some(_)) => Ok(Some(tls)),
+            Ok(None) => Err(invalid(
+                "tls_private_key",
+                format!("{key_origin} holds no PEM private key (PKCS#8, PKCS#1 or SEC1)"),
+            )),
+            Err(error) => Err(invalid("tls_private_key", format!("{key_origin}: {error}"))),
+        }
+    }
+}
+
+/// Generates the ephemeral certificate of [`TlsSettings::SelfSigned`], valid for the local host and for
+/// the specific addresses of the listeners.
+fn self_signed(listeners: &[ListenerSettings]) -> Result<ServerTls, SettingsError> {
+    let mut names: BTreeSet<String> =
+        ["localhost", "127.0.0.1", "::1"].into_iter().map(str::to_owned).collect();
+    for listener in listeners {
+        if !listener.address.ip().is_unspecified() {
+            names.insert(listener.address.ip().to_string());
+        }
+    }
+    let names: Vec<String> = names.into_iter().collect();
+    let generated = rcgen::generate_simple_self_signed(names).map_err(|error| {
+        invalid("tls_self_signed", format!("cannot generate the self-signed certificate: {error}"))
+    })?;
+    Ok(ServerTls::from_pem(generated.cert.pem(), generated.signing_key.serialize_pem()))
+}
+
+/// One `[[listener]]` table of the RID, as written.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RidListener {
+    /// `tcp`, `tls`, `ws` or `wss`.
+    pub transport: String,
+    /// The bind address, `IP[:port]`.
+    pub address: String,
+}
+
+impl RidListener {
+    /// Splits the command line form `[transport://]address[:port]`; without a transport it is `tcp`.
+    pub fn from_url(text: &str) -> RidListener {
+        let text = text.trim();
+        let (transport, address) = text.split_once("://").unwrap_or(("tcp", text));
+        RidListener { transport: transport.to_owned(), address: address.trim_end_matches('/').to_owned() }
+    }
+}
+
+/// The `[authorization]` table of the RID, as written (4.1.7, 12.5, 12.6).
+#[derive(Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct RidAuthorization {
+    /// Whether the RTI performs authorization.
+    pub enabled: Option<bool>,
+    /// Name of the authorization service.
+    pub authorizer: Option<String>,
+    /// The global password of the `HLAauthorizer`, in the RID itself.
+    pub password: Option<String>,
+    /// Name of the environment variable that holds the password.
+    pub password_env: Option<String>,
+    /// File that holds the password (line ends at the end of the file are not part of it).
+    pub password_file: Option<PathBuf>,
+}
+
+impl RidAuthorization {
+    fn has_password_source(&self) -> bool {
+        self.password.is_some() || self.password_env.is_some() || self.password_file.is_some()
+    }
+}
+
+impl fmt::Debug for RidAuthorization {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // The password stays out of logs.
+        f.debug_struct("RidAuthorization")
+            .field("enabled", &self.enabled)
+            .field("authorizer", &self.authorizer)
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field("password_env", &self.password_env)
+            .field("password_file", &self.password_file)
+            .finish()
+    }
+}
+
+/// The RID as written: every setting is optional. See `microrti.example.toml` for the meaning and the
+/// default of each key.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Rid {
+    /// The `[[listener]]` tables. `None` selects the default listeners.
+    #[serde(rename = "listener")]
+    pub listeners: Option<Vec<RidListener>>,
+    /// PEM file with the certificate chain of the `tls` and `wss` listeners.
+    pub tls_certificate_chain: Option<PathBuf>,
+    /// PEM file with the private key of the certificate.
+    pub tls_private_key: Option<PathBuf>,
+    /// Generate an ephemeral self-signed certificate instead of reading one.
+    pub tls_self_signed: Option<bool>,
+    /// `RTI_TIMEOUT_HEART` in seconds (Table 31).
+    #[serde(alias = "RTI_TIMEOUT_HEART")]
+    pub rti_timeout_heart: Option<f64>,
+    /// `RTI_TIMEOUT_PURGE` in seconds (Table 31).
+    #[serde(alias = "RTI_TIMEOUT_PURGE")]
+    pub rti_timeout_purge: Option<f64>,
+    /// Largest message accepted from a federate, in bytes.
+    pub max_message_size: Option<u64>,
+    /// Period of the engine tick in milliseconds.
+    pub tick_period_ms: Option<u64>,
+    /// Directory of the MOM service report logs (11.5.2).
+    pub service_report_directory: Option<PathBuf>,
+    /// `error`, `warn`, `info`, `debug` or `trace`.
+    pub log_level: Option<String>,
+    /// The `[authorization]` table.
+    pub authorization: RidAuthorization,
+    /// The settings of the engine found in the same file, before the `authorization` values above are
+    /// applied to them.
+    #[serde(skip)]
+    pub engine: RtiConfig,
+}
+
+impl Rid {
+    /// Parses a RID. Relative paths are left as they are.
+    pub fn from_toml(text: &str) -> Result<Rid, SettingsError> {
+        Rid::parse(text, "RID")
+    }
+
+    /// Reads a RID file. Relative paths in it are relative to the directory of the file.
+    pub fn from_file(path: &Path) -> Result<Rid, SettingsError> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|error| SettingsError::Read { path: path.to_owned(), reason: error.to_string() })?;
+        let mut rid = Rid::parse(&text, &path.display().to_string())?;
+        if let Some(directory) = path.parent() {
+            let anchor = |file: &mut Option<PathBuf>| {
+                if let Some(file) = file
+                    && file.is_relative()
+                {
+                    *file = directory.join(&*file);
+                }
+            };
+            anchor(&mut rid.tls_certificate_chain);
+            anchor(&mut rid.tls_private_key);
+            anchor(&mut rid.service_report_directory);
+            anchor(&mut rid.authorization.password_file);
+        }
+        Ok(rid)
+    }
+
+    fn parse(text: &str, origin: &str) -> Result<Rid, SettingsError> {
+        let syntax = |error: toml::de::Error| SettingsError::Syntax {
+            origin: origin.to_owned(),
+            message: error.to_string().trim_end().to_owned(),
+        };
+        let table: toml::Table = toml::from_str(text).map_err(syntax)?;
+        check_keys(&table)?;
+        let mut rid: Rid = toml::from_str(text).map_err(syntax)?;
+        rid.engine = toml::from_str(text).map_err(syntax)?;
+        Ok(rid)
+    }
+
+    /// Lays `overrides` over this RID: every setting present in `overrides` replaces the one here. A
+    /// password source in `overrides` replaces whichever source this RID names.
+    pub fn merge(&mut self, overrides: Rid) {
+        fn take<T>(target: &mut Option<T>, value: Option<T>) {
+            if value.is_some() {
+                *target = value;
+            }
+        }
+        take(&mut self.listeners, overrides.listeners);
+        // The two ways of providing a certificate exclude each other: the one in `overrides` wins.
+        if overrides.tls_self_signed == Some(true) {
+            self.tls_certificate_chain = None;
+            self.tls_private_key = None;
+        } else if overrides.tls_certificate_chain.is_some() || overrides.tls_private_key.is_some() {
+            self.tls_self_signed = None;
+        }
+        take(&mut self.tls_certificate_chain, overrides.tls_certificate_chain);
+        take(&mut self.tls_private_key, overrides.tls_private_key);
+        take(&mut self.tls_self_signed, overrides.tls_self_signed);
+        take(&mut self.rti_timeout_heart, overrides.rti_timeout_heart);
+        take(&mut self.rti_timeout_purge, overrides.rti_timeout_purge);
+        take(&mut self.max_message_size, overrides.max_message_size);
+        take(&mut self.tick_period_ms, overrides.tick_period_ms);
+        take(&mut self.service_report_directory, overrides.service_report_directory);
+        take(&mut self.log_level, overrides.log_level);
+        let replace_password = overrides.authorization.has_password_source();
+        take(&mut self.authorization.enabled, overrides.authorization.enabled);
+        take(&mut self.authorization.authorizer, overrides.authorization.authorizer);
+        if replace_password {
+            self.authorization.password = overrides.authorization.password;
+            self.authorization.password_env = overrides.authorization.password_env;
+            self.authorization.password_file = overrides.authorization.password_file;
+        }
+    }
+
+    /// Fills in the defaults, fetches the password and validates: the effective settings.
+    pub fn resolve(self) -> Result<ServerSettings, SettingsError> {
+        let tls = match (self.tls_certificate_chain, self.tls_private_key, self.tls_self_signed == Some(true))
+        {
+            (None, None, false) => TlsSettings::None,
+            (None, None, true) => TlsSettings::SelfSigned,
+            (Some(certificate_chain), Some(private_key), false) => {
+                TlsSettings::PemFiles { certificate_chain, private_key }
+            }
+            (Some(_), Some(_), true) => {
+                return Err(invalid(
+                    "tls_self_signed",
+                    "cannot be combined with tls_certificate_chain and tls_private_key: choose one",
+                ));
+            }
+            (Some(_), None, _) => {
+                return Err(invalid(
+                    "tls_private_key",
+                    "missing: tls_certificate_chain is set, the private key of the certificate is needed too",
+                ));
+            }
+            (None, Some(_), _) => {
+                return Err(invalid(
+                    "tls_certificate_chain",
+                    "missing: tls_private_key is set, the certificate chain is needed too",
+                ));
+            }
+        };
+        let listeners = match self.listeners {
+            Some(listeners) => listeners
+                .iter()
+                .map(|listener| ListenerSettings::parse(&listener.transport, &listener.address))
+                .collect::<Result<Vec<_>, _>>()?,
+            None => default_listeners(tls.is_configured()),
+        };
+
+        let mut engine = self.engine;
+        let authorization = self.authorization;
+        if let Some(enabled) = authorization.enabled {
+            engine.authorization.enabled = enabled;
+        }
+        if let Some(authorizer) = authorization.authorizer {
+            engine.authorization.authorizer = authorizer;
+        }
+        let sources = [
+            authorization.password.is_some(),
+            authorization.password_env.is_some(),
+            authorization.password_file.is_some(),
+        ];
+        if sources.iter().filter(|given| **given).count() > 1 {
+            return Err(invalid(
+                "authorization.password",
+                "the password is given more than once: use only one of password, password_env and \
+                 password_file",
+            ));
+        }
+        if let Some(password) = authorization.password {
+            engine.authorization.password = password;
+        } else if engine.authorization.enabled {
+            // The password is only fetched when it is going to be used.
+            if let Some(variable) = authorization.password_env {
+                engine.authorization.password = password_from_env(&variable)?;
+            } else if let Some(file) = authorization.password_file {
+                engine.authorization.password = password_from_file(&file)?;
+            }
+        }
+
+        let settings = ServerSettings {
+            listeners,
+            tls,
+            rti_timeout_heart: match self.rti_timeout_heart {
+                Some(seconds) => timeout("rti_timeout_heart", seconds)?,
+                None => RTI_TIMEOUT_HEART,
+            },
+            rti_timeout_purge: match self.rti_timeout_purge {
+                Some(seconds) => timeout("rti_timeout_purge", seconds)?,
+                None => RTI_TIMEOUT_PURGE,
+            },
+            max_message_size: match self.max_message_size {
+                Some(size) => usize::try_from(size).unwrap_or(usize::MAX),
+                None => DEFAULT_MAX_MESSAGE_SIZE,
+            },
+            tick_period: self.tick_period_ms.map_or(DEFAULT_TICK_PERIOD, Duration::from_millis),
+            service_report_directory: self
+                .service_report_directory
+                .unwrap_or_else(|| PathBuf::from(DEFAULT_SERVICE_REPORT_DIRECTORY)),
+            log_level: match self.log_level {
+                Some(level) => level.parse()?,
+                None => LogLevel::default(),
+            },
+            engine,
+        };
+        settings.validate()?;
+        Ok(settings)
+    }
+}
+
+/// Rejects keys that neither the server nor the engine knows, so that a misspelt setting is not silently
+/// ignored.
+fn check_keys(table: &toml::Table) -> Result<(), SettingsError> {
+    // What the engine accepts is whatever its settings serialize to.
+    let engine = toml::Table::try_from(RtiConfig::default()).unwrap_or_default();
+    let mut known: BTreeSet<&str> = SERVER_KEYS.into_iter().collect();
+    known.extend(engine.keys().map(String::as_str));
+    for key in table.keys() {
+        if !known.contains(key.as_str()) {
+            let list: Vec<&str> = known.iter().copied().filter(|key| !key.starts_with("RTI_")).collect();
+            return Err(invalid(key, format!("unknown setting (known: {})", list.join(", "))));
+        }
+    }
+    if let Some(toml::Value::Table(authorization)) = table.get("authorization") {
+        let mut known: BTreeSet<&str> = PASSWORD_SOURCE_KEYS.into_iter().collect();
+        if let Some(toml::Value::Table(engine)) = engine.get("authorization") {
+            known.extend(engine.keys().map(String::as_str));
+        }
+        for key in authorization.keys() {
+            if !known.contains(key.as_str()) {
+                let list: Vec<&str> = known.iter().copied().collect();
+                return Err(invalid(
+                    format!("authorization.{key}"),
+                    format!("unknown setting (known: {})", list.join(", ")),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The listeners of an RTI whose RID names none: TCP on port 15164, and TLS on port 15165 when a
+/// certificate is configured (12.13.5).
+fn default_listeners(with_tls: bool) -> Vec<ListenerSettings> {
+    let any = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+    let mut listeners = vec![ListenerSettings::new(
+        TransportKind::Tcp,
+        SocketAddr::new(any, TransportKind::Tcp.default_port()),
+    )];
+    if with_tls {
+        listeners.push(ListenerSettings::new(
+            TransportKind::Tls,
+            SocketAddr::new(any, TransportKind::Tls.default_port()),
+        ));
+    }
+    listeners
+}
+
+fn timeout(key: &str, seconds: f64) -> Result<Duration, SettingsError> {
+    if !seconds.is_finite() || seconds <= 0.0 {
+        return Err(invalid(key, format!("{seconds} is not a time in seconds greater than zero")));
+    }
+    Duration::try_from_secs_f64(seconds).map_err(|_| invalid(key, format!("{seconds} seconds is too long")))
+}
+
+fn password_from_env(variable: &str) -> Result<String, SettingsError> {
+    let key = "authorization.password_env";
+    match std::env::var(variable) {
+        Ok(password) if password.is_empty() => {
+            Err(invalid(key, format!("the environment variable {variable} is empty")))
+        }
+        Ok(password) => Ok(password),
+        Err(std::env::VarError::NotPresent) => {
+            Err(invalid(key, format!("the environment variable {variable} is not set")))
+        }
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err(invalid(key, format!("the environment variable {variable} does not hold Unicode text")))
+        }
+    }
+}
+
+fn password_from_file(file: &Path) -> Result<String, SettingsError> {
+    let text = std::fs::read_to_string(file)
+        .map_err(|error| SettingsError::Read { path: file.to_owned(), reason: error.to_string() })?;
+    let password = text.trim_end_matches(['\r', '\n']);
+    if password.is_empty() {
+        return Err(invalid("authorization.password_file", format!("{} holds no password", file.display())));
+    }
+    Ok(password.to_owned())
+}
+
+/// The effective settings of an RTI server.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ServerSettings {
+    /// The addresses to listen on. Default: TCP on `0.0.0.0:15164`.
+    pub listeners: Vec<ListenerSettings>,
+    /// The certificate of the `tls` and `wss` listeners. Default: none.
+    pub tls: TlsSettings,
+    /// `RTI_TIMEOUT_HEART` (Table 31): a session whose federate was silent for this long becomes inactive
+    /// and may be resumed. Default 180 s.
+    pub rti_timeout_heart: Duration,
+    /// `RTI_TIMEOUT_PURGE` (Table 31): a session inactive for this long is purged and its federate lost
+    /// (4.1.6). Default 600 s.
+    pub rti_timeout_purge: Duration,
+    /// Largest message accepted from a federate, in bytes, header included. Default 64 MiB.
+    pub max_message_size: usize,
+    /// Period of the engine tick. Default 100 ms.
+    pub tick_period: Duration,
+    /// Directory in which the service reports of a federate are logged while its Send Service Reports
+    /// To File Switch is enabled (11.5.2), one file per federate. Created when the first log is opened.
+    /// Default `microrti-service-reports` in the working directory.
+    pub service_report_directory: PathBuf,
+    /// Verbosity of the log of the `microrti` binary. Default `info`.
+    pub log_level: LogLevel,
+    /// The settings of the engine, authorization included, with the password already fetched.
+    pub engine: RtiConfig,
+}
+
+impl Default for ServerSettings {
+    fn default() -> Self {
+        ServerSettings {
+            listeners: default_listeners(false),
+            tls: TlsSettings::None,
+            rti_timeout_heart: RTI_TIMEOUT_HEART,
+            rti_timeout_purge: RTI_TIMEOUT_PURGE,
+            max_message_size: DEFAULT_MAX_MESSAGE_SIZE,
+            tick_period: DEFAULT_TICK_PERIOD,
+            service_report_directory: PathBuf::from(DEFAULT_SERVICE_REPORT_DIRECTORY),
+            log_level: LogLevel::default(),
+            engine: RtiConfig::default(),
+        }
+    }
+}
+
+impl ServerSettings {
+    /// The settings of a RID text without overrides.
+    pub fn from_toml(text: &str) -> Result<ServerSettings, SettingsError> {
+        Rid::from_toml(text)?.resolve()
+    }
+
+    /// The settings of an optional RID file with `overrides` (for example the command line) laid over it.
+    pub fn load(file: Option<&Path>, overrides: Rid) -> Result<ServerSettings, SettingsError> {
+        let mut rid = match file {
+            Some(file) => Rid::from_file(file)?,
+            None => Rid::default(),
+        };
+        rid.merge(overrides);
+        rid.resolve()
+    }
+
+    /// Default settings with one listener per given transport, each on the loopback interface with a
+    /// port chosen by the system, and a self-signed certificate when a transport needs one. Meant for
+    /// tests and for applications that host an RTI for their own use.
+    pub fn loopback(transports: &[TransportKind]) -> ServerSettings {
+        let listeners: Vec<ListenerSettings> =
+            transports.iter().copied().map(ListenerSettings::loopback).collect();
+        let secure = transports.iter().any(|transport| transport.is_secure());
+        ServerSettings {
+            listeners,
+            tls: if secure { TlsSettings::SelfSigned } else { TlsSettings::None },
+            ..ServerSettings::default()
+        }
+    }
+
+    /// Checks everything that can be checked without binding the listeners; reads the certificate files.
+    pub fn validate(&self) -> Result<(), SettingsError> {
+        self.fedpro_config().map(|_| ())
+    }
+
+    /// The settings of the Federate Protocol server, validated.
+    pub(crate) fn fedpro_config(&self) -> Result<ServerConfig, SettingsError> {
+        if self.listeners.is_empty() {
+            return Err(invalid("listener", "the RTI needs at least one listener"));
+        }
+        let mut bound = BTreeSet::new();
+        for listener in &self.listeners {
+            if listener.address.port() != 0 && !bound.insert(listener.address) {
+                return Err(invalid(
+                    "listener",
+                    format!("the address {} is used by more than one listener", listener.address),
+                ));
+            }
+        }
+        if let Some(listener) = self.listeners.iter().find(|listener| listener.transport.is_secure())
+            && !self.tls.is_configured()
+        {
+            return Err(invalid(
+                "listener",
+                format!(
+                    "the {} listener on {} needs a certificate: set tls_certificate_chain and \
+                     tls_private_key, or tls_self_signed = true",
+                    listener.transport, listener.address
+                ),
+            ));
+        }
+        for (key, value) in
+            [("rti_timeout_heart", self.rti_timeout_heart), ("rti_timeout_purge", self.rti_timeout_purge)]
+        {
+            if value.is_zero() {
+                return Err(invalid(key, "the time must be greater than zero"));
+            }
+        }
+        if !(MIN_MESSAGE_SIZE..=MAX_MESSAGE_SIZE).contains(&self.max_message_size) {
+            return Err(invalid(
+                "max_message_size",
+                format!(
+                    "{} is out of range: {MIN_MESSAGE_SIZE} to {MAX_MESSAGE_SIZE} bytes",
+                    self.max_message_size
+                ),
+            ));
+        }
+        if self.tick_period < Duration::from_millis(1) || self.tick_period > Duration::from_secs(60) {
+            return Err(invalid(
+                "tick_period_ms",
+                format!("{} ms is out of range: 1 to 60000", self.tick_period.as_millis()),
+            ));
+        }
+        self.engine.validate().map_err(|error| invalid("authorization", error.to_string()))?;
+
+        let tls = self.tls.load(&self.listeners)?;
+        let listeners = self
+            .listeners
+            .iter()
+            .map(|listener| ListenerConfig {
+                kind: listener.transport,
+                addr: listener.address,
+                tls: if listener.transport.is_secure() { tls.clone() } else { None },
+            })
+            .collect();
+        let mut config = ServerConfig::new(listeners);
+        config.rti_timeout_heart = self.rti_timeout_heart;
+        config.rti_timeout_purge = self.rti_timeout_purge;
+        config.max_message_size = self.max_message_size;
+        Ok(config)
+    }
+}
+
+fn quoted(text: &str) -> String {
+    toml::Value::String(text.to_owned()).to_string()
+}
+
+/// The effective settings in the syntax of the RID. The password is never shown.
+impl fmt::Display for ServerSettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(f, "log_level = {}", quoted(self.log_level.as_str()))?;
+        writeln!(f, "tick_period_ms = {}", self.tick_period.as_millis())?;
+        let reports = self.service_report_directory.display().to_string();
+        writeln!(f, "service_report_directory = {}", quoted(&reports))?;
+        writeln!(f, "max_message_size = {}", self.max_message_size)?;
+        writeln!(f, "rti_timeout_heart = {}", self.rti_timeout_heart.as_secs_f64())?;
+        writeln!(f, "rti_timeout_purge = {}", self.rti_timeout_purge.as_secs_f64())?;
+        match &self.tls {
+            TlsSettings::None => writeln!(f, "# no TLS certificate")?,
+            TlsSettings::PemFiles { certificate_chain, private_key } => {
+                writeln!(f, "tls_certificate_chain = {}", quoted(&certificate_chain.display().to_string()))?;
+                writeln!(f, "tls_private_key = {}", quoted(&private_key.display().to_string()))?;
+            }
+            TlsSettings::Pem(_) => writeln!(f, "# TLS certificate and private key held in memory")?,
+            TlsSettings::SelfSigned => writeln!(f, "tls_self_signed = true")?,
+        }
+        // Engine settings other than the authorization, which is shown without its password below.
+        let mut engine = toml::Table::try_from(&self.engine).unwrap_or_default();
+        engine.remove("authorization");
+        if !engine.is_empty() {
+            let text = toml::to_string(&engine).map_err(|_| fmt::Error)?;
+            writeln!(f, "{}", text.trim_end())?;
+        }
+        for listener in &self.listeners {
+            writeln!(f, "\n[[listener]]")?;
+            writeln!(f, "transport = {}", quoted(listener.transport.scheme()))?;
+            writeln!(f, "address = {}", quoted(&listener.address.to_string()))?;
+        }
+        let authorization = &self.engine.authorization;
+        writeln!(f, "\n[authorization]")?;
+        writeln!(f, "enabled = {}", authorization.enabled)?;
+        writeln!(f, "authorizer = {}", quoted(&authorization.authorizer))?;
+        if authorization.password.is_empty() {
+            writeln!(f, "# no password")
+        } else {
+            writeln!(f, "# password: set (not shown)")
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use super::*;
+
+    /// A file in the system's temporary directory, removed on drop.
+    struct TempFile(PathBuf);
+
+    impl TempFile {
+        fn new(name: &str, content: &str) -> TempFile {
+            static COUNTER: AtomicU32 = AtomicU32::new(0);
+            let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir()
+                .join(format!("microrti-settings-{}-{unique}-{name}", std::process::id()));
+            std::fs::write(&path, content).expect("write temporary file");
+            TempFile(path)
+        }
+    }
+
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    fn certificate() -> (String, String) {
+        let generated =
+            rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).expect("certificate");
+        (generated.cert.pem(), generated.signing_key.serialize_pem())
+    }
+
+    fn error_of(text: &str) -> SettingsError {
+        match ServerSettings::from_toml(text) {
+            Ok(settings) => panic!("accepted:\n{text}\nas {settings:?}"),
+            Err(error) => error,
+        }
+    }
+
+    fn assert_invalid(text: &str, expected_key: &str, fragment: &str) {
+        match error_of(text) {
+            SettingsError::Invalid { key, message } => {
+                assert_eq!(key, expected_key, "{text}: {message}");
+                assert!(message.contains(fragment), "{text}: `{message}` lacks `{fragment}`");
+            }
+            other => panic!("{text}: unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_empty_rid_gives_the_defaults_of_the_standard() {
+        let settings = ServerSettings::from_toml("").unwrap();
+        assert_eq!(settings, ServerSettings::default());
+        assert_eq!(settings.listeners, [ListenerSettings::parse("tcp", "0.0.0.0:15164").unwrap()]);
+        assert_eq!(settings.rti_timeout_heart, Duration::from_secs(180));
+        assert_eq!(settings.rti_timeout_purge, Duration::from_secs(600));
+        assert_eq!(settings.tick_period, Duration::from_millis(100));
+        assert_eq!(settings.max_message_size, 64 * 1024 * 1024);
+        assert_eq!(settings.log_level, LogLevel::Info);
+        assert!(!settings.engine.authorization.enabled);
+        assert_eq!(settings.engine.authorization.authorizer, "HLAauthorizer");
+        let config = settings.fedpro_config().unwrap();
+        assert_eq!(config.rti_timeout_heart, Duration::from_secs(180));
+        assert_eq!(config.listeners.len(), 1);
+    }
+
+    #[test]
+    fn a_full_rid_is_read() {
+        let text = r#"
+            log_level = "debug"
+            tick_period_ms = 20
+            max_message_size = 1048576
+            RTI_TIMEOUT_HEART = 30
+            rti_timeout_purge = 90.5
+            tls_self_signed = true
+
+            [[listener]]
+            transport = "tcp"
+            address = "127.0.0.1:4000"
+
+            [[listener]]
+            transport = "WSS"
+            address = "[::1]"
+
+            [[listener]]
+            transport = "ws"
+            address = "localhost:8080"
+
+            [authorization]
+            enabled = true
+            password = "s3cret"
+        "#;
+        let settings = ServerSettings::from_toml(text).unwrap();
+        assert_eq!(settings.log_level, LogLevel::Debug);
+        assert_eq!(settings.tick_period, Duration::from_millis(20));
+        assert_eq!(settings.max_message_size, 1 << 20);
+        assert_eq!(settings.rti_timeout_heart, Duration::from_secs(30));
+        assert_eq!(settings.rti_timeout_purge, Duration::from_millis(90_500));
+        assert_eq!(settings.tls, TlsSettings::SelfSigned);
+        let urls: Vec<String> = settings.listeners.iter().map(ListenerSettings::url).collect();
+        assert_eq!(urls, ["tcp://127.0.0.1:4000", "wss://[::1]:443", "ws://127.0.0.1:8080"]);
+        assert!(settings.engine.authorization.enabled);
+        assert_eq!(settings.engine.authorization.password, "s3cret");
+
+        let config = settings.fedpro_config().unwrap();
+        assert!(config.listeners[0].tls.is_none() && config.listeners[2].tls.is_none());
+        assert!(config.listeners[1].tls.is_some(), "the generated certificate serves the wss listener");
+        assert_eq!(config.max_message_size, 1 << 20);
+
+        let shown = settings.to_string();
+        assert!(!shown.contains("s3cret"), "{shown}");
+        assert!(shown.contains("# password: set (not shown)"), "{shown}");
+        assert!(!format!("{settings:?}").contains("s3cret"));
+    }
+
+    #[test]
+    fn the_printed_settings_are_a_rid_with_the_same_meaning() {
+        let (certificate, key) = certificate();
+        let chain_file = TempFile::new("chain.pem", &certificate);
+        let key_file = TempFile::new("key.pem", &key);
+        let mut settings = ServerSettings::loopback(&[TransportKind::Tcp, TransportKind::Tls]);
+        settings.tls = TlsSettings::PemFiles {
+            certificate_chain: chain_file.0.clone(),
+            private_key: key_file.0.clone(),
+        };
+        settings.rti_timeout_heart = Duration::from_millis(1500);
+        settings.log_level = LogLevel::Trace;
+        settings.validate().unwrap();
+        assert_eq!(ServerSettings::from_toml(&settings.to_string()).unwrap(), settings);
+        assert_eq!(
+            ServerSettings::from_toml(&ServerSettings::default().to_string()).unwrap(),
+            ServerSettings::default()
+        );
+    }
+
+    #[test]
+    fn tls_listener_is_added_by_default_when_a_certificate_is_configured() {
+        let (certificate, key) = certificate();
+        let chain_file = TempFile::new("chain.pem", &certificate);
+        let key_file = TempFile::new("key.pem", &key);
+        let text = format!(
+            "tls_certificate_chain = {}\ntls_private_key = {}\n",
+            quoted(&chain_file.0.display().to_string()),
+            quoted(&key_file.0.display().to_string())
+        );
+        let settings = ServerSettings::from_toml(&text).unwrap();
+        let urls: Vec<String> = settings.listeners.iter().map(ListenerSettings::url).collect();
+        assert_eq!(urls, ["tcp://0.0.0.0:15164", "tls://0.0.0.0:15165"]);
+
+        // The files must hold what their setting says.
+        let swapped = format!(
+            "tls_certificate_chain = {}\ntls_private_key = {}\n",
+            quoted(&key_file.0.display().to_string()),
+            quoted(&chain_file.0.display().to_string())
+        );
+        assert_invalid(&swapped, "tls_certificate_chain", "holds no PEM certificate");
+        let no_key = format!(
+            "tls_certificate_chain = {0}\ntls_private_key = {0}\n",
+            quoted(&chain_file.0.display().to_string())
+        );
+        assert_invalid(&no_key, "tls_private_key", "holds no PEM private key");
+        let missing =
+            "tls_certificate_chain = \"/nonexistent/chain.pem\"\ntls_private_key = \"/nonexistent/k\"";
+        assert!(matches!(error_of(missing), SettingsError::Read { path, .. } if path.ends_with("chain.pem")));
+    }
+
+    #[test]
+    fn relative_paths_of_a_rid_file_are_relative_to_its_directory() {
+        let rid = TempFile::new(
+            "rid.toml",
+            "tls_certificate_chain = \"certs/chain.pem\"\ntls_private_key = \"/abs/key.pem\"\n\
+             [authorization]\npassword_file = \"password.txt\"\n",
+        );
+        let directory = rid.0.parent().unwrap();
+        let parsed = Rid::from_file(&rid.0).unwrap();
+        assert_eq!(parsed.tls_certificate_chain, Some(directory.join("certs/chain.pem")));
+        assert_eq!(parsed.tls_private_key, Some(PathBuf::from("/abs/key.pem")));
+        assert_eq!(parsed.authorization.password_file, Some(directory.join("password.txt")));
+        let unreadable = Rid::from_file(Path::new("/nonexistent/microrti.toml")).unwrap_err();
+        assert!(unreadable.to_string().starts_with("cannot read /nonexistent/microrti.toml: "));
+    }
+
+    #[test]
+    fn invalid_settings_are_explained() {
+        assert_invalid("tick_period = 5", "tick_period", "unknown setting (known: ");
+        assert_invalid("[authorization]\npasswrd = \"x\"", "authorization.passwrd", "password_env");
+        assert_invalid("listener = []", "listener", "at least one listener");
+        assert_invalid(
+            "[[listener]]\ntransport = \"udp\"\naddress = \"0.0.0.0\"",
+            "listener.transport",
+            "tcp, tls, ws or wss",
+        );
+        assert_invalid(
+            "[[listener]]\ntransport = \"tcp\"\naddress = \"rti.example:15164\"",
+            "listener.address",
+            "not a bind address",
+        );
+        assert_invalid(
+            "[[listener]]\ntransport = \"tcp\"\naddress = \"127.0.0.1:99999\"",
+            "listener.address",
+            "not a bind address",
+        );
+        assert_invalid(
+            "[[listener]]\ntransport = \"tcp\"\naddress = \"127.0.0.1:9\"\n\
+             [[listener]]\ntransport = \"ws\"\naddress = \"127.0.0.1:9\"",
+            "listener",
+            "more than one listener",
+        );
+        assert_invalid(
+            "[[listener]]\ntransport = \"tls\"\naddress = \"127.0.0.1:0\"",
+            "listener",
+            "needs a certificate",
+        );
+        assert_invalid("rti_timeout_heart = 0", "rti_timeout_heart", "greater than zero");
+        assert_invalid("rti_timeout_purge = -3", "rti_timeout_purge", "greater than zero");
+        assert_invalid("rti_timeout_purge = 1e300", "rti_timeout_purge", "too long");
+        assert_invalid("max_message_size = 100", "max_message_size", "out of range");
+        assert_invalid("max_message_size = 5000000000", "max_message_size", "out of range");
+        assert_invalid("tick_period_ms = 0", "tick_period_ms", "out of range");
+        assert_invalid("tick_period_ms = 60001", "tick_period_ms", "out of range");
+        assert_invalid("log_level = \"loud\"", "log_level", "error, warn, info, debug or trace");
+        assert_invalid("tls_certificate_chain = \"a.pem\"", "tls_private_key", "missing");
+        assert_invalid("tls_private_key = \"a.pem\"", "tls_certificate_chain", "missing");
+        assert_invalid(
+            "tls_self_signed = true\ntls_certificate_chain = \"a\"\ntls_private_key = \"b\"",
+            "tls_self_signed",
+            "choose one",
+        );
+        assert_invalid("[authorization]\nenabled = true", "authorization", "password");
+        assert_invalid(
+            "[authorization]\nenabled = true\nauthorizer = \"Kerberos\"\npassword = \"x\"",
+            "authorization",
+            "Kerberos",
+        );
+        assert_invalid(
+            "[authorization]\npassword = \"x\"\npassword_env = \"Y\"",
+            "authorization.password",
+            "more than once",
+        );
+    }
+
+    #[test]
+    fn syntax_and_type_errors_name_the_place() {
+        for text in [
+            "tick_period_ms = \"fast\"",
+            "rti_timeout_heart = true",
+            "log_level = info",
+            "[[listener]]\ntransport = \"tcp\"",
+            "[[listener]]\ntransport = \"tcp\"\naddress = \"0.0.0.0\"\nport = 1",
+            "rti_timeout_heart = 1\nRTI_TIMEOUT_HEART = 2",
+            "[authorization]\nenabled = \"yes\"",
+        ] {
+            match error_of(text) {
+                SettingsError::Syntax { origin, message } => {
+                    assert_eq!(origin, "RID");
+                    assert!(message.contains("line "), "{text}: {message}");
+                }
+                other => panic!("{text}: unexpected {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn the_password_can_live_outside_the_rid() {
+        // From a file: the line end is not part of the password.
+        let file = TempFile::new("password", "from a file\r\n");
+        let text = format!(
+            "[authorization]\nenabled = true\npassword_file = {}",
+            quoted(&file.0.display().to_string())
+        );
+        assert_eq!(ServerSettings::from_toml(&text).unwrap().engine.authorization.password, "from a file");
+        let empty = TempFile::new("empty-password", "\n");
+        let text = format!(
+            "[authorization]\nenabled = true\npassword_file = {}",
+            quoted(&empty.0.display().to_string())
+        );
+        assert_invalid(&text, "authorization.password_file", "holds no password");
+        let missing = "[authorization]\nenabled = true\npassword_file = \"/nonexistent/password\"";
+        assert!(matches!(error_of(missing), SettingsError::Read { .. }));
+
+        // From the environment: PATH is set in every test environment.
+        let path = std::env::var("PATH").expect("PATH");
+        let settings =
+            ServerSettings::from_toml("[authorization]\nenabled = true\npassword_env = \"PATH\"").unwrap();
+        assert_eq!(settings.engine.authorization.password, path);
+        assert_invalid(
+            "[authorization]\nenabled = true\npassword_env = \"MICRORTI_TEST_VARIABLE_THAT_IS_NOT_SET\"",
+            "authorization.password_env",
+            "is not set",
+        );
+
+        // Without authorization the password is not fetched at all.
+        let disabled = "[authorization]\npassword_env = \"MICRORTI_TEST_VARIABLE_THAT_IS_NOT_SET\"";
+        assert!(ServerSettings::from_toml(disabled).unwrap().engine.authorization.password.is_empty());
+    }
+
+    #[test]
+    fn overrides_replace_what_the_file_says() {
+        let rid = TempFile::new(
+            "base.toml",
+            "log_level = \"warn\"\nrti_timeout_heart = 20\n\
+             [[listener]]\ntransport = \"tcp\"\naddress = \"127.0.0.1:1\"\n\
+             [authorization]\nenabled = true\npassword = \"from the file\"\n",
+        );
+        let unchanged = ServerSettings::load(Some(&rid.0), Rid::default()).unwrap();
+        assert_eq!(unchanged.log_level, LogLevel::Warn);
+        assert_eq!(unchanged.engine.authorization.password, "from the file");
+
+        let password = TempFile::new("override-password", "from the command line\n");
+        let overrides = Rid {
+            listeners: Some(vec![
+                RidListener::from_url("ws://127.0.0.1:0/"),
+                RidListener::from_url("[::1]:7"),
+            ]),
+            rti_timeout_purge: Some(2.5),
+            log_level: Some("trace".to_owned()),
+            authorization: RidAuthorization {
+                password_file: Some(password.0.clone()),
+                ..RidAuthorization::default()
+            },
+            ..Rid::default()
+        };
+        let settings = ServerSettings::load(Some(&rid.0), overrides).unwrap();
+        let urls: Vec<String> = settings.listeners.iter().map(ListenerSettings::url).collect();
+        assert_eq!(urls, ["ws://127.0.0.1:0", "tcp://[::1]:7"]);
+        assert_eq!(settings.rti_timeout_heart, Duration::from_secs(20), "kept from the file");
+        assert_eq!(settings.rti_timeout_purge, Duration::from_millis(2500));
+        assert_eq!(settings.log_level, LogLevel::Trace);
+        assert!(settings.engine.authorization.enabled);
+        assert_eq!(settings.engine.authorization.password, "from the command line");
+
+        let disabled = Rid {
+            authorization: RidAuthorization { enabled: Some(false), ..RidAuthorization::default() },
+            ..Rid::default()
+        };
+        assert!(!ServerSettings::load(Some(&rid.0), disabled).unwrap().engine.authorization.enabled);
+        assert_eq!(ServerSettings::load(None, Rid::default()).unwrap(), ServerSettings::default());
+
+        // A certificate source given as override replaces the other kind named by the file.
+        let files =
+            TempFile::new("files.toml", "tls_certificate_chain = \"a.pem\"\ntls_private_key = \"b.pem\"\n");
+        let self_signed = Rid { tls_self_signed: Some(true), ..Rid::default() };
+        let settings = ServerSettings::load(Some(&files.0), self_signed).unwrap();
+        assert_eq!(settings.tls, TlsSettings::SelfSigned);
+        assert_eq!(settings.listeners.len(), 2, "TCP and, with a certificate, TLS");
+        let generated = TempFile::new("generated.toml", "tls_self_signed = true\n");
+        let from_files = Rid {
+            tls_certificate_chain: Some("/nonexistent/chain.pem".into()),
+            tls_private_key: Some("/nonexistent/key.pem".into()),
+            ..Rid::default()
+        };
+        let error = ServerSettings::load(Some(&generated.0), from_files).unwrap_err();
+        assert!(matches!(error, SettingsError::Read { .. }), "the files are used, and missing: {error}");
+    }
+
+    #[test]
+    fn loopback_settings_are_valid() {
+        let all = [
+            TransportKind::Tcp,
+            TransportKind::Tls,
+            TransportKind::WebSocket,
+            TransportKind::WebSocketSecure,
+        ];
+        let settings = ServerSettings::loopback(&all);
+        assert_eq!(settings.tls, TlsSettings::SelfSigned);
+        let config = settings.fedpro_config().unwrap();
+        assert_eq!(config.listeners.len(), 4);
+        assert!(config.listeners.iter().all(|listener| listener.kind.is_secure() == listener.tls.is_some()));
+        assert_eq!(ServerSettings::loopback(&[TransportKind::Tcp]).tls, TlsSettings::None);
+        assert_eq!(ListenerSettings::loopback(TransportKind::Tcp).to_string(), "tcp://127.0.0.1:0");
+    }
+}

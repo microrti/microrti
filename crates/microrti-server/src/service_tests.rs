@@ -1,0 +1,183 @@
+//! Unit tests of the bookkeeping in `service.rs`. The behaviour over real sessions is covered by the
+//! end-to-end tests in `tests/`.
+
+use std::sync::mpsc;
+use std::time::Duration;
+
+use microrti_fedpro::{ClientConfig, Endpoint, ListenerConfig, Server, ServerConfig, blocking};
+use microrti_proto::{
+    ConnectRequest, ConnectionLost, CreateFederationExecutionRequest, DestroyFederationExecutionRequest,
+    DisconnectRequest, FederateResigned, JoinFederationExecutionRequest,
+    JoinFederationExecutionWithNameRequest, ListFederationExecutionsRequest,
+    ResignFederationExecutionRequest,
+};
+
+use super::*;
+
+/// Reports the first session a protocol server opens.
+struct Capture(mpsc::Sender<(SessionId, CallbackSender)>);
+
+impl RtiService for Capture {
+    fn session_opened(&self, session: SessionId, callbacks: CallbackSender) {
+        let _ = self.0.send((session, callbacks));
+    }
+
+    fn call(&self, _: SessionId, _: CallRequest) -> CallResponse {
+        internal_error("not served")
+    }
+
+    fn session_closed(&self, _: SessionId, _: CloseReason) {}
+}
+
+/// A session identifier and its callback sender, obtained the only way the types allow: from a protocol
+/// server with one real session. The session is over when the function returns.
+fn protocol_session() -> (SessionId, CallbackSender) {
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+    let listener = ListenerConfig::tcp(([127, 0, 0, 1], 0).into());
+    let server = runtime.block_on(Server::bind(ServerConfig::new(vec![listener]))).unwrap();
+    let port = server.local_addrs()[0].port();
+    let handle = server.handle();
+    let (sender, receiver) = mpsc::channel();
+    let serving = runtime.spawn(server.serve(Arc::new(Capture(sender))));
+    let client =
+        blocking::ClientSession::connect(ClientConfig::new(Endpoint::tcp("127.0.0.1", port))).unwrap();
+    let opened = receiver.recv_timeout(Duration::from_secs(10)).unwrap();
+    client.terminate().unwrap();
+    handle.shutdown();
+    let _ = runtime.block_on(serving);
+    opened
+}
+
+fn join(federate: &str, federation: &str) -> Observed {
+    observe(&Request::JoinFederationExecutionWithNameRequest(JoinFederationExecutionWithNameRequest {
+        federate_name: federate.to_owned(),
+        federate_type: "Cook".to_owned(),
+        federation_name: federation.to_owned(),
+    }))
+}
+
+fn callback(alternative: Callback) -> CallbackRequest {
+    CallbackRequest { callback_request: Some(alternative) }
+}
+
+fn joined(federate: &str) -> Event {
+    Event::Joined { federation: "Lunch".to_owned(), federate: federate.to_owned() }
+}
+
+#[test]
+fn the_books_follow_what_passes_through() {
+    let (session, callbacks) = protocol_session();
+    let mut registry = Registry::default();
+    registry
+        .sessions
+        .insert(session, SessionEntry { conn: 7, callbacks, connected: false, membership: None });
+    registry.by_conn.insert(7, session);
+    let mut events = Vec::new();
+    let connect = || observe(&Request::ConnectRequest(ConnectRequest {}));
+    let disconnect = || observe(&Request::DisconnectRequest(DisconnectRequest {}));
+    let resign =
+        || observe(&Request::ResignFederationExecutionRequest(ResignFederationExecutionRequest::default()));
+    let entry = |registry: &Registry| {
+        let entry = &registry.sessions[&session];
+        (entry.connected, entry.membership.as_ref().map(|membership| membership.federate.clone()))
+    };
+
+    registry.apply(session, connect(), &mut events);
+    assert_eq!(entry(&registry), (true, None));
+    registry.apply(session, join("Chef", "Lunch"), &mut events);
+    assert_eq!(entry(&registry), (true, Some("Chef".to_owned())));
+    registry.apply(session, resign(), &mut events);
+    assert_eq!(entry(&registry), (true, None));
+
+    // Resigned on the initiative of the RTI: the callback is what tells.
+    registry.apply(session, join("Waiter", "Lunch"), &mut events);
+    let resigned = callback(Callback::FederateResigned(FederateResigned::default()));
+    registry.note_callbacks(session, &[resigned], &mut events);
+    assert_eq!(entry(&registry), (true, None));
+
+    // Connection Lost ends the membership and the connection.
+    registry.apply(session, join("Guest", "Lunch"), &mut events);
+    let lost = callback(Callback::ConnectionLost(ConnectionLost::default()));
+    registry.note_callbacks(session, &[lost.clone(), lost], &mut events);
+    assert_eq!(entry(&registry), (false, None));
+
+    registry.apply(session, connect(), &mut events);
+    registry.apply(session, disconnect(), &mut events);
+    registry.apply(session, disconnect(), &mut events);
+    assert_eq!(entry(&registry), (false, None));
+
+    let lunch = || "Lunch".to_owned();
+    let expected = [
+        Event::Connected,
+        joined("Chef"),
+        Event::Resigned { federation: lunch(), federate: "Chef".to_owned(), by_rti: false },
+        joined("Waiter"),
+        Event::Resigned { federation: lunch(), federate: "Waiter".to_owned(), by_rti: true },
+        joined("Guest"),
+        Event::FederateLost { federation: lunch(), federate: "Guest".to_owned() },
+        Event::ConnectionLost,
+        Event::Connected,
+        Event::Disconnected,
+    ];
+    let logged: Vec<Event> = events.into_iter().map(|(_, event)| event).collect();
+    assert_eq!(logged, expected);
+    assert_eq!(registry.callbacks, 3);
+}
+
+#[test]
+fn federation_executions_are_tracked_by_name() {
+    let (session, _) = protocol_session();
+    let mut registry = Registry::default();
+    let mut events = Vec::new();
+    let create = |name: &str| {
+        observe(&Request::CreateFederationExecutionRequest(CreateFederationExecutionRequest {
+            federation_name: name.to_owned(),
+            ..Default::default()
+        }))
+    };
+    let destroy = |name: &str| {
+        observe(&Request::DestroyFederationExecutionRequest(DestroyFederationExecutionRequest {
+            federation_name: name.to_owned(),
+        }))
+    };
+    registry.apply(session, create("Lunch"), &mut events);
+    registry.apply(session, create("Dinner"), &mut events);
+    assert_eq!(registry.federations.iter().collect::<Vec<_>>(), ["Dinner", "Lunch"]);
+    registry.apply(session, destroy("Lunch"), &mut events);
+    assert_eq!(registry.federations.iter().collect::<Vec<_>>(), ["Dinner"]);
+    assert_eq!(events.last(), Some(&(session, Event::FederationDestroyed("Lunch".to_owned()))));
+    assert_eq!(events.len(), 3);
+}
+
+#[test]
+fn unknown_sessions_and_other_services_leave_the_books_alone() {
+    let (session, _) = protocol_session();
+    let mut registry = Registry::default();
+    let mut events = Vec::new();
+    for request in [
+        Request::ConnectRequest(ConnectRequest {}),
+        Request::DisconnectRequest(DisconnectRequest {}),
+        Request::ResignFederationExecutionRequest(ResignFederationExecutionRequest::default()),
+        Request::ListFederationExecutionsRequest(ListFederationExecutionsRequest {}),
+    ] {
+        registry.apply(session, observe(&request), &mut events);
+    }
+    registry.apply(session, join("Chef", "Lunch"), &mut events);
+    let resigned = callback(Callback::FederateResigned(FederateResigned::default()));
+    registry.note_callbacks(session, &[resigned], &mut events);
+    assert!(events.is_empty());
+    assert!(registry.sessions.is_empty() && registry.federations.is_empty());
+}
+
+#[test]
+fn a_federate_without_name_is_known_by_its_type() {
+    let unnamed = Request::JoinFederationExecutionRequest(JoinFederationExecutionRequest {
+        federate_type: "Cook".to_owned(),
+        federation_name: "Lunch".to_owned(),
+    });
+    assert!(matches!(
+        observe(&unnamed),
+        Observed::Join { federation, federate } if federation == "Lunch" && federate == "Cook"
+    ));
+    assert!(matches!(join("Chef", "Lunch"), Observed::Join { federate, .. } if federate == "Chef"));
+}

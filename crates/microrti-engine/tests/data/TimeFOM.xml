@@ -1,0 +1,75 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- A small FOM module for the time management tests of the engine: an object class with one
+     timestamp-order and one receive-order attribute (two passels per update), timestamp-order
+     interaction classes on two levels and a receive-order interaction class; Fire and Chat are also
+     directed interactions of the object class. The tests replace the value of the nonRegulatedGrant
+     switch. -->
+<objectModel xmlns="http://standards.ieee.org/IEEE1516-2025">
+  <objects>
+    <objectClass>
+      <name>HLAobjectRoot</name>
+      <objectClass>
+        <name>Track</name>
+        <sharing>PublishSubscribe</sharing>
+        <directedInteraction>
+          <name>HLAinteractionRoot.Fire</name>
+          <sharing>PublishSubscribe</sharing>
+        </directedInteraction>
+        <directedInteraction>
+          <name>HLAinteractionRoot.Chat</name>
+          <sharing>PublishSubscribe</sharing>
+        </directedInteraction>
+        <attribute>
+          <name>Position</name>
+          <dataType>HLAfloat64BE</dataType>
+          <transportation>HLAreliable</transportation>
+          <order>TimeStamp</order>
+        </attribute>
+        <attribute>
+          <name>Label</name>
+          <dataType>HLAunicodeString</dataType>
+          <transportation>HLAreliable</transportation>
+          <order>Receive</order>
+        </attribute>
+      </objectClass>
+    </objectClass>
+  </objects>
+  <interactions>
+    <interactionClass>
+      <name>HLAinteractionRoot</name>
+      <interactionClass>
+        <name>Fire</name>
+        <sharing>PublishSubscribe</sharing>
+        <transportation>HLAreliable</transportation>
+        <order>TimeStamp</order>
+        <parameter>
+          <name>Target</name>
+          <dataType>HLAunicodeString</dataType>
+        </parameter>
+        <interactionClass>
+          <name>Salvo</name>
+          <sharing>PublishSubscribe</sharing>
+          <transportation>HLAreliable</transportation>
+          <order>TimeStamp</order>
+          <parameter>
+            <name>Rounds</name>
+            <dataType>HLAinteger32BE</dataType>
+          </parameter>
+        </interactionClass>
+      </interactionClass>
+      <interactionClass>
+        <name>Chat</name>
+        <sharing>PublishSubscribe</sharing>
+        <transportation>HLAreliable</transportation>
+        <order>Receive</order>
+        <parameter>
+          <name>Text</name>
+          <dataType>HLAunicodeString</dataType>
+        </parameter>
+      </interactionClass>
+    </interactionClass>
+  </interactions>
+  <switches>
+    <nonRegulatedGrant isEnabled="false"/>
+  </switches>
+</objectModel>

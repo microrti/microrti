@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- A small FOM module for the engine tests: attributes with different transportation types and
+     order types (passels), a two-level object class hierarchy and one interaction class. -->
+<objectModel xmlns="http://standards.ieee.org/IEEE1516-2025">
+  <objects>
+    <objectClass>
+      <name>HLAobjectRoot</name>
+      <objectClass>
+        <name>Vehicle</name>
+        <sharing>PublishSubscribe</sharing>
+        <attribute>
+          <name>Position</name>
+          <dataType>HLAfloat64BE</dataType>
+          <transportation>HLAbestEffort</transportation>
+          <order>Receive</order>
+        </attribute>
+        <attribute>
+          <name>Speed</name>
+          <dataType>HLAfloat64BE</dataType>
+          <transportation>HLAbestEffort</transportation>
+          <order>Receive</order>
+        </attribute>
+        <attribute>
+          <name>Name</name>
+          <dataType>HLAunicodeString</dataType>
+          <transportation>HLAreliable</transportation>
+          <order>Receive</order>
+        </attribute>
+        <objectClass>
+          <name>Car</name>
+          <sharing>PublishSubscribe</sharing>
+          <attribute>
+            <name>Doors</name>
+            <dataType>HLAinteger32BE</dataType>
+            <transportation>HLAreliable</transportation>
+            <order>TimeStamp</order>
+          </attribute>
+        </objectClass>
+      </objectClass>
+    </objectClass>
+  </objects>
+  <interactions>
+    <interactionClass>
+      <name>HLAinteractionRoot</name>
+      <interactionClass>
+        <name>Horn</name>
+        <sharing>PublishSubscribe</sharing>
+        <transportation>HLAbestEffort</transportation>
+        <order>Receive</order>
+        <parameter>
+          <name>Volume</name>
+          <dataType>HLAfloat64BE</dataType>
+        </parameter>
+      </interactionClass>
+    </interactionClass>
+  </interactions>
+</objectModel>

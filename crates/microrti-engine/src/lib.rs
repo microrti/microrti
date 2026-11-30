@@ -1,0 +1,55 @@
+//! The RTI of microrti: an implementation of the federate-initiated and RTI-initiated services of
+//! IEEE 1516.1-2025 (HLA 4) as a synchronous, deterministic state machine.
+//!
+//! The engine performs no I/O. A host (the `microrti` server behind Federate Protocol listeners, or a
+//! federate that embeds the engine) feeds it [`microrti_proto::CallRequest`] messages and collects the
+//! [`microrti_proto::CallbackRequest`] messages it queues:
+//!
+//! ```
+//! use microrti_engine::{Rti, RtiConfig};
+//! use microrti_proto::call_request::CallRequest as Req;
+//! use microrti_proto::{CallRequest, ConnectRequest};
+//!
+//! let mut rti = Rti::new(RtiConfig::default());
+//! let conn = rti.open_connection();
+//! let response = rti.call(conn, CallRequest { call_request: Some(Req::ConnectRequest(ConnectRequest {})) });
+//! assert!(response.call_response.is_some());
+//! assert!(rti.take_callbacks(conn).is_empty());
+//! ```
+//!
+//! Layout of the crate:
+//!
+//! * [`Rti`], [`RtiConfig`]: the public API, the connection table and the federation directory.
+//! * [`meta`]: the generated service table, one row per `CallRequest` alternative.
+//! * [`handles`], [`convert`]: handle newtypes with their wire codecs, conversions between protobuf
+//!   values and engine values.
+//! * [`auth`]: the authorization service interface and the predefined `HLAauthorizer` (12.5, 12.6).
+//! * `dispatch`, `services`: common pre-checks and one handler function per `CallRequest` alternative.
+//! * `federation`, `mom`: the state of a federation execution and the Management Object Model.
+//! * [`SnapshotStore`], [`MemorySnapshotStore`]: where federation saves are kept (4.1.2); a host
+//!   provides a persistent store with [`Rti::set_snapshot_store`].
+//! * [`ServiceReportLog`], [`MemoryServiceReportLog`]: where the MOM service reports of a federate are
+//!   recorded while its Send Service Reports To File Switch is enabled (11.5.2); a host provides a log
+//!   that writes files with [`Rti::set_service_report_log`].
+#![warn(missing_docs)]
+
+pub mod auth;
+mod conn;
+pub mod convert;
+mod coordination;
+mod dispatch;
+mod federation;
+pub mod handles;
+pub mod meta;
+mod mom;
+mod ownership;
+mod regions;
+mod rti;
+mod services;
+mod timemgmt;
+
+pub use conn::ConnId;
+pub use coordination::{MemorySnapshotStore, SnapshotError, SnapshotStore};
+pub use meta::{ServiceGroup, ServiceMeta, ServiceRequest};
+pub use mom::{MemoryServiceReportLog, ServiceReportLog};
+pub use rti::{AuthorizationConfig, ConfigError, Rti, RtiConfig};

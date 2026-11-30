@@ -1,0 +1,30 @@
+[package]
+name = "microrti-examples"
+description = "Example federates (chat, restaurant) and the operator tool microrti-cli for the microrti HLA 4 RTI."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+# The binaries are the files of src/bin: `chat`, `restaurant` and `microrti-cli`.
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+ctrlc.workspace = true
+# `embedded`: `restaurant demo` hosts its own RTI when no RTI address is given.
+microrti-client = { workspace = true, features = ["embedded"] }
+# `fom`: the FOM-driven codec that decodes and encodes values by their FOM data type.
+microrti-encoding = { workspace = true, features = ["fom"] }
+microrti-fom.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+# The scenario tests start a real RTI server and give it certificates.
+microrti-server.workspace = true
+rcgen.workspace = true
+
+[lints]
+workspace = true

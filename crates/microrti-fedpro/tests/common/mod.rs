@@ -1,0 +1,577 @@
+//! Helpers shared by the integration tests: a recording RTI service, a killable TCP proxy, raw protocol
+//! peers for both roles and certificate generation.
+#![allow(dead_code)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use microrti_fedpro::frame::{Frame, Message, NO_SESSION_ID, NewSessionStatus, PROTOCOL_VERSION};
+use microrti_fedpro::transport::{Listener, MessageStream};
+use microrti_fedpro::{
+    CallbackSender, CallbackStream, ClientConfig, CloseReason, Endpoint, FedProError, ListenerConfig,
+    RtiService, SequenceNumber, Server, ServerConfig, ServerHandle, ServerTls, SessionId, TlsMode,
+    TrustAnchors,
+};
+use microrti_proto::{
+    CallRequest, CallResponse, CallbackRequest, CallbackResponse, ExceptionData, GetObjectClassHandleRequest,
+    GetObjectClassHandleResponse, ObjectClassHandle, ObjectInstanceNameReservationSucceeded,
+    ReserveObjectInstanceNameRequest, ReserveObjectInstanceNameResponse, call_request, call_response,
+    callback_request, callback_response,
+};
+use tokio::io::AsyncReadExt;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
+use tokio::task::{AbortHandle, JoinHandle};
+
+/// Upper bound on the duration of one test.
+pub const TEST_LIMIT: Duration = Duration::from_secs(40);
+
+/// Runs a test body with an upper bound on its duration.
+pub async fn bounded<F: Future>(body: F) -> F::Output {
+    tokio::time::timeout(TEST_LIMIT, body).await.expect("the test exceeded its time limit")
+}
+
+/// Polls `condition` until it holds; panics after ten seconds.
+pub async fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !condition() {
+        assert!(Instant::now() < deadline, "timed out waiting for: {what}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// A call the test service answers by echoing `name`.
+pub fn echo_request(name: &str) -> CallRequest {
+    let request = GetObjectClassHandleRequest { object_class_name: name.to_owned() };
+    CallRequest { call_request: Some(call_request::CallRequest::GetObjectClassHandleRequest(request)) }
+}
+
+/// The response the test service gives to [`echo_request`].
+pub fn echo_response(name: &str) -> CallResponse {
+    let handle = ObjectClassHandle { data: Bytes::from(name.as_bytes().to_vec()) };
+    let response = GetObjectClassHandleResponse { result: Some(handle) };
+    CallResponse { call_response: Some(call_response::CallResponse::GetObjectClassHandleResponse(response)) }
+}
+
+/// The name echoed in a response of the test service.
+pub fn echoed(response: &CallResponse) -> String {
+    match &response.call_response {
+        Some(call_response::CallResponse::GetObjectClassHandleResponse(response)) => {
+            let handle = response.result.as_ref().expect("handle");
+            String::from_utf8(handle.data.to_vec()).expect("utf-8")
+        }
+        other => panic!("not an echo response: {other:?}"),
+    }
+}
+
+/// The exception carried by a response, if any.
+pub fn exception_of(response: &CallResponse) -> Option<ExceptionData> {
+    match &response.call_response {
+        Some(call_response::CallResponse::ExceptionData(exception)) => Some(exception.clone()),
+        _ => None,
+    }
+}
+
+/// A call that makes the test service push one callback named `name` to the calling session.
+pub fn reserve_request(name: &str) -> CallRequest {
+    let request = ReserveObjectInstanceNameRequest { object_instance_name: name.to_owned() };
+    CallRequest { call_request: Some(call_request::CallRequest::ReserveObjectInstanceNameRequest(request)) }
+}
+
+/// A callback request carrying `name`.
+pub fn named_callback(name: &str) -> CallbackRequest {
+    let callback = ObjectInstanceNameReservationSucceeded { object_instance_name: name.to_owned() };
+    CallbackRequest {
+        callback_request: Some(callback_request::CallbackRequest::ObjectInstanceNameReservationSucceeded(
+            callback,
+        )),
+    }
+}
+
+/// The name carried by a callback request built with [`named_callback`].
+pub fn callback_name(callback: &CallbackRequest) -> String {
+    match &callback.callback_request {
+        Some(callback_request::CallbackRequest::ObjectInstanceNameReservationSucceeded(callback)) => {
+            callback.object_instance_name.clone()
+        }
+        other => panic!("not a named callback: {other:?}"),
+    }
+}
+
+/// `true` when a callback response reports success.
+pub fn callback_succeeded(response: &CallbackResponse) -> bool {
+    matches!(response.callback_response, Some(callback_response::CallbackResponse::CallbackSucceeded(_)))
+}
+
+/// What the test service has seen.
+#[derive(Default)]
+pub struct Recorded {
+    pub senders: BTreeMap<SessionId, CallbackSender>,
+    pub opened: Vec<SessionId>,
+    pub calls: Vec<(SessionId, String)>,
+    pub callback_responses: Vec<(SessionId, CallbackResponse)>,
+    /// The position each answered callback request had among those of its session, in arrival order.
+    pub callback_positions: Vec<u64>,
+    /// Calls (`call:NAME`) and callback responses (`answer:ok` or `answer:EXCEPTION`) in the order the
+    /// service saw them.
+    pub events: Vec<String>,
+    pub closed: Vec<(SessionId, CloseReason)>,
+    in_call: BTreeSet<SessionId>,
+    /// Set when two calls of one session overlapped or a call ran outside opened..closed.
+    pub violations: Vec<String>,
+}
+
+/// An RTI service that records everything and answers:
+/// * [`echo_request`] with [`echo_response`]; the name `panic` makes the service panic, names starting
+///   with `slow` take a few milliseconds, names starting with `gate` wait for
+///   [`TestService::open_gate`] and `burst:N` pushes N callbacks named `burst-0`... first;
+/// * [`reserve_request`] with a callback of the same name followed by the empty response.
+///
+/// A callback response that reports a failure with the exception name `panic` makes the service panic;
+/// one with the exception name `callback:NAME` makes it push a callback named `NAME`.
+#[derive(Default)]
+pub struct TestService {
+    recorded: Mutex<Recorded>,
+    gate_open: Mutex<bool>,
+    gate_changed: std::sync::Condvar,
+}
+
+impl TestService {
+    pub fn recorded(&self) -> MutexGuard<'_, Recorded> {
+        self.recorded.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn calls(&self) -> Vec<String> {
+        self.recorded().calls.iter().map(|(_, name)| name.clone()).collect()
+    }
+
+    pub fn closed(&self) -> Vec<(SessionId, CloseReason)> {
+        self.recorded().closed.clone()
+    }
+
+    pub fn close_reasons(&self) -> Vec<CloseReason> {
+        self.recorded().closed.iter().map(|(_, reason)| reason.clone()).collect()
+    }
+
+    pub fn callback_response_count(&self) -> usize {
+        self.recorded().callback_responses.len()
+    }
+
+    /// The callback sender of the only session opened so far.
+    pub fn only_sender(&self) -> CallbackSender {
+        let recorded = self.recorded();
+        assert_eq!(recorded.opened.len(), 1, "exactly one session expected");
+        recorded.senders[&recorded.opened[0]].clone()
+    }
+
+    pub fn violations(&self) -> Vec<String> {
+        self.recorded().violations.clone()
+    }
+
+    /// The calls and callback responses the service saw so far, see [`Recorded::events`].
+    pub fn events(&self) -> Vec<String> {
+        self.recorded().events.clone()
+    }
+
+    /// Lets the calls whose name starts with `gate` return, the ones to come included.
+    pub fn open_gate(&self) {
+        *self.gate_open.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        self.gate_changed.notify_all();
+    }
+
+    /// Blocks until [`TestService::open_gate`]; gives up after ten seconds so that a failing test ends.
+    fn wait_for_gate(&self) {
+        let open = self.gate_open.lock().unwrap_or_else(PoisonError::into_inner);
+        let _open = self
+            .gate_changed
+            .wait_timeout_while(open, Duration::from_secs(10), |open| !*open)
+            .unwrap_or_else(PoisonError::into_inner);
+    }
+}
+
+impl RtiService for TestService {
+    fn session_opened(&self, session: SessionId, callbacks: CallbackSender) {
+        let mut recorded = self.recorded();
+        assert_eq!(callbacks.session(), session);
+        recorded.opened.push(session);
+        recorded.senders.insert(session, callbacks);
+    }
+
+    fn call(&self, session: SessionId, request: CallRequest) -> CallResponse {
+        let name = match request.call_request {
+            Some(call_request::CallRequest::GetObjectClassHandleRequest(request)) => {
+                request.object_class_name
+            }
+            Some(call_request::CallRequest::ReserveObjectInstanceNameRequest(request)) => {
+                let mut recorded = self.recorded();
+                let name = request.object_instance_name;
+                recorded.calls.push((session, format!("reserve:{name}")));
+                recorded.senders[&session].send(named_callback(&name)).expect("session open");
+                let response = ReserveObjectInstanceNameResponse {};
+                return CallResponse {
+                    call_response: Some(call_response::CallResponse::ReserveObjectInstanceNameResponse(
+                        response,
+                    )),
+                };
+            }
+            other => {
+                let exception = ExceptionData {
+                    exception_name: "RTIinternalError".to_owned(),
+                    details: format!("the test service does not implement {other:?}"),
+                };
+                return CallResponse {
+                    call_response: Some(call_response::CallResponse::ExceptionData(exception)),
+                };
+            }
+        };
+        {
+            let mut recorded = self.recorded();
+            if !recorded.in_call.insert(session) {
+                recorded.violations.push(format!("overlapping calls in session {session}"));
+            }
+            if !recorded.opened.contains(&session)
+                || recorded.closed.iter().any(|(closed, _)| *closed == session)
+            {
+                recorded.violations.push(format!("call outside the life of session {session}"));
+            }
+            recorded.calls.push((session, name.clone()));
+            recorded.events.push(format!("call:{name}"));
+        }
+        if name.starts_with("slow") {
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        if name.starts_with("gate") {
+            self.wait_for_gate();
+        }
+        if let Some(count) = name.strip_prefix("burst:") {
+            let sender = self.recorded().senders[&session].clone();
+            for index in 0..count.parse::<usize>().expect("burst size") {
+                sender.send(named_callback(&format!("burst-{index}"))).expect("session open");
+            }
+        }
+        self.recorded().in_call.remove(&session);
+        if name == "panic" {
+            panic!("panic requested by the test");
+        }
+        echo_response(&name)
+    }
+
+    fn callback_response(&self, session: SessionId, callback: u64, response: CallbackResponse) {
+        let failure = match &response.callback_response {
+            Some(callback_response::CallbackResponse::CallbackFailed(failure)) => {
+                Some(failure.exception_name.clone())
+            }
+            _ => None,
+        };
+        {
+            let mut recorded = self.recorded();
+            recorded.events.push(format!("answer:{}", failure.as_deref().unwrap_or("ok")));
+            recorded.callback_positions.push(callback);
+            recorded.callback_responses.push((session, response));
+        }
+        if failure.as_deref() == Some("panic") {
+            panic!("panic requested by the test");
+        }
+        if let Some(name) = failure.as_deref().and_then(|failure| failure.strip_prefix("callback:")) {
+            let sender = self.recorded().senders[&session].clone();
+            sender.send(named_callback(name)).expect("session open");
+        }
+    }
+
+    fn session_closed(&self, session: SessionId, reason: CloseReason) {
+        let mut recorded = self.recorded();
+        if recorded.in_call.contains(&session) {
+            recorded.violations.push(format!("session {session} closed during a call"));
+        }
+        recorded.closed.push((session, reason));
+    }
+}
+
+/// The loopback address with a port chosen by the system.
+pub fn loopback() -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], 0))
+}
+
+/// A server configuration with one TCP listener on the loopback interface.
+pub fn tcp_server_config() -> ServerConfig {
+    let mut config = ServerConfig::new(vec![ListenerConfig::tcp(loopback())]);
+    config.handshake_timeout = Duration::from_secs(3);
+    config
+}
+
+/// A running server with its recording service.
+pub struct TestServer {
+    pub handle: ServerHandle,
+    pub addrs: Vec<SocketAddr>,
+    pub service: Arc<TestService>,
+    pub task: JoinHandle<Result<(), FedProError>>,
+}
+
+impl TestServer {
+    pub async fn start(config: ServerConfig) -> TestServer {
+        let server = Server::bind(config).await.expect("bind");
+        let handle = server.handle();
+        let addrs = server.local_addrs();
+        let service = Arc::new(TestService::default());
+        let task = tokio::spawn(server.serve(service.clone()));
+        TestServer { handle, addrs, service, task }
+    }
+
+    /// Address of the first listener.
+    pub fn addr(&self) -> SocketAddr {
+        self.addrs[0]
+    }
+
+    /// TCP endpoint of the first listener.
+    pub fn endpoint(&self) -> Endpoint {
+        Endpoint::tcp("127.0.0.1", self.addr().port())
+    }
+
+    /// Shuts the server down and waits for `serve` to return.
+    pub async fn stop(self) -> Arc<TestService> {
+        self.handle.shutdown();
+        tokio::time::timeout(Duration::from_secs(10), self.task)
+            .await
+            .expect("serve returns after shutdown")
+            .expect("serve task")
+            .expect("serve result");
+        self.service
+    }
+}
+
+/// Client settings with short auxiliary time limits; the standard timeouts keep their defaults.
+pub fn client_config(endpoint: Endpoint) -> ClientConfig {
+    let mut config = ClientConfig::new(endpoint);
+    config.connect_timeout = Duration::from_secs(3);
+    config.new_session_timeout = Duration::from_secs(3);
+    config.terminate_timeout = Duration::from_secs(3);
+    config.reconnect_interval = Duration::from_millis(20);
+    config
+}
+
+/// Answers every callback with success and records the names in order.
+pub fn answer_callbacks(mut callbacks: CallbackStream) -> (Arc<Mutex<Vec<String>>>, JoinHandle<()>) {
+    let names = Arc::new(Mutex::new(Vec::new()));
+    let recorded = names.clone();
+    let task = tokio::spawn(async move {
+        while let Some(callback) = callbacks.next().await {
+            recorded.lock().unwrap().push(callback_name(&callback.request));
+            callback.succeed();
+        }
+    });
+    (names, task)
+}
+
+/// A self-signed certificate for `localhost` and `127.0.0.1` with its private key.
+pub struct TestCertificate {
+    pub certificate_pem: String,
+    pub key_pem: String,
+}
+
+impl TestCertificate {
+    pub fn generate() -> TestCertificate {
+        let names = vec!["localhost".to_owned(), "127.0.0.1".to_owned()];
+        let generated = rcgen::generate_simple_self_signed(names).expect("certificate");
+        TestCertificate {
+            certificate_pem: generated.cert.pem(),
+            key_pem: generated.signing_key.serialize_pem(),
+        }
+    }
+
+    pub fn server_tls(&self) -> ServerTls {
+        ServerTls::from_pem(self.certificate_pem.clone(), self.key_pem.clone())
+    }
+
+    /// Validation mode trusting exactly this certificate.
+    pub fn trusted(&self) -> TlsMode {
+        TlsMode::ServerAuth(TrustAnchors::Pem(self.certificate_pem.clone().into_bytes()))
+    }
+}
+
+struct ProxyState {
+    target: SocketAddr,
+    blocked: AtomicBool,
+    accepted: AtomicUsize,
+    /// Bumped by [`Proxy::cut_federate_side`]; the relays that existed then stop relaying.
+    cut: watch::Sender<u64>,
+    /// Bytes the RTI sent on connections whose federate side was cut.
+    discarded: AtomicUsize,
+    relays: Mutex<Vec<AbortHandle>>,
+}
+
+/// A TCP relay in front of a server whose connections can be killed at any time.
+pub struct Proxy {
+    pub addr: SocketAddr,
+    state: Arc<ProxyState>,
+    accepting: JoinHandle<()>,
+}
+
+impl Proxy {
+    pub async fn start(target: SocketAddr) -> Proxy {
+        let listener = TcpListener::bind(loopback()).await.expect("proxy bind");
+        let addr = listener.local_addr().expect("proxy address");
+        let state = Arc::new(ProxyState {
+            target,
+            blocked: AtomicBool::new(false),
+            accepted: AtomicUsize::new(0),
+            cut: watch::Sender::new(0),
+            discarded: AtomicUsize::new(0),
+            relays: Mutex::new(Vec::new()),
+        });
+        let shared = state.clone();
+        let accepting = tokio::spawn(async move {
+            while let Ok((mut downstream, _)) = listener.accept().await {
+                shared.accepted.fetch_add(1, Ordering::SeqCst);
+                if shared.blocked.load(Ordering::SeqCst) {
+                    continue;
+                }
+                let target = shared.target;
+                // Subscribed here, in the accepting task: a cut requested later reaches this relay
+                // whenever it gets to run, and one requested earlier does not.
+                let mut cut = shared.cut.subscribe();
+                let state = shared.clone();
+                let relay = tokio::spawn(async move {
+                    let Ok(mut upstream) = TcpStream::connect(target).await else { return };
+                    tokio::select! {
+                        _ = tokio::io::copy_bidirectional(&mut downstream, &mut upstream) => return,
+                        _ = cut.changed() => {}
+                    }
+                    drop(downstream);
+                    let mut buffer = [0u8; 4096];
+                    while let Ok(read) = upstream.read(&mut buffer).await {
+                        if read == 0 {
+                            break;
+                        }
+                        state.discarded.fetch_add(read, Ordering::SeqCst);
+                    }
+                });
+                shared.relays.lock().unwrap().push(relay.abort_handle());
+            }
+        });
+        Proxy { addr, state, accepting }
+    }
+
+    pub fn endpoint(&self) -> Endpoint {
+        Endpoint::tcp("127.0.0.1", self.addr.port())
+    }
+
+    /// Drops every relayed connection, with whatever data was in flight.
+    pub fn kill_connections(&self) {
+        for relay in self.state.relays.lock().unwrap().drain(..) {
+            relay.abort();
+        }
+    }
+
+    /// Closes the federate side of every relayed connection and keeps the RTI side open: the RTI still
+    /// sees a connected federate, and what it sends from now on is counted and discarded. Connections
+    /// accepted later are relayed normally.
+    pub fn cut_federate_side(&self) {
+        self.state.cut.send_modify(|generation| *generation += 1);
+    }
+
+    /// Number of bytes the RTI sent into connections cut by [`Proxy::cut_federate_side`].
+    pub fn discarded(&self) -> usize {
+        self.state.discarded.load(Ordering::SeqCst)
+    }
+
+    /// While blocked, new connections are accepted and dropped at once.
+    pub fn block(&self, blocked: bool) {
+        self.state.blocked.store(blocked, Ordering::SeqCst);
+    }
+
+    /// Number of connections accepted so far, relayed or not.
+    pub fn accepted(&self) -> usize {
+        self.state.accepted.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for Proxy {
+    fn drop(&mut self) {
+        self.accepting.abort();
+        self.kill_connections();
+    }
+}
+
+fn seq(value: u32) -> SequenceNumber {
+    SequenceNumber::new(value).expect("valid sequence number")
+}
+
+/// Encodes a message with the given header fields.
+pub fn encode(sequence_number: u32, session_id: u64, last_received: Option<u32>, message: Message) -> Bytes {
+    Frame::new(seq(sequence_number), session_id, last_received.map(seq), message).encode().expect("encodable")
+}
+
+/// A raw protocol connection to `addr` over TCP.
+pub async fn raw_connect(addr: SocketAddr) -> MessageStream {
+    MessageStream::connect(&Endpoint::tcp("127.0.0.1", addr.port()), 1 << 22).await.expect("raw connection")
+}
+
+/// Receives the next message of a raw connection; panics when none arrives within five seconds.
+pub async fn recv_frame(stream: &mut MessageStream) -> Frame {
+    match tokio::time::timeout(Duration::from_secs(5), stream.recv()).await {
+        Ok(Ok(Some(frame))) => frame,
+        other => panic!("expected a message, got {other:?}"),
+    }
+}
+
+/// Expects the peer to close the connection (end of stream or reset) within five seconds.
+pub async fn expect_closed(stream: &mut MessageStream) {
+    match tokio::time::timeout(Duration::from_secs(5), stream.recv()).await {
+        Ok(Ok(None)) | Ok(Err(FedProError::Transport(_))) => {}
+        other => panic!("expected the connection to be closed, got {other:?}"),
+    }
+}
+
+/// Opens a raw connection and creates a session on it; returns the connection and the session id.
+pub async fn raw_session(addr: SocketAddr) -> (MessageStream, u64) {
+    let mut stream = raw_connect(addr).await;
+    let request = encode(0, NO_SESSION_ID, None, Message::NewSession { protocol_version: PROTOCOL_VERSION });
+    stream.send(request).await.expect("send");
+    let status = recv_frame(&mut stream).await;
+    assert_eq!(status.message, Message::NewSessionStatus { status: NewSessionStatus::Success });
+    assert_ne!(status.session_id, NO_SESSION_ID);
+    (stream, status.session_id)
+}
+
+/// A scripted RTI: a listener whose connections the test drives message by message.
+pub struct FakeRti {
+    listener: Listener,
+}
+
+impl FakeRti {
+    pub async fn bind() -> FakeRti {
+        FakeRti { listener: Listener::bind(&ListenerConfig::tcp(loopback())).await.expect("bind") }
+    }
+
+    pub fn endpoint(&self) -> Endpoint {
+        Endpoint::tcp("127.0.0.1", self.listener.local_addr().port())
+    }
+
+    /// Accepts the next connection; panics when none arrives within five seconds.
+    pub async fn accept(&self) -> MessageStream {
+        let incoming = tokio::time::timeout(Duration::from_secs(5), self.listener.accept())
+            .await
+            .expect("a connection within five seconds")
+            .expect("accept");
+        incoming.handshake(1 << 22).await.expect("handshake")
+    }
+
+    /// Accepts a connection, expects `CTRL_NEW_SESSION` and grants the session `session_id`.
+    pub async fn accept_session(&self, session_id: u64) -> MessageStream {
+        let mut stream = self.accept().await;
+        let request = recv_frame(&mut stream).await;
+        assert_eq!(request.message, Message::NewSession { protocol_version: PROTOCOL_VERSION });
+        let status = Message::NewSessionStatus { status: NewSessionStatus::Success };
+        stream.send(encode(0, session_id, None, status)).await.expect("send");
+        stream
+    }
+
+    /// `true` when no connection arrives within `quiet`.
+    pub async fn stays_quiet(&self, quiet: Duration) -> bool {
+        tokio::time::timeout(quiet, self.listener.accept()).await.is_err()
+    }
+}

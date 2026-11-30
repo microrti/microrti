@@ -1,0 +1,28 @@
+[package]
+name = "microrti-encoding"
+description = "HLA data encoding helpers of IEEE 1516-2025: basic types, strings, handles, arrays, records and variant records."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+# Module `fom`: the FOM-driven dynamic codec (`FomCodec`, `Value`). Adds the dependencies on microrti-fom
+# and serde, which the default build does not have.
+fom = ["dep:microrti-fom", "dep:serde"]
+
+[dependencies]
+microrti-core.workspace = true
+microrti-fom = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+thiserror.workspace = true
+
+[dev-dependencies]
+postcard.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

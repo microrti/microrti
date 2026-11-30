@@ -1,0 +1,28 @@
+[package]
+name = "microrti-fedpro"
+description = "HLA 4 Federate Protocol (IEEE 1516.1-2025, 12.13): framing, session layer for both roles, TCP/TLS/WebSocket transports."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+microrti-core.workspace = true
+microrti-proto.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
+rustls.workspace = true
+rustls-pemfile.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tokio-tungstenite.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+rcgen.workspace = true
+
+[lints]
+workspace = true

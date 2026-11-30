@@ -1,0 +1,100 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- The FOM module Interop.xml in the format of IEEE 1516.2-2010 (namespace of 2010, no valueRequired, dimensions with one dataType),
+     for RTIs that do not read the 2025 format: give it to interop_scenario with its option fom.
+     Keep the two files in step. -->
+<objectModel xmlns="http://standards.ieee.org/IEEE1516-2010">
+  <modelIdentification>
+    <name>Interop</name>
+    <type>FOM</type>
+    <version>1.0</version>
+    <description>Object model of the microrti interoperability scenario</description>
+  </modelIdentification>
+  <objects>
+    <objectClass>
+      <name>HLAobjectRoot</name>
+      <objectClass>
+        <name>Track</name>
+        <sharing>PublishSubscribe</sharing>
+        <semantics>Something the two federates of the scenario share</semantics>
+        <attribute>
+          <name>Position</name>
+          <dataType>HLAunicodeString</dataType>
+          <updateType>Conditional</updateType>
+          <updateCondition>On change</updateCondition>
+          <ownership>DivestAcquire</ownership>
+          <sharing>PublishSubscribe</sharing>
+          <transportation>HLAreliable</transportation>
+          <order>Receive</order>
+          <semantics>Where the track is, as text</semantics>
+        </attribute>
+        <attribute>
+          <name>Label</name>
+          <dataType>HLAunicodeString</dataType>
+          <updateType>Static</updateType>
+          <updateCondition>NA</updateCondition>
+          <ownership>DivestAcquire</ownership>
+          <sharing>PublishSubscribe</sharing>
+          <transportation>HLAreliable</transportation>
+          <order>Receive</order>
+          <semantics>What the track is called</semantics>
+        </attribute>
+      </objectClass>
+    </objectClass>
+  </objects>
+  <interactions>
+    <interactionClass>
+      <name>HLAinteractionRoot</name>
+      <interactionClass>
+        <name>Note</name>
+        <sharing>PublishSubscribe</sharing>
+        <transportation>HLAreliable</transportation>
+        <order>Receive</order>
+        <semantics>A text delivered in receive order</semantics>
+        <parameter>
+          <name>Text</name>
+          <dataType>HLAunicodeString</dataType>
+          <semantics>The text</semantics>
+        </parameter>
+      </interactionClass>
+      <interactionClass>
+        <name>Tick</name>
+        <sharing>PublishSubscribe</sharing>
+        <transportation>HLAreliable</transportation>
+        <order>TimeStamp</order>
+        <semantics>A text delivered in timestamp order</semantics>
+        <parameter>
+          <name>Text</name>
+          <dataType>HLAunicodeString</dataType>
+          <semantics>The text</semantics>
+        </parameter>
+      </interactionClass>
+      <interactionClass>
+        <name>Zoned</name>
+        <sharing>PublishSubscribe</sharing>
+        <dimensions>
+          <dimension>Zone</dimension>
+        </dimensions>
+        <transportation>HLAreliable</transportation>
+        <order>Receive</order>
+        <semantics>A text sent to a part of the dimension Zone</semantics>
+        <parameter>
+          <name>Text</name>
+          <dataType>HLAunicodeString</dataType>
+          <semantics>The text</semantics>
+        </parameter>
+      </interactionClass>
+    </interactionClass>
+  </interactions>
+  <dimensions>
+    <dimension>
+      <name>Zone</name>
+      <dataType>HLAinteger32BE</dataType>
+      <upperBound>100</upperBound>
+      <normalization>linear (Zone, 0, 100)</normalization>
+      <value>Excluded</value>
+    </dimension>
+  </dimensions>
+  <switches>
+    <automaticResignAction resignAction="CancelThenDeleteThenDivest"/>
+  </switches>
+</objectModel>

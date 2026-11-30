@@ -1,0 +1,24 @@
+[package]
+name = "microrti-proto"
+description = "Rust types for the IEEE 1516.1-2025 Federate Protocol messages (Annex D protobuf files)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+bytes.workspace = true
+prost.workspace = true
+serde.workspace = true
+
+[build-dependencies]
+prost-build.workspace = true
+protox.workspace = true
+
+[dev-dependencies]
+postcard.workspace = true
+
+[lints]
+workspace = true

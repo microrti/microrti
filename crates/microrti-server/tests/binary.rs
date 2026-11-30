@@ -1,0 +1,330 @@
+//! End-to-end: the `microrti` binary itself: help, version, `check-config`, and a child process that
+//! serves a federate and stops on SIGTERM.
+
+mod common;
+
+use std::process::{Command, Output};
+
+use common::TempFile;
+use microrti_server::ServerSettings;
+
+const BINARY: &str = env!("CARGO_BIN_EXE_microrti");
+const EXAMPLE_RID: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/microrti.example.toml");
+
+/// Runs the binary to its end. Only used with arguments that make it exit on its own.
+fn microrti(arguments: &[&str]) -> Output {
+    Command::new(BINARY)
+        .args(arguments)
+        .env_remove("MICRORTI_CONFIG")
+        .env_remove("RUST_LOG")
+        .output()
+        .expect("run the microrti binary")
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+#[test]
+fn check_config_accepts_the_example_rid() {
+    let output = microrti(&["check-config", EXAMPLE_RID]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let shown = stdout(&output);
+    assert!(shown.contains("the settings are valid"), "{shown}");
+    assert!(shown.contains("transport = \"tcp\"\naddress = \"0.0.0.0:15164\""), "{shown}");
+    assert!(shown.contains("rti_timeout_heart = 180\nrti_timeout_purge = 600"), "{shown}");
+    // What is printed is itself a RID with the same meaning: the example spells out the defaults.
+    assert_eq!(ServerSettings::from_toml(&shown), Ok(ServerSettings::default()));
+}
+
+#[test]
+fn the_example_rid_documents_every_setting_with_its_default() {
+    let example = std::fs::read_to_string(EXAMPLE_RID).unwrap();
+    assert_eq!(ServerSettings::from_toml(&example), Ok(ServerSettings::default()));
+    // Every commented-out default, once uncommented, is accepted and changes nothing.
+    let mut spelled_out = example.clone();
+    for key in [
+        "log_level",
+        "tick_period_ms",
+        "max_message_size",
+        "rti_timeout_heart",
+        "rti_timeout_purge",
+        "authorizer",
+    ] {
+        let commented = format!("\n# {key} = ");
+        assert!(spelled_out.contains(&commented), "the example lacks the default of {key}");
+        spelled_out = spelled_out.replace(&commented, &format!("\n{key} = "));
+    }
+    assert_eq!(ServerSettings::from_toml(&spelled_out), Ok(ServerSettings::default()));
+    // The settings without a default are at least shown.
+    for key in [
+        "tls_certificate_chain",
+        "tls_private_key",
+        "tls_self_signed",
+        "password_env",
+        "password_file",
+        "password = ",
+        "RTI_TIMEOUT_HEART",
+        "RTI_TIMEOUT_PURGE",
+        "\"tls\"",
+        "\"ws\"",
+        "\"wss\"",
+    ] {
+        assert!(example.contains(key), "the example does not mention {key}");
+    }
+}
+
+#[test]
+fn check_config_applies_the_command_line_over_the_file() {
+    let output = microrti(&[
+        "check-config",
+        EXAMPLE_RID,
+        "--listen",
+        "ws://127.0.0.1:0",
+        "-l",
+        "wss://[::1]:8443",
+        "--tls-self-signed",
+        "--rti-timeout-heart",
+        "2.5",
+        "--tick-period-ms",
+        "20",
+        "--log-level",
+        "debug",
+    ]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let shown = stdout(&output);
+    for expected in [
+        "log_level = \"debug\"",
+        "tick_period_ms = 20",
+        "rti_timeout_heart = 2.5",
+        "rti_timeout_purge = 600",
+        "tls_self_signed = true",
+        "transport = \"ws\"\naddress = \"127.0.0.1:0\"",
+        "transport = \"wss\"\naddress = \"[::1]:8443\"",
+    ] {
+        assert!(shown.contains(expected), "`{expected}` is missing in:\n{shown}");
+    }
+    assert!(!shown.contains("15164"), "the listeners of the file are replaced:\n{shown}");
+
+    // The file can also be named with --config, and the password can come from the environment.
+    let output = Command::new(BINARY)
+        .args(["check-config", "--config", EXAMPLE_RID, "--authorization", "true", "--password-env"])
+        .arg("MICRORTI_E2E_PASSWORD")
+        .env("MICRORTI_E2E_PASSWORD", "hunter2")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    let shown = stdout(&output);
+    assert!(shown.contains("enabled = true") && shown.contains("# password: set (not shown)"), "{shown}");
+    assert!(!shown.contains("hunter2") && !stderr(&output).contains("hunter2"));
+}
+
+#[test]
+fn check_config_explains_what_is_wrong() {
+    let rid = |content: &str| TempFile::new("rid.toml", content);
+    let zero_tick = rid("tick_period_ms = 0\n");
+    let misspelt = rid("rti_timeout_hart = 10\n");
+    let broken = rid("[[listener]\ntransport = \"tcp\"\n");
+    let no_password = rid("[authorization]\nenabled = true\n");
+    let cases: Vec<(Vec<&str>, &str)> = vec![
+        (vec!["check-config", "/nonexistent/microrti.toml"], "cannot read /nonexistent/microrti.toml"),
+        (vec!["check-config", zero_tick.path.to_str().unwrap()], "invalid setting `tick_period_ms`"),
+        (
+            vec!["check-config", misspelt.path.to_str().unwrap()],
+            "invalid setting `rti_timeout_hart`: unknown",
+        ),
+        (vec!["check-config", broken.path.to_str().unwrap()], "line 1"),
+        (vec!["check-config", no_password.path.to_str().unwrap()], "password"),
+        (vec!["check-config", "--listen", "tls://127.0.0.1:0"], "needs a certificate"),
+        (vec!["check-config", "--listen", "udp://127.0.0.1:1"], "`udp` is not a transport"),
+        (vec!["check-config", "--rti-timeout-purge", "0"], "invalid setting `rti_timeout_purge`"),
+        (vec!["check-config", "--authorization", "true"], "password"),
+        (vec!["check-config", "--log-level", "chatty"], "invalid setting `log_level`"),
+        // The same checks guard the start of the RTI.
+        (vec!["--listen", "tls://127.0.0.1:0"], "needs a certificate"),
+        (vec!["run", "--max-message-size", "12"], "invalid setting `max_message_size`"),
+    ];
+    for (arguments, expected) in cases {
+        let output = microrti(&arguments);
+        assert_eq!(output.status.code(), Some(2), "{arguments:?}: {}", stderr(&output));
+        let message = stderr(&output);
+        assert!(message.starts_with("microrti: "), "{arguments:?}: {message}");
+        assert!(message.contains(expected), "{arguments:?}: `{expected}` is missing in: {message}");
+        assert!(stdout(&output).is_empty(), "{arguments:?}");
+    }
+}
+
+#[test]
+fn help_and_version() {
+    let version = microrti(&["--version"]);
+    assert!(version.status.success());
+    assert_eq!(stdout(&version).trim(), format!("microrti {}", env!("CARGO_PKG_VERSION")));
+
+    let help = microrti(&["--help"]);
+    assert!(help.status.success());
+    let text = stdout(&help);
+    for expected in [
+        "check-config",
+        "--config <FILE>",
+        "--listen",
+        "--tls-cert",
+        "--tls-key",
+        "--tls-self-signed",
+        "--rti-timeout-heart <SECONDS>",
+        "--rti-timeout-purge <SECONDS>",
+        "RTI_TIMEOUT_HEART",
+        "--max-message-size",
+        "--tick-period-ms",
+        "--authorization",
+        "--password-env",
+        "--password-file",
+        "--log-level",
+        "microrti.example.toml",
+        "15164",
+        "Examples:",
+    ] {
+        assert!(text.contains(expected), "`{expected}` is missing in the help:\n{text}");
+    }
+    let unknown = microrti(&["--no-such-option"]);
+    assert_eq!(unknown.status.code(), Some(2));
+}
+
+#[cfg(unix)]
+mod child_process {
+    use std::io::{BufRead, BufReader, Read};
+    use std::process::{Child, Command, ExitStatus, Stdio};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    use microrti_client::Callback;
+
+    use super::BINARY;
+    use crate::common::{Connect, Federate, WAIT, basic_scenario};
+
+    /// Kills the child if the test ends before the child does.
+    struct Running(Child);
+
+    impl Running {
+        /// Waits for the child to exit, at most [`WAIT`].
+        fn wait(&mut self) -> ExitStatus {
+            let deadline = Instant::now() + WAIT;
+            loop {
+                if let Some(status) = self.0.try_wait().expect("wait for the child") {
+                    return status;
+                }
+                assert!(Instant::now() < deadline, "the microrti process did not exit");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
+    impl Drop for Running {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[test]
+    fn the_binary_serves_federates_and_stops_cleanly_on_sigterm() {
+        let child = Command::new(BINARY)
+            .args(["--listen", "tcp://127.0.0.1:0", "--listen", "wss://127.0.0.1:0", "--tls-self-signed"])
+            .args(["--log-level", "info"])
+            .env_remove("MICRORTI_CONFIG")
+            .env_remove("RUST_LOG")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start the microrti binary");
+        let mut child = Running(child);
+
+        // The addresses come on the standard output, one line per listener.
+        let (lines, announced) = mpsc::channel();
+        let out = child.0.stdout.take().expect("stdout of the child");
+        std::thread::spawn(move || {
+            for line in BufReader::new(out).lines().map_while(Result::ok) {
+                if lines.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut log = child.0.stderr.take().expect("stderr of the child");
+        let log = std::thread::spawn(move || {
+            let mut text = String::new();
+            let _ = log.read_to_string(&mut text);
+            text
+        });
+        let mut addresses = Vec::new();
+        while addresses.len() < 2 {
+            let line = announced.recv_timeout(WAIT).expect("the listeners are announced");
+            let address =
+                line.strip_prefix("listening on ").unwrap_or_else(|| panic!("unexpected line: {line}"));
+            addresses.push(address.to_owned());
+        }
+        assert!(
+            addresses[0].starts_with("tcp://127.0.0.1:") && !addresses[0].ends_with(":0"),
+            "{addresses:?}"
+        );
+        assert!(addresses[1].starts_with("wss://127.0.0.1:"), "{addresses:?}");
+
+        // A federate over each listener; the second one is still connected when the RTI is stopped.
+        let first = Federate::connect(&addresses[0]);
+        basic_scenario(&first);
+        first.disconnect();
+        let second = Connect::to(&addresses[1])
+            .setting("FED_INT_RECONNECT", 0.02)
+            .setting("FED_TIMEOUT_RECONNECT", 0.3)
+            .connect()
+            .unwrap();
+        basic_scenario(&second);
+
+        let pid = child.0.id().to_string();
+        let killed = Command::new("kill").args(["-TERM", &pid]).status().expect("send SIGTERM");
+        assert!(killed.success());
+        let status = child.wait();
+        assert!(status.success(), "exit status after SIGTERM: {status}");
+        second.wait_for("Connection Lost", |callback| matches!(callback, Callback::ConnectionLost { .. }));
+
+        let log = log.join().expect("log reader");
+        for expected in [
+            "microrti starting",
+            "RTI listening",
+            "session opened",
+            "federate connected",
+            "federate disconnected",
+            "session closed by the federate",
+            "shutdown requested",
+            "SIGTERM",
+            "session lost",
+            "microrti stopped",
+        ] {
+            assert!(log.contains(expected), "`{expected}` is missing in the log:\n{log}");
+        }
+        assert!(!log.contains('\u{1b}'), "no colour codes when the log is not a terminal");
+    }
+
+    #[test]
+    fn a_port_in_use_is_reported_and_the_process_exits() {
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("tcp://{}", taken.local_addr().unwrap());
+        let child = Command::new(BINARY)
+            .args(["--listen", &address])
+            .env_remove("MICRORTI_CONFIG")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start the microrti binary");
+        let mut child = Running(child);
+        let status = child.wait();
+        assert_eq!(status.code(), Some(1));
+        let mut message = String::new();
+        child.0.stderr.take().unwrap().read_to_string(&mut message).unwrap();
+        assert!(message.contains("microrti: cannot open the listeners"), "{message}");
+    }
+}

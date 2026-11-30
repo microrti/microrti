@@ -1,0 +1,491 @@
+//! The engine behind the Federate Protocol: [`RtiService`] implemented on a shared [`Rti`].
+//!
+//! Every session of the protocol server is one connection of the engine. A call locks the engine, runs
+//! the service and takes the callbacks it produced for any connection; the lock is released before the
+//! callbacks are handed to the sessions (see [`crate::outbox`]).
+//!
+//! The service also keeps the books the server reports and logs: which sessions are connected, which are
+//! joined to which federation execution, which federation executions exist. It learns this from the
+//! requests, responses and callbacks that pass through, looking only at the alternatives of the few
+//! services concerned; the engine is not asked.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Instant;
+
+use microrti_engine::{ConnId, Rti, meta};
+use microrti_fedpro::{CallbackSender, CloseReason, RtiService, SessionId};
+use microrti_proto::call_request::CallRequest as Request;
+use microrti_proto::call_response::CallResponse as Response;
+use microrti_proto::callback_request::CallbackRequest as Callback;
+use microrti_proto::callback_response::CallbackResponse as CallbackOutcome;
+use microrti_proto::{CallRequest, CallResponse, CallbackRequest, CallbackResponse, ExceptionData};
+use tracing::{debug, info, warn};
+
+use crate::outbox::Outbox;
+
+/// What a request means for the books, extracted before the engine consumes the request.
+enum Observed {
+    Connect,
+    Disconnect,
+    Create(String),
+    Destroy(String),
+    Join { federation: String, federate: String },
+    Resign,
+    Other,
+}
+
+fn observe(request: &Request) -> Observed {
+    let join = |federation: &str, federate: &str| Observed::Join {
+        federation: federation.to_owned(),
+        federate: federate.to_owned(),
+    };
+    match request {
+        Request::ConnectRequest(_)
+        | Request::ConnectWithCredentialsRequest(_)
+        | Request::ConnectWithConfigurationRequest(_)
+        | Request::ConnectWithConfigurationAndCredentialsRequest(_) => Observed::Connect,
+        Request::DisconnectRequest(_) => Observed::Disconnect,
+        Request::CreateFederationExecutionRequest(r) => Observed::Create(r.federation_name.clone()),
+        Request::CreateFederationExecutionWithTimeRequest(r) => Observed::Create(r.federation_name.clone()),
+        Request::CreateFederationExecutionWithModulesRequest(r) => {
+            Observed::Create(r.federation_name.clone())
+        }
+        Request::CreateFederationExecutionWithModulesAndTimeRequest(r) => {
+            Observed::Create(r.federation_name.clone())
+        }
+        Request::CreateFederationExecutionWithMimRequest(r) => Observed::Create(r.federation_name.clone()),
+        Request::CreateFederationExecutionWithMimAndTimeRequest(r) => {
+            Observed::Create(r.federation_name.clone())
+        }
+        Request::DestroyFederationExecutionRequest(r) => Observed::Destroy(r.federation_name.clone()),
+        // A federate that joins without a name is known by its type.
+        Request::JoinFederationExecutionRequest(r) => join(&r.federation_name, &r.federate_type),
+        Request::JoinFederationExecutionWithModulesRequest(r) => join(&r.federation_name, &r.federate_type),
+        Request::JoinFederationExecutionWithNameRequest(r) => join(&r.federation_name, &r.federate_name),
+        Request::JoinFederationExecutionWithNameAndModulesRequest(r) => {
+            join(&r.federation_name, &r.federate_name)
+        }
+        Request::ResignFederationExecutionRequest(_) => Observed::Resign,
+        _ => Observed::Other,
+    }
+}
+
+/// Something worth a line in the log; emitted once the locks are released.
+#[derive(Debug, PartialEq, Eq)]
+enum Event {
+    Connected,
+    Disconnected,
+    ConnectionLost,
+    FederationCreated(String),
+    FederationDestroyed(String),
+    Joined { federation: String, federate: String },
+    Resigned { federation: String, federate: String, by_rti: bool },
+    FederateLost { federation: String, federate: String },
+}
+
+impl Event {
+    fn log(&self, session: SessionId) {
+        match self {
+            Event::Connected => info!(%session, "federate connected"),
+            Event::Disconnected => info!(%session, "federate disconnected"),
+            Event::ConnectionLost => info!(%session, "the RTI ended the connection of the federate"),
+            Event::FederationCreated(federation) => {
+                info!(%session, %federation, "federation execution created");
+            }
+            Event::FederationDestroyed(federation) => {
+                info!(%session, %federation, "federation execution destroyed");
+            }
+            Event::Joined { federation, federate } => {
+                info!(%session, %federation, %federate, "federate joined");
+            }
+            Event::Resigned { federation, federate, by_rti: false } => {
+                info!(%session, %federation, %federate, "federate resigned");
+            }
+            Event::Resigned { federation, federate, by_rti: true } => {
+                info!(%session, %federation, %federate, "federate resigned by the RTI");
+            }
+            Event::FederateLost { federation, federate } => {
+                warn!(%session, %federation, %federate, "federate lost");
+            }
+        }
+    }
+}
+
+struct Membership {
+    federation: String,
+    federate: String,
+}
+
+struct SessionEntry {
+    conn: ConnId,
+    callbacks: CallbackSender,
+    /// The Connect service has succeeded and Disconnect has not.
+    connected: bool,
+    membership: Option<Membership>,
+}
+
+#[derive(Default)]
+struct Registry {
+    sessions: BTreeMap<SessionId, SessionEntry>,
+    by_conn: BTreeMap<ConnId, SessionId>,
+    federations: BTreeSet<String>,
+    /// Connections for which the engine waits for the outcome of a callback (MOM service reports).
+    awaited: BTreeSet<ConnId>,
+    sessions_opened: u64,
+    sessions_lost: u64,
+    calls: u64,
+    callbacks: u64,
+}
+
+impl Registry {
+    /// Books the effect of a service that succeeded.
+    fn apply(&mut self, session: SessionId, observed: Observed, events: &mut Vec<(SessionId, Event)>) {
+        let mut note = |event| events.push((session, event));
+        match observed {
+            Observed::Other => {}
+            Observed::Create(federation) => {
+                self.federations.insert(federation.clone());
+                note(Event::FederationCreated(federation));
+            }
+            Observed::Destroy(federation) => {
+                self.federations.remove(&federation);
+                note(Event::FederationDestroyed(federation));
+            }
+            Observed::Connect | Observed::Disconnect | Observed::Join { .. } | Observed::Resign => {
+                let Some(entry) = self.sessions.get_mut(&session) else { return };
+                match observed {
+                    Observed::Connect => {
+                        entry.connected = true;
+                        note(Event::Connected);
+                    }
+                    Observed::Disconnect => {
+                        if let Some(Membership { federation, federate }) = entry.membership.take() {
+                            note(Event::Resigned { federation, federate, by_rti: true });
+                        }
+                        if std::mem::take(&mut entry.connected) {
+                            note(Event::Disconnected);
+                        }
+                    }
+                    Observed::Join { federation, federate } => {
+                        entry.membership =
+                            Some(Membership { federation: federation.clone(), federate: federate.clone() });
+                        note(Event::Joined { federation, federate });
+                    }
+                    Observed::Resign => {
+                        if let Some(Membership { federation, federate }) = entry.membership.take() {
+                            note(Event::Resigned { federation, federate, by_rti: false });
+                        }
+                    }
+                    Observed::Create(_) | Observed::Destroy(_) | Observed::Other => {}
+                }
+            }
+        }
+    }
+
+    /// Books the callbacks that end a membership or a connection on the initiative of the RTI.
+    fn note_callbacks(
+        &mut self,
+        session: SessionId,
+        callbacks: &[CallbackRequest],
+        events: &mut Vec<(SessionId, Event)>,
+    ) {
+        self.callbacks += callbacks.len() as u64;
+        let Some(entry) = self.sessions.get_mut(&session) else { return };
+        for callback in callbacks {
+            match &callback.callback_request {
+                Some(Callback::FederateResigned(_)) => {
+                    if let Some(Membership { federation, federate }) = entry.membership.take() {
+                        events.push((session, Event::Resigned { federation, federate, by_rti: true }));
+                    }
+                }
+                Some(Callback::ConnectionLost(_)) => {
+                    if let Some(Membership { federation, federate }) = entry.membership.take() {
+                        events.push((session, Event::FederateLost { federation, federate }));
+                    }
+                    if std::mem::take(&mut entry.connected) {
+                        events.push((session, Event::ConnectionLost));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn internal_error(details: &str) -> CallResponse {
+    let exception =
+        ExceptionData { exception_name: "RTIinternalError".to_owned(), details: details.to_owned() };
+    CallResponse { call_response: Some(Response::ExceptionData(exception)) }
+}
+
+/// The [`RtiService`] of the server: one engine shared by all sessions.
+pub(crate) struct EngineService {
+    rti: Arc<Mutex<Rti>>,
+    /// Lock order: `rti` first, then `registry`.
+    registry: Mutex<Registry>,
+    outbox: Outbox<CallbackSender>,
+    /// `Registry::awaited` is not empty. Callback responses outnumber the calls by far and the engine
+    /// wants very few of them: this spares the others both locks.
+    outcomes_awaited: AtomicBool,
+}
+
+impl EngineService {
+    pub(crate) fn new(rti: Rti) -> Self {
+        EngineService {
+            rti: Arc::new(Mutex::new(rti)),
+            registry: Mutex::new(Registry::default()),
+            outbox: Outbox::new(),
+            outcomes_awaited: AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) fn engine(&self) -> Arc<Mutex<Rti>> {
+        Arc::clone(&self.rti)
+    }
+
+    fn lock_rti(&self) -> MutexGuard<'_, Rti> {
+        self.rti.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn lock_registry(&self) -> MutexGuard<'_, Registry> {
+        self.registry.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Takes the callbacks the engine has ready and stages them for their sessions. Called with the
+    /// engine lock held, which is what keeps the callbacks of each connection in order.
+    fn collect(&self, rti: &mut Rti, registry: &mut Registry, events: &mut Vec<(SessionId, Event)>) {
+        for conn in rti.take_ready() {
+            let callbacks = rti.take_callbacks(conn);
+            let Some(session) = registry.by_conn.get(&conn).copied() else { continue };
+            // Set before the callbacks leave, so before any of them can be answered.
+            if rti.awaits_callback_response(conn) && registry.awaited.insert(conn) {
+                self.outcomes_awaited.store(true, Ordering::Release);
+            }
+            registry.note_callbacks(session, &callbacks, events);
+            if let Some(entry) = registry.sessions.get(&session) {
+                self.outbox.stage(entry.callbacks.clone(), callbacks);
+            }
+        }
+    }
+
+    /// The engine waits for no callback outcome of `conn` any more.
+    fn no_outcome_awaited(&self, registry: &mut Registry, conn: ConnId) {
+        if registry.awaited.remove(&conn) && registry.awaited.is_empty() {
+            self.outcomes_awaited.store(false, Ordering::Release);
+        }
+    }
+
+    /// The part of every entry point that runs without the engine lock: hand the staged callbacks to
+    /// the sessions, write the log.
+    fn finish(&self, events: Vec<(SessionId, Event)>) {
+        self.outbox.flush();
+        for (session, event) in events {
+            event.log(session);
+        }
+    }
+
+    /// The periodic work of the engine (MOM reports, update rates), then the callbacks it produced.
+    pub(crate) fn tick(&self) {
+        let mut events = Vec::new();
+        {
+            let mut rti = self.lock_rti();
+            rti.tick(Instant::now());
+            let mut registry = self.lock_registry();
+            self.collect(&mut rti, &mut registry, &mut events);
+        }
+        self.finish(events);
+    }
+
+    pub(crate) fn snapshot(&self) -> StatusSnapshot {
+        let registry = self.lock_registry();
+        StatusSnapshot {
+            sessions: registry.sessions.len(),
+            connected: registry.sessions.values().filter(|entry| entry.connected).count(),
+            federates: registry.sessions.values().filter(|entry| entry.membership.is_some()).count(),
+            federations: registry.federations.iter().cloned().collect(),
+            session_ids: registry.sessions.keys().map(|session| session.get()).collect(),
+            sessions_opened: registry.sessions_opened,
+            sessions_lost: registry.sessions_lost,
+            calls: registry.calls,
+            callbacks: registry.callbacks,
+        }
+    }
+}
+
+impl RtiService for EngineService {
+    fn session_opened(&self, session: SessionId, callbacks: CallbackSender) {
+        let conn = {
+            let mut rti = self.lock_rti();
+            // MOM (HLAfederateHost, Table 19): the address the session was created from. No name
+            // look-up: that would be I/O under the engine lock.
+            let host = callbacks.peer_addr().map(|peer| peer.ip().to_string()).unwrap_or_default();
+            let conn = rti.open_connection_from(host);
+            // 12.13.4.6 b) 5: the federate answers every callback, and `callback_response` tells the
+            // engine what it needs of that.
+            rti.expect_callback_responses(conn);
+            let mut registry = self.lock_registry();
+            registry
+                .sessions
+                .insert(session, SessionEntry { conn, callbacks, connected: false, membership: None });
+            registry.by_conn.insert(conn, session);
+            registry.sessions_opened += 1;
+            conn
+        };
+        info!(%session, connection = conn, "session opened");
+    }
+
+    fn call(&self, session: SessionId, request: CallRequest) -> CallResponse {
+        let Some(conn) = self.lock_registry().sessions.get(&session).map(|entry| entry.conn) else {
+            return internal_error("the session is not known to the RTI");
+        };
+        let (observed, service) = match &request.call_request {
+            Some(request) => (observe(request), meta::meta_of(request).name),
+            None => (Observed::Other, "(no service)"),
+        };
+        let mut events = Vec::new();
+        let response = {
+            let mut rti = self.lock_rti();
+            let response = rti.call(conn, request);
+            let mut registry = self.lock_registry();
+            registry.calls += 1;
+            if !matches!(response.call_response, Some(Response::ExceptionData(_)) | None) {
+                registry.apply(session, observed, &mut events);
+            }
+            self.collect(&mut rti, &mut registry, &mut events);
+            response
+        };
+        self.finish(events);
+        if let Some(Response::ExceptionData(exception)) = &response.call_response {
+            debug!(
+                %session, service, exception = %exception.exception_name, details = %exception.details,
+                "service raised an exception"
+            );
+        }
+        response
+    }
+
+    fn callback_response(&self, session: SessionId, callback: u64, response: CallbackResponse) {
+        if let Some(CallbackOutcome::CallbackFailed(failure)) = &response.callback_response {
+            debug!(
+                %session, callback, exception = %failure.exception_name, details = %failure.details,
+                "the federate reported a failed callback"
+            );
+        }
+        if !self.outcomes_awaited.load(Ordering::Acquire) {
+            return;
+        }
+        // MOM (11.5, Table 18): the service report about a callback tells its outcome.
+        let mut events = Vec::new();
+        {
+            let mut rti = self.lock_rti();
+            let mut registry = self.lock_registry();
+            let Some(conn) = registry.sessions.get(&session).map(|entry| entry.conn) else { return };
+            rti.callback_response(conn, callback, response);
+            if !rti.awaits_callback_response(conn) {
+                self.no_outcome_awaited(&mut registry, conn);
+            }
+            self.collect(&mut rti, &mut registry, &mut events);
+        }
+        self.finish(events);
+    }
+
+    fn session_closed(&self, session: SessionId, reason: CloseReason) {
+        let mut events = Vec::new();
+        {
+            let mut rti = self.lock_rti();
+            let mut registry = self.lock_registry();
+            let Some(entry) = registry.sessions.remove(&session) else { return };
+            registry.by_conn.remove(&entry.conn);
+            self.no_outcome_awaited(&mut registry, entry.conn);
+            if let CloseReason::Lost(cause) = &reason {
+                // 4.1.6: the federate is lost; the engine resigns it and tells the others.
+                registry.sessions_lost += 1;
+                rti.connection_lost(entry.conn, &cause.to_string());
+            }
+            rti.close_connection(entry.conn);
+            if let Some(Membership { federation, federate }) = entry.membership {
+                events.push((session, Event::FederateLost { federation, federate }));
+            }
+            // What the departure produced for the other federates.
+            self.collect(&mut rti, &mut registry, &mut events);
+        }
+        match &reason {
+            CloseReason::Terminated => info!(%session, "session closed by the federate"),
+            CloseReason::Lost(cause) => warn!(%session, %cause, "session lost"),
+        }
+        self.finish(events);
+    }
+}
+
+/// Numbers the server knows about itself, taken at one instant.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StatusSnapshot {
+    /// Sessions that exist, connected at the transport level or waiting to be resumed.
+    pub sessions: usize,
+    /// Sessions whose federate has completed the Connect service (4.2) and not Disconnect.
+    pub connected: usize,
+    /// Sessions whose federate is joined to a federation execution.
+    pub federates: usize,
+    /// Names of the federation executions created through this server and not destroyed, sorted.
+    pub federations: Vec<String>,
+    /// The identifiers of the sessions, ascending.
+    pub session_ids: Vec<u64>,
+    /// Sessions opened since the server started.
+    pub sessions_opened: u64,
+    /// Sessions that ended without the federate asking for it (purged, fatal error, shutdown).
+    pub sessions_lost: u64,
+    /// Service calls executed since the server started.
+    pub calls: u64,
+    /// Callbacks handed to sessions since the server started.
+    pub callbacks: u64,
+}
+
+/// Inspects a running server. Cheap to clone; stays usable (with the last numbers) after the server
+/// has stopped.
+#[derive(Clone)]
+pub struct ServerStatus {
+    service: Arc<EngineService>,
+}
+
+impl std::fmt::Debug for ServerStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.snapshot().fmt(f)
+    }
+}
+
+impl ServerStatus {
+    pub(crate) fn new(service: Arc<EngineService>) -> Self {
+        ServerStatus { service }
+    }
+
+    /// All the numbers at one instant.
+    pub fn snapshot(&self) -> StatusSnapshot {
+        self.service.snapshot()
+    }
+
+    /// Number of sessions that exist.
+    pub fn session_count(&self) -> usize {
+        self.snapshot().sessions
+    }
+
+    /// Number of federates in the Connected state (4.2).
+    pub fn connected_count(&self) -> usize {
+        self.snapshot().connected
+    }
+
+    /// Number of joined federates.
+    pub fn federate_count(&self) -> usize {
+        self.snapshot().federates
+    }
+
+    /// Number of federation executions.
+    pub fn federation_count(&self) -> usize {
+        self.snapshot().federations.len()
+    }
+}
+
+#[cfg(test)]
+#[path = "service_tests.rs"]
+mod tests;

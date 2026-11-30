@@ -1,0 +1,240 @@
+//! The `microrti` binary: an HLA 4 RTI behind Federate Protocol listeners.
+
+use std::io::{IsTerminal, Write};
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::{Args, Parser, Subcommand};
+use microrti_server::{LogLevel, Rid, RidAuthorization, RidListener, RtiServer, ServerError, ServerSettings};
+use tracing::info;
+use tracing_subscriber::EnvFilter;
+
+const ABOUT: &str = "microrti: an HLA 4 Run-Time Infrastructure (IEEE Std 1516.1-2025)";
+
+const LONG_ABOUT: &str = "\
+microrti: an HLA 4 Run-Time Infrastructure (IEEE Std 1516.1-2025).
+
+Hosts one RTI and serves federates over the standard HLA Federate Protocol: plain TCP, TLS 1.3,
+WebSocket and secure WebSocket. Without any option it listens for TCP on 0.0.0.0:15164.
+
+The settings come from a RID file in TOML (see microrti.example.toml for every key) and from the
+options below, which take precedence over the file. The log goes to the standard error stream; the
+addresses the RTI listens on are also printed to the standard output, one `listening on <address>`
+line per listener. Ctrl-C or SIGTERM stops the RTI in an orderly way.";
+
+const EXAMPLES: &str = "\
+Examples:
+  microrti                                   TCP on 0.0.0.0:15164, no authorization
+  microrti --config /etc/microrti.toml       settings from a RID file
+  microrti -l tcp://127.0.0.1:0              loopback only, port chosen by the system
+  microrti -l tcp://0.0.0.0:15164 -l tls://0.0.0.0:15165 --tls-cert chain.pem --tls-key key.pem
+  microrti -l wss://[::]:8443 --tls-self-signed
+  microrti --authorization true --password-env RTI_PASSWORD
+  microrti check-config microrti.toml        validate a RID and print the effective settings
+
+A federate reaches the RTI with the RTI address tcp://HOST:15164 (or tls://, ws://, wss://).";
+
+#[derive(Parser)]
+#[command(name = "microrti", version, about = ABOUT, long_about = LONG_ABOUT, after_help = EXAMPLES)]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
+    #[command(flatten)]
+    options: Options,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Start the RTI (the default when no command is given)
+    Run,
+    /// Validate a RID and print the effective settings, without starting anything
+    CheckConfig {
+        /// The RID file to check; the one given with --config when omitted
+        file: Option<PathBuf>,
+    },
+}
+
+/// The command line form of the RID settings. Every option overrides the same setting of the file.
+#[derive(Args)]
+struct Options {
+    /// RID file (TOML); without it the defaults apply
+    #[arg(short, long, global = true, value_name = "FILE", env = "MICRORTI_CONFIG")]
+    config: Option<PathBuf>,
+
+    /// Listen on this address instead of the listeners of the RID; may be given several times.
+    /// TRANSPORT is tcp (default), tls, ws or wss; a missing port is the standard port of the
+    /// transport (15164, 15165, 80, 443); port 0 lets the system choose
+    #[arg(short, long = "listen", global = true, value_name = "[TRANSPORT://]IP[:PORT]")]
+    listen: Vec<String>,
+
+    /// PEM file with the certificate chain of the tls and wss listeners (leaf certificate first)
+    #[arg(long, global = true, value_name = "FILE", requires = "tls_key")]
+    tls_cert: Option<PathBuf>,
+
+    /// PEM file with the private key of the certificate
+    #[arg(long, global = true, value_name = "FILE", requires = "tls_cert")]
+    tls_key: Option<PathBuf>,
+
+    /// Generate a self-signed certificate at start: encryption without authentication of the RTI
+    #[arg(long, global = true, conflicts_with_all = ["tls_cert", "tls_key"])]
+    tls_self_signed: bool,
+
+    /// RTI_TIMEOUT_HEART: a session whose federate was silent for this long becomes inactive and may
+    /// be resumed [default: 180]
+    #[arg(long, global = true, value_name = "SECONDS")]
+    rti_timeout_heart: Option<f64>,
+
+    /// RTI_TIMEOUT_PURGE: a session inactive for this long is purged and its federate lost
+    /// [default: 600]
+    #[arg(long, global = true, value_name = "SECONDS")]
+    rti_timeout_purge: Option<f64>,
+
+    /// Largest message accepted from a federate [default: 67108864]
+    #[arg(long, global = true, value_name = "BYTES")]
+    max_message_size: Option<u64>,
+
+    /// Period of the RTI's wall-clock driven work [default: 100]
+    #[arg(long, global = true, value_name = "MILLISECONDS")]
+    tick_period_ms: Option<u64>,
+
+    /// Require authorization (the HLAauthorizer with a global password) or switch it off
+    #[arg(long, global = true, value_name = "true|false")]
+    authorization: Option<bool>,
+
+    /// Take the password from this environment variable
+    #[arg(long, global = true, value_name = "VARIABLE", conflicts_with = "password_file")]
+    password_env: Option<String>,
+
+    /// Take the password from this file (the line end at its end is not part of the password)
+    #[arg(long, global = true, value_name = "FILE")]
+    password_file: Option<PathBuf>,
+
+    /// error, warn, info, debug or trace [default: info]; RUST_LOG, when set, selects per module
+    #[arg(long, global = true, value_name = "LEVEL")]
+    log_level: Option<String>,
+}
+
+impl Options {
+    /// The options as a RID to lay over the file.
+    fn into_rid(self) -> Rid {
+        Rid {
+            listeners: if self.listen.is_empty() {
+                None
+            } else {
+                Some(self.listen.iter().map(|text| RidListener::from_url(text)).collect())
+            },
+            tls_certificate_chain: self.tls_cert,
+            tls_private_key: self.tls_key,
+            tls_self_signed: self.tls_self_signed.then_some(true),
+            rti_timeout_heart: self.rti_timeout_heart,
+            rti_timeout_purge: self.rti_timeout_purge,
+            max_message_size: self.max_message_size,
+            tick_period_ms: self.tick_period_ms,
+            log_level: self.log_level,
+            authorization: RidAuthorization {
+                enabled: self.authorization,
+                authorizer: None,
+                password: None,
+                password_env: self.password_env,
+                password_file: self.password_file,
+            },
+            ..Rid::default()
+        }
+    }
+}
+
+/// Exit status for settings that cannot be used.
+const EXIT_SETTINGS: u8 = 2;
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let command = cli.command.unwrap_or(Command::Run);
+    let mut options = cli.options;
+    let file = match &command {
+        Command::CheckConfig { file: Some(file) } => Some(file.clone()),
+        _ => options.config.take(),
+    };
+    let settings = match ServerSettings::load(file.as_deref(), options.into_rid()) {
+        Ok(settings) => settings,
+        Err(error) => {
+            eprintln!("microrti: {error}");
+            return ExitCode::from(EXIT_SETTINGS);
+        }
+    };
+    match command {
+        Command::CheckConfig { .. } => {
+            let origin =
+                file.map_or_else(|| "defaults and options".to_owned(), |file| file.display().to_string());
+            println!("# {origin}: the settings are valid. Effective settings:");
+            print!("{settings}");
+            ExitCode::SUCCESS
+        }
+        Command::Run => match serve(settings) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("microrti: {error}");
+                ExitCode::from(match error {
+                    ServerError::Settings(_) => EXIT_SETTINGS,
+                    _ => 1,
+                })
+            }
+        },
+    }
+}
+
+fn init_logging(level: LogLevel) {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(level.as_str()));
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .with_ansi(std::io::stderr().is_terminal())
+        .init();
+}
+
+fn serve(settings: ServerSettings) -> Result<(), ServerError> {
+    init_logging(settings.log_level);
+    info!(version = env!("CARGO_PKG_VERSION"), "microrti starting");
+    let server = RtiServer::start(settings)?;
+    {
+        // For scripts and tests that need the ports the system chose.
+        let mut out = std::io::stdout().lock();
+        for listener in server.listeners() {
+            let _ = writeln!(out, "listening on {listener}");
+        }
+        let _ = out.flush();
+    }
+    let signal = wait_for_signal()?;
+    info!(signal, "shutdown requested");
+    let status = server.status();
+    server.shutdown();
+    let totals = status.snapshot();
+    info!(
+        sessions = totals.sessions_opened,
+        calls = totals.calls,
+        callbacks = totals.callbacks,
+        "microrti stopped"
+    );
+    Ok(())
+}
+
+/// Blocks until the process is asked to stop; returns the name of the signal.
+fn wait_for_signal() -> Result<&'static str, ServerError> {
+    let failed =
+        |error: std::io::Error| ServerError::Resources { what: "signal handler", reason: error.to_string() };
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(failed)?;
+    runtime.block_on(async {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            let mut terminate = signal(SignalKind::terminate()).map_err(failed)?;
+            tokio::select! {
+                interrupted = tokio::signal::ctrl_c() => interrupted.map(|()| "SIGINT").map_err(failed),
+                _ = terminate.recv() => Ok("SIGTERM"),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            tokio::signal::ctrl_c().await.map(|()| "Ctrl-C").map_err(failed)
+        }
+    })
+}

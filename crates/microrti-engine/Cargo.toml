@@ -1,0 +1,25 @@
+[package]
+name = "microrti-engine"
+description = "The HLA 4 RTI as a synchronous, deterministic state machine without I/O."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+bytes.workspace = true
+microrti-core.workspace = true
+microrti-encoding = { workspace = true, features = ["fom"] }
+microrti-fom.workspace = true
+microrti-proto.workspace = true
+postcard.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+zip.workspace = true
+
+[dev-dependencies]
+
+[lints]
+workspace = true

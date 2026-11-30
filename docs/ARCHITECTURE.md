@@ -1,0 +1,278 @@
+# microrti architecture
+
+microrti is an implementation of IEEE Std 1516.1-2025 (HLA 4, Federate Interface Specification) in Rust:
+a Run-Time Infrastructure (RTI) server and a federate client library that talk to each other over the
+standard HLA Federate Protocol (clause 12.13).
+
+This document is the contract between the crates. Change it only together with the code it describes.
+
+## 1. Reference material (local, outside this repository)
+
+| What | Where |
+| --- | --- |
+| Standard text, one file per clause | `../spec/text/*.txt` (index: `spec/INDEX.md`) |
+| Standard text, one file per PDF page | `../spec/pages/pNNN.txt` |
+| Figures / state charts | `cd ../spec && uv run --quiet --with pymupdf python render_page.py <pdf page>...` writes `spec/png/pNNN.png` |
+| Official Java, C++ APIs | `../spec/api/java`, `../spec/api/cpp` |
+| Official protobuf files | `proto/` in this repository |
+| Standard MIM, XSD schemas, Restaurant sample FOM | `fom/` in this repository |
+| Earlier research notes (public sources only) | `../microhla.org/research/*.md` and `*.json` |
+
+The standard text is a licensed copy: never copy its prose into this repository (code, comments, docs or
+tests). Refer to it by clause number ("see 8.8"). Names of services, arguments, exceptions and enumerators
+are facts and are used as is. The API files, protobuf files, MIM and sample FOMs carry a royalty-free IEEE
+licence (see `NOTICE`).
+
+## 2. Crates
+
+```
+microrti-proto     prost types generated from proto/*.proto (CallRequest, CallResponse, CallbackRequest...)
+microrti-core      ExceptionKind / RtiError, LogicalTime / LogicalTimeInterval / TimeKind, default ports
+microrti-encoding  HLA data encoding helpers (basic types, arrays, records, variant records)
+microrti-fom       FOM module parser (OMT DIF XML), module merging, merged FDD model, FDD writer
+microrti-fedpro    Federate Protocol: framing, session layer (both roles), transports TCP/TLS/WS/WSS
+microrti-engine    the RTI itself: a synchronous, deterministic state machine, no I/O
+microrti-server    binary `microrti`: hosts the engine behind Federate Protocol listeners
+microrti-client    federate side: RtiAmbassador + FederateAmbassador in Rust
+microrti-examples  example federates and command line tools
+```
+
+Dependency direction (no cycles): `proto <- core <- {encoding, fom, fedpro} <- engine <- server`,
+`client` depends on `proto`, `core`, `encoding`, `fedpro` and (optional feature `embedded`) `engine`.
+`encoding` depends on `fom` only with its optional feature `fom` (module `microrti_encoding::fom`: the
+FOM-driven codec `FomCodec` and its `Value` tree, used for MOM values and by tools).
+
+## 3. The protobuf messages are the service contract
+
+Every federate-initiated service of clauses 4 to 10 is one `CallRequest` alternative with one
+`CallResponse` alternative; every RTI-initiated service is one `CallbackRequest` alternative. The engine
+consumes and produces exactly these messages, the Federate Protocol carries them unchanged, and the client
+maps its typed Rust API onto them. There is no second, parallel request model.
+
+Exceptions travel as `ExceptionData { exception_name, details }`; `exception_name` is the standard
+exception name (`microrti_core::ExceptionKind::name`).
+
+### Handles on the wire
+
+Handles are opaque bytes for federates. The engine encodes its handles big-endian with a fixed width:
+
+| Handle | Engine type | Wire |
+| --- | --- | --- |
+| federate, object class, attribute, interaction class, parameter, dimension, transportation type | `u32` | 4 bytes |
+| object instance, region, message retraction | `u64` | 8 bytes |
+
+Class, attribute, parameter, dimension, transportation type and update rate handles are the indices of the
+merged FDD (`microrti-fom`), which is append-only: joining with additional FOM modules never changes an
+existing handle, and the same modules loaded in the same order always give the same handles (12.2).
+An attribute has one handle for the class that declares it and all its subclasses; the same holds for
+parameters. A byte string of the wrong length or an unknown value is answered with the matching
+`Invalid...Handle` (or `...NotDefined` / `...NotKnown`) exception, as the service clause requires.
+
+The client never interprets handle bytes: it must work against any HLA 4 RTI.
+
+### Logical time on the wire
+
+`LogicalTime.data` and `LogicalTimeInterval.data` are the 8-byte big-endian encodings of
+`microrti_core::LogicalTime` / `LogicalTimeInterval`. The representation (`HLAinteger64Time` or
+`HLAfloat64Time`, default `HLAfloat64Time`) is fixed per federation execution at creation.
+
+## 4. Engine (`microrti-engine`)
+
+### 4.1 Public API
+
+```rust
+pub struct Rti { /* all federation executions and all connections of this RTI */ }
+pub type ConnId = u64;
+
+impl Rti {
+    pub fn new(config: RtiConfig) -> Self;
+    /// A federate session appeared (before the HLA Connect service is called).
+    pub fn open_connection(&mut self) -> ConnId;
+    /// The same for a session whose peer the host knows: `host` becomes MOM `HLAfederateHost`.
+    pub fn open_connection_from(&mut self, host: impl Into<String>) -> ConnId;
+    /// Executes one federate-initiated service. Never panics on bad input: errors become ExceptionData.
+    pub fn call(&mut self, conn: ConnId, request: CallRequest) -> CallResponse;
+    /// Callbacks queued for this connection, in delivery order. Draining is the only way they leave.
+    pub fn take_callbacks(&mut self, conn: ConnId) -> Vec<CallbackRequest>;
+    /// Connections that have callbacks waiting (and clears that set).
+    pub fn take_ready(&mut self) -> Vec<ConnId>;
+    /// The host will tell the outcome of every callback of this connection (MOM service reports, 11.5).
+    pub fn expect_callback_responses(&mut self, conn: ConnId);
+    /// The federate answered the callback `take_callbacks` returned at this position (from zero).
+    pub fn callback_response(&mut self, conn: ConnId, callback: u64, response: CallbackResponse);
+    /// The session is gone without Disconnect: the federate is lost (4.1.6), resign it automatically.
+    pub fn connection_lost(&mut self, conn: ConnId, reason: &str);
+    /// Releases the connection after Disconnect / session termination.
+    pub fn close_connection(&mut self, conn: ConnId);
+    /// Wall-clock driven work (MOM periodic reports, update-rate throttling). Call a few times per second.
+    pub fn tick(&mut self, now: std::time::Instant);
+}
+```
+
+The engine is single threaded behind `&mut self`; the server wraps it in a mutex. It performs no I/O and
+reads no clock except the `now` passed to `tick`. What has to outlive or leave the process goes through
+a port the host may replace: `SnapshotStore` (`Rti::set_snapshot_store`, federation saves) and
+`ServiceReportLog` (`Rti::set_service_report_log`, the MOM service report logs of 11.5.2); both are in
+memory by default. All state of a federation execution derives
+`serde::Serialize + Deserialize` so that federation save/restore can snapshot it.
+
+Callback model (EVOKED / IMMEDIATE), Evoke Callback, Evoke Multiple Callbacks, Enable Callbacks and
+Disable Callbacks are implemented in the client library (12.13.3.2), not in the engine.
+
+### 4.2 Source layout and ownership
+
+```
+src/lib.rs            crate docs, re-exports
+src/rti.rs            Rti, RtiConfig, connection table, federation directory
+src/conn.rs           Connection (connected?, credentials, joined federate, callback outbox)
+src/dispatch.rs       CallRequest -> handler function -> CallResponse; common pre-checks; MOM hooks
+src/meta.rs           ServiceMeta table: one row per service (name, clause, service group, flags)
+src/handles.rs        handle newtypes and wire codecs
+src/convert.rs        helpers between protobuf values and engine values (sets, maps, times, regions)
+src/auth.rs           Authorizer trait, the predefined "HLAauthorizer" (12.5, 12.6)
+src/services/federation.rs   clause 4 handlers       src/services/time.rs      clause 8 handlers
+src/services/declaration.rs  clause 5 handlers       src/services/ddm.rs       clause 9 handlers
+src/services/object.rs       clause 6 handlers       src/services/support.rs   clause 10 handlers
+src/services/ownership.rs    clause 7 handlers
+src/federation/       state of one federation execution (federates, objects, queues, regions...)
+src/mom/              Management Object Model (clause 11)
+tests/                integration tests, one file per topic, shared helpers in tests/common/
+```
+
+One handler function per `CallRequest` alternative, named after the request in snake case without the
+`Request` suffix:
+
+```rust
+pub(crate) fn publish_object_class_attributes(
+    ctx: &mut Ctx<'_>,
+    req: PublishObjectClassAttributesRequest,
+) -> RtiResult<PublishObjectClassAttributesResponse>;
+```
+
+`Ctx` gives access to the `Rti`, the calling connection and (when joined) its federation execution and
+federate. Handlers validate arguments in the precedence order of the service's exception list and leave
+no partial effect behind when they return an error.
+
+### 4.3 Seams between service groups
+
+Each service group keeps its state in its own structs (in its own files) embedded in `Federation`,
+`Federate` and `ObjectInstance`, and offers the other groups a small internal API. The seams:
+
+* **Routing** (object management): which federates receive an attribute update, an interaction, a
+  directed interaction, a discovery, a removal. Combines publications/subscriptions (declaration
+  management) with region overlap (DDM).
+* **Region overlap** (DDM): `fn` predicates answering "does this update / interaction / subscription pair
+  overlap". Without regions everything overlaps.
+* **Ownership** (ownership management): who owns each instance attribute; `Owner::Federate(h)`,
+  `Owner::Rti` (MOM attributes), `Owner::Unowned`.
+* **Delivery** (time management): the single place where a callback is handed to a federate:
+  `deliver(federate, callback, DeliveryClass)`. It decides between immediate delivery, the receive-order
+  queue and the timestamp-order queue according to 8.1 (time-constrained state, asynchronous delivery,
+  time advancing state) and stamps retraction handles. No other code pushes to a connection outbox.
+  `deliver` stages the callback in the federation execution; `dispatch` commits the staged callbacks to
+  the outboxes when the handler succeeds and drops them when it answers with an exception, and code
+  outside a service invocation commits with `Rti::commit_deliveries`.
+* **MOM** (clause 11): behaves like a privileged internal federate that owns the MOM object instances,
+  reacts to MOM interactions and is notified by `dispatch` about service invocations and exceptions.
+
+## 5. FOM (`microrti-fom`)
+
+Parses OMT DIF XML modules (2025 namespace; the 2010 namespace is accepted too), validates them, merges
+them per IEEE 1516.2-2025 module merging as summarized in 1516.1-2025 4.1.4.1, and exposes the merged FDD:
+classes with inheritance, attributes, parameters, directed interactions, dimensions, transportation types,
+update rates, switches, plus data types (needed by MOM and tooling). The standard MIM is embedded in the
+crate. It can write the current FDD back as XML (MOM `HLAcurrentFDD`).
+
+## 6. Federate Protocol (`microrti-fedpro`)
+
+Implements 12.13: the 24-byte header, the twelve message types, sequence numbers with wrap-around, the
+message history buffers, heartbeats, session resume, and the four transports (TCP 15164, TLS 15165,
+WebSocket, secure WebSocket). Built on tokio. It knows nothing about HLA semantics: the server side calls
+an `RtiService` trait object (implemented by `microrti-server` on top of the engine), the client side
+offers `call(CallRequest) -> CallResponse` plus a stream of `CallbackRequest`.
+
+* RTI side: `Server::bind(ServerConfig)` then `serve(Arc<dyn RtiService>)`. The service is told
+  `session_opened(SessionId, CallbackSender)`, `call`, `callback_response` and
+  `session_closed(SessionId, CloseReason)`, one at a time per session, on blocking threads. A session
+  survives its connection: it turns inactive after `RTI_TIMEOUT_HEART` or a broken connection, can be
+  resumed, and is purged after `RTI_TIMEOUT_PURGE` (`CloseReason::Lost`). Callbacks pushed through a
+  `CallbackSender` are sent in order; those pushed during a call of the same session follow its response.
+  `callback_response(session, callback, response)` names the callback request it answers by its position
+  among those pushed for the session, from zero; the wire carries only the sequence number.
+* Federate side: `ClientSession` (async) and `blocking::ClientSession`. A connection fault is repaired
+  by reconnecting and resuming for up to `FED_TIMEOUT_RECONNECT`; pending calls wait and are neither lost
+  nor executed twice. `Endpoint` parses `tcp://`, `tls://`, `ws://`, `wss://` and bare `host[:port]`;
+  `TlsMode` selects encryption only or validation against trust anchors (12.13.5.1).
+
+## 7. Client (`microrti-client`)
+
+`RtiAmbassador` offers every service of clauses 4 to 10 as a typed, blocking Rust method;
+`FederateAmbassador` is a trait with one method per callback and empty defaults. Both callback models are
+supported (EVOKED with `evoke_callback` / `evoke_multiple_callbacks`, IMMEDIATE on a dedicated thread).
+The ambassador talks to an `RtiLink`, opened at Connect by a `LinkFactory` selected by the scheme of the
+RTI address (`Connectors`). The links:
+
+| Cargo feature | Module | Link |
+| --- | --- | --- |
+| `fedpro` (default) | `fedpro` | `FedProLink`: one Federate Protocol session to any HLA 4 RTI |
+| `embedded` | `embedded` | `EmbeddedRti`: an engine in the federate's process, with a tick thread |
+| `test-util` | `testing` | `MockLink`: scripted, for tests |
+
+With `fedpro`, `RtiAmbassador::new()` reaches an RTI for the addresses `tcp://host[:port]`, `tls://`,
+`ws://host[:port][/path]`, `wss://` and bare `host[:port]` (TCP, port 15164); an empty address is
+`tcp://localhost:15164`. The settings of the federate (Table 32 and TLS) are the fields of
+`fedpro::FedProOptions`, set in code on a `FedProConnector` or as `KEY=VALUE` lines in the additional
+settings of the `RtiConfiguration`: `FED_INT_HEART`, `FED_TIMEOUT_HEART`, `FED_TIMEOUT_RECONNECT`,
+`FED_INT_RECONNECT`, `FED_TIMEOUT_CONNECT` (seconds), `TLS_TRUST_ANCHORS` (PEM file), `TLS_SERVER_NAME`.
+
+Faults: an RTI that cannot be reached at Connect is `ConnectionFailed`; a resumed session is invisible;
+a session lost for good gives `NotConnected` and the Connection Lost callback (4.4). Disconnect
+terminates the session and closes the transport. `EmbeddedRti` is built on `local::LocalRtiHub` and is
+itself a connector (`EmbeddedRti::ambassador()`, `EmbeddedRti::register(scheme)`).
+
+## 8. Server (`microrti-server`)
+
+A library and the binary `microrti`. `RtiServer::start(ServerSettings)` creates one engine, binds the
+listeners and serves on its own threads; `RunningServer` gives `local_addrs()`, `local_endpoint(kind)`,
+`status()` (sessions, connected federates, joined federates, federation executions, counters) and
+`shutdown()`.
+
+* RID (`settings`): a TOML file (`Rid`) with command line options laid over it, resolved into
+  `ServerSettings`. Keys: `[[listener]]` (`transport` = tcp / tls / ws / wss, `address`),
+  `tls_certificate_chain`, `tls_private_key`, `tls_self_signed`, `rti_timeout_heart`, `rti_timeout_purge`
+  (Table 31, seconds), `max_message_size`, `tick_period_ms`, `service_report_directory` (one MOM service
+  report log file per federate, 11.5.2), `log_level`, `[authorization]` (`enabled`,
+  `authorizer`, `password` or `password_env` or `password_file`). Every other key the engine's
+  `RtiConfig` serializes is accepted and handed to the engine; an unknown key is an error. Defaults: TCP
+  on `0.0.0.0:15164`, plus TLS on `0.0.0.0:15165` when a certificate is configured. Every key is
+  documented in `crates/microrti-server/microrti.example.toml`.
+* Sessions and the engine (`service`): a session is one engine connection, opened with the address of
+  its peer (`CallbackSender::peer_addr`, MOM `HLAfederateHost`). Each call locks the engine,
+  runs the service and takes the ready callbacks under the lock (`outbox::stage`); they are handed to the
+  `CallbackSender`s after the lock is released, one flusher at a time, which keeps the order of each
+  connection. The same happens after every tick (default 100 ms, own thread) and every session end.
+  `session_closed(Terminated)` is `close_connection`; `session_closed(Lost)` is `connection_lost` then
+  `close_connection`. Disconnect keeps the session. A callback response goes to the engine
+  (`Rti::callback_response`) only while the engine waits for the outcome of a callback (MOM service
+  reports, 11.5); the others take no lock.
+* Bookkeeping and log: connected / joined / federation executions are derived from the Connect,
+  Disconnect, Create, Destroy, Join and Resign requests that succeed and from the Federate Resigned and
+  Connection Lost callbacks; the engine is not asked. Logged with `tracing` at `info`.
+* Binary: `microrti [--config FILE] [--listen [TRANSPORT://]IP[:PORT]]... [options]`,
+  `microrti check-config [FILE]` (validates, prints the effective settings in RID syntax, exit status 2
+  on an unusable RID), `microrti --version`. One `listening on <address>` line per listener on the
+  standard output, the log on the standard error. SIGINT / SIGTERM shut down in an orderly way.
+* End-to-end tests: `crates/microrti-server/tests/`, helpers in `tests/common/mod.rs` (`TestRti`,
+  `Connect`, `Federate`, `TcpProxy`, `basic_scenario`).
+
+## 9. Quality gates
+
+```
+source ~/.cargo/env
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+Every service has tests for its normal behaviour and for each exception it can raise. End-to-end tests run
+real federates against a real server over each transport.
