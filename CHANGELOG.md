@@ -1,0 +1,31 @@
+# Changelog
+
+All notable changes to microrti are listed here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project follows
+[Semantic Versioning](https://semver.org/spec/v2.0.0.html); see [`docs/RELEASING.md`](docs/RELEASING.md)
+for what counts as a breaking change.
+
+## [Unreleased]
+
+## [0.1.0] - 2026-11-30
+
+First public release.
+
+### Added
+
+- The RTI `microrti`: every service of clauses 4 to 10 of IEEE Std 1516.1-2025 (federation, declaration,
+  object, ownership, time and data distribution management, support services) and the Management Object
+  Model of clause 11, served over the standard Federate Protocol on TCP, TLS, WebSocket and secure
+  WebSocket, with session resume.
+- Federation save and restore of the whole state (snapshot format 6).
+- The federate client library `microrti-client`, with the Federate Protocol link and an optional
+  in-process RTI (cargo feature `embedded`).
+- FOM module parsing and merging (`microrti-fom`) and HLA data encoding (`microrti-encoding`).
+- Example federates, the operator tool `microrti-cli` and a self-checking interoperability scenario.
+- An interoperability harness for a third-party open-source Federate Protocol client.
+
+### Known limitations
+
+- No formal conformance test has been run.
+- Only `HLAinteger64Time` and `HLAfloat64Time` are supported as logical time types.
+- The engine runs behind a single lock.
