@@ -200,7 +200,7 @@ mod child_process {
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
-    use microrti_client::{Callback, ServiceGroup};
+    use microrti_client::{Callback, FomModule, ResignAction, ServiceGroup};
 
     use super::BINARY;
     use crate::common::{Connect, Federate, WAIT, basic_scenario, round_trip};
@@ -402,6 +402,37 @@ mod child_process {
         let log = stop_and_read_log(child);
         assert!(log.contains("microrti stopped"), "{log}");
         assert!(!log.contains("log lines were dropped"), "{log}");
+    }
+
+    #[test]
+    fn the_log_names_a_federate_by_its_federate_name_and_its_type() {
+        let (child, address) = start(&["--log-level", "info"]);
+        let chef = Federate::connect(&address);
+        let fom =
+            FomModule::file(concat!(env!("CARGO_MANIFEST_DIR"), "/../../fom/RestaurantFOMmodule-2025.xml"));
+        chef.rti.create_federation_execution("Lunch", &fom).unwrap();
+        chef.rti.join_federation_execution_with_name("Chef", "Cook", "Lunch").unwrap();
+        // Without a federate name the RTI chooses one (4.11): that one is logged, not the type.
+        let monitor = Federate::connect(&address);
+        let joined = monitor.rti.join_federation_execution("Monitor", "Lunch").unwrap();
+        let given = monitor.rti.get_federate_name(&joined.federate_handle).unwrap();
+        assert!(!given.is_empty() && given != "Monitor", "{given}");
+        monitor.rti.resign_federation_execution(ResignAction::NoAction).unwrap();
+        monitor.disconnect();
+        chef.rti.resign_federation_execution(ResignAction::NoAction).unwrap();
+        chef.disconnect();
+
+        let log = stop_and_read_log(child);
+        let has_line = |words: &[&str]| log.lines().any(|line| words.iter().all(|word| line.contains(word)));
+        let monitor_fields = [format!("federate={given} "), "federate_type=Monitor".to_owned()];
+        for event in ["federate joined", "federate resigned"] {
+            let mut words = vec![event];
+            words.extend(monitor_fields.iter().map(String::as_str));
+            assert!(has_line(&words), "no `{event}` line for {given}:\n{log}");
+        }
+        assert!(has_line(&["federate joined", "federate=Chef ", "federate_type=Cook"]), "{log}");
+        assert!(has_line(&["federate resigned", "federate=Chef ", "federate_type=Cook"]), "{log}");
+        assert!(!has_line(&["federate=Monitor"]), "the type is not a name:\n{log}");
     }
 
     #[test]

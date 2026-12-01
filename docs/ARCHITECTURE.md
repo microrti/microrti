@@ -133,6 +133,8 @@ impl Rti {
     pub fn expect_callback_responses(&mut self, conn: ConnId);
     /// The federate answered the callback `take_callbacks` returned at this position (from zero).
     pub fn callback_response(&mut self, conn: ConnId, callback: u64, response: CallbackResponse);
+    /// The federate name of the federate joined on this connection (chosen by the RTI if it gave none).
+    pub fn federate_name(&self, conn: ConnId) -> Option<&str>;
     /// The session is gone without Disconnect: the federate is lost (4.1.6), resign it automatically.
     pub fn connection_lost(&mut self, conn: ConnId, reason: &str);
     /// Releases the connection after Disconnect / session termination.
@@ -321,7 +323,9 @@ listeners and serves on its own threads; `RunningServer` gives `local_addrs()`, 
   reports, 11.5); the others take no lock.
 * Bookkeeping and log: connected / joined / federation executions are derived from the Connect,
   Disconnect, Create, Destroy, Join and Resign requests that succeed and from the Federate Resigned and
-  Connection Lost callbacks; the engine is not asked. Logged with `tracing` at `info`.
+  Connection Lost callbacks. The engine is asked one thing only: after a join, the federate name
+  (`Rti::federate_name`), which the RTI chooses when the federate gives none (4.11). Logged with `tracing`
+  at `info`; a federate is named by its federate name and its federate type.
 * Binary: `microrti [--config FILE] [--listen [TRANSPORT://]IP[:PORT]]... [options]`,
   `microrti check-config [FILE]` (validates, prints the effective settings in RID syntax, exit status 2
   on an unusable RID), `microrti --version`. One `listening on <address>` line per listener on the

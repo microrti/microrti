@@ -7,7 +7,8 @@
 //! The service also keeps the books the server reports and logs: which sessions are connected, which are
 //! joined to which federation execution, which federation executions exist. It learns this from the
 //! requests, responses and callbacks that pass through, looking only at the alternatives of the few
-//! services concerned; the engine is not asked.
+//! services concerned. The engine is asked one thing only: after a join, the name of the federate, which
+//! the RTI chooses when the federate gives none (4.11).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -31,15 +32,21 @@ enum Observed {
     Disconnect,
     Create(String),
     Destroy(String),
-    Join { federation: String, federate: String },
+    /// `federate` is the name in the request, empty when there is none, until the engine tells.
+    Join {
+        federation: String,
+        federate: String,
+        federate_type: String,
+    },
     Resign,
     Other,
 }
 
 fn observe(request: &Request) -> Observed {
-    let join = |federation: &str, federate: &str| Observed::Join {
+    let join = |federation: &str, federate: &str, federate_type: &str| Observed::Join {
         federation: federation.to_owned(),
         federate: federate.to_owned(),
+        federate_type: federate_type.to_owned(),
     };
     match request {
         Request::ConnectRequest(_)
@@ -60,12 +67,15 @@ fn observe(request: &Request) -> Observed {
             Observed::Create(r.federation_name.clone())
         }
         Request::DestroyFederationExecutionRequest(r) => Observed::Destroy(r.federation_name.clone()),
-        // A federate that joins without a name is known by its type.
-        Request::JoinFederationExecutionRequest(r) => join(&r.federation_name, &r.federate_type),
-        Request::JoinFederationExecutionWithModulesRequest(r) => join(&r.federation_name, &r.federate_type),
-        Request::JoinFederationExecutionWithNameRequest(r) => join(&r.federation_name, &r.federate_name),
+        Request::JoinFederationExecutionRequest(r) => join(&r.federation_name, "", &r.federate_type),
+        Request::JoinFederationExecutionWithModulesRequest(r) => {
+            join(&r.federation_name, "", &r.federate_type)
+        }
+        Request::JoinFederationExecutionWithNameRequest(r) => {
+            join(&r.federation_name, &r.federate_name, &r.federate_type)
+        }
         Request::JoinFederationExecutionWithNameAndModulesRequest(r) => {
-            join(&r.federation_name, &r.federate_name)
+            join(&r.federation_name, &r.federate_name, &r.federate_type)
         }
         Request::ResignFederationExecutionRequest(_) => Observed::Resign,
         _ => Observed::Other,
@@ -80,9 +90,9 @@ enum Event {
     ConnectionLost,
     FederationCreated(String),
     FederationDestroyed(String),
-    Joined { federation: String, federate: String },
-    Resigned { federation: String, federate: String, by_rti: bool },
-    FederateLost { federation: String, federate: String },
+    Joined(Membership),
+    Resigned { member: Membership, by_rti: bool },
+    FederateLost(Membership),
 }
 
 impl Event {
@@ -97,25 +107,29 @@ impl Event {
             Event::FederationDestroyed(federation) => {
                 info!(%session, %federation, "federation execution destroyed");
             }
-            Event::Joined { federation, federate } => {
-                info!(%session, %federation, %federate, "federate joined");
+            Event::Joined(Membership { federation, federate, federate_type }) => {
+                info!(%session, %federation, %federate, %federate_type, "federate joined");
             }
-            Event::Resigned { federation, federate, by_rti: false } => {
-                info!(%session, %federation, %federate, "federate resigned");
+            Event::Resigned { member: Membership { federation, federate, federate_type }, by_rti: false } => {
+                info!(%session, %federation, %federate, %federate_type, "federate resigned");
             }
-            Event::Resigned { federation, federate, by_rti: true } => {
-                info!(%session, %federation, %federate, "federate resigned by the RTI");
+            Event::Resigned { member: Membership { federation, federate, federate_type }, by_rti: true } => {
+                info!(%session, %federation, %federate, %federate_type, "federate resigned by the RTI");
             }
-            Event::FederateLost { federation, federate } => {
-                warn!(%session, %federation, %federate, "federate lost");
+            Event::FederateLost(Membership { federation, federate, federate_type }) => {
+                warn!(%session, %federation, %federate, %federate_type, "federate lost");
             }
         }
     }
 }
 
+/// A joined federate, as the log names it.
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Membership {
     federation: String,
+    /// The federate name, the one the RTI chose when the federate gave none.
     federate: String,
+    federate_type: String,
 }
 
 struct SessionEntry {
@@ -161,21 +175,21 @@ impl Registry {
                         note(Event::Connected);
                     }
                     Observed::Disconnect => {
-                        if let Some(Membership { federation, federate }) = entry.membership.take() {
-                            note(Event::Resigned { federation, federate, by_rti: true });
+                        if let Some(member) = entry.membership.take() {
+                            note(Event::Resigned { member, by_rti: true });
                         }
                         if std::mem::take(&mut entry.connected) {
                             note(Event::Disconnected);
                         }
                     }
-                    Observed::Join { federation, federate } => {
-                        entry.membership =
-                            Some(Membership { federation: federation.clone(), federate: federate.clone() });
-                        note(Event::Joined { federation, federate });
+                    Observed::Join { federation, federate, federate_type } => {
+                        let member = Membership { federation, federate, federate_type };
+                        entry.membership = Some(member.clone());
+                        note(Event::Joined(member));
                     }
                     Observed::Resign => {
-                        if let Some(Membership { federation, federate }) = entry.membership.take() {
-                            note(Event::Resigned { federation, federate, by_rti: false });
+                        if let Some(member) = entry.membership.take() {
+                            note(Event::Resigned { member, by_rti: false });
                         }
                     }
                     Observed::Create(_) | Observed::Destroy(_) | Observed::Other => {}
@@ -196,13 +210,13 @@ impl Registry {
         for callback in callbacks {
             match &callback.callback_request {
                 Some(Callback::FederateResigned(_)) => {
-                    if let Some(Membership { federation, federate }) = entry.membership.take() {
-                        events.push((session, Event::Resigned { federation, federate, by_rti: true }));
+                    if let Some(member) = entry.membership.take() {
+                        events.push((session, Event::Resigned { member, by_rti: true }));
                     }
                 }
                 Some(Callback::ConnectionLost(_)) => {
-                    if let Some(Membership { federation, federate }) = entry.membership.take() {
-                        events.push((session, Event::FederateLost { federation, federate }));
+                    if let Some(member) = entry.membership.take() {
+                        events.push((session, Event::FederateLost(member)));
                     }
                     if std::mem::take(&mut entry.connected) {
                         events.push((session, Event::ConnectionLost));
@@ -340,7 +354,7 @@ impl RtiService for EngineService {
         let Some(conn) = self.lock_registry().sessions.get(&session).map(|entry| entry.conn) else {
             return internal_error("the session is not known to the RTI");
         };
-        let (observed, service) = match &request.call_request {
+        let (mut observed, service) = match &request.call_request {
             Some(request) => (observe(request), meta::meta_of(request).name),
             None => (Observed::Other, "(no service)"),
         };
@@ -348,9 +362,16 @@ impl RtiService for EngineService {
         let response = {
             let mut rti = self.lock_rti();
             let response = rti.call(conn, request);
+            let succeeded = !matches!(response.call_response, Some(Response::ExceptionData(_)) | None);
+            if succeeded
+                && let Observed::Join { federate, .. } = &mut observed
+                && let Some(name) = rti.federate_name(conn)
+            {
+                name.clone_into(federate);
+            }
             let mut registry = self.lock_registry();
             registry.calls += 1;
-            if !matches!(response.call_response, Some(Response::ExceptionData(_)) | None) {
+            if succeeded {
                 registry.apply(session, observed, &mut events);
             }
             self.collect(&mut rti, &mut registry, &mut events);
@@ -405,8 +426,8 @@ impl RtiService for EngineService {
                 rti.connection_lost(entry.conn, &cause.to_string());
             }
             rti.close_connection(entry.conn);
-            if let Some(Membership { federation, federate }) = entry.membership {
-                events.push((session, Event::FederateLost { federation, federate }));
+            if let Some(member) = entry.membership {
+                events.push((session, Event::FederateLost(member)));
             }
             // What the departure produced for the other federates.
             self.collect(&mut rti, &mut registry, &mut events);
