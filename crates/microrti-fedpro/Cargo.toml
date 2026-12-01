@@ -9,6 +9,8 @@ keywords.workspace = true
 categories.workspace = true
 license.workspace = true
 repository.workspace = true
+# Throw-away TLS keys of the tests: kept in the repository, not shipped on crates.io.
+exclude = ["tests/data/tls/", "tests/tls_keys.rs"]
 
 [dependencies]
 microrti-core.workspace = true
