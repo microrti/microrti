@@ -1,4 +1,19 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" role="img" aria-labelledby="titre">
-  <title id="titre">µ</title>
-  <path fill="#007FA8" d="M25 25h16v37l12 12h13l15-15V25h16v65H81v-9l-9 9H47l-6-6v23H25Z"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="8 8 120 126" role="img" aria-labelledby="titre">
+  <title id="titre">µ en relief</title>
+  <defs>
+    <linearGradient id="face" x2="0.85" y2="1">
+      <stop stop-color="#20A6CC"/>
+      <stop offset="1" stop-color="#007FA8"/>
+    </linearGradient>
+  </defs>
+  <path fill="#045571" d="M32,30.5L48,30.5L48,67.5L60,79.5L73,79.5L88,64.5L88,30.5L104,30.5L104,95.5L88,95.5L88,86.5L79,95.5L54,95.5L48,89.5L48,112.5L32,112.5Z"/>
+  <path fill="#045571" d="M41,25L41,62L48,67.5L48,30.5Z"/>
+  <path fill="#045571" d="M41,62L53,74L60,79.5L48,67.5Z"/>
+  <path fill="#045571" d="M97,25L97,90L104,95.5L104,30.5Z"/>
+  <path fill="#076784" d="M97,90L81,90L88,95.5L104,95.5Z"/>
+  <path fill="#045571" d="M81,81L72,90L79,95.5L88,86.5Z"/>
+  <path fill="#076784" d="M72,90L47,90L54,95.5L79,95.5Z"/>
+  <path fill="#045571" d="M41,84L41,107L48,112.5L48,89.5Z"/>
+  <path fill="#076784" d="M41,107L25,107L32,112.5L48,112.5Z"/>
+  <path fill="url(#face)" d="M25,25L41,25L41,62L53,74L66,74L81,59L81,25L97,25L97,90L81,90L81,81L72,90L47,90L41,84L41,107L25,107Z"/>
 </svg>
