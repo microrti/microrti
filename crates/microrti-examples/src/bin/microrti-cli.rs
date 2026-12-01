@@ -33,8 +33,9 @@ Operator tool for an HLA 4 (IEEE 1516.1-2025) RTI, speaking the standard Federat
 
 Exit status: 0 success, 1 failure (the reason is on the standard error), 2 wrong command line.
 
-`monitor` runs until Ctrl-C, SIGTERM or SIGHUP, then resigns and disconnects. When the RTI does not answer
-any more it quits two seconds after the signal without resigning, or at once on a second signal.
+`monitor` runs until Ctrl-C, SIGTERM or SIGHUP, then resigns and disconnects. When it cannot reach the RTI
+any more (the connection is being resumed) it quits two seconds after the signal without resigning; an RTI
+that answers slowly is waited for. A second signal ends it at once.
 
 FOM MODULES. The RTI moves attribute and parameter values as opaque octets. To show them decoded, and
 to encode what `send` is given, `monitor` and `send` need the data types of the federation execution.

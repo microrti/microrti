@@ -34,8 +34,9 @@ class Participant, so that the others see `* name joined` (Discover Object Insta
 
 The federation execution is created when it does not exist, with the FOM module built into this
 program, and destroyed again by the last participant who leaves. Leave with the end of the input
-(Ctrl-D) or with Ctrl-C. Leaving needs the RTI: when it does not answer any more, chat quits two seconds
-after Ctrl-C without resigning, or at once on a second Ctrl-C.";
+(Ctrl-D) or with Ctrl-C. Leaving needs the RTI: chat waits for an RTI that answers slowly, but when it
+cannot reach the RTI any more (the connection is being resumed) it quits two seconds after Ctrl-C
+without resigning; it quits at once on a second Ctrl-C.";
 
 const EXAMPLES: &str = "\
 Examples:

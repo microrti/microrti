@@ -34,9 +34,9 @@ an RTI delivers at the class a federate subscribed to.
 
 `demo` runs both in one process and fails when the guest did not see exactly what the waiter sent.
 
-The waiter and the guest leave on Ctrl-C, SIGTERM or SIGHUP. When the RTI does not answer any more they
-quit two seconds after the signal without resigning, or at once on a second signal; so does `demo` on a
-second signal.
+The waiter and the guest leave on Ctrl-C, SIGTERM or SIGHUP. When they cannot reach the RTI any more
+(the connection is being resumed) they quit two seconds after the signal without resigning; an RTI that
+answers slowly is waited for. Every program quits at once on a second signal, `demo` included.
 
 The FOM module is built into the program; the first federate creates the federation execution.";
 

@@ -8,7 +8,9 @@ use std::time::Duration;
 use common::{Connect, Federate, SCENARIO_CALLS, TcpProxy, TestRti, basic_scenario, round_trip, wait_until};
 use microrti::TransportKind;
 use microrti_client::fedpro::{FedProConnector, FedProOptions};
-use microrti_client::{Callback, ExceptionKind, FomModule, RtiAmbassador, ServiceGroup};
+use microrti_client::{
+    Callback, ExceptionKind, FomModule, LinkState, RtiAmbassador, RtiConfiguration, RtiLink, ServiceGroup,
+};
 
 fn connection_lost(callback: &Callback) -> bool {
     matches!(callback, Callback::ConnectionLost { .. })
@@ -170,6 +172,35 @@ fn a_silent_federate_is_declared_inactive_and_resumes_unnoticed() {
     );
     assert_eq!(status.calls, 1 + SCENARIO_CALLS);
     federate.disconnect();
+    rti.wait_until("the session is gone", |status| status.sessions == 0);
+    rti.shutdown();
+}
+
+#[test]
+fn the_link_of_a_connector_tells_when_its_session_is_being_resumed() {
+    // What a tool watches to tell an RTI it cannot reach from one that is only slow: the link that
+    // `FedProConnector::open_link` gives, as `LinkFactory::open` would, with the same report on the
+    // configuration.
+    let rti = TestRti::start();
+    let proxy = TcpProxy::start(rti.socket_addr(TransportKind::Tcp));
+    let configuration = RtiConfiguration::new()
+        .with_rti_address(proxy.address())
+        .with_additional_settings("FED_INT_RECONNECT=0.02\nFED_NOPE=1");
+    let link = FedProConnector::new(FedProOptions::new()).open_link(&configuration).expect("open");
+    let usage = link.configuration_usage();
+    assert!(usage.address_used);
+    assert_eq!(usage.applied_settings, ["FED_INT_RECONNECT"]);
+    assert_eq!(usage.unparsed_settings.len(), 1, "{usage:?}");
+    assert!(!link.is_reconnecting());
+    proxy.block();
+    wait_until("the session to be resumed", || link.is_reconnecting());
+    assert_eq!(link.state(), LinkState::Open, "resuming is invisible to the ambassador");
+    proxy.unblock();
+    wait_until("the session to be back", || !link.is_reconnecting());
+    assert_eq!(link.state(), LinkState::Open);
+    assert_eq!(rti.snapshot().sessions_opened, 1, "the same session all along");
+    link.close();
+    assert_eq!(link.state(), LinkState::Closed);
     rti.wait_until("the session is gone", |status| status.sessions == 0);
     rti.shutdown();
 }

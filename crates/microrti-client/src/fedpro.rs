@@ -367,13 +367,10 @@ impl FedProConnector {
     pub fn connect(&self, endpoint: Endpoint) -> Result<FedProLink, LinkError> {
         FedProLink::connect(self.options.client_config(endpoint))
     }
-}
 
-impl LinkFactory for FedProConnector {
-    /// Opens a session with the RTI at the RTI address of `configuration` (the default address when it is
-    /// empty), with the options of this connector and the usable settings of the configuration on top.
-    /// The link reports both in its [`RtiLink::configuration_usage`].
-    fn open(&self, configuration: &RtiConfiguration) -> Result<Arc<dyn RtiLink>, LinkError> {
+    /// What [`LinkFactory::open`] does, giving the link itself: for a connector of the application's own
+    /// that wraps this one and keeps the link, to watch [`FedProLink::is_reconnecting`] for example.
+    pub fn open_link(&self, configuration: &RtiConfiguration) -> Result<FedProLink, LinkError> {
         let given = configuration.rti_address().trim();
         let address = if given.is_empty() { DEFAULT_RTI_ADDRESS } else { given };
         let endpoint: Endpoint =
@@ -411,7 +408,16 @@ impl LinkFactory for FedProConnector {
             let unparsed = link.usage.unparsed_settings.join("; ");
             tracing::warn!(%endpoint, %unparsed, "additional settings not usable, connected without them");
         }
-        Ok(Arc::new(link))
+        Ok(link)
+    }
+}
+
+impl LinkFactory for FedProConnector {
+    /// Opens a session with the RTI at the RTI address of `configuration` (the default address when it is
+    /// empty), with the options of this connector and the usable settings of the configuration on top.
+    /// The link reports both in its [`RtiLink::configuration_usage`].
+    fn open(&self, configuration: &RtiConfiguration) -> Result<Arc<dyn RtiLink>, LinkError> {
+        Ok(Arc::new(self.open_link(configuration)?))
     }
 }
 
