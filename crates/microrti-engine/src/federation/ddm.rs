@@ -28,8 +28,8 @@
 //!   region set ([`SentRegions`]) and is decided again when it is delivered, by
 //!   [`Federation::ddm_sent_update_reaches`] and [`Federation::ddm_sent_interaction_reaches`], which
 //!   share the subscription side with the two routing predicates.
-//! * Ownership: [`Federation::ddm_owner_changed`], to be called for every change of the owner of an
-//!   instance attribute.
+//! * Ownership: [`Federation::ddm_owner_changed`], called by [`Federation::operate_ownership`] for every
+//!   change of the owner of an instance attribute.
 //! * Resignation: [`Federation::ddm_federate_resigned`].
 //! * Advisories and attribute scope, which belong to other service groups: discovery is evaluated
 //!   here after every change of regions that can alter them, and it ends with the advisories about

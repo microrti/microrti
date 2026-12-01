@@ -34,13 +34,17 @@ Rust 1.88 or later is needed. Four terminals:
 # 1. the RTI, on the default Federate Protocol port
 cargo run -p microrti --bin microrti -- --listen tcp://127.0.0.1:15164
 
-# 2. and 3. two chat federates: type a line in one, read it in the other; Ctrl-D leaves
+# 2. and 3. two chat federates: type a line in one, read it in the other; Ctrl-D or Ctrl-C leaves
 cargo run -p microrti-examples --bin chat -- --name alice
 cargo run -p microrti-examples --bin chat -- --name bob
 
-# 4. the monitor: who joins and leaves, and every line said, decoded with the FOM
-cargo run -p microrti-examples --bin microrti-cli -- monitor Chat --fom crates/microrti-examples/fom/Chat.xml
+# 4. the monitor: who joins and leaves, and every line said, decoded with the FOM the RTI gives out
+cargo run -p microrti-examples --bin microrti-cli -- monitor Chat
 ```
+
+The chat federates create the federation execution with the FOM module
+`crates/microrti-examples/fom/Chat.xml`. The tools read the FOM back from the RTI (the MOM attribute
+`HLAcurrentFDD`), or from the files given with `--fom`.
 
 More to try, each with `--help`:
 
@@ -49,13 +53,15 @@ cargo run -p microrti-examples --bin restaurant -- demo         # self-checking 
 cargo run -p microrti-examples --bin microrti-cli -- list       # federation executions of the RTI
 cargo run -p microrti-examples --bin microrti-cli -- members Chat
 cargo run -p microrti-examples --bin microrti-cli -- send Chat Communication \
-    --fom crates/microrti-examples/fom/Chat.xml Sender=operator 'Message=lunch is ready'
+    Sender=operator 'Message=lunch is ready'
 cargo run -p microrti-examples --bin microrti-cli -- ping && echo the RTI is up
 ```
 
 The RTI address of every tool is `--rti`: `tcp://host[:port]` (default `tcp://localhost:15164`),
 `tls://`, `ws://host[:port][/path]` or `wss://`. `--tls-trust-anchors FILE` validates the certificate of
-the RTI, `--password` sends `HLAplainTextPassword` credentials.
+the RTI, `--password` sends `HLAplainTextPassword` credentials (the tools also read `MICRORTI_PASSWORD`).
+An RTI that does not require authorization refuses any password (IEEE 1516.1-2025, 12.5): leave both out
+for such an RTI.
 
 ## Configuring the RTI
 

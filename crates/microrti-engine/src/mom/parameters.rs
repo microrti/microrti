@@ -208,8 +208,8 @@ impl Federation {
     /// The XML text of the FOM module with the order number `number` in a list of module designators.
     /// The order number is a zero-based index into the value of `HLAFOMmoduleDesignatorList` the RTI
     /// publishes for the federation or the federate: its first designator is module 0. Table 20 and
-    /// Table 18 say "order number" without a base and the type is `HLAindex`; zero is the base the
-    /// other RTI this one was compared with uses.
+    /// Table 18 say "order number" without a base and the type is `HLAindex`; zero is the base chosen
+    /// here, the usual base of an index.
     pub(super) fn mom_module_data<'a>(
         &self,
         designators: impl IntoIterator<Item = &'a str>,

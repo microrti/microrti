@@ -53,7 +53,7 @@ fn the_quick_start_names_what_exists() {
         "cargo run -p microrti --bin microrti -- --listen tcp://127.0.0.1:15164",
         "cargo run -p microrti-examples --bin chat -- --name alice",
         "cargo run -p microrti-examples --bin chat -- --name bob",
-        "cargo run -p microrti-examples --bin microrti-cli -- monitor Chat --fom crates/microrti-examples/fom/Chat.xml",
+        "cargo run -p microrti-examples --bin microrti-cli -- monitor Chat",
         "cargo run -p microrti-examples --example minimal_federate",
         "docs/COMPLIANCE.md",
         "NOTICE",

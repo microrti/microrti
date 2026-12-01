@@ -5,8 +5,9 @@
 //! * static: the identity of the federate, supplied on request (6.21, 9.13);
 //! * conditional: a value that follows a service invocation (temporal state, save and restore state,
 //!   switches). Nothing is hooked into those services. A federate whose values may have changed is
-//!   marked: the caller of a federation management, time management or support service, the receiver of
-//!   a grant or of a save or restore callback, the subject of a MOM interaction. After the service the
+//!   marked: every federate after a federation management service, the caller of a time management or
+//!   support service, the receiver of a grant or of a save or restore callback, the subject of a MOM
+//!   interaction. After the service the
 //!   marked federates are compared with what was last reflected and the differences are updated
 //!   ([`Federation::refresh_mom_federates`]);
 //! * periodic: counters and time values, updated every `HLAreportPeriod` seconds of wall-clock time by

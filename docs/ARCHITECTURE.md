@@ -170,6 +170,10 @@ src/services/declaration.rs  clause 5 handlers       src/services/ddm.rs       c
 src/services/object.rs       clause 6 handlers       src/services/support.rs   clause 10 handlers
 src/services/ownership.rs    clause 7 handlers
 src/federation/       state of one federation execution (federates, objects, queues, regions...)
+src/coordination/     synchronization points, federation save and restore, the snapshot format (4.14 to 4.35)
+src/ownership/        ownership management (clause 7): the ownership state of each instance attribute
+src/regions/          data distribution management (clause 9): regions, range bounds, overlap
+src/timemgmt/         time management (clause 8): logical time, lookahead, queues, GALT
 src/mom/              Management Object Model (clause 11)
 tests/                integration tests, one file per topic, shared helpers in tests/common/
 ```
@@ -351,10 +355,9 @@ listeners and serves on its own threads; `RunningServer` gives `local_addrs()`, 
 ## 9. Quality gates
 
 ```
-source ~/.cargo/env
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --workspace --all-features --no-fail-fast
 ```
 
 Every service has tests for its normal behaviour and for each exception it can raise. End-to-end tests run
