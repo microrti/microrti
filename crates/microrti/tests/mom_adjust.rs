@@ -4,11 +4,11 @@
 mod common;
 
 use common::{Federate, TestRti};
+use microrti::TransportKind;
 use microrti_client::{
     Bytes, Callback, ExceptionKind, FomModule, InteractionClassHandle, ParameterHandleValueMap, ResignAction,
     encode_hla_unicode_string,
 };
-use microrti_server::TransportKind;
 
 /// A handle parameter of a MOM interaction: a variable array of the octets of the handle.
 fn handle_array(handle: &[u8]) -> Bytes {

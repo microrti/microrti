@@ -6,7 +6,7 @@ mod common;
 use std::process::{Command, Output};
 
 use common::TempFile;
-use microrti_server::ServerSettings;
+use microrti::ServerSettings;
 
 const BINARY: &str = env!("CARGO_BIN_EXE_microrti");
 const EXAMPLE_RID: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/microrti.example.toml");

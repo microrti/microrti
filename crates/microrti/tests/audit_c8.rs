@@ -8,10 +8,10 @@ mod common;
 use std::collections::{BTreeMap, BTreeSet};
 
 use common::{Federate, TestRti};
+use microrti::TransportKind;
 use microrti_client::{
     Callback, ExceptionKind, FomModule, LogicalTime, LogicalTimeInterval, OrderType, ResignAction,
 };
-use microrti_server::TransportKind;
 
 const FOM: &str = r#"
 <objectModel xmlns="http://standards.ieee.org/IEEE1516-2025">

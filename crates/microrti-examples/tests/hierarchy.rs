@@ -5,6 +5,7 @@
 mod common;
 
 use common::{Federate, TestRti};
+use microrti::TransportKind;
 use microrti_client::{
     AttributeHandleSet, AttributeHandleValueMap, Bytes, Callback, CallbackModel, FomModule,
     ObjectClassHandle, ObjectInstanceHandle, ParameterHandleValueMap, ResignAction,
@@ -14,7 +15,6 @@ use microrti_examples::restaurant::{
     CUSTOMER_TRANSACTIONS, DRINK, FlavorType, MAIN_COURSE_SERVED, RESTAURANT_FOM, RESTAURANT_FOM_NAME, SODA,
     WATER, round_state,
 };
-use microrti_server::TransportKind;
 
 /// A subclass of `Soda`, two levels below `Drink`.
 const LIGHT: &str = "HLAobjectRoot.Food.Drink.Soda.Light";

@@ -44,7 +44,7 @@ jobs:
           rustup toolchain install stable --profile minimal --target ${{ matrix.target }}
           rustup default stable
       - name: Build
-        run: cargo build --release --locked --target ${{ matrix.target }} -p microrti-server -p microrti-examples --bin microrti --bin microrti-cli
+        run: cargo build --release --locked --target ${{ matrix.target }} -p microrti -p microrti-examples --bin microrti --bin microrti-cli
       - name: Check that the binaries are static and start
         run: |
           bin=target/${{ matrix.target }}/release
@@ -60,7 +60,7 @@ jobs:
           name=microrti-$VERSION-${{ matrix.target }}
           mkdir "$name"
           cp target/${{ matrix.target }}/release/microrti target/${{ matrix.target }}/release/microrti-cli "$name/"
-          cp LICENSE NOTICE README.md CHANGELOG.md crates/microrti-server/microrti.example.toml "$name/"
+          cp LICENSE NOTICE README.md CHANGELOG.md crates/microrti/microrti.example.toml "$name/"
           tar -czf "$name.tar.gz" "$name"
           sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

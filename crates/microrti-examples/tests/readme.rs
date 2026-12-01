@@ -6,8 +6,8 @@ mod common;
 use std::path::Path;
 
 use common::{CHAT, Process, TestRti, cargo_built, run};
-use microrti_server::TransportKind;
-use microrti_server::settings::Rid;
+use microrti::TransportKind;
+use microrti::settings::Rid;
 
 const README: &str = include_str!("../../../README.md");
 const EXAMPLE: &str = include_str!("../examples/minimal_federate.rs");
@@ -42,7 +42,7 @@ fn the_rid_of_the_readme_is_accepted_by_the_server() {
 #[test]
 fn the_quick_start_names_what_exists() {
     for command in [
-        "cargo run -p microrti-server --bin microrti -- --listen tcp://127.0.0.1:15164",
+        "cargo run -p microrti --bin microrti -- --listen tcp://127.0.0.1:15164",
         "cargo run -p microrti-examples --bin chat -- --name alice",
         "cargo run -p microrti-examples --bin chat -- --name bob",
         "cargo run -p microrti-examples --bin microrti-cli -- monitor Chat --fom crates/microrti-examples/fom/Chat.xml",
@@ -57,7 +57,7 @@ fn the_quick_start_names_what_exists() {
         "crates/microrti-examples/fom/Chat.xml",
         "crates/microrti-examples/examples/minimal_federate.rs",
         "crates/microrti-examples/src/bin/chat.rs",
-        "crates/microrti-server/microrti.example.toml",
+        "crates/microrti/microrti.example.toml",
         "docs/ARCHITECTURE.md",
         "docs/CONTRIBUTING.md",
         "NOTICE",

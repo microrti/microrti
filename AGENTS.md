@@ -16,7 +16,7 @@ before touching code; [`docs/COMPLIANCE.md`](docs/COMPLIANCE.md) lists every ser
 | `microrti-client` | federate side; the in-process RTI is behind the cargo feature `embedded` |
 | `microrti-fom`, `microrti-encoding` | FOM modules and HLA data encoding |
 | `microrti-engine` | the RTI: a synchronous, deterministic state machine without I/O |
-| `microrti-server` | the `microrti` binary: the engine behind Federate Protocol listeners |
+| `microrti` | the `microrti` binary: the engine behind Federate Protocol listeners |
 | `microrti-examples` | example federates, the operator tool, the interoperability scenario |
 
 ## Commands
@@ -26,7 +26,7 @@ cargo fmt --all
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace --all-features --no-fail-fast
 cargo test -p microrti-engine --test <file>        # one test file while iterating
-cargo build -p microrti-server -p microrti-examples --bins --examples   # `--examples` alone does not rebuild the server
+cargo build -p microrti -p microrti-examples --bins --examples   # `--examples` alone does not rebuild the server
 ```
 
 All three gates must pass before a change is proposed. Report the real `test result:` totals; never state

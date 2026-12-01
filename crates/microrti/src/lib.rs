@@ -10,7 +10,7 @@
 //!   the server down.
 //!
 //! ```
-//! use microrti_server::{RtiServer, ServerSettings, TransportKind};
+//! use microrti::{RtiServer, ServerSettings, TransportKind};
 //!
 //! // TCP and WebSocket on the loopback interface, ports chosen by the system.
 //! let settings = ServerSettings::loopback(&[TransportKind::Tcp, TransportKind::WebSocket]);
@@ -19,7 +19,7 @@
 //! assert!(address.starts_with("tcp://127.0.0.1:"));
 //! assert_eq!(server.status().session_count(), 0);
 //! server.shutdown();
-//! # Ok::<(), microrti_server::ServerError>(())
+//! # Ok::<(), microrti::ServerError>(())
 //! ```
 //!
 //! # How sessions meet the engine

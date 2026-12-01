@@ -10,7 +10,7 @@ What counts as incompatible:
 
 - the public Rust API of any crate, `microrti-client` first;
 - the command line options of `microrti` and `microrti-cli`, and the keys of the RID file
-  (`crates/microrti-server/microrti.example.toml`);
+  (`crates/microrti/microrti.example.toml`);
 - the snapshot format of federation save and restore. It has its own number
   (`FORMAT` in `crates/microrti-engine/src/coordination/snapshot.rs`): a save written with one format is
   not read with another. A release that changes it says so in the changelog.

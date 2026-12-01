@@ -6,7 +6,7 @@ mod common;
 use std::time::Instant;
 
 use common::{CHAT, CLI, Process, RtiProcess, TestCertificate, TestRti, WAIT, run};
-use microrti_server::{RtiConfig, TransportKind};
+use microrti::{RtiConfig, TransportKind};
 
 /// Starts a chat participant and waits until it is in the room and listening.
 fn enter(arguments: &[&str], name: &str, room: &str) -> Process {

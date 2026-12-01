@@ -8,10 +8,10 @@
 mod common;
 
 use common::{Federate, TestRti};
+use microrti::TransportKind;
 use microrti_client::{
     AttributeHandleSet, AttributeHandleValueMap, Bytes, Callback, ExceptionKind, FomModule, ResignAction,
 };
-use microrti_server::TransportKind;
 
 #[test]
 fn names_updates_transportation_and_deletion_reach_the_other_federate() {

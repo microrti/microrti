@@ -1,9 +1,9 @@
-# microrti-server
+# microrti
 
 The `microrti` binary: an HLA 4 Run-Time Infrastructure that serves federates over the standard Federate Protocol on TCP, TLS, WebSocket and secure WebSocket.
 
 ```sh
-cargo install microrti-server
+cargo install microrti
 microrti --listen tcp://127.0.0.1:15164
 ```
 

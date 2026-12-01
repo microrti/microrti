@@ -1,5 +1,5 @@
 [package]
-name = "microrti-server"
+name = "microrti"
 description = "The microrti RTI server: hosts the HLA 4 engine behind Federate Protocol listeners (binary `microrti`)."
 version.workspace = true
 edition.workspace = true
@@ -13,6 +13,8 @@ repository.workspace = true
 [[bin]]
 name = "microrti"
 path = "src/main.rs"
+# The library has the same name: its documentation is the one that is published.
+doc = false
 
 [dependencies]
 clap.workspace = true

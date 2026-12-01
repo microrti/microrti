@@ -8,7 +8,7 @@ drives the `microrti` server with a third-party client.
 ## Run
 
 ```sh
-cargo build -p microrti-examples -p microrti-server --bins --examples
+cargo build -p microrti-examples -p microrti --bins --examples
 
 # against microrti itself
 target/debug/microrti --listen tcp://127.0.0.1:15164 &

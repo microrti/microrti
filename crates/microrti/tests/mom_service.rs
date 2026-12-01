@@ -6,8 +6,8 @@ mod common;
 use std::collections::BTreeMap;
 
 use common::{Federate, TestRti};
+use microrti::TransportKind;
 use microrti_client::{Bytes, Callback, FomModule, ResignAction};
-use microrti_server::TransportKind;
 
 /// `HLAvariableArray` of `HLAbyte`: the handles and times of the MIM.
 fn octets(value: &[u8]) -> Bytes {

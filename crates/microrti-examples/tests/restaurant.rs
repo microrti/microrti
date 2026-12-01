@@ -6,8 +6,8 @@ mod common;
 use std::time::Duration;
 
 use common::{Process, RESTAURANT, TestRti, run};
+use microrti::TransportKind;
 use microrti_examples::restaurant::{FlavorType, round_state};
-use microrti_server::TransportKind;
 
 /// The number of rounds the demo reports.
 fn rounds(stdout: &[String]) -> u64 {

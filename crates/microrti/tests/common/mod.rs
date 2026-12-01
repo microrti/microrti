@@ -23,13 +23,13 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use microrti::{
+    RtiServer, RunningServer, ServerSettings, ServerStatus, ServerTls, StatusSnapshot, TlsSettings,
+    TransportKind,
+};
 use microrti_client::{
     Callback, CallbackFn, CallbackModel, Credentials, ExceptionKind, NullFederateAmbassador, ResignAction,
     RtiAmbassador, RtiConfiguration, RtiResult, ServiceGroup,
-};
-use microrti_server::{
-    RtiServer, RunningServer, ServerSettings, ServerStatus, ServerTls, StatusSnapshot, TlsSettings,
-    TransportKind,
 };
 
 /// Upper bound of every wait in the suites. Generous: it only matters when something is broken.

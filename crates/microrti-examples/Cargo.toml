@@ -23,7 +23,7 @@ serde_json.workspace = true
 
 [dev-dependencies]
 # The scenario tests start a real RTI server and give it certificates.
-microrti-server.workspace = true
+microrti.workspace = true
 rcgen.workspace = true
 
 [lints]

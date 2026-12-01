@@ -308,7 +308,7 @@ Text searches by `tools/compliance.py` over the tree with comments blanked; noth
   request type or the callback alternative outside string literals; `1 / 0` means that only a helper names
   it. A test that reaches a service through a helper is not counted, one that merely mentions the type is:
   this shows attention, not coverage. Client-side services are searched by method name in the client tests.
-* **End-to-end**: the same under `crates/microrti-server/tests`, where a call or a definition of the client
+* **End-to-end**: the same under `crates/microrti/tests`, where a call or a definition of the client
   method or `FederateAmbassador` method counts too; `n/a` when that directory does not exist.
 * **Exceptions**: of the exceptions of the `ServiceMeta` row, minus the five that `dispatch` raises centrally
   (NotConnected, FederateNotExecutionMember, SaveInProgress, RestoreInProgress, RTIinternalError), how many

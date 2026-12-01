@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
-use microrti_server::{LogLevel, Rid, RidAuthorization, RidListener, RtiServer, ServerError, ServerSettings};
+use microrti::{LogLevel, Rid, RidAuthorization, RidListener, RtiServer, ServerError, ServerSettings};
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 

@@ -32,7 +32,7 @@ microrti-encoding  HLA data encoding helpers (basic types, arrays, records, vari
 microrti-fom       FOM module parser (OMT DIF XML), module merging, merged FDD model, FDD writer
 microrti-fedpro    Federate Protocol: framing, session layer (both roles), transports TCP/TLS/WS/WSS
 microrti-engine    the RTI itself: a synchronous, deterministic state machine, no I/O
-microrti-server    binary `microrti`: hosts the engine behind Federate Protocol listeners
+microrti    binary `microrti`: hosts the engine behind Federate Protocol listeners
 microrti-client    federate side: RtiAmbassador + FederateAmbassador in Rust
 microrti-examples  example federates and command line tools
 ```
@@ -188,7 +188,7 @@ crate. It can write the current FDD back as XML (MOM `HLAcurrentFDD`).
 Implements 12.13: the 24-byte header, the twelve message types, sequence numbers with wrap-around, the
 message history buffers, heartbeats, session resume, and the four transports (TCP 15164, TLS 15165,
 WebSocket, secure WebSocket). Built on tokio. It knows nothing about HLA semantics: the server side calls
-an `RtiService` trait object (implemented by `microrti-server` on top of the engine), the client side
+an `RtiService` trait object (implemented by `microrti` on top of the engine), the client side
 offers `call(CallRequest) -> CallResponse` plus a stream of `CallbackRequest`.
 
 * RTI side: `Server::bind(ServerConfig)` then `serve(Arc<dyn RtiService>)`. The service is told
@@ -230,7 +230,7 @@ a session lost for good gives `NotConnected` and the Connection Lost callback (4
 terminates the session and closes the transport. `EmbeddedRti` is built on `local::LocalRtiHub` and is
 itself a connector (`EmbeddedRti::ambassador()`, `EmbeddedRti::register(scheme)`).
 
-## 8. Server (`microrti-server`)
+## 8. Server (`microrti`)
 
 A library and the binary `microrti`. `RtiServer::start(ServerSettings)` creates one engine, binds the
 listeners and serves on its own threads; `RunningServer` gives `local_addrs()`, `local_endpoint(kind)`,
@@ -245,7 +245,7 @@ listeners and serves on its own threads; `RunningServer` gives `local_addrs()`, 
   `authorizer`, `password` or `password_env` or `password_file`). Every other key the engine's
   `RtiConfig` serializes is accepted and handed to the engine; an unknown key is an error. Defaults: TCP
   on `0.0.0.0:15164`, plus TLS on `0.0.0.0:15165` when a certificate is configured. Every key is
-  documented in `crates/microrti-server/microrti.example.toml`.
+  documented in `crates/microrti/microrti.example.toml`.
 * Sessions and the engine (`service`): a session is one engine connection, opened with the address of
   its peer (`CallbackSender::peer_addr`, MOM `HLAfederateHost`). Each call locks the engine,
   runs the service and takes the ready callbacks under the lock (`outbox::stage`); they are handed to the
@@ -262,7 +262,7 @@ listeners and serves on its own threads; `RunningServer` gives `local_addrs()`, 
   `microrti check-config [FILE]` (validates, prints the effective settings in RID syntax, exit status 2
   on an unusable RID), `microrti --version`. One `listening on <address>` line per listener on the
   standard output, the log on the standard error. SIGINT / SIGTERM shut down in an orderly way.
-* End-to-end tests: `crates/microrti-server/tests/`, helpers in `tests/common/mod.rs` (`TestRti`,
+* End-to-end tests: `crates/microrti/tests/`, helpers in `tests/common/mod.rs` (`TestRti`,
   `Connect`, `Federate`, `TcpProxy`, `basic_scenario`).
 
 ## 9. Quality gates

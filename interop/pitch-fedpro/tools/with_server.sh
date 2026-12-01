@@ -20,7 +20,7 @@ FOM="${MICRORTI_FOM:-$ROOT/fom/RestaurantFOMmodule-2025.xml}"
 transport="$1"
 mode="$2"
 shift 2
-[ -x "$BIN" ] || { echo "error: $BIN not found (cargo build -p microrti-server)" >&2; exit 2; }
+[ -x "$BIN" ] || { echo "error: $BIN not found (cargo build -p microrti)" >&2; exit 2; }
 
 server_args=(--listen "$transport://127.0.0.1:0")
 client_args=()
@@ -41,7 +41,7 @@ esac
 keep_log=1
 log="${MICRORTI_SERVER_LOG:-}"
 if [ -z "$log" ]; then
-  log="$(mktemp "${TMPDIR:-/tmp}/microrti-server.XXXXXX")"
+  log="$(mktemp "${TMPDIR:-/tmp}/microrti.XXXXXX")"
   keep_log=0
 fi
 out="$(mktemp "${TMPDIR:-/tmp}/microrti-listen.XXXXXX")"

@@ -708,8 +708,28 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
+name = "microrti"
+version = "0.1.1"
+dependencies = [
+ "clap",
+ "microrti-client",
+ "microrti-core",
+ "microrti-engine",
+ "microrti-fedpro",
+ "microrti-proto",
+ "rcgen",
+ "rustls-pemfile",
+ "serde",
+ "thiserror",
+ "tokio",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "microrti-client"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "microrti-client",
@@ -723,7 +743,7 @@ dependencies = [
 
 [[package]]
 name = "microrti-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "microrti-proto",
  "postcard",
@@ -733,7 +753,7 @@ dependencies = [
 
 [[package]]
 name = "microrti-encoding"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "microrti-core",
  "microrti-fom",
@@ -745,7 +765,7 @@ dependencies = [
 
 [[package]]
 name = "microrti-engine"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "microrti-core",
@@ -760,22 +780,22 @@ dependencies = [
 
 [[package]]
 name = "microrti-examples"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",
  "ctrlc",
+ "microrti",
  "microrti-client",
  "microrti-encoding",
  "microrti-fom",
- "microrti-server",
  "rcgen",
  "serde_json",
 ]
 
 [[package]]
 name = "microrti-fedpro"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "futures-util",
@@ -793,7 +813,7 @@ dependencies = [
 
 [[package]]
 name = "microrti-fom"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "microrti-core",
  "postcard",
@@ -804,7 +824,7 @@ dependencies = [
 
 [[package]]
 name = "microrti-proto"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "postcard",
@@ -812,26 +832,6 @@ dependencies = [
  "prost-build",
  "protox",
  "serde",
-]
-
-[[package]]
-name = "microrti-server"
-version = "0.1.0"
-dependencies = [
- "clap",
- "microrti-client",
- "microrti-core",
- "microrti-engine",
- "microrti-fedpro",
- "microrti-proto",
- "rcgen",
- "rustls-pemfile",
- "serde",
- "thiserror",
- "tokio",
- "toml",
- "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]

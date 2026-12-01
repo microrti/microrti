@@ -9,11 +9,11 @@
 mod common;
 
 use common::{Connect, Federate, TestRti, wait_until};
+use microrti::TransportKind;
 use microrti_client::{
     Callback, Credentials, ExceptionKind, FederateHandleSet, FomModule, ResignAction, RestoreFailureReason,
     RestoreStatus, SaveFailureReason, SaveStatus, SynchronizationPointFailureReason,
 };
-use microrti_server::TransportKind;
 
 fn restaurant() -> FomModule {
     FomModule::file(concat!(env!("CARGO_MANIFEST_DIR"), "/../../fom/RestaurantFOMmodule-2025.xml"))

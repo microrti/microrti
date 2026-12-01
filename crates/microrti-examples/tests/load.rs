@@ -13,13 +13,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use common::{ALL_TRANSPORTS, CHAT_FOM_FILE, Federate, TestRti};
+use microrti::TransportKind;
 use microrti_client::{
     Bytes, Callback, CallbackFn, CallbackModel, ExceptionKind, FomModule, InteractionClassHandle,
     ParameterHandle, ParameterHandleValueMap, ResignAction, RtiAmbassador, RtiConfiguration,
 };
 use microrti_encoding::{HLAunicodeString, decode_from_slice_strict, encode_to_vec};
 use microrti_examples::{CHAT_COMMUNICATION, CHAT_MESSAGE, CHAT_SENDER};
-use microrti_server::TransportKind;
 
 const FEDERATES: usize = 20;
 const MESSAGES: u32 = 1000;

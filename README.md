@@ -18,7 +18,7 @@ side of any HLA 4 product that speaks the protocol.
 | `microrti-fom` | FOM module parser (OMT DIF XML), module merging, the merged FDD |
 | `microrti-fedpro` | the Federate Protocol: framing, sessions with resume, the four transports |
 | `microrti-engine` | the RTI itself: a synchronous, deterministic state machine without I/O |
-| `microrti-server` | the binary `microrti`: the engine behind Federate Protocol listeners |
+| `microrti` | the binary `microrti`: the engine behind Federate Protocol listeners |
 | `microrti-client` | the federate side: `RtiAmbassador` and `FederateAmbassador` in Rust |
 | `microrti-examples` | example federates (`chat`, `restaurant`) and the operator tool `microrti-cli` |
 
@@ -31,7 +31,7 @@ Rust 1.88 or later is needed. Four terminals:
 
 ```sh
 # 1. the RTI, on the default Federate Protocol port
-cargo run -p microrti-server --bin microrti -- --listen tcp://127.0.0.1:15164
+cargo run -p microrti --bin microrti -- --listen tcp://127.0.0.1:15164
 
 # 2. and 3. two chat federates: type a line in one, read it in the other; Ctrl-D leaves
 cargo run -p microrti-examples --bin chat -- --name alice
@@ -60,7 +60,7 @@ the RTI, `--password` sends `HLAplainTextPassword` credentials.
 
 `microrti` reads its RTI initialization data (RID) from a TOML file; command line options take precedence.
 `microrti check-config FILE` validates a file and prints the effective settings, and
-`crates/microrti-server/microrti.example.toml` documents every key.
+`crates/microrti/microrti.example.toml` documents every key.
 
 ```toml
 # microrti.toml: start with `microrti --config microrti.toml`

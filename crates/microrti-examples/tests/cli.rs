@@ -7,11 +7,11 @@ mod common;
 use std::collections::{BTreeMap, BTreeSet};
 
 use common::{CLI, Process, RESTAURANT, RESTAURANT_FOM_FILE, TestRti, json, run};
+use microrti::TransportKind;
 use microrti_examples::restaurant::{
     BY_CASH, COFFEE, CUSTOMER_LEAVES, CUSTOMER_SEATED, CUSTOMER_TRANSACTIONS, DRINK, MAIN_COURSE_SERVED,
     SERVER, SODA, WATER, round_state,
 };
-use microrti_server::TransportKind;
 use serde_json::{Value, json};
 
 const FOM: &str = RESTAURANT_FOM_FILE;

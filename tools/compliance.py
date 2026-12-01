@@ -32,7 +32,8 @@ CATALOGUE = f"{REFERENCE}/microhla.org/research/hla4-services.json"
 INDEX = f"{REFERENCE}/spec/INDEX.md"
 JAVA = f"{REFERENCE}/spec/api/java/hla/rti1516_2025/FederateAmbassador.java"
 OUTPUT = f"{ROOT}/docs/COMPLIANCE.md"
-ENGINE, CLIENT, FEDPRO, SERVER = (f"{ROOT}/crates/microrti-{name}" for name in ("engine", "client", "fedpro", "server"))
+ENGINE, CLIENT, FEDPRO = (f"{ROOT}/crates/microrti-{name}" for name in ("engine", "client", "fedpro"))
+SERVER = f"{ROOT}/crates/microrti"
 
 GROUPS = {"4": "Federation management", "5": "Declaration management", "6": "Object management",
           "7": "Ownership management", "8": "Time management", "9": "Data distribution management",
@@ -349,7 +350,7 @@ Text searches by `tools/compliance.py` over the tree with comments blanked; noth
   request type or the callback alternative outside string literals; `1 / 0` means that only a helper names
   it. A test that reaches a service through a helper is not counted, one that merely mentions the type is:
   this shows attention, not coverage. Client-side services are searched by method name in the client tests.
-* **End-to-end**: the same under `crates/microrti-server/tests`, where a call or a definition of the client
+* **End-to-end**: the same under `crates/microrti/tests`, where a call or a definition of the client
   method or `FederateAmbassador` method counts too; `n/a` when that directory does not exist.
 * **Exceptions**: of the exceptions of the `ServiceMeta` row, minus the five that `dispatch` raises centrally
   (NotConnected, FederateNotExecutionMember, SaveInProgress, RestoreInProgress, RTIinternalError), how many
@@ -410,7 +411,7 @@ def render(rows, summary, mom, fedpro, transports, warnings):
     out += ["missing, † marks the RTI-initiated services.", "", "## Summary", ""]
     out += summary
     if not os.path.isdir(f"{SERVER}/tests"):
-        out += ["`crates/microrti-server/tests` does not exist in this tree: there is no end-to-end evidence.", ""]
+        out += ["`crates/microrti/tests` does not exist in this tree: there is no end-to-end evidence.", ""]
     out += ["### Cross-check warnings", ""] + ([f"* {w}" for w in warnings] or ["None."]) + [""]
     headers = "Clause|Service|Kind|Alternative|Engine|Client|Engine tests|End-to-end|Exceptions".split("|")
     for chapter in sorted({row["clause"].split(".")[0] for row in rows}, key=int):

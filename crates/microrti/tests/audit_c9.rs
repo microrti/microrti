@@ -7,11 +7,11 @@ mod common;
 use std::time::Duration;
 
 use common::{Connect, Federate, TestRti};
+use microrti::TransportKind;
 use microrti_client::{
     AttributeSetRegionSetPair, Callback, CallbackModel, DimensionHandle, ExceptionKind, FomModule,
     LogicalTime, OrderType, RangeBounds, RegionHandle, ResignAction, RtiAmbassador, ServiceGroup,
 };
-use microrti_server::TransportKind;
 
 /// Object class `Track` (dimensions X, Y), interaction class `Event` (X); X is [0, 100).
 const DDM_FOM: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../microrti-engine/tests/data/DdmFOM.xml");

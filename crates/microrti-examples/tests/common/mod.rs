@@ -13,10 +13,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use microrti_client::{Callback, CallbackFn, CallbackModel, RtiAmbassador, RtiConfiguration};
-use microrti_server::{
+use microrti::{
     RtiServer, RunningServer, ServerSettings, ServerTls, StatusSnapshot, TlsSettings, TransportKind,
 };
+use microrti_client::{Callback, CallbackFn, CallbackModel, RtiAmbassador, RtiConfiguration};
 
 /// Upper bound of every wait. Generous: it only matters when something is broken.
 pub const WAIT: Duration = Duration::from_secs(30);
@@ -385,9 +385,7 @@ pub fn cargo_built(selection: &[&str], name: &str) -> PathBuf {
 /// binary, into the same target directory (a no-op when it is up to date).
 pub fn microrti_binary() -> PathBuf {
     static BINARY: OnceLock<PathBuf> = OnceLock::new();
-    BINARY
-        .get_or_init(|| cargo_built(&["--package", "microrti-server", "--bin", "microrti"], "microrti"))
-        .clone()
+    BINARY.get_or_init(|| cargo_built(&["--package", "microrti", "--bin", "microrti"], "microrti")).clone()
 }
 
 /// The real `microrti` binary as a child process.

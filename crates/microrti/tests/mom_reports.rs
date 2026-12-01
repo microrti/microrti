@@ -7,12 +7,12 @@ mod common;
 use common::{Connect, Federate, TestRti};
 use std::time::{Duration, Instant};
 
+use microrti::TransportKind;
 use microrti_client::embedded::{EmbeddedRti, RtiConfig};
 use microrti_client::{
     Bytes, Callback, CallbackModel, ExceptionKind, FomModule, ParameterHandleValueMap, ResignAction,
     RtiAmbassador, decode_hla_unicode_string, encode_hla_unicode_string,
 };
-use microrti_server::TransportKind;
 
 fn restaurant() -> FomModule {
     FomModule::file(concat!(env!("CARGO_MANIFEST_DIR"), "/../../fom/RestaurantFOMmodule-2025.xml"))

@@ -7,6 +7,21 @@ for what counts as a breaking change.
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-01
+
+First version published on crates.io.
+
+### Changed
+
+- The server crate is named `microrti` (it was `microrti-server` in the 0.1.0 source tree, which was never
+  published as a crate): `cargo install microrti` installs the RTI, and its library is `microrti`.
+- The crates carry what crates.io needs: versions on the internal dependencies, a README, keywords, and
+  the IEEE files and licence texts inside the packages that use them.
+
+### Added
+
+- The project logo.
+
 ## [0.1.0] - 2026-12-01
 
 First public release.

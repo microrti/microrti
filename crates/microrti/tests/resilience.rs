@@ -6,8 +6,8 @@ mod common;
 use std::time::Duration;
 
 use common::{Connect, Federate, SCENARIO_CALLS, TcpProxy, TestRti, basic_scenario, round_trip, wait_until};
+use microrti::TransportKind;
 use microrti_client::{Callback, ExceptionKind, ServiceGroup};
-use microrti_server::TransportKind;
 
 fn connection_lost(callback: &Callback) -> bool {
     matches!(callback, Callback::ConnectionLost { .. })

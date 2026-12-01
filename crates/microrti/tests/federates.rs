@@ -11,6 +11,7 @@ use common::{
     ALL_TRANSPORTS, Connect, Federate, SCENARIO_CALLS, TcpProxy, TestCertificate, TestRti, WAIT,
     basic_scenario, round_trip,
 };
+use microrti::{Rti, RtiConfig, RtiServer, ServerSettings, TlsSettings, TransportKind};
 use microrti_client::embedded::EmbeddedRti;
 use microrti_client::fedpro::{FedProConnector, FedProOptions};
 use microrti_client::{
@@ -22,7 +23,6 @@ use microrti_fedpro::{ClientConfig, Endpoint, blocking};
 use microrti_proto::call_request::CallRequest as Request;
 use microrti_proto::call_response::CallResponse as Response;
 use microrti_proto::{CallRequest, ConnectRequest, DisconnectRequest};
-use microrti_server::{Rti, RtiConfig, RtiServer, ServerSettings, TlsSettings, TransportKind};
 
 /// Connect, services, Disconnect over one transport, and what the server sees of it.
 fn full_session_over(transport: TransportKind) {

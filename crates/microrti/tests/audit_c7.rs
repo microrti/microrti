@@ -5,8 +5,8 @@
 mod common;
 
 use common::{Federate, TestRti};
+use microrti::TransportKind;
 use microrti_client::{AttributeHandleSet, Callback, ExceptionKind, FomModule, ResignAction};
-use microrti_server::TransportKind;
 
 #[test]
 fn pull_denial_cancellation_and_query_reach_rust_clients_over_tcp_and_websocket() {
