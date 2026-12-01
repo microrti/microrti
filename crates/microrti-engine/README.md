@@ -2,7 +2,7 @@
 
 The RTI as a synchronous state machine: `Rti::call(conn, CallRequest) -> CallResponse`, callbacks leave
 through `Rti::take_callbacks`. Contract: `docs/ARCHITECTURE.md` 3 and 4. This file is the working guide for
-whoever fills in a service group.
+whoever changes a service group.
 
 Part of [MicroRTI](https://github.com/microrti/microrti), an implementation of HLA 4 (IEEE Std
 1516-2025, 1516.1-2025 and 1516.2-2025) in Rust. Licensed under Apache-2.0.
@@ -18,7 +18,7 @@ Part of [MicroRTI](https://github.com/microrti/microrti), an implementation of H
 | `src/auth.rs` | `Authorizer`, `HLAauthorizer`, `HLAunicodeString` codec | hand |
 | `src/handles.rs`, `src/convert.rs` | handle newtypes, protobuf <-> engine conversions | hand |
 | `src/federation/` | state of a federation execution and the seams between service groups (kernel guide below) | hand |
-| `src/timemgmt/`, `src/regions/`, `src/coordination/`, `src/mom/` | components of the other service groups | hand |
+| `src/timemgmt/`, `src/regions/`, `src/ownership/`, `src/coordination/`, `src/mom/` | components of the other service groups | hand |
 | `tests/common/mod.rs` | test harness | hand |
 
 ## Implementing a handler
@@ -50,16 +50,17 @@ pub(crate) fn publish_object_class_attributes(
 * `Rti` internals for federation management: `insert_federation`, `remove_federation`, `federation(_mut)`,
   `federations()`, `Connection::join(Membership)` / `leave()`, `push_callback`.
 * A callback for a joined federate never goes to `emit` or `push_callback`: it goes through
-  `Federation::deliver` (kernel guide below).
-* A stub answers `RTIinternalError` with `not implemented: <service name> (<clause>)`.
-  `tests/data/stubs.txt` lists the stubbed services and `tests/stubs.rs` compares: remove the line of a
-  service when it becomes real. The unit test `every_service_is_routed_for_a_joined_federate` in
-  `src/rti.rs` has the same list as the predicate `is_kernel_clause`.
+  `Federation::deliver` or `Federation::deliver_with_regions` (kernel guide below).
+* No service is a stub any more. A stub would answer `RTIinternalError` with
+  `not implemented: <service name> (<clause>)`; `tests/stubs.rs` calls every alternative and compares the
+  stubs it finds with `tests/data/stubs.txt`, which is empty, and the unit test
+  `every_service_is_routed_for_a_joined_federate` in `src/rti.rs` checks that no service of clauses 4 to
+  10 answers that way.
 
 ## Kernel guide for service engineers
 
-All 178 Federate Protocol request alternatives for clauses 4 to 10 have handlers. A handler
-is not a conformance claim: see its subsystem notes and the coverage matrix for outstanding behavior.
+All 178 Federate Protocol request alternatives for clauses 4 to 10 have handlers. A handler is not a
+conformance claim: see the notes of its service group below and `docs/COMPLIANCE.md`.
 
 ### State: where your fields go
 
@@ -67,18 +68,22 @@ is not a conformance claim: see its subsystem notes and the coverage matrix for 
 `Serialize + Deserialize + PartialEq` with ordered containers (the unit test
 `the_whole_state_survives_a_postcard_snapshot` round-trips a populated `Federation`).
 
-| Struct (file) | Holds | Add here |
-| --- | --- | --- |
-| `Federation` (`mod.rs`) | name, `TimeKind`, `Fdd`, federate table and handle counter, `objects`, `switches`, `delivery` | one field per new component: time management, regions, coordination, MOM |
-| `Federate` (`federate.rs`) | handle, name, type, `ConnId`, FOM module designators, `declarations`, `known`, `switches` | one field per per-federate state of a component (time status, queues, sync points...) |
-| `Declarations` (`declaration.rs`) | published / subscribed object class attributes (active or passive, update rate), interaction classes, directed interaction classes per object class (by ownership or universal), and the condition of the advisories 5.14 to 5.17 per published class | nothing: a subscription with regions is state of the DDM component |
-| `ObjectTable`, `ObjectInstance`, `InstanceAttribute` (`objects.rs`) | instances, names, name reservations, handle counter; per instance attribute `ownership`, `transportation`, `order` | per-instance or per-attribute state (regions of an attribute, pending transportation change) |
-| `KnownObjects` (`objects.rs`) | the instances a federate knows, each with its known class | per-federate, per-instance state (attributes in scope) |
-| `AttributeOwnership` (`ownership.rs`) | `owner: Owner::{Federate(h), Rti, Unowned}` | the clause 7 negotiation state (divesting, acquirers) |
-| `FederationSwitches`, `FederateSwitches` (`switches.rs`) | 10.52 to 10.56 federation-wide (read-only for federates), 10.34 to 10.51 per federate; initial values from the FDD | nothing: read them where the behaviour is implemented |
+| Struct (file) | Holds |
+| --- | --- |
+| `Federation` (`mod.rs`) | name, `TimeKind`, `Fdd`, federate table and handle counter, the creating connection and its FOM modules, and one field per component: `objects`, `ddm`, `switches`, `delivery`, `time`, `scope`, `update_advisories`, `transportation`, `update_rates`, `coordination`, `hold`, `mom_federates`, `mom_adjust`, `mom_service` |
+| `Federate` (`federate.rs`) | handle, name, type, `ConnId`, FOM module designators, `declarations`, `known`, `switches` |
+| `Declarations` (`declaration.rs`) | published / subscribed object class attributes (active or passive, update rate), interaction classes, directed interaction classes per object class (by ownership or universal), and the condition of the advisories 5.14 to 5.17 per published class; a subscription with regions is state of the DDM component |
+| `ObjectTable`, `ObjectInstance`, `InstanceAttribute` (`objects.rs`) | instances, names, name reservations, handle counter; per instance attribute `ownership`, `transportation`, `order` |
+| `KnownObjects` (`objects.rs`) | the instances a federate knows, each with its known class |
+| `AttributeOwnership` (`src/ownership/state.rs`, re-exported by `ownership.rs`) | `owner: Owner::{Federate(h), Rti, Unowned}` and the clause 7 negotiation in progress |
+| `FederationSwitches`, `FederateSwitches` (`switches.rs`) | 10.52 to 10.56 federation-wide (read-only for federates), 10.34 to 10.51 per federate; initial values from the FDD |
 
-A new field needs the same derives on its type and an initial value in the constructor of the struct
-(no `serde(default)`, no `skip_serializing_if`: postcard). A handler gets the state with
+The components keep what they know about each federate, object instance or instance attribute in their
+own field of `Federation`, keyed by handle (`time`, `scope`, `ddm`, `update_rates` and the others): a new
+component does the same. A new field needs the same derives on its type and an initial value in the
+constructor of the struct (no `serde(default)`, no `skip_serializing_if`: postcard), and it changes the
+saved state, so it needs a new snapshot format number (`FORMAT` in `src/coordination/snapshot.rs`). A
+handler gets the state with
 `ctx.federation_mut()?` and `federation.expect_federate_mut(federate)?`, where `federate` is
 `ctx.federate_handle()?`.
 
@@ -94,21 +99,25 @@ field and a handle that designates nothing all give that exception; nothing pani
 
 ```rust
 federation.deliver(federate, Callback::DiscoverObjectInstance(msg), DeliveryClass::Callback);
-federation.deliver(federate, Callback::ReflectAttributeValuesWithTime(msg), DeliveryClass::Message(info));
+federation.deliver(federate, Callback::RemoveObjectInstanceWithTime(msg), DeliveryClass::Message(info));
+federation.deliver_with_regions(federate, Callback::ReflectAttributeValuesWithTime(msg), info, &sent);
 ```
 
-`Federation::deliver` (`delivery.rs`) is the only way a callback reaches a joined federate. It stages the
-callback; `dispatch` moves the staged callbacks to the outboxes, in `deliver` order, when the handler
-returns `Ok`, and drops them when it returns an exception. Code that runs outside a service invocation
-(`federate_lost`, `Rti::tick`) calls `rti.commit_deliveries(federation_name)` itself.
+`Federation::deliver` and its variant `deliver_with_regions` (`delivery.rs`), which reflections and
+interactions use, are the only way a callback reaches a joined federate. They stage the callback;
+`dispatch` moves the staged callbacks to the outboxes, in `deliver` order, when the handler returns `Ok`,
+and drops them when it returns an exception. Confirm Divestiture is the one service that keeps them when
+it fails: with `NoAcquisitionPending` the new offers it made are committed (7.6). Code that runs outside
+a service invocation (`federate_lost`, `Rti::tick`) calls `rti.commit_deliveries(federation_name)` itself.
 
 `DeliveryClass::Message(MessageInfo { sender, timestamp, preferred_order, sent_order, retraction })` is
 for reflect, receive, receive directed and remove. Build the callback alternative with timestamp when
 the sender supplied one and leave `sent_order_type`, `received_order_type` and `optional_retraction`
 alone: they are filled when the message is delivered (12.10). `delivery.rs` has the hooks of time
-management (`check_timestamp`, `sent_order_type`, `received_order_type`, `retraction_for`, `deliver`);
-a message waits in the queues of the time manager until the temporal state of its receiver lets it
-through, see the next section.
+management (`sent_order_type`, `received_order_type`, `retraction_for`, `deliver`, `deliver_with_regions`;
+`check_timestamp` is an empty leftover, the check is `check_message_timestamp` of `time.rs`); a message
+waits in the queues of the time manager until the temporal state of its receiver lets it through, see
+the next section.
 
 ### Time management (clause 8)
 
@@ -136,28 +145,43 @@ for an instance attribute that gets a new owner (8.25: set `order` with it at an
 `interaction_order(Some(sender), class)` (8.26).
 
 `dispatch` commits a service with `take_staged_deliveries`: only then do the staged messages and the
-retraction handles reach the time manager, and what it releases (messages, grants, Request Retraction †)
-follows the staged callbacks. A handler that fails leaves nothing behind as long as its clause 8
-operation is its last fallible step. A message that waited in a queue is filtered again when it is
-delivered (8.1.8), reflect, receive, receive directed and remove alike: `filter_at_delivery` in `time.rs`
-checks what the receiver still knows, `filter_by_current_subscriptions` in `declaration.rs` (and its
-variant `..._and_regions` for a reflection or an interaction) applies its subscriptions.
+retraction handles reach the time manager. What the time manager produced while the service ran (the
+grant or the messages a clause 8 service released, the Request Retraction † of Retract) comes first,
+then the staged callbacks in `deliver` order, then what is due once the time manager has settled; the
+module documentation of `delivery.rs` lists the steps. A handler that fails leaves nothing behind as long
+as its clause 8 operation is its last fallible step. A message that waited in a queue is filtered again
+when it is delivered (8.1.8), reflect, receive, receive directed and remove alike. So is every
+interaction and directed interaction, queued or not, since its received class is the one of the moment
+of receipt (5.1.3, 6.1.7), and every reflection routed while the Delay Subscription Evaluation switch is
+enabled. `filter_at_delivery` in `time.rs` checks what the receiver still knows,
+`filter_by_current_subscriptions` in `declaration.rs` (and its variant `..._and_regions` for a reflection
+or an interaction) applies its subscriptions.
 
 Where the decisions about one receiver are taken on the path of a message:
 
 | When | Decision | Where |
 | --- | --- | --- |
-| the service is invoked | who receives (knowledge, subscription, region overlap), the reflected attributes, the received class and parameters, the passels; the callback is built | `route_update`, `route_interaction`, `route_removal`, `objects.rs` |
+| the service is invoked | who receives (knowledge, subscription, region overlap), the reflected attributes, the passels; the callback is built, for an interaction with its sent class and all its parameters | `route_update`, `route_interaction`, `route_directed_interaction`, `route_removal`, `objects.rs`, `directed.rs` |
 | the service is committed | the received order type (Table 3 of 8.1.4) and with it the queue: delivered at once, receive-order queue, timestamp-order queue | `take_staged_deliveries`, `TimeManager::submit` |
-| the message is eligible to leave its queue | knowledge, current subscriptions and committed regions, conveyed regions and update rate; only accepted copies count for grants, floors or retraction receipts | `TimeHooks::prepare_delivery`, `filter_at_delivery` |
+| the message leaves the time manager, at once or from its queue | knowledge, current subscriptions and committed regions, conveyed regions and update rate; the received class and parameters of an interaction; only accepted copies count for grants, floors or retraction receipts | `TimeHooks::prepare_delivery`, `filter_at_delivery` |
 | the accepted message becomes a callback | order types and retraction designator | `absorb_time_events` |
 | a save or restore ends | nothing: the hold layer releases what it was given | `hold.rs` |
 
-When Delay Subscription Evaluation is enabled, interaction and reflection candidates are not narrowed
-at send time, even if they later turn out to be eligible immediately. Otherwise send-time routing
-may narrow the candidate, and one that waits still needs the delivery check (8.1.8). NMR and NMRA
-only check the next timestamp when permitted by the scheduler; a miss does not end the advance
-(8.10–8.11). Flush grants count timestamps of accepted deliveries (8.12–8.13).
+Delay Subscription Evaluation (8.1.8, `switches.delay_subscription_evaluation`, from the FDD). With the
+switch enabled, `route_update`, `route_interaction` and `route_directed_interaction` give every other
+joined federate as a candidate, with every attribute the sender may update, or with the sent class and
+all the parameters, and the subscriptions are evaluated only when the message leaves the time manager:
+a federate that subscribes between the two receives it. With the switch disabled, routing at send time
+leaves out for good a federate that does not subscribe then, and a message that waits is still checked
+at delivery. Tests: `tests/audit_c8.rs`
+(`a_queued_interaction_has_the_received_class_of_the_moment_of_receipt`,
+`directed_interactions_follow_the_delay_subscription_evaluation_switch`, both with the switch enabled
+and disabled) and the tests of `tests/time_ddm.rs` whose names contain `delayed`.
+
+Next Message Request and Next Message Request Available skip a queued timestamp whose messages are all
+filtered out at delivery and grant at the first timestamp that delivers something, or at the requested
+time (8.10, 8.11). The grant of Flush Queue Request counts only the timestamps of delivered messages
+(8.12).
 
 Equal timestamps. The standard leaves the order of timestamp-order messages with one timestamp open
 (clause 3, 8.1.4). A federate receives them in the order of submission, except that a Remove Object
@@ -185,10 +209,6 @@ release that federate cannot change its subscriptions or regions: every service 
 with `SaveInProgress` or `RestoreInProgress`. A component that changes the subscriptions of another
 federate (the MOM subscribe and unsubscribe interactions) has to refuse during a save or filter the
 hold queue of that federate itself.
-
-Not implemented: the Delay Subscription Evaluation switch (8.1.8) is not read. Messages are always
-routed with the subscriptions of their generation and narrowed at delivery; with the switch enabled a
-federate that subscribes between the two should get the message and does not.
 
 State of a federate, for the other service groups (all on `Federation`):
 
@@ -221,12 +241,15 @@ Tests: `tests/time.rs` (`world::<N>(TimeKind, non_regulated_grant)`, `Fed` with 
 
 ### Routing
 
-`routing.rs` only reads the state and returns recipients, ordered by federate handle:
+`routing.rs` only reads the state and returns recipients, ordered by federate handle (`route_discovery`:
+by object instance, then by federate):
 
 * `route_update(sender, instance, &attributes) -> Vec<UpdateRecipient { federate, attributes }>`: the
   attributes each federate subscribes at its known class of the instance;
 * `route_interaction(sender, class, &parameters, sent_regions) -> Vec<InteractionRecipient { federate,
-  class, parameters }>`: the received class is the closest subscribed superclass;
+  class, parameters }>`: who receives, by the candidate received class at send time (the closest
+  subscribed superclass). The callback still carries the sent class and all the parameters: the received
+  class is decided at delivery (see "Time management" above);
 * `route_discovery(scope) -> Vec<Discovery { federate, instance, class }>`;
 * `route_removal(instance, deleter)`;
 * `candidate_discovery_class`, `candidate_received_class`.
@@ -235,8 +258,11 @@ Predicates of the other groups, free functions at the top of `routing.rs`: `upda
 and `interaction_overlaps_subscription` (DDM: subscribed without regions, or with regions that overlap; see
 "Data distribution management" below),
 `may_update` (ownership: only the owner provides values). `objects.rs` builds the callbacks from the
-recipients (`update_attribute_values`, `send_interaction`, `delete_object_instance`); reuse those for
-the variants with regions and for MOM (`sender: None` is the RTI).
+recipients (`update_attribute_values`, `send_interaction`, `send_interaction_with_regions`,
+`delete_object_instance`), for the services with and without regions. For the routing functions
+`sender: None` is the RTI: MOM reflects its object instances with `route_update(None, ..)`
+(`mom/objects.rs`), sends its interactions through `send_mom_interaction` and deletes with
+`delete_object_instance(.., None, ..)`.
 
 ### Discovery
 
@@ -249,17 +275,19 @@ attribute that gets an owner, a region change, a local delete. Calling it too of
 
 `federation.reevaluate_object_advisories(DiscoveryScope::...)` (`scope.rs`) is the one entry point for
 Attributes In Scope / Out Of Scope (6.19, 6.20), Turn Updates On / Off For Object Instance (6.23, 6.24),
-auto provide (6.1.9) and the transportation type of instance attributes that got a new owner (6.27). It
+auto provide (6.1.9) and the transportation type of instance attributes that got a new owner (6.27).
+The exception is a transfer of ownership through the unowned state (7.1.2.1): `scope_ownership_gap`
+sends the Attributes Out Of Scope † of the transferred attributes before the re-evaluation. It
 compares with the state of the last evaluation (`Federation::scope`, `Federation::update_advisories`)
 and sends a callback per difference; too many calls are harmless. Which call after which change:
 
 | Change | Call |
 | --- | --- |
 | registration, subscription and unsubscription (also with regions), an instance attribute got an owner, a region changed, local deletion | `evaluate_discovery(scope)`; it ends with the re-evaluation for the same scope |
-| an instance attribute lost or changed its owner (5.3, clause 7) | `reevaluate_object_advisories(DiscoveryScope::Instance(i))` |
+| an instance attribute lost or changed its owner (5.3, clause 7, resignation, MOM `HLAmodifyAttributeState`) | `evaluate_discovery(DiscoveryScope::Instance(i))`, after `scope_ownership_gap`: done by `operate_ownership` (`federation/ownership.rs`) |
 | deletion (6.16), resignation, lost federate | already done by `delete_object_instance` and `resign::resign` |
 | Auto-Provide Switch, Advisories Use Known Class Switch (MOM `HLAsetSwitches`) | `set_auto_provide_switch(bool)`, `set_advisories_use_known_class_switch(bool)` |
-| update regions of instance attributes that have an owner: Commit Region Modifications (9.3), Associate / Unassociate Regions For Updates (9.6, 9.7), Register Object Instance With Regions (9.5), a new owner with associations of its own (`ddm_owner_changed`) | `evaluate_discovery(DiscoveryScope::Instance(i))`, once per object instance: done by `ddm.rs` and `objects.rs` |
+| update regions of instance attributes that have an owner: Commit Region Modifications (9.3), Associate / Unassociate Regions For Updates (9.6, 9.7), Register Object Instance With Regions (9.5) | `evaluate_discovery(DiscoveryScope::Instance(i))`, once per object instance: done by `ddm.rs` and `objects.rs` |
 | subscription regions of object class attributes: Commit Region Modifications (9.3), Subscribe / Unsubscribe Object Class Attributes With Regions (9.8, 9.9) | `evaluate_discovery(DiscoveryScope::Federate(f))`, once: done by `ddm.rs` |
 | Delete Region (9.4), the interaction services with regions (9.10 to 9.12), Request Attribute Value Update With Regions (9.13) | nothing: a region in use cannot be deleted, and the others change nothing about object instances |
 
@@ -271,7 +299,7 @@ committed bounds; it is active when an actively subscribed region overlaps. Scop
 the reported update rate, update rate reduction and Get Update Rate Value For Attribute (10.12) all read
 it, so they follow the regions together. `scope::is_subscribed` (subscribed at all, with or without
 regions) decides the implicit out-of-scope situations of 10.1.2.1. Clause 7 answers
-`ownership::is_acquiring_attributes_of` (6.18). Other pieces:
+`Federation::is_acquiring_attributes_of` (`federation/ownership.rs`, 6.18). Other pieces:
 `provide.rs` (`solicit_updates`, the only sender of Provide Attribute Value Update: 6.21, 9.13 and auto
 provide), `transportation.rs`
 (`attribute_transportation_in_use`, `interaction_transportation_in_use(sender, class)`, also used for
@@ -287,19 +315,20 @@ always in this order, so the callbacks of one service invocation come in it too:
    step 3 for a deleted instance only clears state: nothing is told about an instance nobody knows);
 2. discovery: Discover Object Instance (`evaluate_discovery`);
 3. object instances (`reevaluate_object_advisories`): transportation type of new owners, Attributes Out Of
-   Scope then In Scope per federate and instance, Turn Updates Off / On per owner and instance, then
-   Provide Attribute Value Update by auto provide;
+   Scope then In Scope per federate and instance, every Turn Updates Off then every Turn Updates On (one
+   callback per owner and instance), then Provide Attribute Value Update by auto provide;
 4. classes (`advisories.rs`): Start / Stop Registration For Object Class, then Turn Interactions On / Off.
 
 | Service | 2 | 3 | 4 |
 | --- | --- | --- | --- |
 | publish object class attributes, publish / subscribe / unsubscribe interaction class | cannot change | cannot change | once, for the class |
-| unpublish object class attributes | cannot change | once per instance that lost an owner | once, for the class |
+| unpublish interaction class | cannot change | cannot change | none: the end of a publication is not told (5.17.3 c) |
+| unpublish object class attributes | once per instance whose owner changed | once, inside each 2 | once, for the class |
 | subscribe, unsubscribe object class attributes | once, for the federate | once, inside 2 | once, for the class |
 | register, local delete | once | once, inside 2 (plus once per orphan that is purged) | cannot change |
 | delete | cannot change | once, for the instance | cannot change |
-| resign, lost federate | cannot change | once per deleted instance, then once for everything left | once, everything |
-| join | nothing: a federate that joins declares, knows and owns nothing | | |
+| resign, lost federate | once per instance whose owner changed | once per deleted instance, once inside each 2, then once for everything left | once, everything |
+| join | once, for the `HLAfederate` object instance the RTI registers for the federate (11.2) | once, inside 2 | cannot change: a federate that joins declares nothing |
 | register with regions (9.5) | once | once, inside 2 | cannot change |
 | associate, unassociate regions for updates (9.6, 9.7) | once, for the instance | once, inside 2 | cannot change |
 | subscribe, unsubscribe object class attributes with regions (9.8, 9.9) | once, for the federate | once, inside 2 | once, for the class |
@@ -312,7 +341,8 @@ An evaluation only reports differences with its last result: evaluating a scope 
 is what makes a commit that touches update regions and subscription regions of the same federate tell
 everything once: the pair of that federate and one of its own instances is looked at by both scopes, and
 the second look finds nothing new. A resigning federate loses its regions, associations and subscriptions
-with regions (`ddm_federate_resigned`) before the evaluations of the resignation run.
+with regions (`ddm_federate_resigned`) after the deletions and the ownership releases of its directive and
+before the last two evaluations of the resignation (`DiscoveryScope::All`, declaration advisories).
 `tests/advisory_order.rs` pins the order per service, with and without regions.
 
 Snapshots: `scope`, `update_advisories`, `transportation` and `update_rates` are part of the serialized
@@ -327,7 +357,8 @@ Clause 5 is complete (5.2 to 5.17), and so are 6.14 and 6.15. The operations of 
 (`federation.publish_object_class_attributes(federate, class, &attributes)`, `unpublish_...`,
 `subscribe_...`, `unsubscribe_...`, the same for interaction classes and for the directed interaction
 classes of an object class) perform the whole service: discovery and the advisories of the other federates
-included. MOM calls them for the services it invokes on behalf of a federate.
+included. The MOM service interactions reach them through the ordinary handlers (see "MOM service
+interactions" below).
 
 Advisories (`advisories.rs`): one evaluation function per kind. It compares the condition of every
 publication in its scope with what it found the last time and delivers the changes.
@@ -335,7 +366,7 @@ publication in its scope with what it found the last time and delivers the chang
 | After | Call |
 | --- | --- |
 | publish, unpublish, subscribe, unsubscribe of object class attributes (5.2, 5.3, 5.8, 5.9) | `evaluate_registration_advisories(AdvisoryScope::Classes(&[class]))`: done by the operations |
-| the same for interaction classes (5.4, 5.5, 5.10, 5.11) | `evaluate_interaction_advisories(AdvisoryScope::Classes(&[class]))`: done by the operations |
+| publish, subscribe, unsubscribe of interaction classes (5.4, 5.10, 5.11) | `evaluate_interaction_advisories(AdvisoryScope::Classes(&[class]))`: done by the operations; Unpublish Interaction Class (5.5) needs none, the end of a publication is not told |
 | resignation, lost federate | `evaluate_declaration_advisories()` (both kinds, `AdvisoryScope::All`): done by `resign::resign` |
 | a subscription with regions was added, changed or removed (9.8 to 9.11), a region of one was modified (9.3) | the function of the kind with `AdvisoryScope::Classes(&[class])`, `class` being the class the subscription is for: done by `reevaluate_after_ddm_change` (`ddm.rs`) |
 | join, Set Object Class / Interaction Relevance Advisory Switch (10.35, 10.41) | nothing: a new federate declares nothing, and a switch only decides whether the next change is told (10.1.2.1) |
@@ -387,16 +418,18 @@ next to the plain subscriptions of `Declarations` and never replace them (9.1.5)
   `federation.update_region_set(object, attribute)` as the update side of
   `federation.ddm.regions.overlaps(update, subscription)`; see "Object management advisories" for the
   calls and their order.
-* **Ownership: call `federation.ddm_owner_changed(instance, attribute, previous_owner)` after every change
-  of the owner of an instance attribute**, once per attribute, with the federate that owned it before
-  (`None` if no federate did). It drops the update region associations of the previous owner (9.1.3.2),
-  lets the associations the new owner made earlier take effect and evaluates discovery.
-  `release_ownership` calls it. A resigning or lost federate needs no call: `ddm_federate_resigned`, at the
-  `RESIGN HOOKS` marker, drops its subscriptions with regions, its associations and its regions. Deleted
+* **Ownership**: every change of the owner of an instance attribute made through `operate_ownership`
+  (`federation/ownership.rs`: clause 7, unpublication, resignation, MOM `HLAmodifyAttributeState`) drops
+  the update region associations of the previous owner (`ddm_drop_owner_association`, 9.1.3.2), so that
+  the associations the new owner made earlier take effect, and then evaluates discovery once for the
+  object instance. `federation.ddm_owner_changed(instance, attribute, previous_owner)` does the same for
+  one attribute; only the removal by a deletion sent in timestamp order (`ownership_knowledge_lost`)
+  calls it outside tests. A resigning or lost federate: `ddm_federate_resigned`, called by
+  `resign::resign`, drops its subscriptions with regions, its associations and its regions. Deleted
   object instances: `ddm_object_deleted`.
 * **Re-evaluation hook**: `Federation::reevaluate_after_ddm_change(&DdmChange)` in `ddm.rs` is called,
   after discovery was evaluated, with `DdmChange::UpdateRegions { instance, attributes }` (commit,
-  associate, unassociate, owner change), `AttributeSubscription { federate, class, attributes }` and
+  associate, unassociate, `ddm_owner_changed`), `AttributeSubscription { federate, class, attributes }` and
   `InteractionSubscription { federate, class }` (commit, subscribe, unsubscribe with regions). For the two
   subscription changes it evaluates the registration and the interaction advisories of the class.
   Attribute scope (6.19, 6.20), Turn Updates On / Off (6.23, 6.24) and auto provide were evaluated just
@@ -445,9 +478,11 @@ order. Wall-clock delivery history remains attached to the instance attribute an
 
 Publication and discovery notify the state machine of new candidates for open offers. Local Delete,
 unpublish and resign check for pending acquisitions; resign also settles acquisitions and divests the
-remaining attributes according to the lifecycle rules. The RTI still needs the MOM adapter for
-`InstanceOwnership::modify_attribute_state`. The time-managed deletion/retraction path does not yet
-rewind ownership negotiations or reinstate discarded DDM associations.
+remaining attributes according to the lifecycle rules. MOM `HLAmodifyAttributeState` reaches
+`InstanceOwnership::modify_attribute_state` through `operate_ownership` (`mom/adjust.rs`). When a deletion
+sent in timestamp order is retracted, the federates that had stopped knowing the instance get back the
+attributes they owned and still publish, but the ownership negotiations and the DDM associations that
+ended with the deletion are not restored.
 
 ### Synchronization points, save and restore (4.14 to 4.35)
 
@@ -459,7 +494,8 @@ holds, `src/federation/hold.rs` keeps callbacks back during a save or a restore.
   (`federate_lost` announces the loss first). `save_in_progress(f)`, `restore_in_progress(f)` and the two
   `..._for_join()` hooks answer from it: a federate is in the save state from Initiate Federate Save † to
   Federation Saved †, in the restore state from the accepted restore request to Federation Restored †.
-  Which services are refused then is decided by the `ServiceMeta` flags alone.
+  Which services are refused then is decided by the `ServiceMeta` flags, except the three MOM service
+  interactions that Send Interaction lets through (11.4.2, `service::relax_precheck`, see below).
 * Hold: `take_staged_deliveries` passes the staged callbacks through `Federation::hold_back`. A callback
   for a federate in one of the two states waits in the hold queue of the federate and leaves behind
   Federation Saved † or Federation Restored †; the callbacks of the save and restore themselves never
@@ -468,10 +504,10 @@ holds, `src/federation/hold.rs` keeps callbacks back during a save or a restore.
   completes the save has run (`coordination::settle`, called by `Rti::commit_deliveries`). State that has
   to survive a restore is a serializable field of `Federation` or `Federate`; the staged callbacks are
   not saved, the hold queues are.
-  Snapshot format 6 (5 plus the MOM federate counters, report periods and service report serials) preserves ownership negotiation IDs, requires the delayed-subscription queue
-  and grant invariants (8.1.8) and holds the RTI-created MOM object instances with their handle
-  history. Versions 1 through 4 are rejected before decoding (3 was used by an experimental MOM
-  branch; 4 has no MOM objects); there is no automatic migration.
+  The snapshot format is 7 (`FORMAT` in `src/coordination/snapshot.rs`, whose comment says what each
+  version added): 6 plus the sharing of interaction classes and directed interactions that no FOM module
+  has given yet, which a later Join may complete. Versions 1 to 6 are rejected before decoding; there is
+  no migration.
 * A restore replaces the whole `Federation` inside Request Federation Restore and gives each saved
   federate to the connection of the joined federate that takes it over: `Federate::conn` and the
   `Membership` of the connection are bound anew, nothing else that is keyed by `ConnId` or kept outside
@@ -481,10 +517,9 @@ holds, `src/federation/hold.rs` keeps callbacks back during a save or a restore.
 * Time management: `TimeView` reads the scheduler facts needed for save validation and initiation.
   The time commit updates those facts and calls `coordination_time_state_changed()` before releasing
   the grants held for the save.
-* MOM reads `federation.coordination` (`federate_state`, `next_save`, `last_save`, `save_status`,
-  `restore_status`, `sync_points()`).
+* MOM reads `federation.coordination` (`federate_state`, `next_save`, `last_save`, `sync_points()`).
 
-### Management Object Model (clause 11, partial)
+### Management Object Model (clause 11)
 
 `src/mom/interactions.rs` handles federation requests for active synchronization points, member status,
 the MIM and contributing FOM modules. It reads coordination and the loaded FDD without duplicating
@@ -496,7 +531,7 @@ of 4.1.4.2, excluding the MIM and modules that did not add information; of a fed
 supplied). Table 18 and Table 20 say "order number" without a base; zero was chosen for interoperability.
 
 Reports use normal subscription routing and receive-order delivery, with no timestamp or user tag.
-Producing federate handle 0 denotes the RTI in microRTI's wire mapping; it is not a joined federate.
+Producing federate handle 0 denotes the RTI in MicroRTI's wire mapping; it is not a joined federate.
 The two synchronization reports encode an undefined list as a zero-length HLA array.
 
 MOM objects are registered for the execution and its joined federates. Departure removes the
@@ -566,21 +601,21 @@ Service reporting (11.5, `src/mom/service_report.rs`, `narrative.rs`, `report_lo
 
 HLAfederate (`federate_object.rs`, `federate_reports.rs`). Every predefined attribute of the HLAfederate
 object has a value (`federate_object::attribute_value`, the delegate of `mom_attribute_value`). Conditional
-attributes are not hooked into their services: the federates a service can have changed are marked (the
-caller of a clause 4, 8 or 10 service, the receiver of a grant or of a save or restore callback, the
-subject of an `HLAmanager.HLAfederate` interaction) and `refresh_mom_federates` updates what differs from
-the last reflected values, after the service or at the next tick. There is one tick (`adjust::tick`): it
-accounts wall-clock time to the temporal states, sends the periodic updates that `HLAsetTiming` made due
-(`AdjustState::timing` is the only period state) and compares the marked federates. Counters live in
-`Federation::mom_federates` (in the snapshot): the sending side is staged by `objects.rs` and
-`directed.rs` and counted at the commit of the service; reflections, discoveries and removals are counted
-where a callback leaves `take_staged_deliveries`; received interactions are counted by sent class in
-`TimeHooks::prepare_delivery`. The thirteen `HLAfederate.HLArequest` classes are answered by
-`federate_reports::receive`. Every `HLAfederate.HLAreport` class, solicited or not, leaves through
+attributes are not hooked into their services: the federates a service can have changed are marked (every
+joined federate after a clause 4 service, the caller of a clause 8 or 10 service, the receiver of a grant or
+of a save or restore callback, the subject of an `HLAmanager.HLAfederate` interaction) and
+`refresh_mom_federates` updates what differs from the last reflected values, after the service or at the
+next tick. There is one tick (`adjust::tick`): it accounts wall-clock time to the temporal states, sends the
+periodic updates that `HLAsetTiming` made due (`AdjustState::timing` is the only period state) and compares
+the marked federates. Counters live in `Federation::mom_federates` (in the snapshot): the sending side is
+staged by `objects.rs` and `directed.rs` and counted at the commit of the service; reflections, discoveries
+and removals are counted where a callback leaves `take_staged_deliveries`; received interactions are counted
+by sent class in `TimeHooks::prepare_delivery`. The thirteen `HLAfederate.HLArequest` classes are answered
+by `federate_reports::receive`. Every `HLAfederate.HLAreport` class, solicited or not, leaves through
 `send_federate_report(report, subject, group, values)` of `exceptions.rs`, with the point region of
 11.4.1 j, or of 11.4.1 i when a service group is given. `HLAtimeGrantedTime` and `HLAtimeAdvancingTime`
-start again at every update of their attribute, periodic or requested (Table 19). `HLAfederateHost` is
-the host the connection was opened from (empty for `Rti::open_connection`).
+start again at every update of their attribute, periodic or requested (Table 19). `HLAfederateHost` is the
+host the connection was opened from (empty for `Rti::open_connection`).
 
 Where to add something (all in `src/mom/`):
 
@@ -613,13 +648,14 @@ Send Interaction lets `HLAfederateSaveBegun`, `HLAfederateSaveComplete` (save) a
 (`attribute_value`, reached from `mom_attribute_value`). `Federation::sync_mom_federation_object` reflects
 the eight conditional ones when their value differs from what was last reflected (kept in
 `Federation::mom_service`, transient: after a federation restore all eight are reflected once). It runs
-where the conditional HLAfederate attributes are compared, after every service (`mom::service_invoked`)
-and at every tick (`adjust::tick`), and in `remove_mom_federate`; `HLAsetSwitches` only sets the switch.
-A MOM report carries its sent class and all its parameters: its received class is decided at delivery
-(`TimeHooks::prepare_delivery`), as for an interaction of a federate. `Federation::mom_subscribes_interaction` is the active subscription of the RTI to the
-leaf classes the MIM marks `Subscribe` (11.4.1 f); `interactions_are_relevant` counts it, so their
-publishers get Turn Interactions On † (5.16). Auto provide (6.1.9) does not solicit the RTI for its MOM
-attributes (`provide.rs`): the standard does not require it, see below.
+where the conditional HLAfederate attributes are compared, after every service (`mom::service_invoked`) and
+at every tick (`adjust::tick`), and in `remove_mom_federate`; `HLAsetSwitches` only sets the switch. A MOM
+report carries its sent class and all its parameters: its received class is decided at delivery
+(`TimeHooks::prepare_delivery`), as for an interaction of a federate.
+`Federation::mom_subscribes_interaction` is the active subscription of the RTI to the leaf classes the MIM
+marks `Subscribe` (11.4.1 f); `interactions_are_relevant` counts it, so their publishers get Turn
+Interactions On † (5.16). Auto provide (6.1.9) does not solicit the RTI for its MOM attributes
+(`provide.rs`): the standard does not require it, see below.
 
 ### MOM: what the standard leaves open, and what is not verified
 
@@ -670,10 +706,13 @@ Not conforming, or a choice of this implementation:
   that is no exception of the standard is reported as `RTIinternalError` with the original name in the
   text.
 
-Not verified against another RTI (the interoperability tests with a third-party client do not use MOM):
+Choices on points the standard leaves open. The third-party client of `interop/pitch-fedpro` exercises
+MOM (`--mom`, `--mom-ext`), but its scenarios were written for these choices and do not confirm them;
+`interop_scenario --probes` (`interop/other-rti`) prints what any RTI does on the first four:
 
-* the point range of 11.4.1 h, i and j is `[n, n+1)` for the normalized value `n`, and the upper bound
-  of the MIM dimensions `HLAfederate` and `HLAserviceGroup` is `RTI_DIMENSION_UPPER_BOUND`;
+* the point range of 11.4.1 h, i and j is `[n, n+1)` for the normalized value `n`; the upper bound of the
+  MIM dimension `HLAfederate` is `RTI_DIMENSION_UPPER_BOUND`, the one of `HLAserviceGroup` is 7, from the
+  MIM;
 * a federate that subscribes to `HLAmanager.HLAfederate` discovers the object instance that describes
   itself like any other (the RTI owns it), and may delete none of them;
 * producing federate handle 0 for what the RTI sends;
@@ -705,6 +744,8 @@ lists), the service catalogue `hla4-services.json` and, when present, the clause
 `spec/INDEX.md` (`--java`, `--json`, `--index` change the paths). It prints every disagreement between
 them and writes nothing while there is one. `src/services/*.rs` are created when missing and never
 overwritten; a handler missing for a new alternative is an error until `--append-stubs` adds its stub.
+A stub calls `crate::services::not_implemented`, which `src/services/mod.rs` no longer defines now that
+every service has its handler: a new stub needs that helper back before it compiles.
 The flags of a row come from the throws list, except `fails_during_save` of the fourteen read services of
 the switches (table `ANSWERS_DURING_SAVE` of the generator: their clauses name the restore alone).
 The output is passed through `rustfmt`, so it is stable under `cargo fmt`.
