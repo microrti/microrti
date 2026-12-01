@@ -82,6 +82,10 @@ fn the_example_rid_documents_every_setting_with_its_default() {
 
 #[test]
 fn check_config_applies_the_command_line_over_the_file() {
+    // A save directory that does not exist yet and can be created.
+    let base = TempFile::new("check-config", "");
+    std::fs::remove_file(&base.path).unwrap();
+    let saves = base.path.join("saves").display().to_string();
     let output = microrti(&[
         "check-config",
         EXAMPLE_RID,
@@ -97,13 +101,15 @@ fn check_config_applies_the_command_line_over_the_file() {
         "--log-level",
         "debug",
         "--save-directory",
-        "/var/lib/microrti/saves",
+        &saves,
     ]);
     assert!(output.status.success(), "{}", stderr(&output));
+    assert!(!base.path.exists(), "check-config creates nothing");
     let shown = stdout(&output);
+    let shown_saves = format!("save_directory = \"{saves}\"");
     for expected in [
         "log_level = \"debug\"",
-        "save_directory = \"/var/lib/microrti/saves\"",
+        &shown_saves,
         "tick_period_ms = 20",
         "rti_timeout_heart = 2.5",
         "rti_timeout_purge = 600",
@@ -170,15 +176,65 @@ fn check_config_explains_what_is_wrong() {
         assert!(message.contains(expected), "{arguments:?}: `{expected}` is missing in: {message}");
         assert!(stdout(&output).is_empty(), "{arguments:?}");
     }
-    // One that cannot be created passes check-config and stops the start, before any listener opens.
+    // One that cannot be created is found by check-config, and stops the start before any listener
+    // opens: the same message.
     let arguments = ["--listen", "tcp://127.0.0.1:0", "--save-directory", &below_a_file];
-    assert!(microrti(&[&["check-config"][..], &arguments].concat()).status.success());
-    let output = microrti(&arguments);
-    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
     let expected =
         format!("microrti: invalid setting `save_directory`: cannot create the directory {below_a_file}: ");
-    assert!(stderr(&output).contains(&expected), "`{expected}` is missing in: {}", stderr(&output));
-    assert!(stdout(&output).is_empty(), "no listener was announced");
+    for command in [&["check-config"][..], &[]] {
+        let output = microrti(&[command, &arguments[..]].concat());
+        assert_eq!(output.status.code(), Some(2), "{command:?}: {}", stderr(&output));
+        assert!(stderr(&output).contains(&expected), "`{expected}` is missing in: {}", stderr(&output));
+        assert!(stdout(&output).is_empty(), "{command:?}: no settings shown, no listener announced");
+    }
+}
+
+/// A save directory in which the RTI cannot write: `check-config` says so, as the start does.
+#[cfg(unix)]
+#[test]
+fn check_config_refuses_a_save_directory_without_write_permission() {
+    use std::os::unix::fs::PermissionsExt;
+
+    /// A directory without write permission, removed on drop.
+    struct ReadOnly(std::path::PathBuf);
+
+    impl Drop for ReadOnly {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let base = TempFile::new("read-only", "");
+    std::fs::remove_file(&base.path).unwrap();
+    std::fs::create_dir(&base.path).unwrap();
+    let read_only = ReadOnly(base.path.clone());
+    std::fs::set_permissions(&read_only.0, std::fs::Permissions::from_mode(0o555)).unwrap();
+    if std::fs::write(read_only.0.join("probe"), "").is_ok() {
+        eprintln!("skipped: this user writes in a directory without write permission (root)");
+        return;
+    }
+    let shown = read_only.0.display().to_string();
+    let below = read_only.0.join("saves").display().to_string();
+    let cases = [
+        (&shown, format!("cannot write in the directory {shown}: ")),
+        (&below, format!("cannot create the directory {below}: ")),
+    ];
+    for (directory, expected) in cases {
+        let arguments = ["--listen", "tcp://127.0.0.1:0", "--save-directory", directory];
+        for command in [&["check-config"][..], &[]] {
+            let output = microrti(&[command, &arguments[..]].concat());
+            let message = stderr(&output);
+            assert_eq!(output.status.code(), Some(2), "{command:?} {directory}: {message}");
+            let expected = format!("microrti: invalid setting `save_directory`: {expected}");
+            assert!(message.contains(&expected), "{command:?}: `{expected}` is missing in: {message}");
+            assert!(stdout(&output).is_empty(), "{command:?} {directory}");
+        }
+    }
+    // check-config names the directory that refuses the new one.
+    let output = microrti(&["check-config", "--save-directory", &below]);
+    assert!(stderr(&output).contains(&format!(": cannot write in {shown}: ")), "{}", stderr(&output));
+    assert!(!std::path::Path::new(&below).exists(), "check-config creates nothing");
 }
 
 /// A PEM file of the TLS test material of `microrti-fedpro` (LibreSSL 3.3.6 output, see its

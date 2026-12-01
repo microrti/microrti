@@ -355,12 +355,13 @@ listeners and serves on its own threads; `RunningServer` gives `local_addrs()`, 
   4.32). Logged with `tracing` at `info`; a federate is named by its federate name and its federate
   type. A restore that failed is a warning with its reason, for example a save file that cannot be
   decoded. A service refused by the authorization service (`Unauthorized`, `InvalidCredentials`, 4.1.7)
-  is a warning with the address of the peer; the other exceptions are logged at `debug`. `microrti-fedpro` logs a failed TLS handshake at
-  `info` with the address of the peer, except when the peer closed or reset the connection during it
-  (port scans), which stays at `debug`.
+  is a warning with the address of the peer; the other exceptions are logged at `debug`.
+  `microrti-fedpro` logs a failed TLS handshake at `info` with the address of the peer, except when the
+  peer closed or reset the connection during it (port scans), which stays at `debug`.
 * Binary: `microrti [--config FILE] [--listen [TRANSPORT://]IP[:PORT]]... [options]`,
   `microrti check-config [FILE]` (validates, prints the effective settings in RID syntax, exit status 2
-  on an unusable RID), `microrti --version`. One `listening on <address>` line per listener on the
+  on an unusable RID, a save directory that cannot be created or written included, which it finds
+  without creating it), `microrti --version`. One `listening on <address>` line per listener on the
   standard output, the log on the standard error. A thread of its own writes the log and holds at most
   4096 lines: when nobody reads the standard error, lines are dropped rather than the federates kept
   waiting, and their number is logged at shutdown. SIGINT / SIGTERM shut down in an orderly way.

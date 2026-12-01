@@ -173,6 +173,11 @@ fn main() -> ExitCode {
     };
     match command {
         Command::CheckConfig { .. } => {
+            // The start creates the save directory and writes in it: say now whether it can.
+            if let Err(error) = settings.check_save_directory() {
+                eprintln!("microrti: {error}");
+                return ExitCode::from(EXIT_SETTINGS);
+            }
             let origin =
                 file.map_or_else(|| "defaults and options".to_owned(), |file| file.display().to_string());
             println!("# {origin}: the settings are valid. Effective settings:");

@@ -860,6 +860,16 @@ impl ServerSettings {
         self.fedpro_config().map(|_| ())
     }
 
+    /// What the start of the RTI checks about `save_directory` beyond [`ServerSettings::validate`], found
+    /// without creating anything ([`crate::FileSnapshotStore::check`]): the directory exists or can be
+    /// created, and a file can be written in it. The answer holds for the user who runs the check.
+    /// `microrti check-config` runs it.
+    pub fn check_save_directory(&self) -> Result<(), SettingsError> {
+        let Some(directory) = &self.save_directory else { return Ok(()) };
+        crate::FileSnapshotStore::check(directory)
+            .map_err(|error| invalid("save_directory", error.to_string()))
+    }
+
     /// The settings of the Federate Protocol server, validated.
     pub(crate) fn fedpro_config(&self) -> Result<ServerConfig, SettingsError> {
         if self.listeners.is_empty() {
