@@ -17,7 +17,8 @@ It does not prove conformance. The base scenario exercises about 25 services on 
 interaction class; the optional groups (see "Optional groups") add ownership management, data distribution
 management, synchronization points, save and restore, the management object model and the rest of
 declaration and object management, always with two federates at most. It says nothing about the C++
-variant of the client, which is a separate code base.
+variant of the client, which is a separate code base: [`../pitch-fedpro-cpp`](../pitch-fedpro-cpp) has a
+harness of its own for that one.
 
 ## Verified interoperability
 
