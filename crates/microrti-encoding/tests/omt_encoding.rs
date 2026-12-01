@@ -632,3 +632,105 @@ fn arrays_in_the_fom_codec() {
     let expected = [0, 0, 0, 2, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 2, 0, 2, 0, 3];
     both_ways(&codec, "Ragged", &ragged, &expected);
 }
+
+// ---------------------------------------------------------------------------------------------------
+// 4.14.7: fixed record data types
+// ---------------------------------------------------------------------------------------------------
+
+hla_fixed_record! {
+    /// `ServiceStat` of table 38.
+    struct ServiceStat {
+        entree_ok: HLAboolean,
+        veggy1_ok: HLAboolean,
+        veggy2_ok: HLAboolean,
+    }
+}
+
+hla_fixed_record! {
+    /// `AddressType` of table 38.
+    struct AddressType {
+        name: HLAASCIIstring,
+        street: HLAASCIIstring,
+        city: HLAASCIIstring,
+        state: HLAASCIIstring,
+        zip: HLAASCIIstring,
+    }
+}
+
+fn ascii(text: &str) -> HLAASCIIstring {
+    HLAASCIIstring::new(text).unwrap()
+}
+
+/// The `AddressType` sample and its octets: each string is a count and its characters, padded to the
+/// boundary 4 of the next string, nothing after the last one.
+fn address_octets() -> Vec<u8> {
+    let mut octets = vec![0, 0, 0, 2, b'A', b'l', 0, 0]; // Name, 2 octets of padding
+    octets.extend([0, 0, 0, 1, b'1', 0, 0, 0]); // Street, 3 octets of padding
+    octets.extend([0, 0, 0, 0]); // City, empty
+    octets.extend([0, 0, 0, 2, b'C', b'A', 0, 0]); // State, 2 octets of padding
+    octets.extend([0, 0, 0, 1, b'9']); // Zip, last: no padding
+    octets
+}
+
+/// 3.25: the fields in the order of their declaration, the first at offset 0 (table 38).
+#[test]
+fn fixed_records_in_the_typed_and_dynamic_layers() {
+    let stat = ServiceStat {
+        entree_ok: HLAboolean(true),
+        veggy1_ok: HLAboolean(false),
+        veggy2_ok: HLAboolean(true),
+    };
+    check(stat, &[0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1]);
+    let address = AddressType {
+        name: ascii("Al"),
+        street: ascii("1"),
+        city: ascii(""),
+        state: ascii("CA"),
+        zip: ascii("9"),
+    };
+    check(address, &address_octets());
+
+    let dynamic = HLAfixedRecord::new().with(HLAboolean(true)).with(HLAboolean(false)).with(HLAboolean(true));
+    let blank = HLAfixedRecord::new().with(HLAboolean(false)).with(HLAboolean(false)).with(HLAboolean(false));
+    check_dynamic(&dynamic, blank, &[0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1]);
+}
+
+/// 3.25: the same through the FOM codec; the value may name the fields in any order, the octets follow
+/// the declaration.
+#[cfg(feature = "fom")]
+#[test]
+fn fixed_records_in_the_fom_codec() {
+    let codec = Tables::default()
+        .record(
+            "ServiceStat",
+            &[("EntreeOk", "HLAboolean"), ("Veggy1Ok", "HLAboolean"), ("Veggy2Ok", "HLAboolean")],
+        )
+        .record(
+            "AddressType",
+            &[
+                ("Name", "HLAASCIIstring"),
+                ("Street", "HLAASCIIstring"),
+                ("City", "HLAASCIIstring"),
+                ("State", "HLAASCIIstring"),
+                ("Zip", "HLAASCIIstring"),
+            ],
+        )
+        .codec();
+    let stat = Value::record([("EntreeOk", true), ("Veggy1Ok", false), ("Veggy2Ok", true)]);
+    both_ways(&codec, "ServiceStat", &stat, &[0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1]);
+    let reversed = Value::record([("Veggy2Ok", true), ("Veggy1Ok", false), ("EntreeOk", true)]);
+    assert_eq!(codec.encode("ServiceStat", &reversed), Ok(vec![0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1]));
+    let address =
+        Value::record([("Name", "Al"), ("Street", "1"), ("City", ""), ("State", "CA"), ("Zip", "9")]);
+    both_ways(&codec, "AddressType", &address, &address_octets());
+    assert_eq!(codec.octet_boundary("AddressType"), Some(4));
+
+    let missing = Value::record([("EntreeOk", true), ("Veggy1Ok", false)]);
+    assert!(matches!(
+        codec.encode("ServiceStat", &missing).unwrap_err().reason(),
+        Some(Reason::Field { .. })
+    ));
+    let extra =
+        Value::record([("EntreeOk", true), ("Veggy1Ok", false), ("Veggy2Ok", true), ("Dessert", true)]);
+    assert!(matches!(codec.encode("ServiceStat", &extra).unwrap_err().reason(), Some(Reason::Field { .. })));
+}
