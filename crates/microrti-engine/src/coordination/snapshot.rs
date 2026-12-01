@@ -132,8 +132,10 @@ const MAGIC: &[u8; 8] = b"MRTISNAP";
 /// candidates and delivery-filtered time grants of version 4 with the RTI-created MOM object
 /// instances and their handle history. Version 6 adds the MOM state of the federates: the counters
 /// and last reflected values of their MOM objects, the report periods and the service report serial
-/// numbers. Version 3 was used on the experimental MOM branch.
-const FORMAT: u8 = 6;
+/// numbers. Version 7 adds to the FDD the sharing that no FOM module has given yet (interaction classes
+/// and directed interactions), which a later Join may complete. Version 3 was used on the experimental
+/// MOM branch.
+const FORMAT: u8 = 7;
 
 impl Snapshot {
     /// The bytes handed to the [`SnapshotStore`]: magic, format version, then the postcard encoding.
@@ -263,7 +265,7 @@ mod tests {
     #[test]
     fn incompatible_snapshot_versions_are_rejected_before_decoding() {
         let old_body = postcard::to_stdvec(&sample()).unwrap();
-        for version in [1, 2, 3, 4, 5] {
+        for version in [1, 2, 3, 4, 5, 6] {
             let mut bytes = MAGIC.to_vec();
             bytes.push(version);
             bytes.extend_from_slice(&old_body);
@@ -272,6 +274,15 @@ mod tests {
             };
             assert!(reason.starts_with(&format!("format version {version} instead of ")), "{reason}");
         }
+        // The format just before this one: its FDD has no record of the sharing left unspecified.
+        let mut previous = MAGIC.to_vec();
+        previous.push(6);
+        previous.extend_from_slice(&old_body);
+        assert_eq!(
+            Snapshot::decode(&previous),
+            Err(SnapshotError::Corrupt("format version 6 instead of 7".into())),
+            "a snapshot of format 6 must not be restored"
+        );
     }
 
     #[test]
