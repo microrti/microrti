@@ -1121,6 +1121,32 @@ fn a_single_federate_saves_and_restores_itself() {
     a.expect_exception(glass, ExceptionKind::ObjectInstanceNotKnown);
 }
 
+/// A save is restored only into the FDD it was taken with (4.28): the FDD inside the saved state counts
+/// too, not only the identification recorded beside it. A save file whose state holds another FDD (here
+/// one name changed in place, which still decodes) cannot be restored, like a state that cannot be read
+/// (`RTI_UNABLE_TO_RESTORE`), and the federation execution goes on as it was.
+#[test]
+fn a_save_whose_state_holds_another_fdd_is_refused() {
+    let rti = TestRti::new();
+    let [a] = rti.restaurant("F");
+    a.publish("Food.Drink.Water", &["NumberCups"]);
+    a.callbacks();
+    save_all(&[&a], "S");
+    let load = |rti: &mut Rti| rti.snapshot_store().load("F", "S");
+    let mut bytes = rti.with_rti(load).expect("the store answers").expect("the save");
+    let name = b"NumberCups";
+    let at = bytes.windows(name.len()).position(|window| window == name).expect("the name in the save");
+    bytes[at] = b'X';
+    rti.with_rti(|rti| rti.snapshot_store_mut().store("F", "S", &bytes)).expect("stored");
+
+    a.call_ok(restore("S"));
+    assert_eq!(seen(&a), ["restore accepted S", "restore begun", "not restored (RTI_UNABLE_TO_RESTORE)"]);
+    // Nothing changed: the class still has its attribute.
+    let water = a.object_class("Food.Drink.Water");
+    a.attribute(water, "NumberCups");
+    assert_eq!(restore_status(&a), [(1, None, NO_RESTORE)]);
+}
+
 #[test]
 fn a_save_outlives_its_federation_execution() {
     let rti = TestRti::new();
