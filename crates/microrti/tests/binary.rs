@@ -82,6 +82,10 @@ fn the_example_rid_documents_every_setting_with_its_default() {
 
 #[test]
 fn check_config_applies_the_command_line_over_the_file() {
+    // A save directory that does not exist yet and can be created.
+    let base = TempFile::new("check-config", "");
+    std::fs::remove_file(&base.path).unwrap();
+    let saves = base.path.join("saves").display().to_string();
     let output = microrti(&[
         "check-config",
         EXAMPLE_RID,
@@ -97,13 +101,15 @@ fn check_config_applies_the_command_line_over_the_file() {
         "--log-level",
         "debug",
         "--save-directory",
-        "/var/lib/microrti/saves",
+        &saves,
     ]);
     assert!(output.status.success(), "{}", stderr(&output));
+    assert!(!base.path.exists(), "check-config creates nothing");
     let shown = stdout(&output);
+    let shown_saves = format!("save_directory = \"{saves}\"");
     for expected in [
         "log_level = \"debug\"",
-        "save_directory = \"/var/lib/microrti/saves\"",
+        &shown_saves,
         "tick_period_ms = 20",
         "rti_timeout_heart = 2.5",
         "rti_timeout_purge = 600",
@@ -170,15 +176,65 @@ fn check_config_explains_what_is_wrong() {
         assert!(message.contains(expected), "{arguments:?}: `{expected}` is missing in: {message}");
         assert!(stdout(&output).is_empty(), "{arguments:?}");
     }
-    // One that cannot be created passes check-config and stops the start, before any listener opens.
+    // One that cannot be created is found by check-config, and stops the start before any listener
+    // opens: the same message.
     let arguments = ["--listen", "tcp://127.0.0.1:0", "--save-directory", &below_a_file];
-    assert!(microrti(&[&["check-config"][..], &arguments].concat()).status.success());
-    let output = microrti(&arguments);
-    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
     let expected =
         format!("microrti: invalid setting `save_directory`: cannot create the directory {below_a_file}: ");
-    assert!(stderr(&output).contains(&expected), "`{expected}` is missing in: {}", stderr(&output));
-    assert!(stdout(&output).is_empty(), "no listener was announced");
+    for command in [&["check-config"][..], &[]] {
+        let output = microrti(&[command, &arguments[..]].concat());
+        assert_eq!(output.status.code(), Some(2), "{command:?}: {}", stderr(&output));
+        assert!(stderr(&output).contains(&expected), "`{expected}` is missing in: {}", stderr(&output));
+        assert!(stdout(&output).is_empty(), "{command:?}: no settings shown, no listener announced");
+    }
+}
+
+/// A save directory in which the RTI cannot write: `check-config` says so, as the start does.
+#[cfg(unix)]
+#[test]
+fn check_config_refuses_a_save_directory_without_write_permission() {
+    use std::os::unix::fs::PermissionsExt;
+
+    /// A directory without write permission, removed on drop.
+    struct ReadOnly(std::path::PathBuf);
+
+    impl Drop for ReadOnly {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let base = TempFile::new("read-only", "");
+    std::fs::remove_file(&base.path).unwrap();
+    std::fs::create_dir(&base.path).unwrap();
+    let read_only = ReadOnly(base.path.clone());
+    std::fs::set_permissions(&read_only.0, std::fs::Permissions::from_mode(0o555)).unwrap();
+    if std::fs::write(read_only.0.join("probe"), "").is_ok() {
+        eprintln!("skipped: this user writes in a directory without write permission (root)");
+        return;
+    }
+    let shown = read_only.0.display().to_string();
+    let below = read_only.0.join("saves").display().to_string();
+    let cases = [
+        (&shown, format!("cannot write in the directory {shown}: ")),
+        (&below, format!("cannot create the directory {below}: ")),
+    ];
+    for (directory, expected) in cases {
+        let arguments = ["--listen", "tcp://127.0.0.1:0", "--save-directory", directory];
+        for command in [&["check-config"][..], &[]] {
+            let output = microrti(&[command, &arguments[..]].concat());
+            let message = stderr(&output);
+            assert_eq!(output.status.code(), Some(2), "{command:?} {directory}: {message}");
+            let expected = format!("microrti: invalid setting `save_directory`: {expected}");
+            assert!(message.contains(&expected), "{command:?}: `{expected}` is missing in: {message}");
+            assert!(stdout(&output).is_empty(), "{command:?} {directory}");
+        }
+    }
+    // check-config names the directory that refuses the new one.
+    let output = microrti(&["check-config", "--save-directory", &below]);
+    assert!(stderr(&output).contains(&format!(": cannot write in {shown}: ")), "{}", stderr(&output));
+    assert!(!std::path::Path::new(&below).exists(), "check-config creates nothing");
 }
 
 /// A PEM file of the TLS test material of `microrti-fedpro` (LibreSSL 3.3.6 output, see its
@@ -649,11 +705,32 @@ mod child_process {
         let (child, address) = start(&["--save-directory", &saves_text, "--log-level", "info"]);
         assert_eq!(restore_persist(&address, "S"), Some(vec!["A".to_owned(), "B".to_owned()]));
         assert_eq!(restore_persist(&address, "unknown"), None);
+        // A damaged file is refused, and the log says why (no callback does).
+        let file = files[0].path();
+        let bytes = std::fs::read(&file).unwrap();
+        std::fs::write(&file, &bytes[..bytes.len() / 2]).unwrap();
+        assert_eq!(restore_persist(&address, "S"), None);
         let log = stop_and_read_log(child);
         assert!(
             log.lines().any(|line| line.contains("federation save read") && line.contains("label=S")),
             "{log}"
         );
+        let failed = |label: &str| {
+            log.lines()
+                .find(|line| line.contains("federation restore failed") && line.contains(label))
+                .unwrap_or_else(|| panic!("no failed restore with {label} in the log:\n{log}"))
+        };
+        let unknown = failed("label=unknown");
+        let damaged = failed("label=S");
+        for (line, reason) in [
+            (unknown, "reason=federation execution 'Persist' has no save labelled 'unknown'"),
+            (damaged, "reason=not a readable snapshot: "),
+        ] {
+            for field in [" WARN ", "federation=Persist", "federate=D ", reason] {
+                assert!(line.contains(field), "`{field}` is missing in: {line}");
+            }
+        }
+        assert_eq!(log.matches("federation restore failed").count(), 2, "{log}");
         let (child, address) = start(&[]);
         assert_eq!(restore_persist(&address, "S"), None);
         drop(child);
@@ -690,6 +767,10 @@ mod child_process {
         assert!(has_line(&["federate resigned", "federate=Chef ", "federate_type=Cook"]), "{log}");
         assert!(!has_line(&["federate=Monitor"]), "the type is not a name:\n{log}");
     }
+
+    /// A TLS record that holds the alert `user_canceled` at the level `warning`, in plain text as an alert
+    /// before the handshake is.
+    const USER_CANCELED_ALERT: [u8; 7] = [21, 3, 3, 0, 2, 1, 90];
 
     #[test]
     fn refused_credentials_and_failed_tls_handshakes_are_logged_with_the_peer() {
@@ -737,6 +818,20 @@ mod child_process {
         let failed = log.line_with(&["TLS handshake failed", &plain_peer]);
         assert!(failed.contains(" INFO ") && failed.contains("transport=tls"), "{failed}");
         drop(plain);
+        // Its next attempts, and those of a Federate Protocol client that retries the start of its
+        // session over plain TCP (Figure 27, INIT-1), are told once: debug lines.
+        let mut again = TcpStream::connect(tls_addr).unwrap();
+        let again_peer = format!("peer={} ", again.local_addr().unwrap());
+        again.write_all(&[0; 24]).unwrap();
+        let repeated = log.line_with(&["TLS handshake failed", &again_peer]);
+        assert!(repeated.contains("DEBUG ") && repeated.contains("repeated=true"), "{repeated}");
+        drop(again);
+        let plain_client =
+            Connect::to(&format!("tcp://{tls_addr}")).setting("FED_TIMEOUT_CONNECT", 5).connect();
+        assert_eq!(
+            plain_client.err().expect("no session over plain TCP").kind,
+            ExceptionKind::ConnectionFailed
+        );
 
         // A federate that does not trust the certificate of the RTI.
         let stranger = TestCertificate::generate().trust_anchor_file();
@@ -750,11 +845,29 @@ mod child_process {
         let alert = log.line_with(&["TLS handshake failed", "alert"]);
         assert!(alert.contains(" INFO ") && alert.contains("peer=127.0.0.1:"), "{alert}");
 
+        // A client that sends the warning alert `user_canceled` (as some do before they close): rustls
+        // reports it, in builds with debug assertions only, and the RTI logs that at debug.
+        let mut canceling = TcpStream::connect(tls_addr).unwrap();
+        canceling.write_all(&USER_CANCELED_ALERT).unwrap();
+        if cfg!(debug_assertions) {
+            let canceled = log.line_with(&["UserCanceled"]);
+            assert!(
+                canceled.contains("DEBUG rustls: ") && canceled.contains("source=rustls::"),
+                "{canceled}"
+            );
+        }
+        drop(canceling);
+
         let pid = child.0.id().to_string();
         assert!(Command::new("kill").args(["-TERM", &pid]).status().expect("send SIGTERM").success());
         assert!(child.wait().success());
         let text = log.text();
         assert_eq!(text.matches("authorization refused").count(), 2, "{text}");
+        assert!(!text.lines().any(|line| line.contains("rustls") && !line.contains("DEBUG ")), "{text}");
+        // One line at info for the plain connections, one for the federate that distrusts the RTI.
+        let failures = text.lines().filter(|line| line.contains("TLS handshake failed"));
+        assert_eq!(failures.clone().filter(|line| line.contains(" INFO ")).count(), 2, "{text}");
+        assert!(failures.filter(|line| line.contains("repeated=true")).count() >= 2, "{text}");
         assert!(!text.lines().any(|line| line.contains(&scan_peer) && !line.contains("DEBUG ")), "{text}");
     }
 

@@ -56,13 +56,49 @@ impl FileSnapshotStore {
         fs::create_dir_all(&directory).map_err(|error| {
             io::Error::new(error.kind(), format!("cannot create the directory {shown}: {error}"))
         })?;
-        let probe = directory.join(temporary_name("probe"));
-        let written = File::create(&probe).and_then(|mut file| file.write_all(b"probe"));
-        let _ = fs::remove_file(&probe);
-        written.map_err(|error| {
+        probe(&directory).map_err(|error| {
             io::Error::new(error.kind(), format!("cannot write in the directory {shown}: {error}"))
         })?;
         Ok(FileSnapshotStore { directory })
+    }
+
+    /// What [`FileSnapshotStore::open`] would refuse, found without creating any directory: `directory`
+    /// is a directory in which a file can be written, or it is missing and its nearest existing ancestor
+    /// is a directory in which a file can be written, so that it can be created. As `open` does, a
+    /// hidden probe file is written and removed at once. The answer holds for the user who runs the
+    /// check, at the time of the check (`microrti check-config`).
+    pub fn check(directory: impl AsRef<Path>) -> io::Result<()> {
+        let directory = directory.as_ref();
+        let shown = directory.display();
+        if fs::symlink_metadata(directory).is_ok() {
+            if !directory.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("{shown} is not a directory"),
+                ));
+            }
+            return probe(directory).map_err(|error| {
+                io::Error::new(error.kind(), format!("cannot write in the directory {shown}: {error}"))
+            });
+        }
+        let cannot_create = |kind, reason: String| {
+            io::Error::new(kind, format!("cannot create the directory {shown}: {reason}"))
+        };
+        // The first directory to create goes into the nearest ancestor that exists; a relative path
+        // without one starts in the working directory.
+        let ancestor = directory
+            .ancestors()
+            .skip(1)
+            .map(|path| if path.as_os_str().is_empty() { Path::new(".") } else { path })
+            .find(|path| fs::symlink_metadata(path).is_ok())
+            .unwrap_or(Path::new("."));
+        if !ancestor.is_dir() {
+            let reason = format!("{} is not a directory", ancestor.display());
+            return Err(cannot_create(io::ErrorKind::NotADirectory, reason));
+        }
+        probe(ancestor).map_err(|error| {
+            cannot_create(error.kind(), format!("cannot write in {}: {error}", ancestor.display()))
+        })
     }
 
     /// The directory of the saves.
@@ -95,6 +131,14 @@ impl FileSnapshotStore {
         }
         Ok(())
     }
+}
+
+/// Writes a hidden file in `directory` and removes it: can the process write there?
+fn probe(directory: &Path) -> io::Result<()> {
+    let probe = directory.join(temporary_name("probe"));
+    let written = File::create(&probe).and_then(|mut file| file.write_all(b"probe"));
+    let _ = fs::remove_file(&probe);
+    written
 }
 
 /// The name of a hidden temporary file for `name`, unique in this process and among processes.
@@ -219,5 +263,33 @@ mod tests {
             assert!(!name.contains(['/', '\\', ':', '\0']) && !name.starts_with('.'), "{name}");
         }
         assert_eq!(readable("é/a"), "__a", "one replacement per character");
+    }
+
+    #[test]
+    fn check_finds_what_open_refuses_and_creates_nothing() {
+        let base = std::env::temp_dir().join(format!("microrti-save-check-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir(&base).unwrap();
+        let entries = || fs::read_dir(&base).unwrap().count();
+
+        // A directory that exists, and one that can be created: nothing is left behind.
+        FileSnapshotStore::check(&base).unwrap();
+        let missing = base.join("a").join("b");
+        FileSnapshotStore::check(&missing).unwrap();
+        assert_eq!(entries(), 0, "no probe file, no directory");
+
+        // A file, and a directory that would have to be created below a file.
+        let file = base.join("file");
+        fs::write(&file, "").unwrap();
+        let error = FileSnapshotStore::check(&file).unwrap_err().to_string();
+        assert_eq!(error, format!("{} is not a directory", file.display()));
+        let below = file.join("saves");
+        let error = FileSnapshotStore::check(&below).unwrap_err().to_string();
+        let expected =
+            format!("cannot create the directory {}: {} is not a directory", below.display(), file.display());
+        assert_eq!(error, expected);
+        // `open` refuses the same paths.
+        assert!(FileSnapshotStore::open(&file).is_err() && FileSnapshotStore::open(&below).is_err());
+        let _ = fs::remove_dir_all(&base);
     }
 }

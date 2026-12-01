@@ -28,6 +28,7 @@ bytes = { version = "1", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env"] }
 ctrlc = { version = "3", features = ["termination"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+log = "0.4"
 postcard = { version = "1", features = ["use-std"] }
 prost = "0.14"
 prost-build = "0.14"
@@ -48,6 +49,7 @@ tokio-tungstenite = { version = "0.30", default-features = false, features = ["c
 toml = "1"
 tracing = "0.1"
 tracing-appender = "0.2"
+tracing-log = "0.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 zip = { version = "9", default-features = false, features = ["deflate"] }
 

@@ -491,6 +491,18 @@ impl Rti {
         self.snapshots.as_mut()
     }
 
+    /// Why the last Request Federation Restore (4.27) in the federation execution this connection is
+    /// joined to did not restore it: the request was refused (Confirm Federation Restoration Request with
+    /// a failure, 4.28), for instance because the save cannot be read or decoded, or the RTI could not
+    /// carry it out (Federation Not Restored with `RTI_UNABLE_TO_RESTORE`, 4.32). `None` after a request
+    /// that was carried out, before any request, and for a connection that is unknown or not joined.
+    ///
+    /// No callback carries this reason; it is for the log of the host.
+    pub fn restore_error(&self, conn: ConnId) -> Option<&str> {
+        let membership = self.connections.get(&conn)?.membership()?;
+        self.federations.get(&membership.federation)?.coordination.restore_error()
+    }
+
     /// A federation execution together with the connection table and the snapshot store: what a
     /// federation save captures and what a federation restore replaces and binds anew.
     pub(crate) fn coordination_parts(

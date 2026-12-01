@@ -11,8 +11,10 @@
 # Verbosity of the log (standard error): "error", "warn", "info", "debug" or "trace".
 # "info" reports listeners, sessions opened / closed / lost, federation executions created / destroyed,
 # federates joined / resigned (federate name and type), failed TLS handshakes (with the address of the
-# peer); "warn" includes services refused by the authorization service (with the address of the peer);
-# "debug" adds every service call that raises an exception.
+# peer; the same failure from the same address once a minute); "warn" includes services refused by the
+# authorization service (with the address of the peer) and federation restores that failed (with the
+# reason); "debug" adds every service call that raises an exception, the repeated TLS handshake
+# failures and the messages of the TLS library.
 # log_level = "info"
 
 # Period, in milliseconds, of the RTI's wall-clock driven work (1 to 60000).
@@ -32,10 +34,12 @@
 # after the federation execution name and the save label (only their letters, digits, - and _, cut to
 # 40 characters) followed by a SHA-256 of both, for example Lunch.S.<64 hexadecimal digits>.snapshot;
 # it is written to a temporary file first and then renamed, and a save with the same name and label
-# replaces it. The directory is created at start; the RTI does not start when it cannot write in it.
+# replaces it. The directory is created at start; the RTI does not start when it cannot write in it,
+# and `microrti check-config` refuses such a directory too, without creating it.
 # A save that cannot be written ends with Federation Not Saved (RTI_UNABLE_TO_SAVE) and a warning in
 # the log; a file that cannot be read or decoded, for example one cut short or written by a version of
-# MicroRTI with another snapshot format, is refused through Confirm Federation Restoration Request.
+# MicroRTI with another snapshot format, is refused through Confirm Federation Restoration Request,
+# and the log says why in a warning.
 # The RTI never deletes a save.
 # Without this key the saves are kept in the memory of the process and are lost when it stops; the RTI
 # says so in its log at start.

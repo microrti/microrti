@@ -27,7 +27,8 @@
 //! * `dispatch`, `services`: common pre-checks and one handler function per `CallRequest` alternative.
 //! * `federation`, `mom`: the state of a federation execution and the Management Object Model.
 //! * [`SnapshotStore`], [`MemorySnapshotStore`]: where federation saves are kept (4.1.2); a host
-//!   provides a persistent store with [`Rti::set_snapshot_store`].
+//!   provides a persistent store with [`Rti::set_snapshot_store`] and learns from
+//!   [`Rti::restore_error`] why a federation restore failed.
 //! * [`ServiceReportLog`], [`MemoryServiceReportLog`]: where the MOM service reports of a federate are
 //!   recorded while its Send Service Reports To File Switch is enabled (11.5.2); a host provides a log
 //!   that writes files with [`Rti::set_service_report_log`].

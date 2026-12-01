@@ -727,6 +727,7 @@ name = "microrti"
 version = "0.3.0"
 dependencies = [
  "clap",
+ "log",
  "microrti-client",
  "microrti-core",
  "microrti-engine",
@@ -741,6 +742,7 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-appender",
+ "tracing-log",
  "tracing-subscriber",
 ]
 

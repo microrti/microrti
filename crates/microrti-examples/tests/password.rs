@@ -20,11 +20,20 @@ fn run_with_password_variable(program: &str, arguments: &[&str], password: &str)
     (output.status.code(), String::from_utf8_lossy(&output.stderr).into_owned())
 }
 
+/// The refusal of a password by an RTI without authorization (12.5), with the hint for that case.
 #[track_caller]
 fn assert_explained(code: Option<i32>, stderr: &str, address: &str) {
+    assert_refused(code, stderr, address);
+    let hint = "hint: the password comes from --password or from the environment variable MICRORTI_PASSWORD; \
+                this RTI does not require authorization and refuses every password (IEEE 1516.1-2025, 12.5), so \
+                leave both out";
+    assert!(stderr.contains(hint), "{stderr}");
+}
+
+#[track_caller]
+fn assert_refused(code: Option<i32>, stderr: &str, address: &str) {
     assert_eq!(code, Some(1), "{stderr}");
     assert!(stderr.contains(&format!("cannot connect to the RTI at {address}: Unauthorized: ")), "{stderr}");
-    assert!(stderr.contains("MICRORTI_PASSWORD") && stderr.contains("12.5"), "{stderr}");
     assert!(!stderr.contains("panicked"), "{stderr}");
 }
 
@@ -53,9 +62,14 @@ fn an_rti_with_authorization_takes_the_password_of_the_variable() {
     let tcp = rti.address(TransportKind::Tcp);
     let (code, stderr) = run_with_password_variable(CLI, &["list", "--rti", &tcp], "sesame");
     assert_eq!(code, Some(0), "{stderr}");
-    // A wrong password gets the same explanation; without one there is nothing to explain.
+    // A wrong password: the hint says where it came from, not that the RTI refuses every password.
     let (code, stderr) = run_with_password_variable(CLI, &["list", "--rti", &tcp], "guess");
-    assert_explained(code, &stderr, &tcp);
+    assert_refused(code, &stderr, &tcp);
+    let hint = "hint: the password comes from --password or from the environment variable MICRORTI_PASSWORD; \
+                this RTI requires authorization and does not accept that password";
+    assert!(stderr.contains(hint), "{stderr}");
+    assert!(!stderr.contains("12.5") && !stderr.contains("leave both out"), "{stderr}");
+    // Without one there is nothing to explain.
     let refused = run(CLI, &["list", "--rti", &tcp]);
     assert_eq!(refused.code(), Some(1), "{}", refused.stderr);
     assert!(

@@ -19,6 +19,27 @@ for what counts as a breaking change.
   protobuf schema), the FOM modules, the encoded values (with a count of what decoding allocates) and the
   save files. `MICRORTI_FUZZ_ITERATIONS`, `MICRORTI_FUZZ_SEED` and `MICRORTI_FUZZ_CASE` lengthen a campaign,
   change its seed and replay one case (`docs/ARCHITECTURE.md`, section 9).
+- `Rti::restore_error` (engine): why the last Request Federation Restore of the federation execution of a
+  connection was refused or not carried out, for the log of the host (no callback carries a reason).
+- `FileSnapshotStore::check` and `ServerSettings::check_save_directory`: what the start of the RTI
+  would refuse about `save_directory`, found without creating any directory.
+
+### Changed
+
+- `microrti check-config` refuses (exit status 2) a `save_directory` that cannot be created or in which
+  no file can be written, with the message the start of the RTI gives: it used to accept it, and only the
+  start failed. It creates no directory; as the start does, it writes a hidden probe file and removes it.
+  The answer is the one of the user who runs the check.
+- The log of `microrti`: the same failed TLS handshake from the same address is reported at `info` once
+  a minute; the repetitions, such as the three connection attempts of a `tcp://` client on a TLS port,
+  are `debug` lines with `repeated=true`. The messages of rustls are logged at `debug` (its own debug
+  messages at `trace`), with the target `rustls` and their module in `source`: the warning about the
+  harmless `user_canceled` alert some clients send before closing, which builds with debug assertions
+  showed, is now a `debug` line.
+- The tools of `microrti-examples` fit the hint after a refused password to the refusal: an RTI without
+  authorization refuses every password (IEEE 1516.1-2025, 12.5), leave out `--password` and
+  `MICRORTI_PASSWORD`; an RTI with authorization does not accept that password. For an RTI whose words
+  the tools do not know, the hint names both cases.
 
 ### Fixed
 
@@ -46,6 +67,11 @@ for what counts as a breaking change.
   one of the federation execution (the identification of the FDD beside the state was checked, not the FDD
   inside it). Such a save is not restored now: Federation Not Restored (`RTI_UNABLE_TO_RESTORE`), as for a
   state that cannot be read.
+- The log of `microrti` did not say why a federation restore failed: a save file that could not be
+  decoded was refused with only `federation save read` in the log, although the notes of 0.3.0 said it is
+  logged. A failed restore is now a warning `federation restore failed` with the federation execution,
+  the federate that asked, the label and the reason (a save that does not exist, cannot be read or
+  decoded, belongs to another FDD, or that the RTI could not restore).
 
 ## [0.3.0] - 2026-12-01
 
