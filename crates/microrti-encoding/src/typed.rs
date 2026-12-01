@@ -266,7 +266,7 @@ impl<V, R: Representation<V>, const N: usize> Representation<[V; N]> for FixedAr
 /// Encodes `value` as an outermost value, reporting values that have no encoding.
 ///
 /// The only typed values without an encoding are collections with more than `i32::MAX` elements and
-/// `HLAextendableVariantRecord` alternatives longer than `u32::MAX` octets.
+/// `HLAextendableVariantRecord` alternatives longer than `i32::MAX` octets.
 pub fn try_encode_to_vec<T: Encode + ?Sized>(value: &T) -> Result<Vec<u8>, EncoderError> {
     let mut buffer = Vec::new();
     encode_into(value, &mut buffer)?;

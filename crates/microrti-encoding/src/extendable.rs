@@ -1,32 +1,37 @@
-//! Wire layout of `HLAextendableVariantRecord`, the variant record encoding introduced in 2025 so that
-//! FOM modules can add alternatives to an existing datatype.
+//! Wire layout of `HLAextendableVariantRecord` (IEEE 1516.2-2025 4.14.10.3), the variant record encoding
+//! that lets FOM modules add alternatives to an existing data type (4.14.8, annex C): the length of the
+//! alternative travels with it, so a receiver can skip an alternative it does not know, and adding one
+//! never moves the neighbours of the record. The dynamic container, the
+//! `hla_extendable_variant_record!` macro and the FOM-driven codec all use the functions of this module.
 //!
-//! **This layout is an assumption.** IEEE 1516.2-2025, which defines it, was not available when this
-//! crate was written. The API files and public descriptions only establish the intent: the encoding
-//! states the alignment and the length of the alternative explicitly, so that a receiver can skip an
-//! alternative it does not know, and adding an alternative never moves the neighbours of the record.
-//! Everything that depends on the exact layout lives in this module; the dynamic container and the
-//! `hla_extendable_variant_record!` macro only call these functions.
-//!
-//! Assumed layout, offsets counted from the start of the outermost value:
+//! Layout, offsets counted from the start of the outermost value (each record starts at a multiple of 8,
+//! so these are the offsets the clause counts from the start of the record):
 //!
 //! | Part | Rule |
 //! | --- | --- |
-//! | record | starts at a multiple of [`OCTET_BOUNDARY`] (8, whatever the alternatives are) |
-//! | discriminant | its own encoding |
-//! | padding | to a multiple of [`LENGTH_BOUNDARY`] (4) |
-//! | length | `HLAunsignedInteger32BE`: octets of the alternative, 0 when the alternative has no data |
-//! | padding | to a multiple of [`ALTERNATIVE_BOUNDARY`] (8), only when the length is not 0 |
-//! | alternative | its own encoding, exactly `length` octets |
+//! | record | octet boundary [`OCTET_BOUNDARY`]: the alternatives count as 8, whatever they are |
+//! | discriminant | at offset 0, its own encoding |
+//! | padding | to a multiple of [`LENGTH_BOUNDARY`] (4), equation (3) |
+//! | encoded_length | `HLAinteger32BE`: octets of the alternative without padding; 0 when no alternative applies |
+//! | padding | to a multiple of [`ALTERNATIVE_BOUNDARY`] (8), equation (4) |
+//! | alternative | its own encoding, exactly encoded_length octets; nothing after it |
+//!
+//! Equation (4) has no condition, so the padding before the alternative is written even when the length
+//! is 0. The clause does not say whether that padding is there when no alternative applies; a receiver
+//! that does not know the alternative cannot tell an empty alternative from none, so the only layout it
+//! can always skip is the unconditional one. The padding only exists for discriminants of more than four
+//! octets: after a smaller one the length field ends at offset 8.
+//!
+//! Alternatives whose octet boundary exceeds 8 cannot use this encoding (4.14.10.3).
 
 use crate::buffer::{ByteReader, ByteWriter};
 use crate::error::{DecoderError, EncoderError};
 
-/// Octet boundary of every `HLAextendableVariantRecord`, independent of its alternatives.
+/// Octet boundary of every `HLAextendableVariantRecord`, independent of its alternatives (4.14.10.3).
 pub const OCTET_BOUNDARY: usize = 8;
-/// Octet boundary of the length field.
+/// Octet boundary of the encoded_length field, an `HLAinteger32BE`.
 pub const LENGTH_BOUNDARY: usize = 4;
-/// Octet boundary at which the alternative starts.
+/// Octet boundary at which the alternative starts, and the largest one an alternative may have.
 pub const ALTERNATIVE_BOUNDARY: usize = 8;
 
 /// Aligns the writer for a record. The caller encodes the discriminant next.
@@ -34,21 +39,22 @@ pub fn begin_encode(writer: &mut ByteWriter<'_>) {
     writer.align(OCTET_BOUNDARY);
 }
 
-/// Writes the length field after the discriminant and aligns for the alternative. The caller then
-/// encodes the alternative, which must take exactly `alternative_len` octets.
+/// Writes the encoded_length field after the discriminant and the padding that follows it. The caller
+/// then encodes the alternative, which must take exactly `alternative_len` octets.
+///
+/// A length above `i32::MAX`, which the `HLAinteger32BE` field cannot hold, records
+/// [`EncoderError::AlternativeTooLong`].
 pub fn write_length(writer: &mut ByteWriter<'_>, alternative_len: usize) {
     writer.align(LENGTH_BOUNDARY);
-    let length = match u32::try_from(alternative_len) {
+    let length = match i32::try_from(alternative_len) {
         Ok(length) => length,
         Err(_) => {
             writer.fail(EncoderError::AlternativeTooLong { length: alternative_len });
-            u32::MAX
+            i32::MAX
         }
     };
     writer.put_slice(&length.to_be_bytes());
-    if alternative_len > 0 {
-        writer.align(ALTERNATIVE_BOUNDARY);
-    }
+    writer.align(ALTERNATIVE_BOUNDARY);
 }
 
 /// Aligns the reader for a record. The caller decodes the discriminant next.
@@ -56,13 +62,16 @@ pub fn begin_decode(reader: &mut ByteReader<'_>) -> Result<(), DecoderError> {
     reader.align(OCTET_BOUNDARY)
 }
 
-/// Reads the length field after the discriminant and delimits the alternative.
+/// Reads the encoded_length field after the discriminant, skips the padding that follows it and delimits
+/// the alternative. A negative length is [`DecoderError::InvalidValue`].
 pub fn read_alternative<'a>(reader: &mut ByteReader<'a>) -> Result<Alternative<'a>, DecoderError> {
     reader.align(LENGTH_BOUNDARY)?;
-    let length = usize::try_from(u32::from_be_bytes(reader.take_array()?)).unwrap_or(usize::MAX);
-    if length > 0 {
-        reader.align(ALTERNATIVE_BOUNDARY)?;
-    }
+    let raw = i32::from_be_bytes(reader.take_array()?);
+    let length = usize::try_from(raw).map_err(|_| DecoderError::InvalidValue {
+        type_name: "HLAextendableVariantRecord",
+        detail: format!("negative encoded_length {raw}"),
+    })?;
+    reader.align(ALTERNATIVE_BOUNDARY)?;
     Ok(Alternative { reader: reader.window(length)?, length })
 }
 

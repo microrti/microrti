@@ -12,6 +12,18 @@ macro_rules! __hla_repr {
     };
 }
 
+/// `true` when an optional macro fragment is present.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __hla_present {
+    () => {
+        false
+    };
+    ($value:ty) => {
+        true
+    };
+}
+
 /// Expands to a binding pattern; exists so that a pattern can depend on an optional macro fragment.
 #[doc(hidden)]
 #[macro_export]
@@ -364,11 +376,13 @@ macro_rules! hla_variant_record {
 /// The syntax is that of [`hla_variant_record!`](crate::hla_variant_record), but the discriminant type
 /// must implement [`Enumerated`](crate::Enumerated), and the generated enum has one more variant,
 /// `Unknown { discriminant, data }`. It receives every alternative this declaration does not list, for
-/// example one added by a FOM module the federate was not built with: `discriminant` is the raw
-/// enumerator value and `data` the octets of the alternative. Such a value is re-encoded unchanged.
+/// example one added by a FOM module the federate was not built with, including data received for a
+/// variant declared without data: `discriminant` is the raw enumerator value and `data` the octets of
+/// the alternative. Such a value is re-encoded unchanged.
 ///
-/// The encoding states the length of the alternative and has the octet boundary 8 whatever the
-/// alternatives are; see the [`extendable`](crate::extendable) module for the layout and its caveat.
+/// The encoding (IEEE 1516.2 4.14.10.3) states the length of the alternative and has the octet boundary
+/// 8 whatever the alternatives are; see the [`extendable`](crate::extendable) module for the layout. An
+/// alternative of octet boundary above 8 is not allowed: such a declaration does not compile.
 ///
 /// ```
 /// use microrti_encoding::{
@@ -433,10 +447,28 @@ macro_rules! hla_extendable_variant_record {
             },
         }
 
+        impl $name {
+            /// Largest octet boundary of the alternatives. IEEE 1516.2 4.14.10.3 allows at most 8; a
+            /// declaration with a larger one does not compile.
+            pub const ALTERNATIVE_BOUNDARY: usize = {
+                let boundary = $crate::max_boundary(&[
+                    $($(
+                        <$crate::__hla_repr!($aty $(, $repr)?) as $crate::Representation<$aty>>::BOUNDARY,
+                    )?)+
+                ]);
+                assert!(
+                    boundary <= $crate::extendable::ALTERNATIVE_BOUNDARY,
+                    "an HLAextendableVariantRecord alternative has an octet boundary above 8"
+                );
+                boundary
+            };
+        }
+
         impl $crate::Encode for $name {
             const OCTET_BOUNDARY: usize = $crate::extendable::OCTET_BOUNDARY;
 
             fn encode(&self, writer: &mut $crate::ByteWriter<'_>) {
+                let _ = Self::ALTERNATIVE_BOUNDARY;
                 $crate::extendable::begin_encode(writer);
                 match self {
                     $(
@@ -477,7 +509,9 @@ macro_rules! hla_extendable_variant_record {
                     <$dty as $crate::Enumerated>::from_representation(&raw)
                 {
                     $(
-                        if discriminant == $dval {
+                        // A variant declared without data that receives some: another FOM module gives
+                        // this enumerator an alternative (annex C merges alternatives); it is passed on.
+                        if discriminant == $dval && ($crate::__hla_present!($($aty)?) || alternative.is_empty()) {
                             let decoded = Self::$variant $((
                                 <$crate::__hla_repr!($aty $(, $repr)?) as $crate::Representation<$aty>>
                                     ::decode_value(alternative.reader())?

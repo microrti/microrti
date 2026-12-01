@@ -1197,3 +1197,240 @@ fn variant_record_example_of_4_14_10_2_in_the_fom_codec() {
     let error = codec.decode("Example", &[4]).unwrap_err();
     assert!(matches!(error.reason(), Some(Reason::Alternative { .. })), "{error}");
 }
+
+// ---------------------------------------------------------------------------------------------------
+// 4.14.10.3: HLAextendableVariantRecord
+// ---------------------------------------------------------------------------------------------------
+
+hla_extendable_variant_record! {
+    /// The example of 4.14.10.3: an HLAoctet discriminant, an HLAfloat32LE and a record of two octets.
+    enum Example3: HLAoctet {
+        Float(HLAfloat32LE) = HLAoctet(1),
+        Pair(TwoOctets) = HLAoctet(2),
+        Nothing = HLAoctet(3),
+    }
+}
+
+hla_extendable_variant_record! {
+    /// A 64-bit discriminant: the length field ends at offset 12, so equation (4) asks for 4 octets.
+    enum Wide: HLAinteger64BE {
+        Short(HLAinteger16BE) = HLAinteger64BE(1),
+        Token(HLAtoken) = HLAinteger64BE(2),
+        Nothing = HLAinteger64BE(3),
+    }
+}
+
+hla_extendable_variant_record! {
+    /// A 16-bit discriminant: equation (3) asks for 2 octets, equation (4) for none.
+    enum Narrow: HLAinteger16BE {
+        Float(HLAfloat64BE) = HLAinteger16BE(1),
+    }
+}
+
+hla_fixed_record! {
+    struct Framed3 {
+        head: HLAoctet,
+        body: Example3,
+        tail: HLAoctet,
+    }
+}
+
+/// 3.31: the two layouts drawn in 4.14.10.3. Equation (3): (1 + P) mod 4 = 0, P = 3; equation (4):
+/// (8 + P) mod 8 = 0, P = 0; encoded_length counts the alternative only.
+#[test]
+fn extendable_variant_record_example_of_4_14_10_3() {
+    check(Example3::Float(HLAfloat32LE(-2.5)), &[1, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0x20, 0xc0]);
+    check(
+        Example3::Pair(TwoOctets { first: HLAoctet(5), second: HLAoctet(6) }),
+        &[2, 0, 0, 0, 0, 0, 0, 2, 5, 6],
+    );
+    // No alternative applies: encoded_length 0.
+    check(Example3::Nothing, &[3, 0, 0, 0, 0, 0, 0, 0]);
+    // The record has the octet boundary 8 whatever its alternatives, and nothing follows the alternative.
+    assert_eq!(Example3::OCTET_BOUNDARY, 8);
+    assert_eq!(Example3::ALTERNATIVE_BOUNDARY, 4);
+    let framed =
+        Framed3 { head: HLAoctet(0xaa), body: Example3::Pair(TwoOctets::default()), tail: HLAoctet(0xbb) };
+    check(framed, &[0xaa, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0xbb]);
+
+    let mut dynamic = HLAextendableVariantRecord::new(HLAoctet(0));
+    dynamic.set_variant(HLAoctet(2), HLAfixedRecord::new().with(HLAoctet(5)).with(HLAoctet(6))).unwrap();
+    dynamic.set_variant(HLAoctet(1), HLAfloat32LE(-2.5)).unwrap();
+    let blank = || {
+        let mut blank = HLAextendableVariantRecord::new(HLAoctet(0));
+        blank.set_variant(HLAoctet(1), HLAfloat32LE(0.0)).unwrap();
+        blank.set_variant(HLAoctet(2), HLAfixedRecord::new().with(HLAoctet(0)).with(HLAoctet(0))).unwrap();
+        blank
+    };
+    check_dynamic(&dynamic, blank(), &[1, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0x20, 0xc0]);
+    dynamic.set_discriminant(HLAoctet(2)).unwrap();
+    check_dynamic(&dynamic, blank(), &[2, 0, 0, 0, 0, 0, 0, 2, 5, 6]);
+}
+
+/// 3.31: discriminants of other sizes. Equation (4) has no condition: after a 64-bit discriminant the
+/// four octets of padding are there also when the alternative is empty or when none applies.
+#[test]
+fn extendable_padding_after_the_length_field() {
+    let wide_head = [0, 0, 0, 0, 0, 0, 0];
+    let with = |discriminant: u8, rest: &[u8]| {
+        let mut octets = wide_head.to_vec();
+        octets.push(discriminant);
+        octets.extend(rest);
+        octets
+    };
+    check(Wide::Short(HLAinteger16BE(7)), &with(1, &[0, 0, 0, 2, 0, 0, 0, 0, 0, 7]));
+    check(Wide::Token([]), &with(2, &[0, 0, 0, 0, 0, 0, 0, 0]));
+    check(Wide::Nothing, &with(3, &[0, 0, 0, 0, 0, 0, 0, 0]));
+    // An unknown alternative is skipped over the same padding.
+    let unknown = with(9, &[0, 0, 0, 3, 0, 0, 0, 0, 1, 2, 3]);
+    let skipped = Wide::Unknown { discriminant: HLAinteger64BE(9), data: vec![1, 2, 3] };
+    assert_eq!(decode_from_slice_strict::<Wide>(&unknown), Ok(skipped.clone()));
+    assert_eq!(encode_to_vec(&skipped), unknown);
+    let empty = with(9, &[0, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(
+        decode_from_slice_strict::<Wide>(&empty),
+        Ok(Wide::Unknown { discriminant: HLAinteger64BE(9), data: vec![] })
+    );
+    // Without that padding the record is incomplete.
+    assert!(decode_from_slice_strict::<Wide>(&with(3, &[0, 0, 0, 0])).is_err());
+
+    check(Narrow::Float(HLAfloat64BE(1.0)), &[0, 1, 0, 0, 0, 0, 0, 8, 0x3f, 0xf0, 0, 0, 0, 0, 0, 0]);
+
+    let mut dynamic = HLAextendableVariantRecord::new(HLAinteger64BE(0));
+    dynamic.set_empty_variant(HLAinteger64BE(3)).unwrap();
+    assert_eq!(dynamic.to_bytes(), Ok(with(3, &[0, 0, 0, 0, 0, 0, 0, 0])));
+}
+
+/// 3.31: encoded_length is an HLAinteger32BE: a negative length is refused, and no alternative longer
+/// than `i32::MAX` octets can be encoded. A length that the alternative does not fill exactly is refused
+/// too; the clause says nothing of a receiver that meets one.
+#[test]
+fn extendable_length_field() {
+    let negative = [1, 0, 0, 0, 0x80, 0, 0, 0, 0, 0, 0x20, 0xc0];
+    assert!(matches!(
+        decode_from_slice::<Example3>(&negative),
+        Err(DecoderError::InvalidValue { type_name: "HLAextendableVariantRecord", .. })
+    ));
+    let mut dynamic = HLAextendableVariantRecord::new(HLAoctet(0));
+    dynamic.set_variant(HLAoctet(1), HLAfloat32LE(0.0)).unwrap();
+    assert!(matches!(dynamic.decode_slice(&negative), Err(DecoderError::InvalidValue { .. })));
+
+    let mut counter = ByteWriter::counter();
+    extendable::write_length(&mut counter, i32::MAX as usize);
+    assert_eq!(counter.status(), Ok(()));
+    let mut counter = ByteWriter::counter();
+    extendable::write_length(&mut counter, i32::MAX as usize + 1);
+    assert_eq!(counter.status(), Err(EncoderError::AlternativeTooLong { length: i32::MAX as usize + 1 }));
+
+    // A known alternative must use exactly the announced length.
+    assert_eq!(
+        decode_from_slice::<Example3>(&[1, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0x20, 0xc0, 0]),
+        Err(DecoderError::LengthMismatch { declared: 5, consumed: 4 })
+    );
+    assert_eq!(
+        dynamic.decode_slice(&[1, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0x20, 0xc0, 0]),
+        Err(DecoderError::LengthMismatch { declared: 5, consumed: 4 })
+    );
+}
+
+/// 3.31: an enumerator declared without data may receive data, because another FOM module can give it
+/// an alternative (annex C merges the alternatives of an HLAextendableVariantRecord): the octets are
+/// passed on, like those of an unknown enumerator.
+#[test]
+fn extendable_alternatives_added_by_other_modules() {
+    let extended = [3, 0, 0, 0, 0, 0, 0, 2, 7, 8];
+    let passed = Example3::Unknown { discriminant: HLAoctet(3), data: vec![7, 8] };
+    assert_eq!(decode_from_slice_strict::<Example3>(&extended), Ok(passed.clone()));
+    assert_eq!(encode_to_vec(&passed), extended);
+
+    let mut dynamic = HLAextendableVariantRecord::new(HLAoctet(0));
+    dynamic.set_empty_variant(HLAoctet(3)).unwrap();
+    dynamic.decode_slice_strict(&extended).unwrap();
+    assert_eq!(dynamic.unknown_alternative(), Some(&[7u8, 8][..]));
+    assert_eq!(dynamic.to_bytes(), Ok(extended.to_vec()));
+    // Choosing the discriminant again forgets the octets.
+    dynamic.set_discriminant(HLAoctet(3)).unwrap();
+    assert_eq!(dynamic.to_bytes(), Ok(vec![3, 0, 0, 0, 0, 0, 0, 0]));
+}
+
+/// A data element of octet boundary 16, which no predefined representation has.
+#[derive(Debug, Clone, PartialEq, Default)]
+struct Aligned16(u8);
+
+impl Encode for Aligned16 {
+    const OCTET_BOUNDARY: usize = 16;
+
+    fn encode(&self, writer: &mut ByteWriter<'_>) {
+        writer.align(16);
+        writer.put_u8(self.0);
+    }
+}
+
+impl Decode for Aligned16 {
+    fn decode(reader: &mut ByteReader<'_>) -> Result<Self, DecoderError> {
+        reader.align(16)?;
+        reader.read_u8().map(Self)
+    }
+}
+
+/// 3.31: an alternative whose octet boundary exceeds 8 cannot use HLAextendableVariantRecord.
+#[test]
+fn extendable_alternatives_above_boundary_8_are_refused() {
+    let mut dynamic = HLAextendableVariantRecord::new(HLAoctet(0));
+    dynamic.set_variant(HLAoctet(1), Aligned16(1)).unwrap();
+    assert!(matches!(dynamic.to_bytes(), Err(EncoderError::TypeMismatch { .. })));
+}
+
+/// 3.31: the same rules through the FOM codec.
+#[cfg(feature = "fom")]
+#[test]
+fn extendable_variant_records_in_the_fom_codec() {
+    let codec = Tables::default()
+        .basic("Wide128", 128, "128-bit value", "Big")
+        .enumerated("Choice", "HLAoctet", &[("F", &[1]), ("P", &[2]), ("N", &[3])])
+        .enumerated("WideChoice", "HLAinteger64BE", &[("S", &[1]), ("N", &[3])])
+        .record("TwoOctets", &[("First", "HLAoctet"), ("Second", "HLAoctet")])
+        .variant(
+            "Example",
+            "HLAextendableVariantRecord",
+            "Choice",
+            &[("F", "Float", "HLAfloat32LE"), ("P", "Pair", "TwoOctets")],
+        )
+        .variant(
+            "WideExample",
+            "HLAextendableVariantRecord",
+            "WideChoice",
+            &[("S", "Short", "HLAinteger16BE")],
+        )
+        .variant("TooWide", "HLAextendableVariantRecord", "Choice", &[("F", "Big", "Wide128")])
+        .codec();
+    assert_eq!(codec.octet_boundary("Example"), Some(8));
+    let float = Value::variant_named(Enumerator::new("F", 1), "Float", -2.5);
+    both_ways(&codec, "Example", &float, &[1, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0x20, 0xc0]);
+    let pair = Value::record([("First", Value::Octet(5)), ("Second", Value::Octet(6))]);
+    let pair = Value::variant_named(Enumerator::new("P", 2), "Pair", pair);
+    both_ways(&codec, "Example", &pair, &[2, 0, 0, 0, 0, 0, 0, 2, 5, 6]);
+    let nothing = Value::variant(Enumerator::new("N", 3), None);
+    both_ways(&codec, "Example", &nothing, &[3, 0, 0, 0, 0, 0, 0, 0]);
+    // Data for an enumerator without alternative here: passed on as raw octets.
+    let extended = Value::variant(Enumerator::new("N", 3), Some(Value::raw([7u8, 8])));
+    both_ways(&codec, "Example", &extended, &[3, 0, 0, 0, 0, 0, 0, 2, 7, 8]);
+
+    let mut wide = vec![0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 0, 0, 7];
+    let short = Value::variant_named(Enumerator::new("S", 1), "Short", 7);
+    both_ways(&codec, "WideExample", &short, &wide);
+    wide.truncate(16);
+    wide[7] = 3;
+    wide[11] = 0;
+    both_ways(&codec, "WideExample", &Value::variant(Enumerator::new("N", 3), None), &wide);
+
+    let error = codec.decode("Example", &[1, 0, 0, 0, 0xff, 0xff, 0xff, 0xfc, 0, 0, 0x20, 0xc0]).unwrap_err();
+    assert!(matches!(error.reason(), Some(Reason::Decoder(DecoderError::InvalidValue { .. }))), "{error}");
+    let error = codec.decode("Example", &[1, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0x20, 0xc0, 0]).unwrap_err();
+    assert_eq!(
+        error.reason(),
+        Some(&Reason::Decoder(DecoderError::LengthMismatch { declared: 5, consumed: 4 }))
+    );
+
+    assert!(codec.raw_reason("TooWide").is_some_and(|reason| reason.contains("octet boundary 16")));
+}

@@ -658,7 +658,8 @@ impl HLAextendableVariantRecord {
     }
 
     /// The octets of the alternative that the last decoding skipped because its discriminant has no
-    /// association; `None` when the last decoded discriminant was a registered one.
+    /// association, or one without data; `None` when the last decoding used the registered alternative.
+    /// For a discriminant registered without data, encoding passes these octets on.
     pub fn unknown_alternative(&self) -> Option<&[u8]> {
         self.unknown.as_deref()
     }
@@ -681,15 +682,22 @@ impl DataElement for HLAextendableVariantRecord {
 
     fn encode_into(&self, writer: &mut ByteWriter<'_>) -> Result<(), EncoderError> {
         let value = self.active()?;
+        if value.is_some_and(|value| value.octet_boundary() > extendable::ALTERNATIVE_BOUNDARY) {
+            return Err(mismatch("an HLAextendableVariantRecord alternative has an octet boundary above 8"));
+        }
+        // A discriminant registered without data passes on the octets another module's alternative
+        // brought along when it was decoded.
+        let passed_on = self.unknown.as_deref().filter(|_| value.is_none()).unwrap_or_default();
         let length = match value {
             Some(value) => value.encoded_length()?,
-            None => 0,
+            None => passed_on.len(),
         };
         extendable::begin_encode(writer);
         self.table.discriminant.encode_into(writer)?;
         extendable::write_length(writer, length);
-        if let Some(value) = value {
-            value.encode_into(writer)?;
+        match value {
+            Some(value) => value.encode_into(writer)?,
+            None => writer.put_slice(passed_on),
         }
         writer.status()
     }
@@ -700,14 +708,16 @@ impl DataElement for HLAextendableVariantRecord {
         discriminant.decode_from(reader)?;
         let mut alternative = extendable::read_alternative(reader)?;
         self.unknown = None;
-        match self.table.index_of(&*discriminant) {
-            Some(index) => {
-                if let Some(value) = self.table.variants[index].value.as_deref_mut() {
-                    value.decode_from(alternative.reader())?;
-                }
+        match self.table.index_of(&*discriminant).map(|index| self.table.variants[index].value.as_deref_mut())
+        {
+            Some(Some(value)) => {
+                value.decode_from(alternative.reader())?;
                 alternative.finish()?;
             }
-            None => self.unknown = Some(alternative.into_bytes()),
+            // Without an association, or associated without data while another FOM module gives this
+            // enumerator an alternative (annex C merges alternatives): the octets are kept.
+            Some(None) if alternative.is_empty() => {}
+            Some(None) | None => self.unknown = Some(alternative.into_bytes()),
         }
         self.table.discriminant = discriminant;
         Ok(())

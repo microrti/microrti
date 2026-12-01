@@ -736,6 +736,14 @@ impl Builder<'_> {
             }
         }
 
+        if extendable && alternative_boundary > extendable::ALTERNATIVE_BOUNDARY {
+            let reason = format!(
+                "an alternative has the octet boundary {alternative_boundary}, more than the {} \
+                 HLAextendableVariantRecord allows",
+                extendable::ALTERNATIVE_BOUNDARY
+            );
+            return Ok(self.raw(name, reason));
+        }
         let (layout, greedy) = if extendable {
             ((extendable::OCTET_BOUNDARY, discriminant_repr.size + LENGTH_SIZE), false)
         } else {

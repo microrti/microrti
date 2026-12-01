@@ -204,10 +204,14 @@ fn malformed_records() {
         decode_from_slice::<DrinkGarnish>(&[0, 0, 0, 1, 0, 0, 0, 8, 0, 0, 0, 1, 0, 0, 0, 0]),
         Err(DecoderError::LengthMismatch { declared: 8, consumed: 4 })
     );
+    // An enumerator declared without data that receives some: another FOM module gave it an
+    // alternative (IEEE 1516.2 4.14.8, annex C), which is passed on like an unknown one.
+    let extended = [7, 0, 0, 0, 0, 0, 0, 2, 1, 2];
     assert_eq!(
-        decode_from_slice::<Shapes>(&[7, 0, 0, 0, 0, 0, 0, 2, 1, 2]),
-        Err(DecoderError::LengthMismatch { declared: 2, consumed: 0 })
+        decode_from_slice_strict::<Shapes>(&extended),
+        Ok(Shapes::Unknown { discriminant: HLAoctet(7), data: vec![1, 2] })
     );
+    assert_eq!(encode_to_vec(&Shapes::Unknown { discriminant: HLAoctet(7), data: vec![1, 2] }), extended);
     // The alternative cannot read past the announced length, even if octets follow.
     assert_eq!(
         decode_from_slice::<DrinkGarnish>(&[0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 1]),
@@ -219,9 +223,14 @@ fn malformed_records() {
     ));
     // The announced length exceeds the input, for known and unknown alternatives alike.
     assert_eq!(
-        decode_from_slice::<DrinkGarnish>(&[0, 0, 0, 9, 0xff, 0xff, 0xff, 0xff, 1, 2]),
-        Err(DecoderError::Truncated { offset: 8, needed: 0xffff_ffff, remaining: 2 })
+        decode_from_slice::<DrinkGarnish>(&[0, 0, 0, 9, 0x7f, 0xff, 0xff, 0xff, 1, 2]),
+        Err(DecoderError::Truncated { offset: 8, needed: 0x7fff_ffff, remaining: 2 })
     );
+    // encoded_length is an HLAinteger32BE (IEEE 1516.2 4.14.10.3): 0xffffffff is -1, not a length.
+    assert!(matches!(
+        decode_from_slice::<DrinkGarnish>(&[0, 0, 0, 9, 0xff, 0xff, 0xff, 0xff, 1, 2]),
+        Err(DecoderError::InvalidValue { type_name: "HLAextendableVariantRecord", .. })
+    ));
     assert!(decode_from_slice::<DrinkGarnish>(&[0, 0, 0, 1, 0, 0, 0, 4, 0, 0]).is_err());
     assert!(decode_from_slice::<DrinkGarnish>(&[0, 0, 0, 1, 0, 0]).is_err());
     // A bad value inside the alternative is reported as such.

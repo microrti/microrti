@@ -453,7 +453,7 @@ fn put_extendable(
     alternative: &[u8],
     writer: &mut ByteWriter<'_>,
 ) -> Result<(), Fail> {
-    if u32::try_from(alternative.len()).is_err() {
+    if i32::try_from(alternative.len()).is_err() {
         let error = EncoderError::AlternativeTooLong { length: alternative.len() };
         return Err(fail(writer, Reason::Encoder(error)));
     }

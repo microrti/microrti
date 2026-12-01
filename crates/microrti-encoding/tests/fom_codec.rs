@@ -1996,9 +1996,13 @@ fn hostile_input_never_panics() {
     assert!(decoded > 1000, "only {decoded} inputs decoded");
 
     // Lengths that promise more than there is.
-    let huge_alternative = [0, 0, 0, 1, 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 1];
+    let huge_alternative = [0, 0, 0, 1, 0x7f, 0xff, 0xff, 0xff, 0, 0, 0, 1];
     let error = codec.decode("DrinkGarnish", &huge_alternative).unwrap_err();
     assert!(matches!(error.reason(), Some(Reason::Decoder(DecoderError::Truncated { .. }))), "{error}");
+    // The length is an HLAinteger32BE (IEEE 1516.2 4.14.10.3): with the high bit set it is negative.
+    let negative = [0, 0, 0, 1, 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 1];
+    let error = codec.decode("DrinkGarnish", &negative).unwrap_err();
+    assert!(matches!(error.reason(), Some(Reason::Decoder(DecoderError::InvalidValue { .. }))), "{error}");
     // An alternative that does not fill the length it announces.
     let error = codec.decode("DrinkGarnish", &[0, 0, 0, 1, 0, 0, 0, 6, 0, 0, 0, 1, 0, 0]).unwrap_err();
     assert_eq!(error.path(), Some("DrinkGarnish.HasSaltRim"));
