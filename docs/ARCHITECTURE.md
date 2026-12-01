@@ -7,6 +7,10 @@ and a federate client library that talk to each other over the standard HLA Fede
 
 This document is the contract between the crates. Change it only together with the code it describes.
 
+[![The federate process (federate code, microrti-client, and either FedProLink or EmbeddedRti), the HLA
+Federate Protocol, the RTI server process (microrti-fedpro, microrti, microrti-engine), and the base
+crates](architecture.svg)](architecture.svg)
+
 ## 1. Reference material (local, outside this repository)
 
 | What | Where |
@@ -39,7 +43,8 @@ microrti-examples  example federates and command line tools
 ```
 
 Dependency direction (no cycles): `proto <- core <- {encoding, fom, fedpro} <- engine <- server`,
-`client` depends on `proto`, `core`, `encoding`, `fedpro` and (optional feature `embedded`) `engine`.
+`client` depends on `proto` and `core`, on `fedpro` with its default feature `fedpro`, and on `engine` with
+the optional feature `embedded`.
 `encoding` depends on `fom` only with its optional feature `fom` (module `microrti_encoding::fom`: the
 FOM-driven codec `FomCodec` and its `Value` tree, used for MOM values and by tools).
 

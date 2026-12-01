@@ -1,0 +1,147 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="628" viewBox="0 0 1000 628" role="img" aria-labelledby="title desc">
+  <title id="title">MicroRTI architecture</title>
+  <desc id="desc">A federate process holds the federate code, microrti-client and one of its links: FedProLink, a
+  Federate Protocol session built on microrti-fedpro, or EmbeddedRti, the engine in the same process. The
+  Federate Protocol connects FedProLink, or any other HLA 4 federate, to the RTI server process, where
+  microrti-fedpro runs the listeners and sessions, the microrti crate holds the engine behind a lock, and
+  microrti-engine executes the services. Underneath are the base crates microrti-proto, microrti-core,
+  microrti-fom and microrti-encoding.</desc>
+  <style>
+    .cont { fill: #f1f5f7; stroke: #d3dde3; }
+    .box { fill: #ffffff; stroke: #a9bac4; }
+    .core { fill: #e7f3f8; stroke: #007fa8; stroke-width: 1.5; }
+    .other { fill: none; stroke: #a9bac4; stroke-dasharray: 5 4; }
+    .chip { fill: #ffffff; stroke: #d3dde3; }
+    text { font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; font-size: 12px; fill: #17232b; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", monospace; }
+    .muted { fill: #55656f; }
+    .accent { fill: #007fa8; }
+    .head { font-size: 14px; font-weight: 600; }
+    .small { font-size: 11px; }
+    .label { font-size: 11px; font-weight: 600; letter-spacing: 0.08em; fill: #55656f; }
+    .mid { text-anchor: middle; }
+    .link { fill: none; stroke: #7b8f9b; stroke-width: 1.5; }
+    .wire { fill: none; stroke: #007fa8; stroke-width: 2; }
+    .tip { fill: #7b8f9b; }
+    .wiretip { fill: #007fa8; }
+    @media (prefers-color-scheme: dark) {
+      .cont { fill: #131e24; stroke: #26343d; }
+      .box { fill: #18242b; stroke: #3b4e5a; }
+      .core { fill: #0f2a36; stroke: #37b3da; }
+      .other { stroke: #3b4e5a; }
+      .chip { fill: #18242b; stroke: #26343d; }
+      text { fill: #e6edf1; }
+      .muted, .label { fill: #9fb0ba; }
+      .accent { fill: #37b3da; }
+      .link { stroke: #6f8390; }
+      .wire { stroke: #37b3da; }
+      .tip { fill: #6f8390; }
+      .wiretip { fill: #37b3da; }
+    }
+  </style>
+  <defs>
+    <marker id="tip" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path class="tip" d="M0,0 L10,5 L0,10 Z"/>
+    </marker>
+    <marker id="wiretip" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path class="wiretip" d="M0,0 L10,5 L0,10 Z"/>
+    </marker>
+  </defs>
+
+  <!-- Federate process -->
+  <rect class="cont" x="16" y="16" width="340" height="412" rx="10"/>
+  <text class="label" x="32" y="38">FEDERATE PROCESS</text>
+
+  <rect class="box" x="36" y="52" width="300" height="60" rx="6"/>
+  <text class="head" x="52" y="77">Federate code</text>
+  <text class="muted" x="52" y="97">Rust, or Python via microrti-python</text>
+
+  <line class="link" x1="186" y1="112" x2="186" y2="134" marker-end="url(#tip)"/>
+
+  <rect class="box" x="36" y="136" width="300" height="100" rx="6"/>
+  <text class="head mono" x="52" y="160">microrti-client</text>
+  <text class="muted" x="52" y="182">RtiAmbassador: one method per service</text>
+  <text class="muted" x="52" y="200">FederateAmbassador: one per callback</text>
+  <text class="muted" x="52" y="218">callbacks EVOKED or IMMEDIATE</text>
+
+  <line class="link" x1="106" y1="236" x2="106" y2="258" marker-end="url(#tip)"/>
+  <line class="link" x1="266" y1="236" x2="266" y2="258" marker-end="url(#tip)"/>
+
+  <rect class="box" x="36" y="260" width="140" height="140" rx="6"/>
+  <text x="48" y="284" font-weight="600" font-size="13">EmbeddedRti</text>
+  <text class="mono accent small" x="48" y="304">microrti-engine</text>
+  <text class="muted" x="48" y="326">feature embedded:</text>
+  <text class="muted" x="48" y="344">the RTI inside</text>
+  <text class="muted" x="48" y="362">the federate's</text>
+  <text class="muted" x="48" y="380">own process</text>
+
+  <rect class="box" x="196" y="260" width="140" height="140" rx="6"/>
+  <text x="208" y="284" font-weight="600" font-size="13">FedProLink</text>
+  <text class="mono small" x="208" y="304">microrti-fedpro</text>
+  <text class="muted" x="208" y="326">default feature:</text>
+  <text class="muted" x="208" y="344">a session to any</text>
+  <text class="muted" x="208" y="362">HLA 4 RTI, with</text>
+  <text class="muted" x="208" y="380">reconnect, resume</text>
+
+  <!-- How to read the arrows -->
+  <text class="muted small mid" x="470" y="77">Arrows follow the service calls;</text>
+  <text class="muted small mid" x="470" y="93">callbacks travel back the same way.</text>
+
+  <!-- The Federate Protocol -->
+  <text class="mid" x="470" y="316" font-weight="600" font-size="12.5">HLA Federate Protocol</text>
+  <text class="muted small mid" x="470" y="334">TCP, TLS, WebSocket, WSS</text>
+  <text class="muted small mid" x="470" y="378">clause 12.13 of IEEE 1516.1</text>
+  <text class="muted small mid mono" x="470" y="394">messages: microrti-proto</text>
+
+  <!-- RTI server process -->
+  <rect class="cont" x="584" y="16" width="400" height="412" rx="10"/>
+  <text class="label" x="600" y="38">RTI SERVER PROCESS</text>
+
+  <rect class="core" x="604" y="52" width="360" height="136" rx="6"/>
+  <text class="head mono accent" x="620" y="76">microrti-engine</text>
+  <text class="mono small" x="620" y="98">Rti::call(CallRequest) → CallResponse</text>
+  <text class="mono small" x="620" y="116">Rti::take_callbacks → CallbackRequest</text>
+  <text class="muted" x="620" y="138">deterministic state machine: no I/O, no clock</text>
+  <text class="muted" x="620" y="156">services of clauses 4 to 10, MOM of clause 11</text>
+  <text class="muted" x="620" y="174">ports: SnapshotStore, ServiceReportLog</text>
+
+  <line class="link" x1="784" y1="212" x2="784" y2="190" marker-end="url(#tip)"/>
+
+  <rect class="box" x="604" y="212" width="360" height="78" rx="6"/>
+  <text x="620" y="236"><tspan class="head mono">microrti</tspan><tspan class="muted" dx="10">the server binary</tspan></text>
+  <text class="muted" x="620" y="258">RID settings, one lock around the engine,</text>
+  <text class="muted" x="620" y="276">ordered callback flush, a tick thread</text>
+
+  <line class="link" x1="784" y1="314" x2="784" y2="292" marker-end="url(#tip)"/>
+
+  <rect class="box" x="604" y="314" width="360" height="94" rx="6"/>
+  <text x="620" y="338"><tspan class="head mono">microrti-fedpro</tspan><tspan class="muted" dx="10">RTI role</tspan></text>
+  <text class="muted" x="620" y="360">listeners: TCP, TLS, WebSocket, WSS</text>
+  <text class="muted" x="620" y="378">framing, heartbeats, session resume</text>
+  <text class="muted" x="620" y="396">one engine connection per session</text>
+
+  <!-- The Federate Protocol link, drawn over both process frames -->
+  <line class="wire" x1="338" y1="356" x2="602" y2="356" marker-start="url(#wiretip)" marker-end="url(#wiretip)"/>
+
+  <!-- Other federates -->
+  <rect class="other" x="16" y="452" width="340" height="56" rx="8"/>
+  <text x="32" y="476" font-weight="600" font-size="13">Any other HLA 4 federate</text>
+  <text class="muted" x="32" y="496">Federate Protocol client, in any language</text>
+  <path class="link" d="M356,480 H784 V410" marker-end="url(#tip)"/>
+  <text class="muted small mid" x="470" y="472">Federate Protocol</text>
+
+  <!-- Base crates -->
+  <text class="label" x="16" y="548">BASE CRATES</text>
+  <rect class="chip" x="16" y="560" width="230" height="52" rx="6"/>
+  <text class="mono" x="32" y="582" font-size="13">microrti-proto</text>
+  <text class="muted small" x="32" y="600">Federate Protocol messages</text>
+  <rect class="chip" x="262" y="560" width="230" height="52" rx="6"/>
+  <text class="mono" x="278" y="582" font-size="13">microrti-core</text>
+  <text class="muted small" x="278" y="600">exceptions, logical time</text>
+  <rect class="chip" x="508" y="560" width="230" height="52" rx="6"/>
+  <text class="mono" x="524" y="582" font-size="13">microrti-fom</text>
+  <text class="muted small" x="524" y="600">FOM modules, merged FDD, MIM</text>
+  <rect class="chip" x="754" y="560" width="230" height="52" rx="6"/>
+  <text class="mono" x="770" y="582" font-size="13">microrti-encoding</text>
+  <text class="muted small" x="770" y="600">HLA data encoding</text>
+</svg>
