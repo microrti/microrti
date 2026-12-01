@@ -513,7 +513,8 @@ holds, `src/federation/hold.rs` keeps callbacks back during a save or a restore.
   `Membership` of the connection are bound anew, nothing else that is keyed by `ConnId` or kept outside
   of `Federation` is. Do not keep copies of federation state elsewhere.
 * The snapshot store belongs to the `Rti`: `Rti::set_snapshot_store(Box<dyn SnapshotStore>)`, in memory
-  by default.
+  by default; the `microrti` server gives it a `FileSnapshotStore` (one file per save) when its RID names a
+  `save_directory`.
 * Time management: `TimeView` reads the scheduler facts needed for save validation and initiation.
   The time commit updates those facts and calls `coordination_time_state_changed()` before releasing
   the grants held for the save.

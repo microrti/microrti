@@ -12,6 +12,21 @@ fixed or, when the standard requires the current behaviour, explained.
 
 ### Added
 
+- **Federation saves in files (`microrti`)**: the RID key `save_directory` and the option
+  `--save-directory` keep every federation save in a file of that directory, so that it outlives the
+  federation execution and the RTI process (IEEE 1516.1-2025, 4.1.2), and Request Federation Restore
+  reads it back, also after a restart. A file name is made of the readable characters of the federation
+  execution name and of the save label and a SHA-256 of both: no name chosen by a federate becomes a
+  path, and two keys never share a file, also on a file system that ignores case. A save is written to a
+  temporary file, synchronized and renamed. The RTI creates the directory at start and does not start
+  (exit status 2) when it cannot write in it; `microrti check-config` shows the key and refuses a path
+  that is not a directory. A save that cannot be written ends with Federation Not Saved
+  (`RTI_UNABLE_TO_SAVE`), a file that cannot be read or decoded is refused through Confirm Federation
+  Restoration Request; both are logged. Without the key, saves stay in memory as before, and the server
+  says so once in its log at start.
+- `microrti::FileSnapshotStore`, the store behind `save_directory`, for applications that start the
+  server with an engine of their own (`RtiServer::start_with_rti` does not apply `save_directory`);
+  `microrti` re-exports `SnapshotStore` and `SnapshotError` of `microrti-engine`.
 - `microrti-cli monitor` and `send` read the current FDD of the federation execution from the RTI, the MOM
   attribute `HLAcurrentFDD` of `HLAmanager.HLAfederation` (IEEE 1516.1-2025 4.1.4.2), when no `--fom` is
   given, and decode and encode values with it. `--fom` still takes precedence.
@@ -27,6 +42,10 @@ fixed or, when the standard requires the current behaviour, explained.
 
 ### Changed
 
+- **Incompatible for users of the `microrti` library**: `ServerSettings` has a new public field
+  `save_directory` (`None` by default); code that builds it with a struct literal without
+  `..ServerSettings::default()` must add it. `microrti` depends on `ring` directly (for SHA-256); it was
+  already built for TLS.
 - **Incompatible for users of the `microrti-fedpro` API**: new variants `frame::Message::Oversized` and
   `FedProError::MessageTooLarge`. A Federate Protocol call larger than the RTI's `max_message_size` (a
   Create Federation Execution with large FOM modules, for example) no longer ends the federate's session:

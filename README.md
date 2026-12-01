@@ -80,6 +80,11 @@ log_level = "info"
 rti_timeout_heart = 180
 rti_timeout_purge = 300
 
+# Federation saves (IEEE 1516.1-2025, 4.1.2): one file per save in this directory, read back by Request
+# Federation Restore, also after the RTI was stopped and started again. Without this key, saves are
+# kept in memory and are lost when the RTI stops.
+save_directory = "/var/lib/microrti/saves"
+
 # The certificate of the tls and wss listeners (or `tls_self_signed = true` for encryption only).
 tls_certificate_chain = "certs/rti-chain.pem"
 tls_private_key = "certs/rti-key.pem"
@@ -208,6 +213,15 @@ What is not established:
 * The 14 read services of the switches of clause 10 answer during a save, as their clauses say (10.34.3
   and 10.34.5, and the same subclauses of the other thirteen), whereas the official Java and C++ APIs
   declare `SaveInProgress` for them.
+* Federation saves outlive the RTI only when its RID names a `save_directory`; by default they are kept in
+  memory, as an RTI embedded in a federate (`microrti-client`, feature `embedded`) keeps them. A file holds
+  the snapshot format of the version that wrote it: a save written by a version with another snapshot
+  format is refused by Request Federation Restore, there is no migration.
+* On macOS, `microrti` refuses to listen on a port that another program already serves on an overlapping
+  address (127.0.0.1:15164 while 0.0.0.0:15164 is taken, or the reverse), but it cannot tell when a
+  wildcard address is asked for while another program listens on the same port of a specific,
+  non-loopback address: both then listen and each receives part of the connections. Linux refuses all
+  these cases by itself.
 * The engine runs behind one lock; the 20-federate load test (`crates/microrti-examples/tests/load.rs`)
   reaches about 6 500 interactions sent per second in a release build on a laptop.
 
