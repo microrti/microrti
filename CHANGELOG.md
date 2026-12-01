@@ -7,6 +7,15 @@ for what counts as a breaking change.
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-01
+
+No change to the code: this release carries documentation only.
+
+### Added
+
+- `docs/ARCHITECTURE.md` shows in a second diagram, in section 7, the RTI embedded in the federate's
+  process (feature `embedded` of `microrti-client`): federates, hub, engine and tick thread.
+
 ### Changed
 
 - The architecture diagram of `docs/ARCHITECTURE.md` is now a Mermaid diagram written in the document,

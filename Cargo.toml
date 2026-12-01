@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.2.1"
+version = "0.2.2"
 edition = "2024"
 rust-version = "1.88"
 keywords = ["hla", "rti", "simulation", "ieee-1516", "federate"]
@@ -13,14 +13,14 @@ repository = "https://github.com/microrti/microrti"
 
 [workspace.dependencies]
 # internal crates
-microrti-proto = { path = "crates/microrti-proto", version = "0.2.1" }
-microrti-core = { path = "crates/microrti-core", version = "0.2.1" }
-microrti-encoding = { path = "crates/microrti-encoding", version = "0.2.1" }
-microrti-fom = { path = "crates/microrti-fom", version = "0.2.1" }
-microrti-fedpro = { path = "crates/microrti-fedpro", version = "0.2.1" }
-microrti-engine = { path = "crates/microrti-engine", version = "0.2.1" }
-microrti-client = { path = "crates/microrti-client", version = "0.2.1" }
-microrti = { path = "crates/microrti", version = "0.2.1" }
+microrti-proto = { path = "crates/microrti-proto", version = "0.2.2" }
+microrti-core = { path = "crates/microrti-core", version = "0.2.2" }
+microrti-encoding = { path = "crates/microrti-encoding", version = "0.2.2" }
+microrti-fom = { path = "crates/microrti-fom", version = "0.2.2" }
+microrti-fedpro = { path = "crates/microrti-fedpro", version = "0.2.2" }
+microrti-engine = { path = "crates/microrti-engine", version = "0.2.2" }
+microrti-client = { path = "crates/microrti-client", version = "0.2.2" }
+microrti = { path = "crates/microrti", version = "0.2.2" }
 
 # external crates (declare every external dependency here, once)
 anyhow = "1"
