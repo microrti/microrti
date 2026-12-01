@@ -274,7 +274,7 @@ As found on 2026-11-23; none of them was downloaded.
 
 - **VTMAK/Python-Federate-Protocol** (GitHub): federate side in Python, made for the MAK RTI. No licence
   file was seen in the repository listing.
-- **MAK RTI 5** and **Pitch pRTI**: commercial RTIs with a Federate Protocol server.
+- **MAK RTI 5** and other commercial RTIs with a Federate Protocol server.
 - **Fora.Rti** (NuGet, .NET, binary): an RTI with a Federate Protocol server; its notes say it was
   verified with FedProClient. Licence not examined.
 - **@hla4ts** (npm, TypeScript): mirrors the Pitch client, so not independent.
