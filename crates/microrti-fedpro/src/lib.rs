@@ -66,6 +66,8 @@ mod link;
 pub mod seq;
 pub mod server;
 pub mod transport;
+#[cfg(test)]
+mod wrap_tests;
 
 pub use client::{
     Callback, CallbackResponder, CallbackStream, ClientSession, PendingCall, SessionState, StateEvents,

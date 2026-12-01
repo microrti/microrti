@@ -236,6 +236,8 @@ struct ServerContext {
     config: Arc<ServerConfig>,
     shared: Arc<Shared>,
     service: Arc<dyn RtiService>,
+    /// The number of the first message of each session.
+    first_sequence_number: SequenceNumber,
     /// Dropped by every task when it ends; `serve` waits for that.
     _alive: mpsc::Sender<()>,
 }
@@ -252,6 +254,7 @@ pub struct Server {
     config: Arc<ServerConfig>,
     listeners: Vec<Listener>,
     shared: Arc<Shared>,
+    first_sequence_number: SequenceNumber,
 }
 
 impl fmt::Debug for Server {
@@ -274,13 +277,26 @@ impl Server {
             shutdown,
             random: rustls::crypto::ring::default_provider().secure_random,
         };
-        Ok(Server { config: Arc::new(config), listeners, shared: Arc::new(shared) })
+        Ok(Server {
+            config: Arc::new(config),
+            listeners,
+            shared: Arc::new(shared),
+            first_sequence_number: FIRST_RTI_SEQUENCE_NUMBER,
+        })
     }
 
     /// The bound addresses, in the order of the configured listeners (with the ports the system chose
     /// where port 0 was requested).
     pub fn local_addrs(&self) -> Vec<SocketAddr> {
         self.listeners.iter().map(Listener::local_addr).collect()
+    }
+
+    /// Numbers the messages of every session from `first` instead of 1: the tests of the wrap-around
+    /// after `2^31 - 1` start close to it.
+    #[cfg(test)]
+    pub(crate) fn numbering_from(mut self, first: SequenceNumber) -> Server {
+        self.first_sequence_number = first;
+        self
     }
 
     /// A handle to observe and stop the server once it serves.
@@ -293,9 +309,10 @@ impl Server {
     /// On shutdown every session is ended ([`CloseReason::Lost`] with [`LossCause::Shutdown`]) and its
     /// connection closed; the call returns when the sessions are gone and the service was told.
     pub async fn serve(self, service: Arc<dyn RtiService>) -> Result<(), FedProError> {
-        let Server { config, listeners, shared } = self;
+        let Server { config, listeners, shared, first_sequence_number } = self;
         let (alive, mut all_ended) = mpsc::channel::<()>(1);
-        let context = ServerContext { config, shared: shared.clone(), service, _alive: alive };
+        let context =
+            ServerContext { config, shared: shared.clone(), service, first_sequence_number, _alive: alive };
         for listener in listeners {
             tokio::spawn(accept_loop(listener, context.clone()));
         }
@@ -553,6 +570,7 @@ impl Session {
         let (callback_tx, callback_rx) = mpsc::unbounded_channel();
         let now = Instant::now();
         let peer = stream.peer_addr();
+        let counter = SequenceCounter::starting_at(context.first_sequence_number);
         let mut session = Session {
             id,
             shutdown: context.shared.shutdown.subscribe(),
@@ -564,7 +582,7 @@ impl Session {
             callbacks: callback_rx,
             _callback_queue: callback_tx.clone(),
             link: Some(Link::spawn(stream)),
-            counter: SequenceCounter::starting_at(FIRST_RTI_SEQUENCE_NUMBER),
+            counter,
             last_received: None,
             unanswered: VecDeque::new(),
             callbacks_taken: 0,
