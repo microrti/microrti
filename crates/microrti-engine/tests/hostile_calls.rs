@@ -472,3 +472,141 @@ fn hostile_service_requests_never_panic_and_the_rti_goes_on() {
         assert!(exceptions < answered * 98 / 100, "{exceptions} of {answered} requests refused");
     }
 }
+
+// --- saved federation states read back -------------------------------------------------------------------
+
+/// A federation execution with some state to save: two federates, a published and subscribed class with
+/// a registered and updated instance, an interaction class, a pending point; saved under the label `S`. Returns the federates and the bytes of the save.
+fn saved_federation(rti: &TestRti) -> ([TestFederate; 2], Vec<u8>) {
+    let [a, b] = rti.restaurant("F");
+    let soda = a.publish("Food.Drink.Soda", &["NumberCups", "Flavor"]);
+    let cups = a.attribute(soda, "NumberCups");
+    b.subscribe("Food.Drink", &["NumberCups"]);
+    let instance = a.register_named("Food.Drink.Soda", "soda-1");
+    a.update(instance, &[(cups, "3")], "before");
+    a.publish_interaction("CustomerTransactions.FoodServed");
+    b.subscribe_interaction("CustomerTransactions");
+    a.call_ok(proto::RegisterFederationSynchronizationPointRequest {
+        synchronization_point_label: "P".into(),
+        user_supplied_tag: Bytes::new(),
+    });
+    a.callbacks();
+    b.callbacks();
+    a.call_ok(proto::RequestFederationSaveRequest { label: "S".into() });
+    for federate in [&a, &b] {
+        federate.call_ok(proto::FederateSaveBegunRequest {});
+        federate.call_ok(proto::FederateSaveCompleteRequest {});
+    }
+    a.callbacks();
+    b.callbacks();
+    let bytes = rti
+        .with_rti(|rti| rti.snapshot_store().load("F", "S"))
+        .expect("the store answers")
+        .expect("the save is stored");
+    ([a, b], bytes)
+}
+
+/// A damaged copy of a save: mostly its body (the magic and the format version kept, so that decoding
+/// gets somewhere), sometimes its envelope too, sometimes another file altogether.
+fn damaged_save(rng: &mut Rng, good: &[u8]) -> Vec<u8> {
+    const ENVELOPE: usize = 9;
+    match rng.below(10) {
+        0 => {
+            let mut bytes = good.to_vec();
+            mutate(rng, &mut bytes);
+            bytes
+        }
+        1 => {
+            let len = rng.size(64);
+            rng.bytes(len)
+        }
+        _ => {
+            let mut body = good[ENVELOPE..].to_vec();
+            // Mostly octets replaced in place, which keep every length and let decoding go deep.
+            for _ in 0..rng.below(4) + 1 {
+                if rng.one_in(3) {
+                    mutate(rng, &mut body);
+                } else if !body.is_empty() {
+                    let at = rng.below(body.len());
+                    let random = rng.next_u64() as u8;
+                    body[at] = *rng.pick(&[0, 1, 2, 0x7f, 0x80, 0xff, random]);
+                }
+            }
+            let mut bytes = good[..ENVELOPE].to_vec();
+            bytes.extend(body);
+            bytes
+        }
+    }
+}
+
+#[test]
+fn damaged_saves_are_refused_or_restored_and_the_rti_goes_on() {
+    let pool = schema();
+    let call_request = pool.get_message_by_name(&format!("{PACKAGE}.CallRequest")).expect("CallRequest");
+    let call_response = pool.get_message_by_name(&format!("{PACKAGE}.CallResponse")).expect("CallResponse");
+    let (mut refused, mut restored) = (0usize, 0usize);
+    let report = Campaign::new("engine-saves", 60).run(|rng, _| {
+        let rti = TestRti::new();
+        let ([a, b], good) = saved_federation(&rti);
+        // Now and then the intact save, which must be restored: the witness that restores do happen.
+        let intact = rng.one_in(10);
+        let bytes = if intact { good.clone() } else { damaged_save(rng, &good) };
+        rti.with_rti(|rti| rti.snapshot_store_mut().store("F", "S", &bytes)).expect("stored");
+        // The restore: refused at once (4.28), or begun; then every federate completes its part.
+        let requester = if rng.one_in(2) { &a } else { &b };
+        requester.call_message(proto::CallRequest {
+            call_request: Some(
+                proto::RequestFederationRestoreRequest { label: "S".into() }.into_call_request(),
+            ),
+        });
+        let mut told = requester.callbacks();
+        if told.iter().any(|callback| matches!(callback, Callback::InitiateFederateRestore(_))) {
+            for federate in [&a, &b] {
+                federate.call_message(proto::CallRequest {
+                    call_request: Some(proto::FederateRestoreCompleteRequest {}.into_call_request()),
+                });
+            }
+            told.extend(requester.callbacks());
+        }
+        // Refused at once (4.28) or after the confirmation (`RTI_UNABLE_TO_RESTORE`), or restored.
+        if told.iter().any(|callback| matches!(callback, Callback::FederationRestored(_))) {
+            restored += 1;
+        } else {
+            assert!(!intact, "the intact save was not restored: {told:?}");
+            refused += 1;
+        }
+        a.callbacks();
+        b.callbacks();
+        // Whatever was restored is used: services of every kind from both federates.
+        let mut generator = Generator { rng: Rng::new(rng.next_u64()), pool: Pool::new() };
+        for _ in 0..60 {
+            let federate = if generator.rng.one_in(2) { &a } else { &b };
+            let Some(request) = request(&mut generator, &call_request) else { continue };
+            let response = federate.call_message(request);
+            assert!(response.call_response.is_some(), "a response without content");
+            if let Ok(dynamic) =
+                DynamicMessage::decode(call_response.clone(), response.encode_to_vec().as_slice())
+            {
+                harvest(&mut generator.pool, &dynamic);
+            }
+            for callback in federate.callbacks() {
+                let _ = callback;
+            }
+            if generator.rng.one_in(20) {
+                rti.tick();
+            }
+        }
+        for federate in [&a, &b] {
+            federate.lose("end of the case");
+            federate.close();
+        }
+    });
+    eprintln!("engine-saves: {refused} damaged saves refused, {restored} restored, of {}", report.cases);
+    if report.cases >= 50 {
+        // Both ends are reached: damage that is detected, and damage that decodes.
+        assert!(
+            refused > report.cases as usize / 10 && restored > 0,
+            "{refused} refused, {restored} restored"
+        );
+    }
+}

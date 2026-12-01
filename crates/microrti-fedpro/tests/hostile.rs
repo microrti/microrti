@@ -6,6 +6,7 @@
 //! The campaigns use the harness of `tests/fuzz/mod.rs`: `MICRORTI_FUZZ_ITERATIONS`, `MICRORTI_FUZZ_SEED`
 //! and `MICRORTI_FUZZ_CASE` set their length, their seed and replay one case.
 
+mod common;
 mod fuzz;
 
 use bytes::Bytes;
@@ -673,6 +674,8 @@ async fn hostile_rti_case(rng: &mut Rng, samples: &[Vec<u8>]) {
     config.fed_timeout_reconnect = Duration::from_millis(200);
     config.reconnect_interval = Duration::from_millis(20);
     config.terminate_timeout = Duration::from_millis(300);
+    // Small limits now and then: call responses and callbacks of the script arrive oversized.
+    config.max_message_size = *rng.pick(&[64, 300, 4096, DEFAULT_MAX_MESSAGE_SIZE, DEFAULT_MAX_MESSAGE_SIZE]);
     let connected = step("the session start-up", microrti_fedpro::ClientSession::connect(config)).await;
     if let Ok((client, mut callbacks)) = connected {
         let answering = tokio::spawn(async move {
@@ -714,4 +717,151 @@ async fn a_federate_survives_a_hostile_rti() {
         assert_eq!(fuzz::panics(), before, "a task panicked; {}", campaign.replay_hint(number));
     }
     eprintln!("fedpro-hostile-rti: {} cases in {:?}", campaign.numbers().count(), started.elapsed());
+}
+
+// --- an RTI against hostile WebSocket peers --------------------------------------------------------------
+
+/// What a hostile federate sends in its session: calls, heartbeats, callback responses and the end of
+/// the session, numbered in order most of the time, mixed with the pieces of a hostile stream.
+fn federate_script(rng: &mut Rng, samples: &[Vec<u8>], session: u64) -> Vec<u8> {
+    let mut script = Vec::new();
+    let mut number = 0u32;
+    for _ in 0..rng.below(10) + 1 {
+        number = if rng.one_in(10) { rng.next_u32() & 0x7fff_ffff } else { number + 1 };
+        let in_response_to = rng.below(6) as u32;
+        let message = match rng.below(10) {
+            0..=4 => Message::CallRequest(Bytes::from(payload(rng, samples))),
+            5 => Message::Heartbeat,
+            6 => Message::CallbackResponse { in_response_to, response: Bytes::from(payload(rng, samples)) },
+            7 => Message::TerminateSession,
+            _ => {
+                script.extend(hostile_stream(rng, samples));
+                continue;
+            }
+        };
+        let frame = Frame::new(SequenceNumber::new(number).expect("31 bits"), session, None, message);
+        script.extend_from_slice(&frame.encode().expect("encodes"));
+    }
+    script
+}
+
+/// Largest message the RTI of the WebSocket campaign accepts.
+const WS_MAX_MESSAGE_SIZE: usize = 4096;
+
+async fn websocket_peer(rng: &mut Rng, url: &str, samples: &[Vec<u8>]) {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+    let (mut websocket, _) = step("the WebSocket handshake", tokio_tungstenite::connect_async(url))
+        .await
+        .expect("WebSocket handshake");
+    let mut decoder = Decoder::new(DEFAULT_MAX_MESSAGE_SIZE);
+    let script = if rng.one_in(5) {
+        hostile_stream(rng, samples)
+    } else {
+        let request = Frame {
+            sequence_number: Some(SequenceNumber::ZERO),
+            session_id: 0,
+            last_received: None,
+            message: Message::NewSession { protocol_version: 1 },
+        }
+        .encode()
+        .expect("encodes");
+        let cut = rng.below(request.len());
+        for piece in [request.slice(..cut), request.slice(cut..)] {
+            websocket.send(WsMessage::Binary(piece)).await.expect("send the new session request");
+        }
+        let status = loop {
+            match step("the new session status", websocket.next()).await {
+                Some(Ok(WsMessage::Binary(data))) => {
+                    decoder.feed(&data);
+                    if let Some(frame) = decoder.decode().expect("the RTI sends well-formed messages") {
+                        break frame;
+                    }
+                }
+                Some(Ok(WsMessage::Text(_))) => panic!("the RTI sent a text frame"),
+                Some(Ok(_)) => {}
+                Some(Err(error)) => panic!("no new session status: {error}"),
+                None => panic!("no new session status: the connection was closed"),
+            }
+        };
+        assert_eq!(status.message, Message::NewSessionStatus { status: NewSessionStatus::Success });
+        federate_script(rng, samples, status.session_id)
+    };
+    // The script in binary messages of any size, with control frames, text frames and messages far above
+    // the limit now and then.
+    let mut at = 0;
+    while at < script.len() {
+        let end = (at + rng.size(80).max(1)).min(script.len());
+        let message = match rng.below(40) {
+            0 => WsMessage::Text("not the protocol".into()),
+            1 => WsMessage::Ping(Bytes::from_static(b"ping")),
+            2 => WsMessage::Pong(Bytes::new()),
+            3 => WsMessage::Binary(Bytes::from(vec![0u8; WS_MAX_MESSAGE_SIZE + 1024 * 1024 + 1])),
+            _ => {
+                let piece = Bytes::copy_from_slice(&script[at..end]);
+                at = end;
+                WsMessage::Binary(piece)
+            }
+        };
+        if websocket.send(message).await.is_err() {
+            break; // The RTI has ended the session already.
+        }
+    }
+    if rng.one_in(4) {
+        // A peer that has said everything may also just leave.
+        return;
+    }
+    // A peer that follows the protocol may stay as long as it likes: this one closes the connection
+    // (12.13.5.2), and whatever the RTI sends until it closes its side is binary and well formed.
+    let _ = websocket.close(None).await;
+    loop {
+        match step("the end of the connection", websocket.next()).await {
+            Some(Ok(WsMessage::Binary(data))) => {
+                decoder.feed(&data);
+                while decoder.decode().expect("the RTI sends well-formed messages").is_some() {}
+            }
+            Some(Ok(WsMessage::Text(_))) => panic!("the RTI sent a text frame"),
+            Some(Ok(WsMessage::Close(_))) | Some(Err(_)) | None => break,
+            Some(Ok(_)) => {}
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_rti_survives_hostile_websocket_peers_and_serves_the_others() {
+    use std::time::Duration;
+
+    fuzz::watch_panics();
+    let before = fuzz::panics();
+    let mut config =
+        microrti_fedpro::ServerConfig::new(vec![microrti_fedpro::ListenerConfig::ws(common::loopback())]);
+    config.max_message_size = WS_MAX_MESSAGE_SIZE;
+    config.rti_timeout_purge = Duration::from_millis(200);
+    config.handshake_timeout = Duration::from_secs(3);
+    let server = common::TestServer::start(config).await;
+    let port = server.addr().port();
+    let url = format!("ws://127.0.0.1:{port}/");
+    let samples = sample_payloads();
+    let campaign = Campaign::new("fedpro-websocket-peers", 60);
+    for number in campaign.numbers() {
+        let mut rng = campaign.rng(number);
+        let peer = websocket_peer(&mut rng, &url, &samples);
+        if let Err(panic) = futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(peer)).await {
+            eprintln!("{}", campaign.replay_hint(number));
+            std::panic::resume_unwind(panic);
+        }
+        assert_eq!(fuzz::panics(), before, "a task of the RTI panicked; {}", campaign.replay_hint(number));
+    }
+    // Every hostile session ends, and a federate that follows the rules is served.
+    common::wait_until("every hostile session is gone", || server.handle.session_count() == 0).await;
+    let endpoint = Endpoint::ws("127.0.0.1", port);
+    let (client, _callbacks) =
+        microrti_fedpro::ClientSession::connect(common::client_config(endpoint)).await.expect("a session");
+    let response = client.call(common::echo_request("afterwards")).await.expect("a response");
+    assert_eq!(common::echoed(&response), "afterwards");
+    client.terminate().await.expect("terminated");
+    let service = server.stop().await;
+    assert!(service.violations().is_empty(), "{:?}", service.violations());
+    assert_eq!(fuzz::panics(), before, "a task of the RTI panicked");
 }

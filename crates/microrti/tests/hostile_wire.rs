@@ -6,6 +6,9 @@
 //! what the server sends is well formed, every hostile session is gone after `RTI_TIMEOUT_PURGE`, and a
 //! federate that follows the rules is served normally afterwards.
 //!
+//! Then the save files of a server with a save directory are replaced by damaged ones under a live
+//! federation: a restore is refused or restores what still decodes, and the federation goes on.
+//!
 //! One test only in this file: the panic hook is global to the process.
 //! The campaign uses the harness of `tests/fuzz/mod.rs` (`MICRORTI_FUZZ_ITERATIONS`, `MICRORTI_FUZZ_SEED`,
 //! `MICRORTI_FUZZ_CASE`).
@@ -20,6 +23,7 @@ use std::time::{Duration, Instant};
 use common::{Federate, TestRti, basic_scenario};
 use fuzz::{Campaign, Rng, mutate};
 use microrti::TransportKind;
+use microrti_client::{Callback, CallbackModel, FomModule, ResignAction};
 use microrti_fedpro::SequenceNumber;
 use microrti_fedpro::frame::{Decoder, Frame, Message, NewSessionStatus};
 use microrti_proto::prost::bytes::Bytes;
@@ -153,7 +157,12 @@ fn session_script(rng: &mut Rng, session: u64, calls: &[CallRequest]) -> Vec<u8>
                 }
                 let random = rng.next_u32();
                 let in_response_to = *rng.pick(&[0, 1, 2, 3, 5, 8, 0x8000_0000, random]);
-                Message::CallbackResponse { in_response_to, response: Bytes::from(response.encode_to_vec()) }
+                let mut response = response.encode_to_vec();
+                if rng.one_in(20) {
+                    // Larger than the maximum message size of the server: counted as a failed callback.
+                    response = vec![0x12; MAX_MESSAGE_SIZE + rng.below(4096)];
+                }
+                Message::CallbackResponse { in_response_to, response: Bytes::from(response) }
             }
             16 => Message::TerminateSession,
             17 => Message::ResumeRequest {
@@ -355,6 +364,120 @@ fn hostile_peer(rng: &mut Rng, address: SocketAddr, calls: &[CallRequest]) {
     }
 }
 
+/// How many callbacks of `federate` satisfy `predicate`.
+fn count(federate: &Federate, predicate: impl Fn(&Callback) -> bool) -> usize {
+    federate.callbacks().iter().filter(|callback| predicate(callback)).count()
+}
+
+/// Waits until `federate` has more than `before` callbacks that satisfy `predicate`.
+fn wait_more(federate: &Federate, what: &str, before: usize, predicate: impl Fn(&Callback) -> bool) {
+    let deadline = Instant::now() + common::WAIT;
+    while count(federate, &predicate) <= before {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        if federate.rti.callback_model() == Some(CallbackModel::Evoked) {
+            let _ =
+                federate.rti.evoke_multiple_callbacks(Duration::from_millis(5), Duration::from_millis(50));
+        } else {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+/// Save files of the server's save directory (`FileSnapshotStore`) replaced by damaged copies, cut
+/// copies, noise and the files of other saves: Request Federation Restore refuses them (4.28) or, when the
+/// damage still decodes, restores them; the RTI goes on serving the federation either way.
+fn damaged_save_files(campaign: &Campaign) -> (usize, usize) {
+    let directory = std::env::temp_dir().join(format!("microrti-hostile-saves-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    let rti = TestRti::with(|settings| settings.save_directory = Some(directory.clone()));
+    let fom = FomModule::file(concat!(env!("CARGO_MANIFEST_DIR"), "/../../fom/RestaurantFOMmodule-2025.xml"));
+    let federates: Vec<Federate> = ["A", "B"]
+        .into_iter()
+        .map(|name| {
+            let federate = Federate::connect(&rti.address(TransportKind::Tcp));
+            if name == "A" {
+                federate.rti.create_federation_execution("Saved", &fom).expect("created");
+            }
+            federate.rti.join_federation_execution_with_name(name, "test", "Saved").expect("joined");
+            federate
+        })
+        .collect();
+    let saved = |callback: &Callback| matches!(callback, Callback::FederationSaved);
+    let instructed = |callback: &Callback| matches!(callback, Callback::InitiateFederateSave { .. });
+    let before: Vec<usize> = federates.iter().map(|federate| count(federate, instructed)).collect();
+    federates[0].rti.request_federation_save("S").expect("save requested");
+    for (federate, before) in federates.iter().zip(&before) {
+        wait_more(federate, "the instruction to save", *before, instructed);
+        federate.rti.federate_save_begun().expect("save begun");
+        federate.rti.federate_save_complete().expect("save complete");
+    }
+    for federate in &federates {
+        wait_more(federate, "the end of the save", 0, saved);
+    }
+    let file = microrti::FileSnapshotStore::open(&directory).expect("the store").path_of("Saved", "S");
+    let good = std::fs::read(&file).expect("the save file");
+    let (mut refused, mut restored) = (0, 0);
+    let answered = |callback: &Callback| {
+        matches!(
+            callback,
+            Callback::RequestFederationRestoreSucceeded { .. }
+                | Callback::RequestFederationRestoreFailed { .. }
+        )
+    };
+    let succeeded =
+        |callback: &Callback| matches!(callback, Callback::RequestFederationRestoreSucceeded { .. });
+    let to_restore = |callback: &Callback| matches!(callback, Callback::InitiateFederateRestore { .. });
+    let ended = |callback: &Callback| {
+        matches!(callback, Callback::FederationRestored | Callback::FederationNotRestored { .. })
+    };
+    for number in campaign.numbers() {
+        let mut rng = campaign.rng(number);
+        let mut bytes = good.clone();
+        match rng.below(4) {
+            0 => bytes.truncate(rng.below(bytes.len())),
+            1 => {
+                let len = rng.size(64);
+                bytes = rng.bytes(len);
+            }
+            _ => {
+                for _ in 0..rng.below(4) + 1 {
+                    let at = 9 + rng.below(bytes.len() - 9);
+                    bytes[at] = rng.next_u64() as u8;
+                }
+            }
+        }
+        std::fs::write(&file, &bytes).expect("write the damaged save");
+        let requester = &federates[rng.below(2)];
+        let [answers, successes] = [count(requester, answered), count(requester, succeeded)];
+        let progress: Vec<(usize, usize)> =
+            federates.iter().map(|federate| (count(federate, to_restore), count(federate, ended))).collect();
+        requester.rti.request_federation_restore("S").expect("restore requested");
+        wait_more(requester, "the answer to the restore request", answers, answered);
+        if count(requester, succeeded) > successes {
+            restored += 1;
+            for (federate, (instructions, _)) in federates.iter().zip(&progress) {
+                wait_more(federate, "the instruction to restore", *instructions, to_restore);
+                federate.rti.federate_restore_complete().expect("restore complete");
+            }
+            for (federate, (_, ends)) in federates.iter().zip(&progress) {
+                wait_more(federate, "the end of the restore", *ends, ended);
+            }
+        } else {
+            refused += 1;
+        }
+        // The federation is served after the restore or its refusal.
+        let class = federates[0].rti.get_object_class_handle("HLAobjectRoot.Food.Drink.Soda");
+        assert!(class.is_ok(), "{}: {class:?}", campaign.replay_hint(number));
+    }
+    for federate in federates {
+        let _ = federate.rti.resign_federation_execution(ResignAction::CancelThenDeleteThenDivest);
+        federate.disconnect();
+    }
+    rti.shutdown();
+    let _ = std::fs::remove_dir_all(&directory);
+    (refused, restored)
+}
+
 #[test]
 fn a_real_server_survives_hostile_peers_and_serves_the_others() {
     fuzz::watch_panics();
@@ -388,4 +511,9 @@ fn a_real_server_survives_hostile_peers_and_serves_the_others() {
     }
     assert_eq!(fuzz::panics(), before, "a thread of the server panicked");
     rti.shutdown();
+
+    let (refused, restored) = damaged_save_files(&Campaign::new("server-save-files", 40));
+    eprintln!("server-save-files: {refused} damaged save files refused, {restored} restored");
+    assert!(refused > 0, "no damaged save file was refused");
+    assert_eq!(fuzz::panics(), before, "a thread of the server panicked");
 }
