@@ -7,6 +7,85 @@ for what counts as a breaking change.
 
 ## [Unreleased]
 
+Corrections found while writing the documentation of the site: every finding was reproduced first, then
+fixed or, when the standard requires the current behaviour, explained.
+
+### Added
+
+- `microrti-cli monitor` and `send` read the current FDD of the federation execution from the RTI, the MOM
+  attribute `HLAcurrentFDD` of `HLAmanager.HLAfederation` (IEEE 1516.1-2025 4.1.4.2), when no `--fom` is
+  given, and decode and encode values with it. `--fom` still takes precedence.
+- `microrti-engine`: `Rti::federate_name(conn)`, the name of the federate joined on a connection, the one
+  the RTI chose when the federate gave none (4.11).
+- `microrti-client`: the provided method `RtiLink::configuration_usage` and the type `ConfigurationUsage`;
+  `FedProOptions::apply_usable_settings`; `microrti-core`: the module `settings`.
+- `microrti-fedpro`: `ServerTls::check` and `ServerTls::private_key_is_encrypted`; `microrti check-config`
+  now checks that TLS can use the certificate and the private key.
+- `microrti`: a RID string value written without quotes gets a hint in the error, for example
+  ``hint: `log_level` takes a string, written in quotes: log_level = "info"``, where TOML only said
+  "invalid float, expected `inf`".
+
+### Changed
+
+- **Incompatible for users of the `microrti-fedpro` API**: new variants `frame::Message::Oversized` and
+  `FedProError::MessageTooLarge`. A Federate Protocol call larger than the RTI's `max_message_size` (a
+  Create Federation Execution with large FOM modules, for example) no longer ends the federate's session:
+  the RTI reads the message to its end without keeping it and answers with `RTIinternalError` naming the
+  size, the limit and the setting; the call is not executed and the session goes on (12.13.4.6 b) 3; the
+  standard sets no size limit, 12.13.4.5). The federate side does the same with a response larger than its
+  own limit. A callback request larger than the federate's limit still ends the session, with a message
+  that says so. Over WebSocket a message more than 1 MiB above the limit still closes the connection.
+- Connect: the `ConfigurationResult` a federate receives is completed by `microrti-client` with what its
+  link did (4.2): `address_used` is true when the Federate Protocol link reached the RTI at the given
+  address (or the address scheme chose the connector), and the `FED_*`/`TLS_*` keys it applied give
+  `SettingsApplied` and are named in the message.
+- Connect: an unknown `FED_*`/`TLS_*` key or an unusable value no longer fails Connect with
+  `ConnectionFailed`: the connection is made and the result is `SettingsFailedToParse` with the line and
+  the reason (4.2). An unusable `TLS_TRUST_ANCHORS` on `tls://` or `wss://` still fails, so that
+  certificate validation is never dropped silently.
+- The RTI no longer says "the RTI address is not used" nor reports the federate-side settings as ignored;
+  it names the other keys it ignores.
+- The `microrti` log names joined, resigned and lost federates by their federate name, the one the RTI
+  chose included, and by their federate type (`federate=HLAfederate-2 federate_type=microrti-cli`).
+- Services refused by the authorization service (`Unauthorized`, `InvalidCredentials`, 4.1.7) are logged
+  as warnings with the address of the peer instead of at `debug`; a failed TLS handshake is logged at
+  `info` with the address of the peer, except when the peer closed the connection during it (port scans).
+- On macOS, `microrti` refuses to listen on a port another socket already serves on an overlapping address
+  (127.0.0.1:P while 0.0.0.0:P is taken, the reverse, or 0.0.0.0:P beside a dual-stack [::]:P) instead of
+  sharing it silently; a restart while old connections are in TIME_WAIT still works.
+- Tools: an unusable `--setting` is refused before connecting; an `Unauthorized` Connect with a password
+  explains that it may come from `MICRORTI_PASSWORD` and that an RTI without authorization refuses any
+  password, as 12.5 requires.
+- `restaurant demo --rti URL` runs on the RTI at that address: `--rti` implies `--external`.
+- The tools quit on a signal even when their RTI is gone: `chat`, `restaurant waiter` and `guest` and
+  `microrti-cli monitor` quit with exit status 1 when leaving has not ended two seconds after the first
+  SIGINT, SIGTERM or SIGHUP, and every tool quits at once on a second signal.
+
+### Fixed
+
+- The `microrti` binary no longer stops serving federates when nobody reads its standard error (a full
+  pipe blocked every thread that logged, and SIGTERM with them). The log is written by a thread of its own
+  (new dependency `tracing-appender`); beyond 4096 waiting lines, lines are dropped and their number is
+  logged at shutdown.
+- A certificate or private key TLS cannot use is reported with the reason and the remedy instead of
+  `failed to parse private key as RSA, ECDSA, or EdDSA`: elliptic curves given by explicit parameters
+  (what LibreSSL, the `openssl` of macOS, writes for `req -newkey ec -pkeyopt ec_paramgen_curve:P-256`),
+  X.509 version 1 certificates, encrypted keys, unsupported keys.
+- `chat` ignored Ctrl-C for up to `FED_TIMEOUT_RECONNECT` (ten minutes) once its RTI had gone.
+- A tool whose standard error nobody reads (`tool 2>&1 | head -1`) ends with exit status 1 instead of a
+  panic; counts printed by the tools agree with their noun ("1 object class").
+- The help of `microrti-cli` no longer says that reading `HLAcurrentFDD` waits for the MOM.
+- The RID example of the README set `rti_timeout_heart` to 60 s, the default heartbeat interval of a
+  federate (`FED_INT_HEART`, Table 32), so idle sessions kept turning inactive and resuming. It is now
+  180 s, and the README and `microrti.example.toml` say that the timeout must stay well above the
+  `FED_INT_HEART` of every federate.
+- docs.rs now documents `microrti_client::embedded`, `microrti_client::testing` and
+  `microrti_encoding::fom`.
+- `crates/microrti-engine/README.md` said that the Delay Subscription Evaluation switch (8.1.8) is not
+  read; the engine reads it. The guide's other sections match the code again. The README said that nothing
+  had been checked against another RTI and that the switch getters of clause 10 raise SaveInProgress
+  during a save; neither was true.
+
 ## [0.2.2] - 2026-12-01
 
 No change to the code: this release carries documentation only.
