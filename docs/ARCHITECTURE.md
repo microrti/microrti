@@ -269,6 +269,31 @@ a session lost for good gives `NotConnected` and the Connection Lost callback (4
 terminates the session and closes the transport. `EmbeddedRti` is built on `local::LocalRtiHub` and is
 itself a connector (`EmbeddedRti::ambassador()`, `EmbeddedRti::register(scheme)`).
 
+With `embedded`, the federates of one process share one RTI without a network. Each `RtiAmbassador` has a
+link of its own to the same engine, a service invocation is a function call under the lock of the hub, and
+a thread calls `Rti::tick` through the hub every 100 ms (`DEFAULT_TICK_PERIOD`). The federates share
+federation executions as they would through a server.
+
+```mermaid
+flowchart TB
+  subgraph process["One process"]
+    direction LR
+    fedA["<b>Federate A</b><br/>RtiAmbassador"]
+    fedB["<b>Federate B</b><br/>RtiAmbassador"]
+    tick["<b>Tick thread</b><br/>Rti::tick every 100 ms"]
+    subgraph embedded["EmbeddedRti: microrti-client, feature embedded"]
+      hub["<b>LocalRtiHub</b><br/>one lock around the engine,<br/>a link and a callback queue per federate"]
+      engine["<b>microrti-engine</b><br/>Rti::call, Rti::take_callbacks"]
+      hub --> engine
+    end
+    fedA -->|"function call"| hub
+    fedB -->|"function call"| hub
+    tick --> hub
+  end
+  classDef core stroke-width:2.5px
+  class engine core
+```
+
 ## 8. Server (`microrti`)
 
 A library and the binary `microrti`. `RtiServer::start(ServerSettings)` creates one engine, binds the
