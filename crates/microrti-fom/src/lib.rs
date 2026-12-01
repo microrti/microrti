@@ -26,19 +26,21 @@
 //! * **Mandatory content** (*inferred* from the OMT/FDD schemas): attributes need `transportation` and
 //!   `order`; an interaction class may not have only one of the two; transportation types need `reliable`,
 //!   update rates need `rate`. Mandatory prose elements are not enforced, unknown elements are ignored.
-//! * **Repeated definitions** (1516.2 Table 56, Annex C.2 to C.7; 1516.1 4.1.4.1): the columns named by
-//!   the rejection list of 4.1.4.1 are compared strictly; a missing upper bound (a dimension defined by
-//!   the RTI, 1516.2 4.7.2) differs from a given one. 1516.2 wants more columns identical, and 4.1.4
-//!   puts some of them in the FDD: every such column that is not prose is compared too (sharing of
-//!   object classes, interaction classes and directed interactions; data type, update type, value
-//!   required, ownership and sharing of attributes; data type of parameters; input data types of
-//!   dimensions; the rows of the time representation table). A column that a repeated definition leaves
-//!   out is unspecified, not different, and the FDD takes it from the definition that gives it
-//!   (*inferred*: 1516.2 is silent, Annex D allows incomplete documents, and the official extension
-//!   sample leaves the header of extended data types out). Prose (semantics, descriptions, update
-//!   condition, normalization, units, resolution, accuracy, interpretation) is never compared and the
-//!   first text stays: 1516.1 4.1.4.1 excludes descriptions from the reasons to reject, while 1516.2
-//!   asks for identical semantics. Scaffolding is not a definition (1516.2 Table 56).
+//! * **Repeated definitions** (1516.1 4.1.4, 4.1.4.1; 1516.2 Table 56, Annex C.2 to C.8): the RTI
+//!   considers only the FDD, whose content 4.1.4 fixes: the class structure tables (sharing included),
+//!   the directed interaction table and the dimension table complete, transportation and order of
+//!   attributes and of interaction classes, reliability of transportation types, maximum update rates
+//!   and the switches. A repeated definition must agree with the current FDD on these columns: the input
+//!   data types of a dimension are compared as a set, its normalization function without white space,
+//!   and a missing upper bound (a dimension defined by the RTI, 1516.2 4.7.2) differs from a given one.
+//!   The other columns are not compared and the first definition stays: data type, update type, update
+//!   condition, value required, ownership and sharing of attributes, data type of parameters, the time
+//!   representation table, all prose. 1516.2 Table 56 asks for more (it judges the conformance of the
+//!   assembled FOM); 1516.1 also gives parameters a transportation and order that 1516.2 gives the
+//!   class. A column a repeated definition leaves out is unspecified, not different, and is taken from a
+//!   later definition, including the sharing of an interaction class or directed interaction (*inferred*:
+//!   1516.2 is silent, Annex D allows incomplete documents, and the official extension sample leaves the
+//!   header of extended data types out). Scaffolding is not a definition (1516.2 Table 56).
 //! * **Extended merging** (1516.2 Table 56, C.2): attributes, parameters, class dimensions and directed
 //!   interactions of all definitions of a class are united. A name may not be declared twice along one
 //!   inheritance path (1516.2 4.5.2, 4.6.2).
@@ -47,8 +49,13 @@
 //!   enumerator; a value (compared as an integer) may name one enumerator only. Variant records unite
 //!   their alternatives by name, each with the union of its discriminant enumerators, but only with the
 //!   encoding `HLAextendableVariantRecord`; such a record may not use `HLAother`, and each enumerator,
-//!   alone or in a range, selects one alternative. With any other encoding all definitions must list the
-//!   same alternatives (enumerator sets are compared as sets). An extension of a type that no module
+//!   alone or in a range, selects one alternative; a definition lists an alternative once. Enumerators a
+//!   later module adds come after the known ones, in the order of the calls and of the modules of a call,
+//!   and a range is read by position in that list, so whether a range takes in an added enumerator can
+//!   depend on that order (*inferred*: 1516.2 is silent on the place of united enumerators). With any
+//!   other encoding all definitions must list the same alternatives (enumerator sets are compared as
+//!   sets). Data types are not in the FDD of 1516.1 4.1.4 but the RTI keeps them (MOM, tools) and merges
+//!   them by the rules of 1516.2. An extension of a type that no module
 //!   defines is rejected (*inferred*: 1516.2 does not say what an extension of an unknown type means; the
 //!   result would have no representation or encoding).
 //! * **Dimensions** (1516.2 4.7.2, Table 56, C.4): upper bound and value when unspecified must be equal,
@@ -61,13 +68,15 @@
 //! * **References** (1516.2 4.4.2, 4.5.2, 4.6.2, 4.7.2, 4.8, 4.14): transportation types, dimensions,
 //!   data types, directed interaction targets, the class of a reference data type and the enumerators of
 //!   an extendable variant record must resolve once all modules of the call are merged; `NA` stands for
-//!   "none". The referenced attribute of a reference data type is not checked, because the standard MIM
-//!   names handle kinds there.
+//!   "none". A class name may carry its superclasses only as deep as needed to identify the class: the
+//!   full name, the name without the root, or the last components of exactly one class (4.4.2, 4.5.2).
+//!   The referenced attribute of a reference data type is not checked, because the standard MIM names
+//!   handle kinds there.
 //! * **Inheritance** (1516.2 4.4.2, 4.6.2; 1516.1 clause 3, 5.1): available dimensions and available
 //!   directed interactions include the inherited ones, for object classes and interaction classes alike.
 //! * **Merge result** (1516.2 Table 56, C.1, 4.1.2): [`Fdd::to_xml`] references every loaded module,
 //!   MIM first, as "Composed From" with its designator and leaves the rest of the identification table
-//!   blank. Synchronization points, user-supplied tags, notes and the service usage table are not part of
+//!   blank (the spelling of 4.1.2; C.1 and clause 7 spell the value differently). Synchronization points, user-supplied tags, notes and the service usage table are not part of
 //!   the FDD (1516.1 4.1.4) and are not combined (4.1.4.1 considers only the FDD); the MOM gives each
 //!   module verbatim (4.1.4.2).
 //! * **Exceptions** (*inferred*): unreadable or not well-formed content is `ErrorReading...`, a document

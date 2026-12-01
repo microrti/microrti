@@ -182,9 +182,10 @@ them per 1516.1-2025 4.1.4.1 and the merging rules of IEEE 1516.2-2025 (clause 7
 the tables the FDD keeps, and exposes the merged FDD: classes with inheritance, attributes, parameters,
 directed interactions, dimensions, transportation types, update rates, switches, plus the time
 representation and data types (needed by MOM and tooling). A repeated definition must agree with the
-current FDD on the columns named by 4.1.4.1 and on every other non-prose column 1516.2 wants identical;
-a column it leaves out is completed, prose is never compared. Enumerated types and extendable variant
-records are united. Synchronization points, user-supplied tags, notes and the service usage table are
+current FDD on the columns of the FDD of 1516.1 4.1.4 (sharing of classes and directed interactions,
+the complete dimension table, transportation and order, reliability, rates, switches); the other
+columns and prose keep their first definition, and a column a definition leaves out is completed.
+Enumerated types and extendable variant records are united. Synchronization points, user-supplied tags, notes and the service usage table are
 outside the FDD (1516.1 4.1.4) and are not combined. The standard MIM is embedded in the crate. It can
 write the current FDD back as XML (MOM `HLAcurrentFDD`), with a "Composed From" reference per module.
 
