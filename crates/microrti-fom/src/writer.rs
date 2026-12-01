@@ -220,7 +220,10 @@ impl Fdd {
         for directed in &class.declared_directed_interactions {
             writer.open("directedInteraction");
             writer.leaf("name", self.interaction_class_name(directed.interaction_class).unwrap_or(""));
-            writer.leaf("sharing", directed.sharing.name());
+            // A sharing no module gave stays unspecified when read back.
+            if !self.unspecified_sharing.contains(&SharingSlot::Directed(id, directed.interaction_class)) {
+                writer.leaf("sharing", directed.sharing.name());
+            }
             writer.close("directedInteraction");
         }
         self.write_class_dimensions(writer, &class.declared_dimensions);
@@ -257,7 +260,9 @@ impl Fdd {
         };
         writer.open("interactionClass");
         writer.leaf("name", &class.name);
-        writer.leaf("sharing", class.sharing.name());
+        if !self.unspecified_sharing.contains(&SharingSlot::Interaction(id)) {
+            writer.leaf("sharing", class.sharing.name());
+        }
         self.write_class_dimensions(writer, &class.declared_dimensions);
         writer.leaf("transportation", self.transportation_name(class.transportation).unwrap_or(""));
         writer.leaf("order", class.order.name());

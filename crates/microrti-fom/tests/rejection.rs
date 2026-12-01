@@ -145,11 +145,12 @@ fn rule_dimension_unspecified_value_mismatch() {
     assert_rejected(&body, &["dimension Zone", "'Excluded'", "'[0..10)'"]);
     let body = format!("<dimensions>{}</dimensions>", dimension("Zone", "10", "[0..9)"));
     assert_rejected(&body, &["'[0..9)'", "'[0..10)'"]);
-    // An identical dimension is accepted; the normalization is prose and is not compared (the input data
-    // types are, see omt_merge.rs).
+    // An identical dimension is accepted: the descriptions are prose and are not compared, the
+    // normalization is compared without white space (the input data types and a different normalization
+    // are tested in omt_merge.rs).
     let body = "<dimensions><dimension><name>Zone</name><inputDataTypes/>\
-                <upperBound>10</upperBound><normalization>other text</normalization><value>[0..10)</value>\
-                </dimension></dimensions>";
+                <inputDataDescription>other text</inputDataDescription><upperBound>10</upperBound>\
+                <normalization> N A </normalization><value>[0..10)</value></dimension></dimensions>";
     let (_, report) = assert_accepted(body);
     assert!(!report.modules[0].contributed);
 }

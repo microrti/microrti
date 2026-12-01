@@ -106,7 +106,7 @@ fn base() -> FomModule {
         ),
         "<dimensions><dimension><name>Zone</name><inputDataTypes><dataType>HLAinteger32BE</dataType>\
          <dataType>Color</dataType></inputDataTypes><inputDataDescription>Zone number</inputDataDescription>\
-         <upperBound>10</upperBound><normalization>linear</normalization>\
+         <upperBound>10</upperBound><normalization>linear(zone, 0, 9)</normalization>\
          <outputDataSemantics>Zone</outputDataSemantics><value>3</value></dimension></dimensions>"
             .to_owned(),
         "<time><logicalTime><dataType>HLAinteger64Time</dataType></logicalTime></time>".to_owned(),
@@ -121,7 +121,7 @@ fn base() -> FomModule {
              <simpleDataTypes><simpleData><name>Meters</name><representation>HLAfloat64BE</representation>\
              <units>m</units></simpleData></simpleDataTypes>\
              <referenceDataTypes><referenceDataType><name>VehicleRef</name>\
-             <representation>HLAunicodeString</representation><referenceClass>HLAobjectRoot.Vehicle\
+             <representation>HLAboolean</representation><referenceClass>HLAobjectRoot.Vehicle\
              </referenceClass><referencedAttribute>Speed</referencedAttribute></referenceDataType>\
              </referenceDataTypes>{}\
              <arrayDataTypes><arrayData><name>Bytes</name><dataType>HLAbyte</dataType>\
@@ -336,31 +336,45 @@ fn interaction_classes_must_agree_on_sharing_transportation_and_order() {
 // --- Table 56 "Attributes" (4.5, C.2) -----------------------------------------------------------------
 
 #[test]
-fn attributes_must_agree_on_every_column_but_prose() {
-    // The same attribute, prose changed: accepted, nothing added, first prose stays.
-    let prose = objects(&object_scaffold(
-        "Vehicle",
-        &attribute_with("Speed", ("semantics", "Other words"))
-            .replace("<updateCondition>NA", "<updateCondition>Never"),
-    ));
-    let (fdd, report) = accept(&[("prose.xml", &prose)]);
-    assert!(report.modules[0].changes.is_empty());
-    assert_eq!(attribute(&fdd, "Vehicle", "Speed").semantics.as_deref(), Some("Speed of the vehicle"));
-    assert_eq!(attribute(&fdd, "Vehicle", "Speed").update_condition.as_deref(), Some("NA"));
-    // Columns a definition leaves out are not a difference.
-    let (_, report) =
-        accept(&[("bare.xml", &objects(&object_scaffold("Vehicle", &bare_attribute("Speed"))))]);
-    assert!(report.modules[0].changes.is_empty());
-
-    for (column, value, current) in [
-        ("dataType", "Meters", "HLAboolean"),
-        ("updateType", "Periodic", "Static"),
-        ("valueRequired", "true", "false"),
-        ("ownership", "DivestAcquire", "NoTransfer"),
-        ("sharing", "Publish", "PublishSubscribe"),
-        ("transportation", "Fast", "HLAreliable"),
-        ("order", "TimeStamp", "Receive"),
+fn attributes_must_agree_on_transportation_and_order_only() {
+    // The attribute table of the FDD keeps transportation and order (1516.1 4.1.4): every other column
+    // may differ, the first definition stays (1516.2 Table 56 asks for more, finding 20).
+    for (column, value) in [
+        ("dataType", "Meters"),
+        ("updateType", "Periodic"),
+        ("updateCondition", "Never"),
+        ("valueRequired", "true"),
+        ("ownership", "DivestAcquire"),
+        ("sharing", "Publish"),
+        ("semantics", "Other words"),
     ] {
+        let body = objects(&object_scaffold("Vehicle", &attribute_with("Speed", (column, value))));
+        let (fdd, report) = accept(&[("late.xml", &body)]);
+        assert!(report.modules[0].changes.is_empty(), "{column}");
+        let speed = attribute(&fdd, "Vehicle", "Speed");
+        assert_eq!(speed.data_type.as_deref(), Some("HLAboolean"));
+        assert_eq!(speed.update_type, Some(UpdateType::Static));
+        assert_eq!(speed.update_condition.as_deref(), Some("NA"));
+        assert_eq!(speed.value_required, Some(false));
+        assert_eq!(speed.ownership, Some(Ownership::NoTransfer));
+        assert_eq!(speed.sharing, Some(Sharing::PublishSubscribe));
+        assert_eq!(speed.semantics.as_deref(), Some("Speed of the vehicle"));
+    }
+    // The same for an attribute of the MIM, repeated by a module with another update type.
+    let root = "<objects><objectClass><name>HLAobjectRoot</name><sharing>Neither</sharing>\
+                <attribute><name>HLAprivilegeToDeleteObject</name><dataType>HLAtoken</dataType>\
+                <updateType>NA</updateType><transportation>HLAreliable</transportation><order>TimeStamp</order>\
+                </attribute></objectClass></objects>";
+    let (fdd, report) = accept(&[("root.xml", root)]);
+    assert!(report.modules[0].changes.is_empty());
+    assert_eq!(
+        attribute(&fdd, "HLAobjectRoot", "HLAprivilegeToDeleteObject").update_type,
+        Some(UpdateType::Static)
+    );
+
+    for (column, value, current) in
+        [("transportation", "Fast", "HLAreliable"), ("order", "TimeStamp", "Receive")]
+    {
         let body = objects(&object_scaffold("Vehicle", &attribute_with("Speed", (column, value))));
         let (value, current) = (format!("'{value}'"), format!("'{current}'"));
         reject(
@@ -370,7 +384,8 @@ fn attributes_must_agree_on_every_column_but_prose() {
         );
     }
 
-    // A column the first definition left out is completed by a later one; that modifies the class.
+    // A column the first definition left out is taken from a later one, in either order; it is not part
+    // of the FDD, so it is not reported as a change.
     let first = objects(&object_class("Boat", &bare_attribute("Hull")));
     let second = objects(&object_scaffold("Boat", &attribute_with("Hull", ("dataType", "Meters"))));
     let (fdd, report) = accept(&[("first.xml", &first), ("second.xml", &second)]);
@@ -378,11 +393,9 @@ fn attributes_must_agree_on_every_column_but_prose() {
     assert_eq!(hull.data_type.as_deref(), Some("Meters"));
     assert_eq!(hull.update_type, Some(UpdateType::Static));
     assert_eq!(hull.ownership, Some(Ownership::NoTransfer));
-    assert_eq!(
-        categories(&report, 1),
-        [(ChangeCategory::Attribute, "HLAobjectRoot.Boat.Hull (completed)".to_owned())]
-    );
-    assert!(report.modules[1].contributed);
+    assert!(report.modules[1].changes.is_empty());
+    let (other, _) = accept(&[("second.xml", &second), ("first.xml", &first)]);
+    assert_eq!(attribute(&other, "Boat", "Hull"), hull);
     // The completed data type must resolve like any other.
     let second = objects(&object_scaffold("Boat", &attribute_with("Hull", ("dataType", "Furlongs"))));
     reject(
@@ -391,7 +404,6 @@ fn attributes_must_agree_on_every_column_but_prose() {
         &["attribute HLAobjectRoot.Boat.Hull", "data type 'Furlongs'"],
     );
 }
-
 // --- Table 56 "Directed interactions" (4.4, C.2) ------------------------------------------------------
 
 #[test]
@@ -426,7 +438,9 @@ fn directed_interactions_must_agree_on_publish_subscribe() {
 // --- Table 56 "Parameters" (4.6, C.2) -----------------------------------------------------------------
 
 #[test]
-fn parameters_must_agree_on_data_type() {
+fn parameters_keep_their_first_definition() {
+    // The parameter table of the FDD has no column of its own (1516.1 4.1.4; transportation and order are
+    // the class's): data type and semantics may differ, the first definition stays.
     let repeat = |data_type: &str, semantics: &str| {
         interactions(&interaction_scaffold(
             "Honk",
@@ -434,19 +448,15 @@ fn parameters_must_agree_on_data_type() {
         ))
     };
     let (fdd, report) = accept(&[
-        ("prose.xml", &repeat("<dataType>HLAinteger32BE</dataType>", "<semantics>Loudness</semantics>")),
+        ("other.xml", &repeat("<dataType>Meters</dataType>", "<semantics>Loudness</semantics>")),
         ("bare.xml", &repeat("", "")),
     ]);
     assert!(report.modules.iter().all(|module| module.changes.is_empty()));
     let honk = fdd.interaction_class_by_name("Honk").unwrap();
     let volume = fdd.parameter(fdd.parameter_by_name(honk, "Volume").unwrap()).unwrap();
+    assert_eq!(volume.data_type.as_deref(), Some("HLAinteger32BE"));
     assert_eq!(volume.semantics.as_deref(), Some("How loud"));
-    reject(
-        &[("late.xml", &repeat("<dataType>Meters</dataType>", ""))],
-        "late.xml",
-        &["parameter HLAinteractionRoot.Honk.Volume", "dataType", "'Meters'", "'HLAinteger32BE'"],
-    );
-    // Completion of a parameter declared without a data type.
+    // A parameter declared without a data type takes the one a later definition gives.
     let first = interactions(&interaction_class(
         "Toot",
         "HLAreliable",
@@ -454,120 +464,124 @@ fn parameters_must_agree_on_data_type() {
         "<parameter><name>Tone</name></parameter>",
     ));
     let second = interactions(&interaction_scaffold("Toot", &parameter("Tone")));
-    let (fdd, report) = accept(&[("first.xml", &first), ("second.xml", &second)]);
+    let (fdd, _) = accept(&[("first.xml", &first), ("second.xml", &second)]);
     let toot = fdd.interaction_class_by_name("Toot").unwrap();
     assert_eq!(
         fdd.parameter(fdd.parameter_by_name(toot, "Tone").unwrap()).unwrap().data_type.as_deref(),
         Some("HLAboolean")
     );
-    assert_eq!(
-        categories(&report, 1),
-        [(ChangeCategory::Parameter, "HLAinteractionRoot.Toot.Tone (completed)".to_owned())]
+    // Transportation and order of the class are compared (see the interaction class test).
+    reject(
+        &[("late.xml", &interactions(&interaction_class("Honk", "Fast", "Receive", &parameter("Volume"))))],
+        "late.xml",
+        &["interactionClass HLAinteractionRoot.Honk", "'Fast'"],
     );
 }
-
 // --- Table 56 "Dimensions" (4.7, C.4) -----------------------------------------------------------------
 
 #[test]
-fn dimensions_must_agree_on_data_types_bound_and_default() {
+fn dimensions_must_agree_on_every_column_but_the_descriptions() {
     let zone = |types: &str, bound: &str, value: &str, normalization: &str| {
         format!(
             "<dimensions><dimension><name>Zone</name><inputDataTypes>{types}</inputDataTypes>\
-             <inputDataDescription>NA</inputDataDescription>{bound}<normalization>{normalization}</normalization>\
-             <outputDataSemantics>NA</outputDataSemantics>{value}</dimension></dimensions>"
+             <inputDataDescription>Other words</inputDataDescription>{bound}\
+             <normalization>{normalization}</normalization><outputDataSemantics>NA</outputDataSemantics>{value}\
+             </dimension></dimensions>"
         )
     };
     let both = "<dataType>Color</dataType><dataType>HLAinteger32BE</dataType>";
     let bound = "<upperBound>10</upperBound>";
-    // Same set of data types in another order, the same default range written as `[3..4)`, other prose.
+    let linear = "linear(zone, 0, 9)";
+    // Same set of data types in another order, the same default range written as `[3..4)`, the same
+    // normalization with other white space, other descriptions.
     let (fdd, report) = accept(&[
-        ("same.xml", &zone(both, bound, "<value>[3..4)</value>", "other")),
-        ("none.xml", &zone("", bound, "<value>3</value>", "NA")),
+        ("same.xml", &zone(both, bound, "<value>[3..4)</value>", "linear( zone,0,9 )")),
+        ("none.xml", &zone("", bound, "<value>3</value>", linear)),
     ]);
     assert!(report.modules.iter().all(|module| module.changes.is_empty()));
     let row = fdd.dimension(fdd.dimension_by_name("Zone").unwrap()).unwrap();
     assert_eq!(row.input_data_types, ["HLAinteger32BE", "Color"]);
-    assert_eq!(row.normalization.as_deref(), Some("linear"));
+    assert_eq!(row.normalization.as_deref(), Some(linear));
+    assert_eq!(row.input_data_description.as_deref(), Some("Zone number"));
     assert_eq!(row.value, Some(DimensionDefault::Value(3)));
 
     reject(
-        &[("late.xml", &zone("<dataType>Color</dataType>", bound, "<value>3</value>", "linear"))],
+        &[("late.xml", &zone("<dataType>Color</dataType>", bound, "<value>3</value>", linear))],
         "late.xml",
         &["dimension Zone", "input data types", "[Color]", "[HLAinteger32BE, Color]"],
     );
     reject(
-        &[("late.xml", &zone(both, "<upperBound>11</upperBound>", "<value>3</value>", "linear"))],
+        &[("late.xml", &zone(both, bound, "<value>3</value>", "logarithmic(zone, 1, 9)"))],
+        "late.xml",
+        &["dimension Zone", "normalization", "'logarithmic(zone, 1, 9)'", "'linear(zone, 0, 9)'"],
+    );
+    reject(
+        &[("late.xml", &zone(both, "<upperBound>11</upperBound>", "<value>3</value>", linear))],
         "late.xml",
         &["dimension Zone", "upperBound", "'11'", "'10'"],
     );
     reject(
-        &[("late.xml", &zone(both, "", "<value>3</value>", "linear"))],
+        &[("late.xml", &zone(both, "", "<value>3</value>", linear))],
         "late.xml",
         &["dimension Zone", "upperBound is unspecified"],
     );
     reject(
-        &[("late.xml", &zone(both, bound, "<value>[3..5)</value>", "linear"))],
+        &[("late.xml", &zone(both, bound, "<value>[3..5)</value>", linear))],
         "late.xml",
         &["dimension Zone", "value when unspecified", "'[3..5)'", "'[3)'"],
     );
     reject(
-        &[("late.xml", &zone(both, bound, "", "linear"))],
+        &[("late.xml", &zone(both, bound, "", linear))],
         "late.xml",
         &["dimension Zone", "value when unspecified is unspecified"],
     );
 
-    // A dimension first given without data types is completed by a later definition.
-    let depth = |types: &str| {
+    // A dimension first given without data types or normalization is completed by a later definition;
+    // that modifies the FDD.
+    let depth = |types: &str, normalization: &str| {
         format!(
             "<dimensions><dimension><name>Depth</name><inputDataTypes>{types}</inputDataTypes>\
-             <upperBound>5</upperBound><value>Excluded</value></dimension></dimensions>"
+             <upperBound>5</upperBound>{normalization}<value>Excluded</value></dimension></dimensions>"
         )
     };
-    let (fdd, report) =
-        accept(&[("first.xml", &depth("")), ("second.xml", &depth("<dataType>Meters</dataType>"))]);
-    assert_eq!(fdd.dimension(fdd.dimension_by_name("Depth").unwrap()).unwrap().input_data_types, ["Meters"]);
+    let full = depth("<dataType>Meters</dataType>", "<normalization>linear(depth, 0, 4)</normalization>");
+    let (fdd, report) = accept(&[("first.xml", &depth("", "")), ("second.xml", &full)]);
+    let row = fdd.dimension(fdd.dimension_by_name("Depth").unwrap()).unwrap();
+    assert_eq!(row.input_data_types, ["Meters"]);
+    assert_eq!(row.normalization.as_deref(), Some("linear(depth, 0, 4)"));
     assert_eq!(categories(&report, 1), [(ChangeCategory::Dimension, "Depth (completed)".to_owned())]);
+    assert!(report.modules[1].contributed);
     reject(
-        &[("first.xml", &depth("")), ("second.xml", &depth("<dataType>Fathoms</dataType>"))],
+        &[("first.xml", &depth("", "")), ("second.xml", &depth("<dataType>Fathoms</dataType>", ""))],
         "second.xml",
         &["dimension Depth", "data type 'Fathoms'"],
     );
 }
-
 // --- Table 56 "Time representation" (4.8; clause 7, third rule) ---------------------------------------
 
 #[test]
-fn time_representation_tables_must_be_identical() {
+fn time_representation_keeps_the_first_rows() {
+    // The time representation table is not part of the FDD of 1516.1 4.1.4: a module with another
+    // table is accepted and the first row given stays (1516.2 Table 56 asks for identical tables).
     let time = |rows: &str| format!("<time>{rows}</time>");
-    let logical =
-        "<logicalTime><dataType>HLAinteger64Time</dataType><semantics>Seconds</semantics></logicalTime>";
     let interval = "<logicalTimeInterval><dataType>HLAinteger64Time</dataType></logicalTimeInterval>";
-    let (fdd, report) =
-        accept(&[("same.xml", &time(logical)), ("interval.xml", &time(&format!("{logical}{interval}")))]);
+    let float = "<logicalTime><dataType>HLAfloat64Time</dataType></logicalTime>";
+    let (fdd, report) = accept(&[("float.xml", &time(float)), ("interval.xml", &time(interval))]);
     assert!(report.modules[0].changes.is_empty());
     assert_eq!(
         categories(&report, 1),
         [(ChangeCategory::Time, "logicalTimeInterval HLAinteger64Time".to_owned())]
     );
+    assert!(!report.modules[1].contributed, "the time table is not part of the FDD");
     assert_eq!(fdd.time().logical_time.as_deref(), Some("HLAinteger64Time"));
     assert_eq!(fdd.time().logical_time_interval.as_deref(), Some("HLAinteger64Time"));
-    let float = "<logicalTime><dataType>HLAfloat64Time</dataType></logicalTime>";
+    // A row that names an unknown data type is still an unresolved reference.
     reject(
-        &[("late.xml", &time(float))],
+        &[("late.xml", &time("<logicalTimeInterval><dataType>Ticks</dataType></logicalTimeInterval>"))],
         "late.xml",
-        &["time/logicalTime", "'HLAfloat64Time'", "'HLAinteger64Time'"],
-    );
-    let intervals = [
-        time("<logicalTimeInterval><dataType>HLAinteger64Time</dataType></logicalTimeInterval>"),
-        time("<logicalTimeInterval><dataType>HLAfloat64Time</dataType></logicalTimeInterval>"),
-    ];
-    reject(
-        &[("one.xml", &intervals[0]), ("two.xml", &intervals[1])],
-        "two.xml",
-        &["time/logicalTimeInterval", "'HLAfloat64Time'"],
+        &["time/logicalTimeInterval", "data type 'Ticks'"],
     );
 }
-
 // --- Table 56 rows for tables outside the FDD: user supplied tags (4.9), synchronization points (4.10),
 // --- notes (4.15), service usage (6.3) ----------------------------------------------------------------
 
@@ -735,7 +749,7 @@ fn data_types_must_agree_on_their_structural_columns() {
             "fields",
         ),
         (
-            "<referenceDataTypes><referenceDataType><name>VehicleRef</name><representation>HLAunicodeString</representation><referenceClass>HLAobjectRoot.Vehicle</referenceClass><referencedAttribute>HLAprivilegeToDeleteObject</referencedAttribute></referenceDataType></referenceDataTypes>",
+            "<referenceDataTypes><referenceDataType><name>VehicleRef</name><representation>HLAboolean</representation><referenceClass>HLAobjectRoot.Vehicle</referenceClass><referencedAttribute>HLAprivilegeToDeleteObject</referencedAttribute></referenceDataType></referenceDataTypes>",
             "referencedAttribute",
         ),
         (
@@ -909,10 +923,214 @@ fn other_variant_records_must_repeat_the_same_alternatives() {
     assert!(fdd.data_type("Rest").is_some());
 }
 
+#[test]
+fn an_alternative_is_listed_once_per_definition() {
+    for alternatives in [
+        &[("Blue", "Cool", "HLAboolean"), ("Green", "Cool", "Meters")][..],
+        &[("Blue", "Cool", "HLAboolean"), ("Green", "Cool", "HLAboolean")][..],
+    ] {
+        reject(
+            &[("late.xml", &data_types(&variant("Shade", None, alternatives)))],
+            "late.xml",
+            &["dataType Shade", "'Cool'", "twice"],
+        );
+        let header = Some(("C", "Color", "HLAextendableVariantRecord"));
+        reject(
+            &[("late.xml", &data_types(&variant("Tint", header, alternatives)))],
+            "late.xml",
+            &["dataType Tint", "'Cool'", "twice"],
+        );
+    }
+    let (fdd, _) = accept(&[(
+        "late.xml",
+        &data_types(&variant("Shade", None, &[("Blue", "Cool", "HLAboolean"), ("Green", "Fresh", "Meters")])),
+    )]);
+    match data_type(&fdd, "Shade") {
+        DataType::VariantRecord(shade) => assert_eq!(shade.alternatives.len(), 3),
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[test]
+fn ranges_follow_the_order_in_which_enumerators_were_united() {
+    // 1516.2 does not say where united enumerators go: they come after the known ones, in the order of
+    // the calls and of the modules of a call, and a range is read by position in that list.
+    let black = data_types(&enumerated("Color", None, &[("Black", &["4"])]));
+    let white = data_types(&enumerated("Color", None, &[("White", &["5"])]));
+    let order = |fdd: &Fdd| -> Vec<String> {
+        match data_type(fdd, "Color") {
+            DataType::Enumerated(color) => color.enumerators.iter().map(|e| e.name.clone()).collect(),
+            other => panic!("unexpected {other:?}"),
+        }
+    };
+    let (forward, _) = accept(&[("black.xml", &black), ("white.xml", &white)]);
+    let (backward, _) = accept(&[("white.xml", &white), ("black.xml", &black)]);
+    assert_eq!(order(&forward), ["Red", "Green", "Blue", "Black", "White"]);
+    assert_eq!(order(&backward), ["Red", "Green", "Blue", "White", "Black"]);
+    // The same order always gives the same FDD.
+    assert_eq!(accept(&[("black.xml", &black), ("white.xml", &white)]).0, forward);
+
+    // So a range can take in an enumerator or not depending on that order.
+    let shade = data_types(&variant(
+        "Shade",
+        None,
+        &[("[Blue..White]", "Cool", "HLAboolean"), ("Black", "Dark", "HLAboolean")],
+    ));
+    reject(
+        &[("black.xml", &black), ("white.xml", &white), ("shade.xml", &shade)],
+        "shade.xml",
+        &["dataType Shade", "'Black'", "'Cool'", "'Dark'"],
+    );
+    let (fdd, _) = accept(&[("white.xml", &white), ("black.xml", &black), ("shade.xml", &shade)]);
+    assert_eq!(order(&fdd), ["Red", "Green", "Blue", "White", "Black"]);
+    // The same holds over a Create and a Join.
+    let mut fdd = Fdd::create(None, &[base(), module("white.xml", &white)]).expect("create").0;
+    fdd.merge(&[module("black.xml", &black)]).expect("join");
+    fdd.merge(&[module("shade.xml", &shade)]).expect("a range read in the order of the calls");
+    assert_eq!(order(&fdd), ["Red", "Green", "Blue", "White", "Black"]);
+}
+
+/// The sharing of class `Toot` and of the directed interaction `Vehicle -> Toot`.
+fn toot_sharing(fdd: &Fdd) -> (Sharing, Sharing) {
+    let toot = fdd.interaction_class_by_name("Toot").expect("Toot");
+    let vehicle = fdd.object_class_by_name("Vehicle").expect("Vehicle");
+    (
+        fdd.interaction_class(toot).unwrap().sharing,
+        fdd.directed_interaction(vehicle, toot).expect("directed").sharing,
+    )
+}
+
+#[test]
+fn an_omitted_sharing_is_completed_whatever_the_order() {
+    let toot = |sharing: &str, directed: &str| {
+        interactions(&format!(
+            "<interactionClass><name>Toot</name>{sharing}<transportation>HLAreliable</transportation>\
+             <order>Receive</order></interactionClass>"
+        )) + &objects(&object_scaffold(
+            "Vehicle",
+            &format!("<directedInteraction><name>Toot</name>{directed}</directedInteraction>"),
+        ))
+    };
+    let bare = toot("", "");
+    let given = toot("<sharing>Publish</sharing>", "<sharing>Subscribe</sharing>");
+
+    // One call, both orders: the same classes, compared without any sorting.
+    let (forward, _) = accept(&[("bare.xml", &bare), ("given.xml", &given)]);
+    let (backward, _) = accept(&[("given.xml", &given), ("bare.xml", &bare)]);
+    assert_eq!(toot_sharing(&forward), (Sharing::Publish, Sharing::Subscribe));
+    assert_eq!(forward.interaction_classes(), backward.interaction_classes());
+    assert_eq!(forward.object_classes(), backward.object_classes());
+
+    // Create then Join, both orders. Completing the sharing modifies the class.
+    for (create, join, completed) in [(&bare, &given, true), (&given, &bare, false)] {
+        let (mut fdd, _) = Fdd::create(None, &[base(), module("create.xml", create)]).expect("create");
+        let report = fdd.merge(&[module("join.xml", join)]).expect("join");
+        assert_eq!(toot_sharing(&fdd), (Sharing::Publish, Sharing::Subscribe));
+        assert_eq!(fdd.interaction_classes(), forward.interaction_classes());
+        assert_eq!(fdd.object_classes(), forward.object_classes());
+        let expected: Vec<(ChangeCategory, String)> = if completed {
+            vec![
+                (ChangeCategory::InteractionClass, "HLAinteractionRoot.Toot (completed)".to_owned()),
+                (
+                    ChangeCategory::DirectedInteraction,
+                    "HLAobjectRoot.Vehicle -> HLAinteractionRoot.Toot (completed)".to_owned(),
+                ),
+            ]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(categories(&report, 0), expected);
+        assert_eq!(report.modules[0].contributed, completed);
+        // Once given, the sharing is fixed.
+        let other = toot("<sharing>Subscribe</sharing>", "<sharing>Publish</sharing>");
+        let error = fdd.clone().merge(&[module("late.xml", &other)]).expect_err("another sharing");
+        assert!(error.to_string().contains("interactionClass HLAinteractionRoot.Toot"), "{error}");
+    }
+
+    // Left unspecified by every module, it is written without sharing and read back the same way.
+    let (fdd, _) = accept(&[("bare.xml", &bare)]);
+    assert_eq!(toot_sharing(&fdd), (Sharing::Neither, Sharing::Neither));
+    let written = parse_module("written.xml", fdd.to_xml().as_bytes()).expect("the written FDD parses");
+    let class = written.interaction_root().unwrap().subclasses.iter().find(|c| c.name == "Toot").unwrap();
+    assert_eq!(class.sharing, None);
+    let vehicle = written.object_root().unwrap().subclasses.iter().find(|c| c.name == "Vehicle").unwrap();
+    let directed = vehicle.directed_interactions.iter().find(|d| d.name.ends_with("Toot")).unwrap();
+    assert_eq!(directed.sharing, None);
+    let honk = vehicle.directed_interactions.iter().find(|d| d.name.ends_with("Honk")).unwrap();
+    assert_eq!(honk.sharing, Some(Sharing::Publish));
+    let mut again = fdd.clone();
+    let report = again.merge(&[written]).expect("the written FDD merges into its source");
+    assert!(report.modules[0].changes.is_empty(), "{:?}", report.modules[0].changes);
+    let (completed, _) = accept(&[("bare.xml", &bare), ("given.xml", &given)]);
+    assert_eq!(toot_sharing(&completed), (Sharing::Publish, Sharing::Subscribe));
+}
+
+#[test]
+fn class_names_may_be_qualified_to_the_depth_that_identifies_them() {
+    // 1516.2 4.4.2 and 4.5.2: a class name carries its superclasses as deep as needed to identify it.
+    let beep =
+        interactions(&interaction_scaffold("Honk", &interaction_class("Beep", "HLAreliable", "Receive", "")));
+    let directed = |name: &str| {
+        objects(&object_scaffold(
+            "Vehicle",
+            &object_class(
+                "Car",
+                &format!(
+                    "<directedInteraction><name>{name}</name><sharing>Publish</sharing></directedInteraction>"
+                ),
+            ),
+        ))
+    };
+    let reference = |class: &str| {
+        data_types(&format!(
+            "<referenceDataTypes><referenceDataType><name>CarRef</name><representation>HLAboolean</representation>\
+             <referenceClass>{class}</referenceClass><referencedAttribute>Speed</referencedAttribute>\
+             </referenceDataType></referenceDataTypes>"
+        ))
+    };
+    let body = beep.clone() + &directed("Beep") + &reference("Car");
+    let (fdd, _) = accept(&[("late.xml", &body)]);
+    let car = fdd.object_class_by_name("Vehicle.Car").unwrap();
+    let beep_id = fdd.interaction_class_by_name("Honk.Beep").unwrap();
+    assert_eq!(fdd.directed_interaction(car, beep_id).map(|d| d.sharing), Some(Sharing::Publish));
+    let body = beep.clone() + &directed("Honk.Beep") + &reference("Vehicle.Car");
+    let (other, _) = accept(&[("late.xml", &body)]);
+    assert_eq!(other.object_classes(), fdd.object_classes());
+
+    // A name that several classes end with identifies none of them.
+    let second = interactions(&interaction_class(
+        "Toot",
+        "HLAreliable",
+        "Receive",
+        &interaction_class("Beep", "HLAreliable", "Receive", ""),
+    ));
+    let body = beep.clone() + &directed("Beep");
+    reject(
+        &[("toot.xml", &second), ("late.xml", &body)],
+        "late.xml",
+        &[
+            "objectClass HLAobjectRoot.Vehicle.Car",
+            "'Beep'",
+            "HLAinteractionRoot.Honk.Beep",
+            "HLAinteractionRoot.Toot.Beep",
+        ],
+    );
+    let boat = objects(&object_class("Boat", &object_class("Car", "")));
+    let body = beep.clone() + &directed("Beep") + &reference("Car");
+    reject(
+        &[("boat.xml", &boat), ("late.xml", &body)],
+        "late.xml",
+        &["dataType CarRef", "'Car'", "HLAobjectRoot.Boat.Car", "HLAobjectRoot.Vehicle.Car"],
+    );
+    // A suffix must be made of whole names.
+    let body = beep + &directed("eep");
+    reject(&[("late.xml", &body)], "late.xml", &["'eep'", "does not name"]);
+}
+
 // --- Clause 7, fifth rule (MIM) -----------------------------------------------------------------------
 
 #[test]
-fn a_user_mim_must_agree_with_the_standard_mim_on_every_structural_column() {
+fn a_user_mim_must_contain_the_fdd_of_the_standard_mim() {
     let standard = String::from_utf8(STANDARD_MIM_XML.to_vec()).unwrap();
     // An extended MIM is accepted.
     let extended = standard.replace(
@@ -922,19 +1140,26 @@ fn a_user_mim_must_agree_with_the_standard_mim_on_every_structural_column() {
     assert_ne!(extended, standard);
     let fdd = Fdd::with_mim(parse_module("mine.xml", extended.as_bytes()).unwrap()).expect("an extended MIM");
     assert_eq!(fdd.mim_designator(), "mine.xml");
-    // A MIM that changes a column the standard MIM gives is invalid, even outside the rejection list.
-    let changed =
+    // A column outside the FDD may differ: the user MIM's value stays.
+    let ownership =
         standard.replacen("<ownership>DivestAcquire</ownership>", "<ownership>NoTransfer</ownership>", 1);
+    let fdd =
+        Fdd::with_mim(parse_module("mine.xml", ownership.as_bytes()).unwrap()).expect("other ownership");
+    assert_eq!(
+        attribute(&fdd, "HLAobjectRoot", "HLAprivilegeToDeleteObject").ownership,
+        Some(Ownership::NoTransfer)
+    );
+    // A column of the FDD may not.
+    let order = standard.replacen("<order>TimeStamp</order>", "<order>Receive</order>", 1);
     let error =
-        Fdd::with_mim(parse_module("mine.xml", changed.as_bytes()).unwrap()).expect_err("a changed MIM");
+        Fdd::with_mim(parse_module("mine.xml", order.as_bytes()).unwrap()).expect_err("a changed MIM");
     assert_eq!(error.kind(), ExceptionKind::InvalidMIM, "{error}");
     let message = error.to_string();
     assert!(
-        message.contains("HLAobjectRoot.HLAprivilegeToDeleteObject") && message.contains("ownership"),
+        message.contains("HLAobjectRoot.HLAprivilegeToDeleteObject") && message.contains("order"),
         "{message}"
     );
 }
-
 // --- Clause 7, last paragraph; Annex C introduction ---------------------------------------------------
 
 #[test]

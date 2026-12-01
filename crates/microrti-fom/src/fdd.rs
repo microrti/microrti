@@ -216,6 +216,16 @@ impl LoadedModule {
     }
 }
 
+/// A sharing (P/S) that no definition has given yet: its `Neither` in the FDD is a placeholder that a later
+/// definition completes (1516.2 Table 56, C.2: a column left out is not a difference).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub(crate) enum SharingSlot {
+    /// The sharing of an interaction class.
+    Interaction(InteractionClassId),
+    /// The sharing of a directed interaction declared by an object class.
+    Directed(ObjectClassId, InteractionClassId),
+}
+
 /// A declared attribute or parameter name collides with an inherited one.
 pub(crate) enum NameCollision {
     Attribute { class: ObjectClassId, declared: AttributeId, inherited: AttributeId },
@@ -242,6 +252,8 @@ pub struct Fdd {
     pub(crate) specified_switches: BTreeSet<Switch>,
     pub(crate) switches_final: bool,
     pub(crate) time: TimeTypes,
+    /// Sharing that no definition gave yet (see [`SharingSlot`]).
+    pub(crate) unspecified_sharing: BTreeSet<SharingSlot>,
     pub(crate) modules: Vec<LoadedModule>,
     pub(crate) object_class_index: BTreeMap<String, ObjectClassId>,
     pub(crate) interaction_class_index: BTreeMap<String, InteractionClassId>,
@@ -280,6 +292,7 @@ impl Fdd {
             specified_switches: BTreeSet::new(),
             switches_final: false,
             time: TimeTypes::default(),
+            unspecified_sharing: BTreeSet::new(),
             modules: Vec::new(),
             object_class_index: BTreeMap::new(),
             interaction_class_index: BTreeMap::new(),
