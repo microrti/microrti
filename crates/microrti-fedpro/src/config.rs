@@ -294,7 +294,8 @@ pub struct ClientConfig {
     pub history_limit: usize,
     /// Largest message accepted from the RTI, header included (default 64 MiB). A larger
     /// `HLA_CALL_RESPONSE` fails its call with [`FedProError::MessageTooLarge`] and the session goes on;
-    /// a larger `HLA_CALLBACK_REQUEST` ends the session with that error. Over WebSocket, a message more
+    /// a larger `HLA_CALLBACK_REQUEST` ends the session with that error, except during the termination,
+    /// when callbacks are no longer delivered. Over WebSocket, a message more
     /// than 1 MiB above the limit ends the session as a bad message ([`FedProError::Protocol`]).
     pub max_message_size: usize,
 }

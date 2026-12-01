@@ -252,7 +252,8 @@ offers `call(CallRequest) -> CallResponse` plus a stream of `CallbackRequest`.
   service message is read to its end without being kept (`frame::Message::Oversized`), so the stream stays
   in step: the RTI answers an oversized call with `RTIinternalError`, the federate fails the call whose
   response is oversized; the session goes on. An oversized callback request ends the session on the
-  federate side (it would be lost unnoticed), an oversized control message is a bad message (12.13.4.7).
+  federate side (it would be lost unnoticed) unless the federate is terminating the session, when no
+  callback is delivered any more; an oversized control message is a bad message (12.13.4.7).
   Over WebSocket this holds up to 1 MiB above the limit: the WebSocket layer refuses a larger message
   before reading it, the stream cannot be followed past it, and the receiving side ends the session as
   for a bad message (the RTI deletes it, so the federate cannot resume it).

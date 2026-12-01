@@ -983,6 +983,39 @@ async fn resume_and_termination_errors_on_the_federate_side() {
     .await;
 }
 
+// Once it has asked for the termination, the federate delivers no callback any more and waits for
+// CTRL_SESSION_TERMINATED (12.13.4.3 e), Figure 29, SHUTDOWN-2). A callback request larger than its limit
+// is not a bad message (12.13.4.7): it is ignored like the others instead of ending the session before
+// the RTI could confirm, which would leave the session to be purged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn callbacks_that_arrive_during_the_termination_are_ignored_even_oversized() {
+    bounded(async {
+        let fake = FakeRti::bind().await;
+        let mut config = client_config(fake.endpoint());
+        config.max_message_size = 64 * 1024;
+        let connecting = tokio::spawn(ClientSession::connect(config));
+        let mut connection = fake.accept_session(SESSION).await;
+        let (session, mut callbacks) = connecting.await.expect("task").expect("connect");
+        let terminating = tokio::spawn({
+            let session = session.clone();
+            async move { session.terminate().await }
+        });
+        assert_eq!(recv_frame(&mut connection).await.message, Message::TerminateSession);
+        let large = Message::callback_request(&named_callback(&"x".repeat(200 * 1024)));
+        let small = Message::callback_request(&named_callback("small"));
+        connection.send(encode(1, SESSION, None, large)).await.expect("send");
+        connection.send(encode(2, SESSION, None, small)).await.expect("send");
+        connection.send(encode(3, SESSION, None, Message::SessionTerminated)).await.expect("send");
+        assert_eq!(terminating.await.expect("task"), Ok(()));
+        assert_eq!(session.state(), SessionState::Terminated);
+        assert!(callbacks.next().await.is_none(), "no callback is delivered during the termination");
+        // Nothing else came from the federate, callback responses included, before it closed.
+        expect_closed(&mut connection).await;
+        assert!(fake.stays_quiet(Duration::from_millis(100)).await, "no reconnection after a termination");
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sequence_numbers_wrap_around_on_both_sides() {
     bounded(async {
