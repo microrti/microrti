@@ -7,8 +7,13 @@ for what counts as a breaking change.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-01
+
 ### Changed
 
+- The documentation and the crate descriptions present MicroRTI as an implementation of HLA 4 as a whole,
+  IEEE Std 1516-2025, 1516.1-2025 and 1516.2-2025, and say what is covered of each; the description of
+  `microrti-encoding` named IEEE 1516-2025 instead of IEEE 1516.2-2025.
 - The automatic resign directive of a federation execution whose FOM modules leave it unspecified is now
   CancelThenDeleteThenDivest, as IEEE 1516.2-2025 4.13.3 requires (it was No Action): a lost federate's
   object instances are deleted unless a module or the federate chooses another directive. As before, the
