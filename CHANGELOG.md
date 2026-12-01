@@ -13,6 +13,13 @@ for what counts as a breaking change.
   `HLAfloat64Time` (4.5.1 d). The C++ API of the standard has the empty string as its default argument, so
   a C++ federate that named no implementation could not create a federation execution.
 
+- A time-constrained federate waiting for the grant of a Time Advance Request or Time Advance Request
+  Available no longer receives a message stamped with its GALT while another federate can still send with
+  that timestamp; it receives it when no more can follow, at the latest before the grant (8.8, 8.9). The
+  earlier delivery made what a federate received at one timestamp depend on the moment of its request:
+  a Remove Object Instance could precede an interaction sent later with its timestamp, and an update the
+  deleting federate stamped like the deletion (6.10.3 i) could be dropped at that receiver (6.11.3 c).
+
 ### Added
 
 - An interoperability harness for the C++ variant of the third-party Federate Protocol client

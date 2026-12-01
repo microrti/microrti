@@ -35,12 +35,12 @@ fn three_federates_leapfrog_with_positive_lookahead() {
     tso(&mut tm, 1, &[2, 3], 1, 2);
     tm.time_advance_request(f(1), t(5)).unwrap();
     quiet(&mut tm);
-    // GALT of federate 2 is 2 (federate 3 is at 0): the message at 2 is final, the grant is not.
+    // GALT of federate 2 is 2 (federate 3 is at 0 and can still send at 2): the message at 2 waits.
     tm.time_advance_request(f(2), t(3)).unwrap();
-    assert_eq!(ev(&mut tm), ["2 msg 1 @2 TSO>TSO"]);
-    // Federate 3 asks for little and gets it: the others promised more.
+    quiet(&mut tm);
+    // Federate 3 asks for little and gets it: the others promised more. Nothing can follow at 2 now.
     tm.time_advance_request(f(3), t(1)).unwrap();
-    assert_eq!(ev(&mut tm), ["3 grant @1"]);
+    assert_eq!(ev(&mut tm), ["2 msg 1 @2 TSO>TSO", "3 grant @1"]);
     assert_eq!((galt(&tm, 1), galt(&tm, 2), galt(&tm, 3)), (Some(t(3)), Some(t(3)), Some(t(5))));
     tm.time_advance_request(f(3), t(4)).unwrap();
     assert_eq!(ev(&mut tm), ["2 grant @3", "3 msg 1 @2 TSO>TSO", "3 grant @4"]);
@@ -170,12 +170,13 @@ fn a_constrained_observer_follows_a_regulating_driver() {
     tso(&mut tm, 1, &[2], 1, 1);
     tso(&mut tm, 1, &[2], 2, 2);
     tso(&mut tm, 1, &[2], 3, 3);
+    // A message is delivered ahead of the grant once the driver cannot send at its timestamp any more.
     tm.time_advance_request(f(2), t(5)).unwrap();
-    assert_eq!(ev(&mut tm), ["2 msg 1 @1 TSO>TSO"]);
+    quiet(&mut tm);
     tm.time_advance_request(f(1), t(1)).unwrap();
-    assert_eq!(ev(&mut tm), ["1 grant @1", "2 msg 2 @2 TSO>TSO"]);
+    assert_eq!(ev(&mut tm), ["1 grant @1", "2 msg 1 @1 TSO>TSO"]);
     tm.time_advance_request(f(1), t(5)).unwrap();
-    assert_eq!(ev(&mut tm), ["1 grant @5", "2 msg 3 @3 TSO>TSO", "2 grant @5"]);
+    assert_eq!(ev(&mut tm), ["1 grant @5", "2 msg 2 @2 TSO>TSO", "2 msg 3 @3 TSO>TSO", "2 grant @5"]);
     // The observer cannot send in timestamp order and does not hold the driver back.
     assert!(post(&mut tm, 2, &[1], 9, Some(t(0)), Order::Timestamp).is_none());
     assert_eq!(ev(&mut tm), ["1 msg 9 @0 RO>RO"]);
@@ -197,10 +198,11 @@ fn a_regulating_driver_is_never_held_back() {
     tm.time_advance_request(f(2), t(50)).unwrap();
     assert_eq!(ev(&mut tm), ["2 grant @50"]);
     tso(&mut tm, 1, &[2], 2, 102);
+    // Federate 1 can still send at 102: the message waits until it cannot.
     tm.time_advance_request(f(2), t(102)).unwrap();
-    assert_eq!(ev(&mut tm), ["2 msg 2 @102 TSO>TSO"]);
+    quiet(&mut tm);
     tm.time_advance_request(f(1), t(101)).unwrap();
-    assert_eq!(ev(&mut tm), ["1 grant @101", "2 grant @102"]);
+    assert_eq!(ev(&mut tm), ["1 grant @101", "2 msg 2 @102 TSO>TSO", "2 grant @102"]);
 }
 
 #[test]
@@ -439,10 +441,11 @@ fn the_final_time() {
     assert_eq!(ev(&mut tm), ["2 grant @9223372036854775807"]);
     tm.time_advance_request(f(2), last).unwrap();
     quiet(&mut tm);
+    // The message waits as long as federate 1 can send another one with the final time.
     assert!(post(&mut tm, 1, &[2], 1, Some(last), Order::Timestamp).is_some());
-    assert_eq!(ev(&mut tm), ["2 msg 1 @9223372036854775807 TSO>TSO"]);
+    quiet(&mut tm);
     tm.disable_time_regulation(f(1)).unwrap();
-    assert_eq!(ev(&mut tm), ["2 grant @9223372036854775807"]);
+    assert_eq!(ev(&mut tm), ["2 msg 1 @9223372036854775807 TSO>TSO", "2 grant @9223372036854775807"]);
 
     // Federate 2 was promised that nothing follows. A new regulating federate at the final time may
     // send there; federate 2 receives it in receive order (E.8.1.1).

@@ -51,7 +51,8 @@ impl Ceiling {
         }
     }
 
-    /// Largest timestamp that is safe to deliver in timestamp order, and the cap of a Flush Queue Grant.
+    /// Largest timestamp that can be delivered without a later message going below it (more messages
+    /// with this very timestamp may follow), and the cap of a Flush Queue Grant.
     fn cap(self) -> Option<LogicalTime> {
         match self {
             Ceiling::Unbounded => None,
@@ -1034,7 +1035,7 @@ impl<M> TimeManager<M> {
             {
                 return;
             }
-            self.deliver_timestamp_order(handle, fed, Some(time), true, hooks);
+            self.deliver_timestamp_order(handle, fed, Some(time), None, true, hooks);
             fed.floor = fed.floor.max(Horizon::At(time));
         }
         fed.time = time;
@@ -1106,11 +1107,6 @@ impl<M> TimeManager<M> {
         let strict = advance.kind.is_strict();
         match advance.kind {
             AdvanceKind::TimeAdvanceRequest | AdvanceKind::TimeAdvanceRequestAvailable => {
-                let mut limit = advance.time;
-                for cap in [ceiling.cap(), barrier].into_iter().flatten() {
-                    limit = limit.min(cap);
-                }
-                self.deliver_timestamp_order(handle, fed, Some(limit), true, hooks);
                 let allowed = if strict {
                     ceiling.allows_strict(advance.time)
                         && barrier.is_none_or(|barrier| advance.time < barrier)
@@ -1118,6 +1114,20 @@ impl<M> TimeManager<M> {
                     ceiling.allows_available(advance.time)
                         && barrier.is_none_or(|barrier| advance.time <= barrier)
                 };
+                let mut limit = advance.time;
+                for cap in [ceiling.cap(), barrier].into_iter().flatten() {
+                    limit = limit.min(cap);
+                }
+                // Ahead of the grant, the messages stamped GALT wait: the federate GALT comes from can
+                // still send with that timestamp. Delivered together once no more can come (or with the
+                // grant of a request that takes them, 8.9), the messages of one timestamp reach the
+                // federate in an order, and with the removal behind them, that does not depend on the
+                // moment it asked to advance.
+                let open = match ceiling {
+                    Ceiling::Galt(galt) if !allowed => Some(galt),
+                    _ => None,
+                };
+                self.deliver_timestamp_order(handle, fed, Some(limit), open, true, hooks);
                 if allowed {
                     self.grant(handle, fed, advance.kind, (advance.time, advance.time), hooks);
                 }
@@ -1131,7 +1141,7 @@ impl<M> TimeManager<M> {
                         break;
                     }
                     if fed.first_timestamp() == Some(time) {
-                        self.deliver_timestamp_order(handle, fed, Some(time), true, hooks);
+                        self.deliver_timestamp_order(handle, fed, Some(time), None, true, hooks);
                         if fed.advance.is_some_and(|advance| advance.min_delivered.is_none()) {
                             // A rejected head was only a conservative promise. Continue under the
                             // current (possibly lower) ceiling, then republish before other receivers.
@@ -1154,7 +1164,7 @@ impl<M> TimeManager<M> {
                         advance.time > barrier && ceiling.cap().is_none_or(|cap| cap > barrier);
                     if exceeds_barrier {
                         let head = fed.first_timestamp();
-                        self.deliver_timestamp_order(handle, fed, Some(barrier), false, hooks);
+                        self.deliver_timestamp_order(handle, fed, Some(barrier), None, false, hooks);
                         if fed.advance.is_some_and(|advance| advance.min_delivered.is_none()) {
                             self.summary_dirty |= fed.regulating && fed.first_timestamp() != head;
                             return;
@@ -1163,7 +1173,7 @@ impl<M> TimeManager<M> {
                 }
                 // The grant does not cross the save. FQR must still provide all queued TSO messages,
                 // including those later than the grant or the pending save (8.12, 4.19).
-                self.deliver_timestamp_order(handle, fed, None, false, hooks);
+                self.deliver_timestamp_order(handle, fed, None, None, false, hooks);
                 let times = flush_times(fed, fed.advance.unwrap_or(advance), ceiling);
                 self.grant(handle, fed, advance.kind, times, hooks);
             }
@@ -1225,12 +1235,13 @@ impl<M> TimeManager<M> {
         handle: FederateHandle,
         fed: &mut Federate<M>,
         limit: Option<LogicalTime>,
+        open: Option<LogicalTime>,
         ordered: bool,
         hooks: &mut dyn TimeHooks<M>,
     ) {
         while let Some(entry) = fed.tso.first_entry() {
             let timestamp = entry.key().0;
-            if limit.is_some_and(|limit| timestamp > limit) {
+            if limit.is_some_and(|limit| timestamp > limit) || open.is_some_and(|open| timestamp >= open) {
                 break;
             }
             let delivery = entry.remove().into_delivery(handle, Order::Timestamp, !ordered);

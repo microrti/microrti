@@ -1112,12 +1112,13 @@ fn time_advance_request_delivers_through_the_requested_time_and_closes_it() {
     assert_eq!(b.events(), ["constrained @0"]);
     b.tar(5);
     assert_eq!(b.events(), ["receive note"]);
-    // GALT 5: a can still send at 5, so the request for 5 waits (granted only below GALT, 8.1.6).
+    // GALT 5: a can still send at 5, so the request for 5 waits (granted only below GALT, 8.1.6), and
+    // the message at 5 with it, for the others of its timestamp.
     a.tara(4);
     assert_eq!(b.galt(), Some(t(5)));
-    assert_eq!(b.events(), ["receive m5 @5 TSO>TSO"]);
+    assert_eq!(b.events(), Vec::<String>::new());
     a.tara(5);
-    assert_eq!(b.events(), ["grant @5"]);
+    assert_eq!(b.events(), ["receive m5 @5 TSO>TSO", "grant @5"]);
     assert_eq!((b.now(), b.lits()), (t(5), Some(t(6))));
 }
 

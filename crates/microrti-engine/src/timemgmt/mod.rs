@@ -116,7 +116,12 @@
 //! * Non-Regulated Grant disabled and GALT undefined: every kind of request, and the implicit advance of
 //!   Enable Time Regulation at a constrained federate, is granted up to the current logical time only.
 //! * Messages that are final are delivered while Time Advance Request (Available) still waits for its
-//!   grant; receive-order messages are delivered during the implicit advance of 8.2.
+//!   grant. A message stamped GALT is not final: the federate GALT comes from can still send with that
+//!   timestamp, and a message that goes behind the others of its timestamp would be delivered before
+//!   them. It waits until GALT has passed it, or for the grant of a request that takes it (8.9). What
+//!   a federate receives at one timestamp through Time Advance Request or Next Message Request then
+//!   does not depend on the moment of its request. Receive-order messages are delivered during the
+//!   implicit advance of 8.2.
 //! * Request Retraction † goes only to federates with an accepted delivery. This is a precision
 //!   policy; 8.23 requires that a retracted copy never be delivered, but permits spurious notices.
 //!   A handle whose message has been passed or retracted answers `MessageCanNoLongerBeRetracted`;

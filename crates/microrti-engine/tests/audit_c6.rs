@@ -492,6 +492,39 @@ fn an_update_stamped_like_the_scheduled_deletion_is_reflected_before_the_removal
     a.expect_exception(update_at(instance, position, "after", 12), ObjectInstanceNotKnown);
 }
 
+/// 8.8 with 6.10.3 i and 6.11.3 c: what `B` receives at the timestamp of the scheduled deletion does not
+/// depend on when it asked to advance. `A`, at 4 with lookahead 1, can still send at 5 when `B` requests
+/// its advance: the messages at 5 wait until `A` cannot, so the removal is behind the update `A` sends
+/// afterwards and that update is reflected, as it is when `B` asks last.
+#[test]
+fn the_removal_follows_its_timestamp_whenever_the_receiver_asked_to_advance() {
+    let received = |request_first: bool| {
+        let rti = TestRti::new();
+        let Tracks { a, b, instance, position, .. } = tracks(&rti);
+        advance(&a, 4);
+        a.call_ok(update_at(instance, position, "first", 5));
+        a.call_ok(delete_at(instance, 5));
+        let request = proto::TimeAdvanceRequestRequest { time: Some(time_i64(5)) };
+        if request_first {
+            b.call_ok(request.clone());
+            nothing(&b);
+        }
+        a.call_ok(update_at(instance, position, "last", 5));
+        if !request_first {
+            b.call_ok(request);
+            nothing(&b);
+        }
+        advance(&a, 10);
+        let mut callbacks = b.callbacks();
+        let grant = callbacks.pop();
+        assert!(matches!(grant, Some(Callback::TimeAdvanceGrant(_))), "{grant:?}");
+        b.expect_exception(known(instance), ObjectInstanceNotKnown);
+        tags_at(&callbacks, 5)
+    };
+    assert_eq!(received(false), ["first", "last", "gone"]);
+    assert_eq!(received(true), ["first", "last", "gone"]);
+}
+
 /// 6.12, 6.13, 8.1.4: an interaction is not about the object instance, so it is received whatever its
 /// place among the messages with the timestamp of the removal.
 #[test]

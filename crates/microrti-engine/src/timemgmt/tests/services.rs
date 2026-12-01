@@ -309,13 +309,46 @@ fn time_advance_request_waits_for_galt_to_pass() {
     quiet(&mut tm);
     assert_eq!(tm.status(f(2)).unwrap().advancing, Some((AdvanceKind::TimeAdvanceRequest, t(5))));
     tm.time_advance_request(f(1), t(3)).unwrap();
-    // GALT is 5: the message at 4 and the one at 5 are final, the grant is not possible yet.
-    assert_eq!(ev(&mut tm), ["1 grant @3", "2 msg 1 @4 TSO>TSO", "2 msg 2 @5 TSO>TSO"]);
+    // GALT is 5: the message at 4 is final. Federate 1 can still send at 5, so the message at 5 waits
+    // for the others of its timestamp, and the grant is not possible yet.
+    assert_eq!(ev(&mut tm), ["1 grant @3", "2 msg 1 @4 TSO>TSO"]);
     assert_eq!(galt(&tm, 2), Some(t(5)));
     tm.time_advance_request(f(1), t(4)).unwrap();
-    assert_eq!(ev(&mut tm), ["1 grant @4", "2 grant @5"]);
+    assert_eq!(ev(&mut tm), ["1 grant @4", "2 msg 2 @5 TSO>TSO", "2 grant @5"]);
     assert_eq!(time_of(&tm, 2), t(5));
     assert_eq!(tm.status(f(2)).unwrap().timestamp_order_queue, 1);
+}
+
+#[test]
+fn messages_of_one_timestamp_are_delivered_together_whenever_the_advance_was_requested() {
+    // 8.8 with 8.1.4: federate 1, at 3 with lookahead 2, sends two messages at 5. Whether federate 2
+    // asks to advance before, between or after them, it receives both in the order of submission, once
+    // federate 1 cannot send at 5 any more.
+    for requested_after in 0..3 {
+        let mut tm = federation(2);
+        regulating(&mut tm, 1, 2);
+        constrained(&mut tm, 2);
+        tm.time_advance_request(f(1), t(3)).unwrap();
+        tm.drain_events();
+        let mut seen = Vec::new();
+        for sent in 0..3 {
+            if sent == requested_after {
+                tm.time_advance_request(f(2), t(5)).unwrap();
+                seen.extend(ev(&mut tm));
+            }
+            if sent < 2 {
+                tso(&mut tm, 1, &[2], sent + 1, 5);
+                seen.extend(ev(&mut tm));
+            }
+        }
+        assert_eq!(seen, Vec::<String>::new(), "requested after {requested_after} messages");
+        tm.time_advance_request(f(1), t(4)).unwrap();
+        assert_eq!(
+            ev(&mut tm),
+            ["1 grant @4", "2 msg 1 @5 TSO>TSO", "2 msg 2 @5 TSO>TSO", "2 grant @5"],
+            "requested after {requested_after} messages"
+        );
+    }
 }
 
 #[test]
