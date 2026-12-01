@@ -55,8 +55,9 @@
 //! * **Data type kinds** (6.2.15 to 6.2.20, 4.8.2, 4.14.9): a simple or enumerated data type is based on
 //!   a scalar: a basic data representation, or (as the official Restaurant FOM bases `Preparation` on
 //!   `HLAboolean`) a simple or enumerated type; a discriminant is an enumerated type whose enumerators,
-//!   ranges in the order of definition and `HLAother` select one alternative each (4.14.8); `HLAother` and
-//!   `HLAextendableVariantRecord` exclude each other once merged (C.3); a reference data type names
+//!   ranges (the enumerators defined between the bounds, bounds included) and `HLAother` select one
+//!   alternative each (4.14.8); `HLAother` and `HLAextendableVariantRecord` exclude each other once
+//!   merged (C.3); a reference data type names
 //!   `HLAobjectInstanceName`, `HLAobjectInstanceHandle` (4.14.9, although 6.2.17(4) asks for an attribute)
 //!   or an available attribute of its class whose data type is the representation (6.2.17), and is not
 //!   represented by a reference type; logical time types are not reference types (6.2.8). A basic data

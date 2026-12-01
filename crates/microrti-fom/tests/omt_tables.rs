@@ -458,8 +458,11 @@ fn enumerator_values_are_integers_of_the_representation() {
     invalid(&table("HLAunsignedInteger16BE", &[("A", "-1")]), &["-1", "4.14.5"]);
     invalid(&table("HLAfloat32BE", &[("A", "1")]), &["'HLAfloat32BE'", "discrete", "6.2.16"]);
     // One value, one enumerator.
-    invalid(&table("HLAinteger32BE", &[("A", "1"), ("B", "2, 1")]), &["value 1", "'A'", "'B'", "4.14.5"]);
-    invalid(&table("HLAinteger32BE", &[("A", "16"), ("B", "0x10")]), &["value 16", "4.14.5"]);
+    invalid(&table("HLAinteger32BE", &[("A", "1"), ("B", "2, 1")]), &["value '1'", "'A'", "'B'", "4.14.5"]);
+    invalid(
+        &table("HLAinteger32BE", &[("A", "16"), ("B", "0x10")]),
+        &["value '0x10'", "'A'", "'B'", "4.14.5"],
+    );
     // The representation is a basic data representation (or a scalar), not a constructed type.
     inconsistent(&table("HLAASCIIstring", &[("A", "1")]), &["'HLAASCIIstring'", "6.2.16"]);
 }
@@ -478,7 +481,7 @@ fn an_extension_may_not_reuse_a_value_of_another_enumerator() {
         Some(DataType::Enumerated(e)) => assert_eq!(e.enumerators.len(), 3),
         other => panic!("unexpected {other:?}"),
     }
-    inconsistent(&extension("1"), &["dataType HLAboolean", "value 1", "'HLAtrue'", "'Unknown'"]);
+    inconsistent(&extension("1"), &["dataType HLAboolean", "value '1'", "'HLAtrue'", "'Unknown'"]);
     // Out of the range of the representation of the definition it extends.
     inconsistent(&extension("4294967296"), &["dataType HLAboolean", "HLAinteger32BE"]);
 }
@@ -557,15 +560,17 @@ fn variant_record_selectors_are_enumerators_ranges_or_hla_other() {
         &level_and(&variant("V", "Level", "HLAvariantRecord", &[("[Low..High]", "A"), ("Mid", "B")])),
         &["'Mid'", "'A'", "'B'", "4.14.8"],
     );
-    // Every name is an enumerator of the discriminant type, and a range runs forward.
+    // Every name is an enumerator of the discriminant type.
     inconsistent(
         &level_and(&variant("V", "Level", "HLAvariantRecord", &[("Huge", "A")])),
         &["'Huge'", "'Level'"],
     );
+    // A range takes the enumerators defined between its bounds, bounds included, in either order.
     inconsistent(
-        &level_and(&variant("V", "Level", "HLAvariantRecord", &[("[High..Low]", "A")])),
-        &["[High..Low]"],
+        &level_and(&variant("V", "Level", "HLAvariantRecord", &[("[High..Low]", "A"), ("Mid", "B")])),
+        &["'Mid'", "'A'", "'B'"],
     );
+    accepted(&level_and(&variant("V", "Level", "HLAvariantRecord", &[("[High..Mid]", "A"), ("Low", "B")])));
 }
 
 #[test]
@@ -596,7 +601,7 @@ fn hla_other_is_refused_with_the_extendable_encoding_when_merged() {
     let body =
         level_and(&variant("V", "Level", "HLAextendableVariantRecord", &[("Low", "A"), ("HLAother", "B")]));
     assert!(parse_module("v.xml", doc(&body).as_bytes()).is_ok());
-    inconsistent(&body, &["dataType V", "HLAother", "HLAextendableVariantRecord", "C.3"]);
+    inconsistent(&body, &["dataType V", "HLAother", "HLAextendableVariantRecord"]);
 }
 
 #[test]

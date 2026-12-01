@@ -6,7 +6,7 @@
 //! the module invalid on its own), and after a merge with the complete current FDD (a defect there makes
 //! the call inconsistent), because a module may use or extend types that another module defines.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use crate::fdd::Fdd;
 use crate::model::*;
@@ -191,8 +191,9 @@ pub(crate) fn enumerator_values(data: &EnumeratedData) -> Result<(), String> {
                 && other != enumerator.name
             {
                 return Err(format!(
-                    "the value {value} is given to the enumerators '{other}' and '{}': a value maps to one \
+                    "the value '{}' is given to the enumerators '{other}' and '{}': a value maps to one \
                      enumerator (4.14.5)",
+                    text.trim(),
                     enumerator.name
                 ));
             }
@@ -250,20 +251,23 @@ fn plain(text: &str) -> bool {
 
 /// The rules on the selector sets of one variant record definition that need no other definition: the
 /// form of each set (6.2.20(4), (5)), HLAother at most once (6.2.20(6)), and no enumerator named for two
-/// alternatives.
+/// alternatives (an alternative is told by its name, by its set when it has no name).
 pub(crate) fn variant_selectors(variant: &VariantRecordData) -> Result<(), String> {
     let mut others = 0;
-    let mut named: BTreeSet<&str> = BTreeSet::new();
+    let mut named: BTreeMap<&str, &str> = BTreeMap::new();
     for alternative in &variant.alternatives {
         let Some(text) = alternative.enumerator.as_deref() else { continue };
+        let label = alternative.name.as_deref().unwrap_or(text);
         for selector in selectors(text)? {
             match selector {
                 Selector::Other => others += 1,
                 Selector::Enumerator(name) => {
-                    if !named.insert(name) {
+                    if let Some(previous) = named.insert(name, label)
+                        && previous != label
+                    {
                         return Err(format!(
-                            "two alternatives are selected by the enumerator '{name}': each enumerator selects one \
-                             alternative (4.14.8)"
+                            "the enumerator '{name}' selects both the alternatives '{previous}' and '{label}': each \
+                             enumerator selects one alternative (4.14.8)"
                         ));
                     }
                 }
@@ -297,8 +301,8 @@ fn extendable_without_other(variant: &VariantRecordData) -> Result<(), String> {
 }
 
 /// The rules on the selector sets that need the complete discriminant type: every enumerator and range
-/// bound is an enumerator of that type, a range runs forward in the order of definition, and each
-/// enumerator, single, in a range or through HLAother, selects at most one alternative (4.14.8).
+/// bound is an enumerator of that type, and each enumerator, single or in a range, selects at most one
+/// alternative (4.14.8; HLAother takes only what no other entry names).
 fn variant_against_discriminant(
     variant: &VariantRecordData,
     discriminant: &EnumeratedData,
@@ -329,16 +333,11 @@ fn variant_against_discriminant(
                     let index = find(name)?;
                     index..=index
                 }
+                // The enumerators defined between the two bounds, bounds included (4.14.8 does not
+                // order the bounds).
                 Selector::Range(first, last) => {
                     let (from, to) = (find(first)?, find(last)?);
-                    if from > to {
-                        return Err(format!(
-                            "the range '[{first}..{last}]' runs against the order in which the enumerators of '{}' \
-                             are defined (4.14.8)",
-                            discriminant.name
-                        ));
-                    }
-                    from..=to
+                    from.min(to)..=from.max(to)
                 }
             };
             for index in indices {
