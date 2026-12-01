@@ -438,7 +438,7 @@ impl Rid {
 
     fn parse(text: &str, origin: &str) -> Result<Rid, SettingsError> {
         let syntax = |error: toml::de::Error| {
-            let mut message = error.to_string().trim_end().to_owned();
+            let mut message = syntax_message(text, &error);
             if let Some(hint) = unquoted_string_hint(text, &error) {
                 message.push('\n');
                 message.push_str(&hint);
@@ -584,9 +584,68 @@ impl Rid {
     }
 }
 
+/// The message of a TOML error: the parser's, which shows the line of the error, unless that line holds
+/// a secret (see [`is_secret_key`]). Then only the position and the description are given, without the
+/// value found: a typing error in the RID must not put the password in a terminal or a log.
+fn syntax_message(text: &str, error: &toml::de::Error) -> String {
+    let full = error.to_string().trim_end().to_owned();
+    let Some(span) = error.span() else { return full };
+    let start = text.get(..span.start).and_then(|before| before.rfind('\n')).map_or(0, |end| end + 1);
+    let end = text
+        .get(span.end.max(span.start)..)
+        .and_then(|after| after.find('\n'))
+        .map_or(text.len(), |end| span.end.max(span.start) + end);
+    let Some(lines) = text.get(start..end) else { return full };
+    if !lines.lines().any(holds_secret) {
+        return full;
+    }
+    let line = text.get(..start).map_or(0, |before| before.matches('\n').count()) + 1;
+    let column = text.get(start..span.start).map_or(0, |before| before.chars().count()) + 1;
+    // The parser describes what it expected; serde's type and value errors also show the value found.
+    let description = error.message().trim();
+    let description = match description.strip_prefix("invalid type: ") {
+        Some(found) => match found.rsplit_once(", expected ") {
+            Some((_, expected)) => format!("a value of another type, expected {expected}"),
+            None => "a value of another type".to_owned(),
+        },
+        None if description.starts_with("invalid value") => "an invalid value".to_owned(),
+        None => description.to_owned(),
+    };
+    format!(
+        "TOML parse error at line {line}, column {column}: {description} (the line is not shown, since it \
+         holds a secret)"
+    )
+}
+
+/// True when a line of the RID gives a value to a secret key (`password = ...`, also in a dotted key or
+/// an inline table).
+fn holds_secret(line: &str) -> bool {
+    let mut rest = line;
+    while let Some((before, after)) = rest.split_once('=') {
+        let key = before.rsplit([',', '{', ' ', '\t']).find(|piece| !piece.is_empty()).unwrap_or_default();
+        if is_secret_key(key) {
+            return true;
+        }
+        rest = after;
+    }
+    false
+}
+
+/// True for a key whose value is a secret: `password`, and any key whose last part names a password, a
+/// passphrase, a secret or a token, except `password_env` and `password_file`, whose values only say
+/// where the password is. (`tls_private_key` holds the path of a file, not the key.)
+fn is_secret_key(key: &str) -> bool {
+    let name =
+        key.rsplit('.').next().unwrap_or_default().trim().trim_matches(['"', '\'']).to_ascii_lowercase();
+    if PASSWORD_SOURCE_KEYS.contains(&name.as_str()) {
+        return false;
+    }
+    ["password", "passphrase", "secret", "token"].iter().any(|word| name.contains(word))
+}
+
 /// A hint for a string value written without quotes, which TOML reads as something else or not at all:
 /// `log_level = info` is "an invalid float". `None` unless the line of the error gives an unquoted value
-/// to a key that takes a string.
+/// to a key that takes a string. The value of a secret key is not repeated.
 fn unquoted_string_hint(text: &str, error: &toml::de::Error) -> Option<String> {
     let at = error.span()?.start;
     let start = text.get(..at)?.rfind('\n').map_or(0, |end| end + 1);
@@ -601,9 +660,10 @@ fn unquoted_string_hint(text: &str, error: &toml::de::Error) -> Option<String> {
     if let Ok(engine) = toml::Table::try_from(RtiConfig::default()) {
         collect_string_keys(&engine, &mut string_keys);
     }
+    let shown = if is_secret_key(key) { "..." } else { value };
     string_keys
         .contains(key)
-        .then(|| format!("hint: `{key}` takes a string, written in quotes: {key} = \"{value}\""))
+        .then(|| format!("hint: `{key}` takes a string, written in quotes: {key} = \"{shown}\""))
 }
 
 /// The keys of `table` and of the tables in it whose value is a string.
@@ -1169,7 +1229,7 @@ mod tests {
             ("tls_private_key = key.pem", "tls_private_key = \"key.pem\""),
             // The keys of the engine too.
             ("[authorization]\nauthorizer = HLAauthorizer", "authorizer = \"HLAauthorizer\""),
-            ("[authorization]\npassword = 1234", "password = \"1234\""),
+            ("[authorization]\npassword = 1234", "password = \"...\""),
             ("authorization.password_env = SECRET", "password_env = \"SECRET\""),
         ] {
             match error_of(text) {
@@ -1198,6 +1258,78 @@ mod tests {
                 }
                 other => panic!("{text}: unexpected {other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn a_syntax_error_never_repeats_a_secret() {
+        // The parser shows the line of the error; when that line gives the password, only the position
+        // and the description are left, and the hint does not repeat the value either.
+        for (text, secret, position, description, hint) in [
+            (
+                "[authorization]\nenabled = true\npassword = s3cr3t-Value",
+                "s3cr3t-Value",
+                "line 3, column 12",
+                "string values must be quoted",
+                true,
+            ),
+            (
+                "[authorization]\npassword = 987654",
+                "987654",
+                "line 2, column 12",
+                "a value of another type, expected a string",
+                true,
+            ),
+            (
+                "authorization.password = s3cr3t-Value # from the vault",
+                "s3cr3t-Value",
+                "line 1, column 26",
+                "string values must be quoted",
+                true,
+            ),
+            (
+                "authorization = { enabled = \"yes\", password = \"s3cr3t-Value\" }",
+                "s3cr3t-Value",
+                "line 1, column 29",
+                "a value of another type, expected a boolean",
+                false,
+            ),
+            (
+                "[authorization]\npassword = \"one\"\npassword = \"s3cr3t-Value\"",
+                "s3cr3t-Value",
+                "line 3, column 1",
+                "duplicate key",
+                false,
+            ),
+            (
+                "[authorization]\n'password' = \"s3cr3t-Value",
+                "s3cr3t-Value",
+                "line 2, column ",
+                "invalid basic string",
+                false,
+            ),
+        ] {
+            let SettingsError::Syntax { message, .. } = error_of(text) else { panic!("{text}") };
+            assert!(!message.contains(secret), "{text}: {message}");
+            assert!(message.contains(&format!("TOML parse error at {position}")), "{text}: {message}");
+            assert!(message.contains(description), "{text}: {message}");
+            assert!(message.contains("the line is not shown, since it holds a secret"), "{text}: {message}");
+            assert_eq!(
+                message.contains("hint: `password` takes a string, written in quotes: password = \"...\""),
+                hint,
+                "{text}: {message}"
+            );
+        }
+        // The other keys, those that say where the password is included, keep the line and the value.
+        for (text, line) in [
+            ("log_level = info", "1 | log_level = info"),
+            ("[authorization]\npassword_env = MY_VARIABLE", "2 | password_env = MY_VARIABLE"),
+            ("[authorization]\npassword_file = secret.txt", "2 | password_file = secret.txt"),
+            ("tls_private_key = rti-key.pem", "1 | tls_private_key = rti-key.pem"),
+        ] {
+            let SettingsError::Syntax { message, .. } = error_of(text) else { panic!("{text}") };
+            assert!(message.contains(line), "{text}: {message}");
+            assert!(!message.contains("not shown"), "{text}: {message}");
         }
     }
 
