@@ -502,3 +502,65 @@ fn table_31_and_32_in_the_fom_codec() {
         Some(Reason::InvalidValue { .. })
     ));
 }
+
+// ---------------------------------------------------------------------------------------------------
+// 4.14.5: enumerated data types
+// ---------------------------------------------------------------------------------------------------
+
+hla_enumerated! {
+    /// An enumeration carried by a little-endian 16-bit representation.
+    enum Level: HLAinteger16LE {
+        Low = -1,
+        High = 0x0102,
+    }
+}
+
+/// 3.23: an enumerator travels as its value in the representation of the enumerated data type, and
+/// HLAboolean is HLAfalse = 0, HLAtrue = 1 in an HLAinteger32BE (table 33).
+#[test]
+fn enumerated_types_in_the_typed_layer() {
+    check(HLAboolean(false), &[0, 0, 0, 0]);
+    check(HLAboolean(true), &[0, 0, 0, 1]);
+    assert_eq!(HLAboolean::OCTET_BOUNDARY, 4);
+    check(Level::Low, &[0xff, 0xff]);
+    check(Level::High, &[0x02, 0x01]);
+    assert_eq!(Level::OCTET_BOUNDARY, 2);
+    // A value that is no enumerator: the typed layer refuses it.
+    assert!(matches!(decode_from_slice::<Level>(&[0, 0]), Err(DecoderError::InvalidEnumerator { .. })));
+    assert!(matches!(decode_from_slice::<HLAboolean>(&[0, 0, 0, 2]), Err(DecoderError::InvalidValue { .. })));
+}
+
+/// 3.23: the same through the FOM codec, with enumerators of several values each (4.14.5, Values column)
+/// and representations of other sizes.
+#[cfg(feature = "fom")]
+#[test]
+fn enumerated_types_in_the_fom_codec() {
+    let codec = Tables::default()
+        .basic("U24", 24, "Integer in the range [0, 2^24 - 1]", "Big")
+        .enumerated("Color", "HLAoctet", &[("Red", &[1, 2]), ("Green", &[3])])
+        .enumerated("Level", "HLAinteger16LE", &[("Low", &[-1]), ("High", &[0x0102])])
+        .enumerated("Wide", "U24", &[("Far", &[0x01_0203])])
+        .codec();
+    both_ways(&codec, "HLAboolean", &Value::Bool(true), &[0, 0, 0, 1]);
+    both_ways(&codec, "HLAboolean", &Value::Bool(false), &[0, 0, 0, 0]);
+    both_ways(&codec, "Level", &Value::enumerator_with("Low", -1), &[0xff, 0xff]);
+    both_ways(&codec, "Level", &Value::enumerator_with("High", 0x0102), &[0x02, 0x01]);
+    both_ways(&codec, "Wide", &Value::enumerator_with("Far", 0x01_0203), &[0x01, 0x02, 0x03]);
+    assert_eq!(codec.octet_boundary("Color"), Some(1));
+    assert_eq!(codec.octet_boundary("Level"), Some(2));
+    assert_eq!(codec.octet_boundary("Wide"), Some(4));
+
+    // Every value of an enumerator maps to it; the name alone encodes the first value.
+    both_ways(&codec, "Color", &Value::enumerator_with("Red", 2), &[2]);
+    both_ways(&codec, "Color", &Value::enumerator_with("Red", 1), &[1]);
+    assert_eq!(codec.encode("Color", &Value::enumerator("Red")), Ok(vec![1]));
+    assert_eq!(codec.encode("Color", &Value::from(3)), Ok(vec![3]));
+    let error = codec.encode("Color", &Value::enumerator_with("Green", 2)).unwrap_err();
+    assert!(matches!(error.reason(), Some(Reason::UnknownEnumerator { .. })), "{error}");
+
+    // A value that is no enumerator: decoded without a name, refused when encoding.
+    assert_eq!(codec.decode("Color", &[9]), Ok(Value::enumerator_value(9)));
+    assert_eq!(codec.decode("HLAboolean", &[0, 0, 0, 2]), Ok(Value::enumerator_value(2)));
+    let error = codec.encode("Color", &Value::enumerator_value(9)).unwrap_err();
+    assert!(matches!(error.reason(), Some(Reason::UnknownEnumerator { .. })), "{error}");
+}
