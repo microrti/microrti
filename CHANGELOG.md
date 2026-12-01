@@ -15,6 +15,13 @@ for what counts as a breaking change.
   in both modes over TCP, each run against a fresh server built from the commit, with every option group
   of its harness. `interop/ci.sh` makes one of these runs on a workstation, the same way.
 
+### Fixed
+
+- `microrti-fedpro`, federate side: a `CTRL_NEW_SESSION_STATUS` that grants the session with an invalid
+  sequence number in its header is a bad message, as every other message of the RTI: the federate
+  closes the connection and `ClientSession::connect` fails with `FedProError::Protocol`. Only
+  `CTRL_NEW_SESSION` is exempt from that check (IEEE 1516.1-2025, 12.13.4.6 a) 8).
+
 ## [0.3.0] - 2026-12-01
 
 Corrections found while writing the documentation of the site: every finding was reproduced first, then

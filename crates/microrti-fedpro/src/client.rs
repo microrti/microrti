@@ -135,10 +135,20 @@ impl ClientSession {
     /// Connects to the RTI and establishes a session with protocol version 1 (Figure 27).
     ///
     /// Fails when the connection cannot be established, when the RTI refuses the session
-    /// ([`FedProError::SessionRefused`]) or when it answers with anything but a new session status.
+    /// ([`FedProError::SessionRefused`]) or when it answers with anything but a new session status with a
+    /// valid header (session identifier and sequence number, 12.13.4.6 a) 8).
     pub async fn connect(config: ClientConfig) -> Result<(ClientSession, CallbackStream), FedProError> {
+        ClientSession::connect_numbered_from(config, SequenceNumber::ZERO).await
+    }
+
+    /// [`ClientSession::connect`] with the first sequence number of the federate given: 12.13.4.5 leaves
+    /// it open, and the tests of the wrap-around after `2^31 - 1` start close to it.
+    pub(crate) async fn connect_numbered_from(
+        config: ClientConfig,
+        first: SequenceNumber,
+    ) -> Result<(ClientSession, CallbackStream), FedProError> {
         config.validate()?;
-        let (stream, session_id, counter) = start_session(&config).await?;
+        let (stream, session_id, counter) = start_session(&config, first).await?;
         let (command_tx, command_rx) = mpsc::unbounded_channel();
         let (answer_tx, answer_rx) = mpsc::unbounded_channel();
         let (callback_tx, callback_rx) = mpsc::unbounded_channel();
@@ -422,7 +432,10 @@ impl Drop for CallbackResponder {
 
 /// Session start-up (Figure 27, INIT-1 to INIT-3): returns the connection, the session identifier and
 /// the federate's sequence counter.
-async fn start_session(config: &ClientConfig) -> Result<(MessageStream, u64, SequenceCounter), FedProError> {
+async fn start_session(
+    config: &ClientConfig,
+    first: SequenceNumber,
+) -> Result<(MessageStream, u64, SequenceCounter), FedProError> {
     let mut attempts = 0u32;
     let mut last_error = FedProError::Transport("the session could not be started".to_owned());
     'connect: loop {
@@ -441,7 +454,7 @@ async fn start_session(config: &ClientConfig) -> Result<(MessageStream, u64, Seq
                 )));
             }
         };
-        let mut counter = SequenceCounter::new();
+        let mut counter = SequenceCounter::starting_at(first);
         let mut requests = 0u32;
         loop {
             // INIT-2: request the session; a broken connection leads back to INIT-1.
@@ -482,6 +495,11 @@ async fn start_session(config: &ClientConfig) -> Result<(MessageStream, u64, Seq
                     if frame.session_id == NO_SESSION_ID {
                         Err(FedProError::Protocol(
                             "CTRL_NEW_SESSION_STATUS reports success without a session id".into(),
+                        ))
+                    } else if frame.sequence_number.is_none() {
+                        // 12.13.4.6 a) 8: only CTRL_NEW_SESSION is exempt from the sequence number check.
+                        Err(FedProError::Protocol(
+                            "CTRL_NEW_SESSION_STATUS with an invalid sequence number".into(),
                         ))
                     } else {
                         Ok((stream, frame.session_id, counter))

@@ -328,3 +328,52 @@ fn a_response_larger_than_the_federate_accepts_fails_the_call_alone() {
     rti.wait_until("the session is gone", |status| status.sessions == 0);
     rti.shutdown();
 }
+
+#[test]
+fn a_joined_federate_whose_session_is_purged_is_resigned_by_the_rti() {
+    // 12.13.4.4: the purge of an inactive session resigns its federate with the Automatic Resign
+    // Directive; with the default one (CancelThenDeleteThenDivest, 4.10) its object instances go away.
+    let rti = TestRti::with(|settings| settings.rti_timeout_purge = Duration::from_millis(300));
+    let proxy = TcpProxy::start(rti.socket_addr(TransportKind::Tcp));
+    let vanishing = Connect::to(&proxy.address())
+        .setting("FED_INT_RECONNECT", 0.02)
+        .setting("FED_TIMEOUT_RECONNECT", 120)
+        .connect()
+        .unwrap();
+    let witness = Federate::connect(&rti.address(TransportKind::Tcp));
+    let name = "Purged";
+    let fom = FomModule::file(concat!(env!("CARGO_MANIFEST_DIR"), "/../../fom/RestaurantFOMmodule-2025.xml"));
+    witness.rti.create_federation_execution(name, &fom).unwrap();
+    vanishing.rti.join_federation_execution_with_name("Vanishing", "Owner", name).unwrap();
+    witness.rti.join_federation_execution_with_name("Witness", "Observer", name).unwrap();
+    let class = witness.rti.get_object_class_handle("Food.Drink.Soda").unwrap();
+    let cups = witness.rti.get_attribute_handle(&class, "NumberCups").unwrap();
+    let attributes = [cups].into_iter().collect();
+    vanishing.rti.publish_object_class_attributes(&class, &attributes).unwrap();
+    witness.rti.subscribe_object_class_attributes(&class, &attributes).unwrap();
+    let instance = vanishing.rti.register_object_instance(&class).unwrap();
+    witness.wait_for("the discovery", |callback| {
+        matches!(callback, Callback::DiscoverObjectInstance { object_instance, .. } if object_instance == &instance)
+    });
+    assert_eq!(rti.snapshot().federates, 2);
+
+    // The host of the federate drops off the network: the session is purged, the federate resigned.
+    proxy.block();
+    let purged = rti.wait_until("the purge", |status| status.sessions_lost == 1);
+    assert_eq!((purged.sessions, purged.federates), (1, 1), "{purged:?}");
+    witness.wait_for("the removal of the instance of the purged federate", |callback| {
+        matches!(callback, Callback::RemoveObjectInstance { object_instance, .. } if object_instance == &instance)
+    });
+    // The witness is the last member: the federation execution can be destroyed (FederatesCurrentlyJoined
+    // otherwise).
+    witness.rti.resign_federation_execution(microrti_client::ResignAction::NoAction).unwrap();
+    witness.rti.destroy_federation_execution(name).unwrap();
+
+    // The purged federate comes back: its session no longer exists, it is told that the connection is lost.
+    proxy.unblock();
+    vanishing.wait_for("Connection Lost", connection_lost);
+    assert!(!vanishing.rti.is_connected());
+    witness.disconnect();
+    rti.wait_until("every session is gone", |status| status.sessions == 0);
+    rti.shutdown();
+}
