@@ -178,7 +178,7 @@ mod fom_support {
 #[cfg(feature = "fom")]
 use fom_support::{Tables, both_ways, mim};
 #[cfg(feature = "fom")]
-use microrti_encoding::fom::{Reason, Value};
+use microrti_encoding::fom::{Enumerator, Reason, Value};
 
 // ---------------------------------------------------------------------------------------------------
 // 4.14.3, table 29: the predefined basic data representations
@@ -733,4 +733,122 @@ fn fixed_records_in_the_fom_codec() {
     let extra =
         Value::record([("EntreeOk", true), ("Veggy1Ok", false), ("Veggy2Ok", true), ("Dessert", true)]);
     assert!(matches!(codec.encode("ServiceStat", &extra).unwrap_err().reason(), Some(Reason::Field { .. })));
+}
+
+// ---------------------------------------------------------------------------------------------------
+// 4.14.8: variant record data types
+// ---------------------------------------------------------------------------------------------------
+
+/// The enumerated data types of table 34 used by table 40.
+#[cfg(feature = "fom")]
+fn table_34() -> Tables {
+    Tables::default()
+        .enumerated(
+            "ExperienceLevel",
+            "HLAinteger32BE",
+            &[
+                ("Trainee", &[0]),
+                ("Apprentice", &[1]),
+                ("Journeyman", &[2]),
+                ("Senior", &[3]),
+                ("Temporary", &[4]),
+                ("Master", &[5]),
+            ],
+        )
+        .enumerated("DrinkType", "HLAinteger32BE", &[("Margarita", &[1]), ("DryMartini", &[2])])
+        .simple("RateScale", "HLAinteger32BE")
+        .simple("FruitCount", "HLAinteger32BE")
+}
+
+/// 3.26: the two examples of table 40. ServerValue is an HLAvariantRecord with an HLAother alternative,
+/// DrinkGarnish an HLAextendableVariantRecord.
+#[cfg(feature = "fom")]
+#[test]
+fn table_40_in_the_fom_codec() {
+    let codec = table_34()
+        .variant(
+            "ServerValue",
+            "HLAvariantRecord",
+            "ExperienceLevel",
+            &[
+                ("Trainee", "CoursePassed", "HLAboolean"),
+                ("Temporary", "TempAgency", "HLAunicodeString"),
+                ("HLAother", "Rating", "RateScale"),
+            ],
+        )
+        .variant(
+            "DrinkGarnish",
+            "HLAextendableVariantRecord",
+            "DrinkType",
+            &[("Margarita", "HasSaltRim", "HLAboolean"), ("DryMartini", "OliveCount", "FruitCount")],
+        )
+        .codec();
+    // Every alternative has the octet boundary 4, as has the discriminant: no padding.
+    let trainee = Value::variant_named(Enumerator::new("Trainee", 0), "CoursePassed", true);
+    both_ways(&codec, "ServerValue", &trainee, &[0, 0, 0, 0, 0, 0, 0, 1]);
+    let temporary = Value::variant_named(Enumerator::new("Temporary", 4), "TempAgency", "Ab");
+    both_ways(&codec, "ServerValue", &temporary, &[0, 0, 0, 4, 0, 0, 0, 2, 0, b'A', 0, b'b']);
+    // HLAother: every enumerator that no other row names.
+    for (name, value) in [("Apprentice", 1u8), ("Journeyman", 2), ("Senior", 3), ("Master", 5)] {
+        let rated = Value::variant_named(Enumerator::new(name, value), "Rating", 7);
+        both_ways(&codec, "ServerValue", &rated, &[0, 0, 0, value, 0, 0, 0, 7]);
+    }
+    // DrinkGarnish: discriminant, encoded_length, alternative.
+    let salt = Value::variant_named(Enumerator::new("Margarita", 1), "HasSaltRim", true);
+    both_ways(&codec, "DrinkGarnish", &salt, &[0, 0, 0, 1, 0, 0, 0, 4, 0, 0, 0, 1]);
+    let olives = Value::variant_named(Enumerator::new("DryMartini", 2), "OliveCount", 3);
+    both_ways(&codec, "DrinkGarnish", &olives, &[0, 0, 0, 2, 0, 0, 0, 4, 0, 0, 0, 3]);
+    // The alternative named in the value must be the one the discriminant selects.
+    let wrong = Value::variant_named(Enumerator::new("Trainee", 0), "Rating", 7);
+    assert!(matches!(
+        codec.encode("ServerValue", &wrong).unwrap_err().reason(),
+        Some(Reason::Alternative { .. })
+    ));
+}
+
+/// 3.26: the enumerator column holds single enumerators, comma separated lists and ranges; a range covers
+/// the enumerators between its ends in the order of the enumerated data type, not by value.
+#[cfg(feature = "fom")]
+#[test]
+fn enumerator_sets_of_a_variant_record() {
+    let codec = Tables::default()
+        .enumerated("Kind", "HLAoctet", &[("P", &[10]), ("Q", &[5]), ("R", &[7]), ("S", &[1]), ("T", &[2])])
+        .variant(
+            "Sets",
+            "HLAvariantRecord",
+            "Kind",
+            &[
+                ("P, S", "Listed", "HLAoctet"),
+                ("[Q..R]", "Ranged", "HLAinteger16BE"),
+                ("T", "Single", "HLAbyte"),
+            ],
+        )
+        .codec();
+    // V = 2 (largest alternative boundary): one octet of padding after the discriminant.
+    let cases: [(&str, u8, &str, Value, Vec<u8>); 5] = [
+        ("P", 10, "Listed", Value::Octet(9), vec![10, 0, 9]),
+        ("S", 1, "Listed", Value::Octet(9), vec![1, 0, 9]),
+        ("Q", 5, "Ranged", Value::from(-2), vec![5, 0, 0xff, 0xfe]),
+        ("R", 7, "Ranged", Value::from(-2), vec![7, 0, 0xff, 0xfe]),
+        ("T", 2, "Single", Value::Octet(9), vec![2, 0, 9]),
+    ];
+    for (enumerator, number, alternative, value, expected) in cases {
+        let variant = Value::variant_named(Enumerator::new(enumerator, number), alternative, value);
+        both_ways(&codec, "Sets", &variant, &expected);
+    }
+
+    let codec = Tables::default()
+        .enumerated("Kind", "HLAoctet", &[("P", &[10]), ("Q", &[5]), ("R", &[7])])
+        .variant(
+            "ByOrder",
+            "HLAvariantRecord",
+            "Kind",
+            &[("[P..Q]", "Low", "HLAoctet"), ("R", "High", "HLAinteger16BE")],
+        )
+        .codec();
+    // R lies between Q and P by value but not by declaration: it keeps its own alternative.
+    let high = Value::variant_named(Enumerator::new("R", 7), "High", 1);
+    both_ways(&codec, "ByOrder", &high, &[7, 0, 0, 1]);
+    let low = Value::variant_named(Enumerator::new("Q", 5), "Low", Value::Octet(1));
+    both_ways(&codec, "ByOrder", &low, &[5, 0, 1]);
 }
