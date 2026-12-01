@@ -32,7 +32,7 @@ Examples:
   microrti -l tcp://0.0.0.0:15164 -l tls://0.0.0.0:15165 --tls-cert chain.pem --tls-key key.pem
   microrti -l wss://[::]:8443 --tls-self-signed
   microrti --authorization true --password-env RTI_PASSWORD
-  microrti --save-directory /var/lib/microrti/saves   federation saves kept on disk
+  microrti --save-directory saves            federation saves kept in files, across restarts
   microrti check-config microrti.toml        validate a RID and print the effective settings
 
 A federate reaches the RTI with the RTI address tcp://HOST:15164 (or tls://, ws://, wss://).";
