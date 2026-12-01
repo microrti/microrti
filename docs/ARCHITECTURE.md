@@ -290,7 +290,10 @@ What a federate receives in timestamp order (timestamps, classes, values, produc
 and the logical times it is granted are the same in every execution when the federation keeps to this:
 
 * every federate is time-regulating and time-constrained before the first timestamped message is sent,
-  and stays so (clause 8); in the test a start signal plays the part of a synchronization point (4.14);
+  and stays so (clause 8); in the test a start signal plays the part of a synchronization point (4.14).
+  A federate that becomes time-regulating later is admitted where it cannot send below what the
+  time-constrained federates have received (8.2), which can be a timestamp whose messages they have
+  received already: its own messages with that timestamp then come after them;
 * everything a result depends on is sent in timestamp order, and the federates advance with Time Advance
   Request (8.8);
 * a federate acts on the timestamp-order messages and on its grants only: not on receive-order messages,
@@ -307,9 +310,24 @@ execution of the experiment.
 
 Not reproducible, by nature: the order of receive-order messages, the handles of federates and object
 instances (given in order of arrival), whatever the wall clock drives (MOM periodic reports, update rate
-reduction, timeouts). Not covered by the test: Time Advance Request Available, Next Message Request
-Available and Flush Queue Request, which by definition deliver messages of a timestamp at which more can
-follow (8.9, 8.11, 8.12); zero lookahead; save and restore; ownership transfer; DDM.
+reduction, timeouts). This includes the Remove Object Instance callbacks of a federate that resigns or
+is lost (4.12): they are receive-order messages, so a federate that asks to advance only after them drops
+the updates of those instances still in its queue (6.11.3 c). Not covered by the test: Time Advance
+Request Available, Next Message Request Available and Flush Queue Request, which by definition deliver
+messages of a timestamp at which more can follow (8.9, 8.11, 8.12); messages with the final logical time,
+which GALT never passes (8.1.1); zero lookahead; save and restore; ownership transfer; DDM.
+
+The price is latency. A federate waiting for the grant of a Time Advance Request receives a message
+stamped with its GALT only when no more can follow at that timestamp: when the federate GALT comes from
+asks to advance, or stops being time-regulating, and at the latest before the grant (8.8). A message
+stamped with the logical time of its sender plus its lookahead thus arrives one request of the sender
+later than it could. No grant comes later for it, since the condition of a grant does not depend on what
+was delivered, and federates that wait for the answer of each other through their requests keep
+advancing (`two_federates_that_wait_for_the_answer_of_each_other_keep_advancing` in
+`timemgmt/tests/held.rs`, with each of the four advance services). A federate that stays in the Time
+Granted state until a receiver of such a message reacts, by a receive-order message with asynchronous
+delivery (8.15) or outside the RTI, waits forever: it asks to advance first. The standard promises such a
+message before the grant, not earlier.
 
 ```
 cargo test -p microrti --test reproducibility                       # 4 executions per variant
@@ -318,4 +336,6 @@ MICRORTI_REPRO_RUNS=200 cargo test -p microrti --test reproducibility -- --ignor
 ```
 
 The last line runs the federates that do not sort; it reports how many executions differ and asserts
-nothing. `MICRORTI_REPRO_DUMP=<directory>` writes the journals of the compared executions.
+nothing. `MICRORTI_REPRO_DUMP=<directory>` writes the journals of the compared executions. A failure names
+the seed of the pauses: `MICRORTI_REPRO_SEED=<seed>` with the number of executions it gives plays the same
+join orders and pauses again (the threads are still scheduled by the system).

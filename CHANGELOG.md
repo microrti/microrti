@@ -18,6 +18,17 @@ for what counts as a breaking change.
   earlier delivery made what a federate received at one timestamp depend on the moment of its request:
   a Remove Object Instance could precede an interaction sent later with its timestamp, and an update the
   deleting federate stamped like the deletion (6.10.3 i) could be dropped at that receiver (6.11.3 c).
+  Such a message now arrives when its sender next asks to advance, or stops being time-regulating; a
+  federate that waited in the Time Granted state for a receiver to react to it before asking to advance
+  must ask first (see "Reproducibility" in `docs/ARCHITECTURE.md`).
+- With the Non-Regulated Grant switch disabled and no other time-regulating federate, a Time Advance
+  Request (Available) received no message beyond the current logical time, and a Next Message Request
+  (Available) not the next message: 8.1.6 holds back the grant only, and 8.8 to 8.11 require these
+  messages before it. They are now delivered, without the grant, also when the last other
+  time-regulating federate disables time regulation, resigns or is lost while the request waits.
+- A federate that resigns or is lost now leaves time management before the RTI carries out its resign
+  directive: the updates it sent that the others are due reach them before the removal of the object
+  instances it deletes, instead of being dropped (6.11.3 c).
 
 ### Added
 

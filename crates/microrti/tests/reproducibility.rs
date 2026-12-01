@@ -31,7 +31,10 @@
 //! No delay decides anything here: the pauses only vary the order of arrival, and every wait is bounded
 //! by [`WAIT`] only to turn a deadlock into a failure. `MICRORTI_REPRO_RUNS` sets the number of
 //! executions per variant (default [`DEFAULT_RUNS`]); `MICRORTI_REPRO_DUMP` names a directory that
-//! receives the journals of variants A and B, to look into a difference.
+//! receives the journals of variants A and B, to look into a difference. The pauses of every execution
+//! derive from one seed, drawn at random and named in every failure; `MICRORTI_REPRO_SEED` sets it, to
+//! play the same join orders and pauses again. The threads are still scheduled by the system, so a
+//! difference that depends on a narrow race may need more than one replay.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
@@ -638,8 +641,22 @@ fn entropy() -> u64 {
     mix(now ^ u64::from(std::process::id()))
 }
 
-/// Plays the scenario once against a new server and returns what each federate brought back.
-fn play(variant: Variant, run: usize) -> Vec<Outcome> {
+/// The seed the pauses of every execution of a variant derive from: `MICRORTI_REPRO_SEED`, or drawn.
+fn disorder_seed() -> u64 {
+    match std::env::var("MICRORTI_REPRO_SEED") {
+        Ok(value) => value.parse().expect("MICRORTI_REPRO_SEED is an unsigned 64-bit integer"),
+        Err(_) => entropy(),
+    }
+}
+
+/// How to play executions 0 to `run` of a variant again with the same disorder.
+fn replay_hint(seed: u64, run: usize) -> String {
+    format!("replay with MICRORTI_REPRO_SEED={seed} MICRORTI_REPRO_RUNS={}", run + 1)
+}
+
+/// Plays the scenario once against a new server and returns what each federate brought back. The join
+/// order follows from `run`, the pauses from `seed` and `run`.
+fn play(variant: Variant, seed: u64, run: usize) -> Vec<Outcome> {
     let server =
         RtiServer::start(ServerSettings::loopback(&[TransportKind::Tcp])).expect("start the RTI server");
     let address = server.local_endpoint(TransportKind::Tcp).expect("the TCP listener");
@@ -658,7 +675,7 @@ fn play(variant: Variant, run: usize) -> Vec<Outcome> {
     }
     let turn = Arc::new((Mutex::new(0usize), Condvar::new()));
     let (report, reports) = mpsc::channel();
-    let seed = entropy();
+    let pauses = mix(seed ^ mix(run as u64 + 1));
     let mut gates = Vec::new();
     let mut threads = Vec::new();
     for index in 0..FEDERATES {
@@ -672,7 +689,7 @@ fn play(variant: Variant, run: usize) -> Vec<Outcome> {
             turn: Arc::clone(&turn),
             report: report.clone(),
             gate,
-            disorder: mix(seed ^ (index as u64 + 1)),
+            disorder: mix(pauses ^ (index as u64 + 1)),
             slow: run % (FEDERATES + 1) == index,
         };
         let failure = report.clone();
@@ -715,9 +732,10 @@ fn play(variant: Variant, run: usize) -> Vec<Outcome> {
         }
     }
     if let Some(caught) = panic {
+        eprintln!("execution {run} failed; {}", replay_hint(seed, run));
         resume_unwind(caught);
     }
-    assert!(!failed, "execution {run} did not complete");
+    assert!(!failed, "execution {run} did not complete; {}", replay_hint(seed, run));
     conductor.destroy_federation_execution(FEDERATION).unwrap();
     conductor.disconnect().unwrap();
     server.shutdown();
@@ -826,15 +844,17 @@ fn dump(label: &str, executions: &[Vec<Outcome>]) {
 
 /// Plays a variant whose journals must be identical byte for byte and compares them.
 fn replay_identically(label: &str, variant: Variant) {
-    let runs = runs();
-    let executions: Vec<Vec<Outcome>> = (0..runs).map(|run| play(variant, run)).collect();
+    let (runs, seed) = (runs(), disorder_seed());
+    let executions: Vec<Vec<Outcome>> = (0..runs).map(|run| play(variant, seed, run)).collect();
     let content = check_content(variant, &executions[0]);
     dump(label, &executions);
     for (run, execution) in executions.iter().enumerate().skip(1) {
         for (index, (outcome, reference)) in execution.iter().zip(&executions[0]).enumerate() {
             assert!(
                 text(&outcome.journal) == text(&reference.journal),
-                "variant {label}: the journal of F{index} differs between execution 0 and execution {run}, {}",
+                "variant {label}: the journal of F{index} differs between execution 0 and execution {run} \
+                 ({}), {}",
+                replay_hint(seed, run),
                 first_difference(&reference.journal, &outcome.journal)
             );
         }
@@ -842,7 +862,7 @@ fn replay_identically(label: &str, variant: Variant) {
     println!(
         "variant {label}: {runs} executions, {FEDERATES} journals each, identical; {} messages, {} grants, \
          {} timestamps shared by several senders, {} updates stamped like a deletion; federate handles \
-         varied: {}",
+         varied: {}; seed {seed}",
         content.messages,
         content.grants,
         content.shared_timestamps,
@@ -870,8 +890,8 @@ fn colliding_timestamps_replay_identically_once_sorted() {
 #[test]
 fn colliding_timestamps_deliver_the_same_messages_at_each_timestamp() {
     let variant = Variant { stamps: Stamps::Colliding, sorted: false, fold: Fold::Commutative };
-    let runs = runs();
-    let executions: Vec<Vec<Outcome>> = (0..runs).map(|run| play(variant, run)).collect();
+    let (runs, seed) = (runs(), disorder_seed());
+    let executions: Vec<Vec<Outcome>> = (0..runs).map(|run| play(variant, seed, run)).collect();
     let content = check_content(variant, &executions[0]);
     let mut reordered_executions = 0;
     let mut reordered_journals = 0;
@@ -881,7 +901,8 @@ fn colliding_timestamps_deliver_the_same_messages_at_each_timestamp() {
             assert!(
                 canonical(&outcome.journal) == canonical(&reference.journal),
                 "variant C: F{index} did not receive the same messages at each timestamp in execution 0 and \
-                 in execution {run}, {}",
+                 in execution {run} ({}), {}",
+                replay_hint(seed, run),
                 first_difference(&canonical(&reference.journal), &canonical(&outcome.journal))
             );
             reordered += usize::from(outcome.journal != reference.journal);
@@ -892,7 +913,7 @@ fn colliding_timestamps_deliver_the_same_messages_at_each_timestamp() {
     println!(
         "variant C: {runs} executions, same messages at each timestamp in all; {} messages, {} timestamps \
          shared by several senders; order within a timestamp differed from execution 0 in \
-         {reordered_executions} of {} executions ({reordered_journals} of {} journals)",
+         {reordered_executions} of {} executions ({reordered_journals} of {} journals); seed {seed}",
         content.messages,
         content.shared_timestamps,
         runs - 1,
@@ -907,8 +928,8 @@ fn colliding_timestamps_deliver_the_same_messages_at_each_timestamp() {
 #[ignore = "an experiment that reports and asserts nothing about reproducibility"]
 fn order_sensitive_federates_without_sorting_may_diverge() {
     let variant = Variant { stamps: Stamps::Colliding, sorted: false, fold: Fold::Ordered };
-    let runs = runs();
-    let executions: Vec<Vec<Outcome>> = (0..runs).map(|run| play(variant, run)).collect();
+    let (runs, seed) = (runs(), disorder_seed());
+    let executions: Vec<Vec<Outcome>> = (0..runs).map(|run| play(variant, seed, run)).collect();
     let diverged = executions
         .iter()
         .skip(1)
@@ -920,7 +941,8 @@ fn order_sensitive_federates_without_sorting_may_diverge() {
         })
         .count();
     println!(
-        "order-sensitive federates, no sorting: {diverged} of {} executions differ from execution 0",
+        "order-sensitive federates, no sorting: {diverged} of {} executions differ from execution 0; seed \
+         {seed}",
         runs - 1
     );
 }

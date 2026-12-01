@@ -256,3 +256,68 @@ fn a_late_regulating_federate_can_add_to_a_timestamp_already_delivered() {
     assert!(events.contains(&"2 msg 2 @5 TSO>TSO".to_owned()), "{events:?}");
     assert!(events.contains(&"2 grant @9".to_owned()), "{events:?}");
 }
+
+/// 8.8 to 8.11: two federates that wait for the answer of each other before they answer again keep
+/// advancing, whatever request they use. A message stamped GALT waits for the next request of its
+/// sender, and that request comes: a time-constrained federate receives the answer it waits for only
+/// through a request of its own. Federate 1 opens at 1; at each grant, a federate that received a
+/// message since its last grant answers with its logical time plus lookahead, then asks to advance.
+#[test]
+fn two_federates_that_wait_for_the_answer_of_each_other_keep_advancing() {
+    const END: i64 = 20;
+    let int = |time: LogicalTime| match time {
+        LogicalTime::Integer64(value) => value,
+        other => panic!("not an integer time: {other:?}"),
+    };
+    for kind in [
+        AdvanceKind::TimeAdvanceRequest,
+        AdvanceKind::TimeAdvanceRequestAvailable,
+        AdvanceKind::NextMessageRequest,
+        AdvanceKind::NextMessageRequestAvailable,
+    ] {
+        // Next Message Request (Available) asks far ahead and is granted at the next message.
+        let next = matches!(kind, AdvanceKind::NextMessageRequest | AdvanceKind::NextMessageRequestAvailable);
+        let target = |time: i64| t(if next { time + 10 } else { time + 1 });
+        let mut tm = peers(2, 1);
+        tso(&mut tm, 1, &[2], 1, 1);
+        for n in [1, 2] {
+            tm.request_advance(f(n), kind, target(0)).unwrap();
+        }
+        let (mut time, mut received) = ([0_i64; 3], [false; 3]);
+        let mut answers = Vec::new();
+        while time[1] < END || time[2] < END {
+            let events = tm.drain_events();
+            assert!(!events.is_empty(), "{kind:?}: the federates wait for each other at {time:?}");
+            for event in events {
+                match event {
+                    TimeEvent::Deliver(delivery) => received[delivery.receiver.0 as usize] = true,
+                    TimeEvent::TimeAdvanceGrant { federate, time: granted } => {
+                        let (n, granted) = (federate.0, int(granted));
+                        time[n as usize] = granted;
+                        if std::mem::take(&mut received[n as usize]) {
+                            let payload = u32::try_from(granted + 1).unwrap();
+                            tso(&mut tm, n, &[3 - n], payload, granted + 1);
+                            answers.push((n, granted + 1));
+                        }
+                        tm.request_advance(federate, kind, target(granted)).unwrap();
+                    }
+                    other => panic!("{kind:?}: {}", show(&other)),
+                }
+            }
+        }
+        // The federates answer in turn up to the end. Time Advance Request Available may be granted at
+        // a timestamp before the message with that timestamp arrives (8.9): the answer then comes one
+        // grant later, and a timestamp is skipped.
+        let senders: Vec<u32> = answers.iter().map(|(n, _)| *n).collect();
+        let in_turn: Vec<u32> = (0..answers.len()).map(|k| if k % 2 == 0 { 2 } else { 1 }).collect();
+        assert_eq!(senders, in_turn, "{kind:?}: {answers:?}");
+        assert!(answers.last().is_some_and(|(_, timestamp)| *timestamp >= END), "{kind:?}: {answers:?}");
+        let timestamps: Vec<i64> = answers.iter().map(|(_, timestamp)| *timestamp).collect();
+        if kind == AdvanceKind::TimeAdvanceRequestAvailable {
+            assert!(timestamps.windows(2).all(|pair| pair[0] < pair[1]), "{kind:?}: {answers:?}");
+        } else {
+            let every: Vec<i64> = (2..2 + timestamps.len() as i64).collect();
+            assert_eq!(timestamps, every, "{kind:?}: an answer at every timestamp");
+        }
+    }
+}
