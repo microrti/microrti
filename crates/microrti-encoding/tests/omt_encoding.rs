@@ -1577,3 +1577,148 @@ fn variable_array_examples_of_4_14_10_5_in_the_fom_codec() {
     let error = codec.decode("VarArray", &[0xff, 0xff, 0xff, 0xfe]).unwrap_err();
     assert_eq!(error.reason(), Some(&Reason::Decoder(DecoderError::InvalidCount { count: -2 })));
 }
+
+// ---------------------------------------------------------------------------------------------------
+// Case 4: the FOM-driven codec on nested user-defined data types
+// ---------------------------------------------------------------------------------------------------
+
+/// A module with nested user-defined data types: a 24-bit simple type, an enumerated type on a 16-bit
+/// little-endian representation, a reference whose representation is a fixed record, a variant record
+/// over them, a variable array of it and a record around the array.
+#[cfg(feature = "fom")]
+fn nested_fdd() -> microrti_fom::Fdd {
+    let objects = "<objects><objectClass><name>HLAobjectRoot</name><objectClass><name>Thing</name>\
+         <sharing>PublishSubscribe</sharing><attribute><name>Where</name><dataType>Point</dataType>\
+         <updateType>Static</updateType><updateCondition>NA</updateCondition><ownership>NoTransfer</ownership>\
+         <sharing>PublishSubscribe</sharing><transportation>HLAreliable</transportation><order>Receive</order>\
+         </attribute></objectClass></objectClass></objects>";
+    let tables = Tables::default()
+        .basic("U24", 24, "Integer in the range [0, 2^24 - 1]", "Big")
+        .simple("Count24", "U24")
+        .reference("PointRef", "Point", "HLAobjectRoot.Thing", "Where")
+        .enumerated("Mode", "HLAinteger16LE", &[("Off", &[0]), ("On", &[1]), ("Idle", &[2])])
+        .array("Readings", "Reading", "Dynamic", "HLAvariableArray")
+        .record("Point", &[("X", "HLAfloat32BE"), ("Y", "HLAfloat32BE")])
+        .record("Frame", &[("Tag", "HLAoctet"), ("Readings", "Readings"), ("Stamp", "HLAinteger64BE")])
+        .variant(
+            "Reading",
+            "HLAvariantRecord",
+            "Mode",
+            &[("On", "Count", "Count24"), ("Idle", "Where", "PointRef")],
+        );
+    fom_support::fdd_with(&format!("{objects}{}", tables.xml()))
+}
+
+/// Case 4: every padding of a nested value, computed by hand from 4.14.10.1, 4.14.10.2 and 4.14.10.5.
+#[cfg(feature = "fom")]
+#[test]
+fn nested_user_defined_types_in_the_fom_codec() {
+    let codec = microrti_encoding::fom::FomCodec::new(&nested_fdd()).unwrap();
+    for (name, boundary) in [
+        ("Count24", 4),
+        ("Mode", 2),
+        ("Point", 4),
+        ("PointRef", 4),
+        ("Reading", 4),
+        ("Readings", 4),
+        ("Frame", 8),
+    ] {
+        assert_eq!(codec.octet_boundary(name), Some(boundary), "{name}");
+        assert_eq!(codec.raw_reason(name), None, "{name}");
+    }
+    let point = Value::record([("X", Value::from(1.0)), ("Y", Value::from(-2.5))]);
+    let readings = Value::array([
+        Value::variant_named(Enumerator::new("On", 1), "Count", 0x01_0203),
+        Value::variant(Enumerator::new("Off", 0), None),
+        Value::variant_named(Enumerator::new("Idle", 2), "Where", point),
+    ]);
+    let frame =
+        Value::record([("Tag", Value::Octet(0xaa)), ("Readings", readings), ("Stamp", Value::from(5))]);
+    let expected = [
+        0xaa, 0, 0, 0, // Tag, padding to the boundary 4 of Readings
+        0, 0, 0, 3, // count
+        1, 0, 0, 0, // On (16-bit little endian), padding to the largest alternative boundary, 4
+        1, 2, 3, 0, // Count24 in three octets, padding to the next element
+        0, 0, 0, 0, // Off: the discriminant alone, padding to the next element
+        2, 0, 0, 0, // Idle, padding
+        0x3f, 0x80, 0, 0, 0xc0, 0x20, 0, 0, // PointRef: the Point record
+        0, 0, 0, 0, 0, 0, 0, 5, // Stamp, already at a multiple of 8
+    ];
+    both_ways(&codec, "Frame", &frame, &expected);
+}
+
+/// The octet boundary of a data type, computed from its definition by the rules of 4.14.10, 4.14.10.3 and
+/// 4.14.10.5, independently of the codec.
+#[cfg(feature = "fom")]
+fn boundary_by_the_rules(fdd: &microrti_fom::Fdd, name: &str) -> Option<usize> {
+    use microrti_fom::DataType;
+    let of = |name: Option<&str>| name.and_then(|name| boundary_by_the_rules(fdd, name));
+    match fdd.data_type(name)? {
+        DataType::Basic(basic) => {
+            let bits = usize::try_from(basic.size?).ok()?;
+            let mut boundary = 1;
+            while 8 * boundary < bits {
+                boundary *= 2;
+            }
+            Some(boundary)
+        }
+        DataType::Simple(simple) => of(simple.representation.as_deref()),
+        DataType::Reference(reference) => of(Some(&reference.representation)),
+        DataType::Enumerated(enumerated) => of(enumerated.representation.as_deref()),
+        DataType::Array(array) => {
+            let element = of(array.data_type.as_deref())?;
+            match array.encoding.as_deref()? {
+                "HLAfixedArray" => Some(element),
+                "HLAvariableArray" => Some(element.max(4)),
+                _ => None,
+            }
+        }
+        DataType::FixedRecord(record) => record
+            .fields
+            .iter()
+            .try_fold(1, |boundary, field| Some(boundary.max(of(field.data_type.as_deref())?))),
+        DataType::VariantRecord(variant) => {
+            let discriminant = of(variant.data_type.as_deref())?;
+            match variant.encoding.as_deref()? {
+                "HLAextendableVariantRecord" => Some(discriminant.max(4).max(8)),
+                "HLAvariantRecord" => variant
+                    .alternatives
+                    .iter()
+                    .filter(|alternative| alternative.data_type.as_deref().is_some_and(|name| name != "NA"))
+                    .try_fold(discriminant, |boundary, alternative| {
+                        Some(boundary.max(of(alternative.data_type.as_deref())?))
+                    }),
+                _ => None,
+            }
+        }
+    }
+}
+
+/// Case 4: the codec gives every data type of the MIM, of the Restaurant FOM and of the nested module the
+/// octet boundary that the rules give.
+#[cfg(feature = "fom")]
+#[test]
+fn octet_boundaries_of_every_data_type_follow_4_14_10() {
+    use microrti_encoding::fom::FomCodec;
+    use microrti_fom::{Fdd, parse_module};
+
+    let restaurant = {
+        let path = format!("{}/../../fom/RestaurantFOMmodule-2025.xml", env!("CARGO_MANIFEST_DIR"));
+        let content = std::fs::read(&path).unwrap();
+        let module = parse_module("RestaurantFOMmodule-2025.xml", &content).unwrap();
+        Fdd::create(None, &[module]).unwrap().0
+    };
+    let mut checked = 0;
+    for fdd in [Fdd::with_standard_mim(), restaurant, nested_fdd()] {
+        let codec = FomCodec::new(&fdd).unwrap();
+        for data_type in fdd.data_types() {
+            let name = data_type.name();
+            if codec.raw_reason(name).is_some() {
+                continue;
+            }
+            assert_eq!(codec.octet_boundary(name), boundary_by_the_rules(&fdd, name), "{name}");
+            checked += 1;
+        }
+    }
+    assert!(checked > 150, "only {checked} data types checked");
+}
