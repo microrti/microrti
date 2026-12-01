@@ -1,4 +1,4 @@
-//! The RTI of microrti: an implementation of the federate-initiated and RTI-initiated services of
+//! The RTI of MicroRTI: an implementation of the federate-initiated and RTI-initiated services of
 //! IEEE 1516.1-2025 (HLA 4) as a synchronous, deterministic state machine.
 //!
 //! The engine performs no I/O. A host (the `microrti` server behind Federate Protocol listeners, or a

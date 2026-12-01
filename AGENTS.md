@@ -6,7 +6,7 @@ file tells an agent what it needs before changing anything. Human contributors: 
 
 ## What this is
 
-microrti implements IEEE Std 1516.1-2025 (HLA 4): a Run-Time Infrastructure and a federate client
+MicroRTI implements IEEE Std 1516.1-2025 (HLA 4): a Run-Time Infrastructure and a federate client
 library, in Rust, speaking the standard Federate Protocol. Read [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
 before touching code; [`docs/COMPLIANCE.md`](docs/COMPLIANCE.md) lists every service and its status.
 

@@ -1,4 +1,4 @@
-# Interoperability harness: Pitch FedProClient (Java) against microrti
+# Interoperability harness: Pitch FedProClient (Java) against MicroRTI
 
 A scripted HLA 4 federate that reaches the RTI through a **third-party** implementation of the
 Federate Protocol (IEEE Std 1516.1-2025, clause 12.13): the open-source client library

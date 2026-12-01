@@ -1,4 +1,4 @@
-//! Example federates and command line tools for microrti, an RTI for IEEE Std 1516.1-2025 (HLA 4).
+//! Example federates and command line tools for MicroRTI, an RTI for IEEE Std 1516.1-2025 (HLA 4).
 //!
 //! The crate builds three binaries:
 //!

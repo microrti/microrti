@@ -9,7 +9,7 @@ use microrti::{LogLevel, Rid, RidAuthorization, RidListener, RtiServer, ServerEr
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
-const ABOUT: &str = "microrti: an HLA 4 Run-Time Infrastructure (IEEE Std 1516.1-2025)";
+const ABOUT: &str = "MicroRTI: an HLA 4 Run-Time Infrastructure (IEEE Std 1516.1-2025)";
 
 const LONG_ABOUT: &str = "\
 microrti: an HLA 4 Run-Time Infrastructure (IEEE Std 1516.1-2025).

@@ -1,6 +1,6 @@
 [package]
 name = "microrti-examples"
-description = "Example federates (chat, restaurant) and the operator tool microrti-cli for the microrti HLA 4 RTI."
+description = "Example federates (chat, restaurant) and the operator tool microrti-cli for the MicroRTI HLA 4 RTI."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

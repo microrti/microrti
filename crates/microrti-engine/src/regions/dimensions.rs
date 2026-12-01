@@ -15,7 +15,7 @@ use crate::handles::DimensionHandle;
 /// The standard leaves the bound of four MOM dimensions (`HLAfederate`, `HLAobjectClass`,
 /// `HLAinteractionClass`, `HLAobjectInstance`) to the RTI (clause 11, MOM dimension table). The Federate
 /// Protocol carries dimension upper bounds, range bounds and normalized values as unsigned 32-bit
-/// integers, so microrti takes the largest bound that fits: `[0, 4294967295)`. The normalization
+/// integers, so MicroRTI takes the largest bound that fits: `[0, 4294967295)`. The normalization
 /// services (10.30 to 10.33) must therefore answer values below `u32::MAX`.
 pub(crate) const RTI_DEFINED_UPPER_BOUND: u32 = u32::MAX;
 

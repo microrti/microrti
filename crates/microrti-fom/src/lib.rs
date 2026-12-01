@@ -1,4 +1,4 @@
-//! FOM modules for the microrti RTI (IEEE 1516.1-2025 clause 4.1.4, IEEE 1516.2-2025 OMT).
+//! FOM modules for MicroRTI (IEEE 1516.1-2025 clause 4.1.4, IEEE 1516.2-2025 OMT).
 //!
 //! * [`parse_module`] reads one OMT DIF XML document (2025 namespace, or 2010 mapped onto the 2025 model)
 //!   into a validated [`FomModule`].

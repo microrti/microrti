@@ -1,4 +1,4 @@
-//! The microrti RTI server: one `microrti-engine` RTI behind Federate Protocol listeners
+//! The MicroRTI server: one `microrti-engine` RTI behind Federate Protocol listeners
 //! (IEEE 1516.1-2025, 12.13), as a library and as the binary `microrti`.
 //!
 //! * [`settings`]: the RID. A TOML file ([`Rid`]) plus overrides resolves into [`ServerSettings`]:

@@ -1,4 +1,4 @@
-//! Shared building blocks of the microrti HLA 4 (IEEE 1516.1-2025) implementation.
+//! Shared building blocks of the MicroRTI HLA 4 (IEEE 1516.1-2025) implementation.
 //!
 //! * [`exception`]: the standard RTI exceptions ([`ExceptionKind`], [`RtiError`]).
 //! * [`time`]: the two standardized logical time types, `HLAinteger64Time` and `HLAfloat64Time`.

@@ -1,8 +1,8 @@
-<p align="center"><img src="assets/microrti.svg" width="96" height="96" alt="microrti logo"></p>
+<p align="center"><img src="assets/microrti.svg" width="96" height="96" alt="MicroRTI logo"></p>
 
-# microrti
+# MicroRTI
 
-microrti is an implementation of IEEE Std 1516.1-2025, the Federate Interface Specification of the High
+MicroRTI is an implementation of IEEE Std 1516.1-2025, the Federate Interface Specification of the High
 Level Architecture (HLA 4), in Rust: a Run-Time Infrastructure (the server `microrti`) and a federate
 client library. The two talk to each other over the standard HLA Federate Protocol (clause 12.13 of the
 standard), on TCP, TLS, WebSocket and secure WebSocket, so each of them is meant to work with the other
@@ -184,7 +184,7 @@ What is not established:
 
 ## Licence
 
-microrti is licensed under the Apache License, Version 2.0: see [`LICENSE`](LICENSE).
+MicroRTI is licensed under the Apache License, Version 2.0: see [`LICENSE`](LICENSE).
 
 The protobuf files in `proto/` and the MIM, schemas and sample FOM modules in `fom/` are IEEE material,
 reprinted with permission from IEEE 1516.1-2025 and IEEE 1516.2-2025 under the royalty-free licence stated
