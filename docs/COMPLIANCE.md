@@ -31,7 +31,7 @@ missing, † marks the RTI-initiated services.
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | 4.2 | Connect | service | `ConnectRequest`<br>`ConnectWithCredentialsRequest`<br>`ConnectWithConfigurationRequest`<br>`ConnectWithConfigurationAndCredentialsRequest` | implemented<br>implemented<br>implemented<br>implemented | method<br>method<br>method<br>method | 9 / 28<br>6 / 13<br>5 / 8<br>4 / 5 | 7 / 18<br>**none**<br>2 / 0<br>1 / 0 | 2/5<br>3/6<br>2/5<br>3/6 |
 | 4.3 | Disconnect | service | `DisconnectRequest` | implemented | method | 7 / 11 | 13 / 34 | 1/2 |
-| 4.4 | Connection Lost | callback † | `ConnectionLost` | emitted | handled | 6 / 6 | 5 / 4 | - |
+| 4.4 | Connection Lost | callback † | `ConnectionLost` | emitted | handled | 6 / 8 | 5 / 4 | - |
 | 4.5 | Create Federation Execution | service | `CreateFederationExecutionRequest`<br>`CreateFederationExecutionWithTimeRequest`<br>`CreateFederationExecutionWithModulesRequest`<br>`CreateFederationExecutionWithModulesAndTimeRequest`<br>`CreateFederationExecutionWithMIMRequest`<br>`CreateFederationExecutionWithMIMAndTimeRequest` | implemented<br>implemented<br>implemented<br>implemented<br>implemented<br>implemented | method<br>method<br>method<br>method<br>method<br>method | 3 / 8<br>4 / 6<br>4 / 3<br>7 / 5<br>4 / 4<br>3 / 3 | 8 / 11<br>3 / 3<br>1 / 1<br>1 / 1<br>1 / 1<br>1 / 1 | 6/6<br>7/7<br>6/6<br>7/7<br>10/10<br>11/11 |
 | 4.6 | Destroy Federation Execution | service | `DestroyFederationExecutionRequest` | implemented | method | 6 / 12 | 10 / 16 | 3/3 |
 | 4.7 | List Federation Executions | service | `ListFederationExecutionsRequest` | implemented | method | 4 / 7 | 2 / 3 | - |
@@ -103,8 +103,8 @@ missing, † marks the RTI-initiated services.
 | 6.13 | Receive Interaction | callback † | `ReceiveInteraction`<br>`ReceiveInteractionWithTime` | emitted<br>emitted | handled<br>handled | 22 / 45<br>10 / 13 | 7 / 4<br>4 / 3 | -<br>- |
 | 6.14 | Send Directed Interaction | service | `SendDirectedInteractionRequest`<br>`SendDirectedInteractionWithTimeRequest` | implemented<br>implemented | method<br>method | 6 / 6<br>3 / 5 | **none**<br>**none** | 4/4<br>5/5 |
 | 6.15 | Receive Directed Interaction | callback † | `ReceiveDirectedInteraction`<br>`ReceiveDirectedInteractionWithTime` | emitted<br>emitted | handled<br>handled | 8 / 8<br>6 / 5 | **none**<br>**none** | -<br>- |
-| 6.16 | Delete Object Instance | service | `DeleteObjectInstanceRequest`<br>`DeleteObjectInstanceWithTimeRequest` | implemented<br>implemented | method<br>method | 6 / 5<br>7 / 3 | 1 / 1<br>1 / 0 | 2/2<br>3/3 |
-| 6.17 | Remove Object Instance | callback † | `RemoveObjectInstance`<br>`RemoveObjectInstanceWithTime` | emitted<br>emitted | handled<br>handled | 22 / 23<br>11 / 12 | 3 / 2<br>1 / 0 | -<br>- |
+| 6.16 | Delete Object Instance | service | `DeleteObjectInstanceRequest`<br>`DeleteObjectInstanceWithTimeRequest` | implemented<br>implemented | method<br>method | 6 / 6<br>7 / 3 | 1 / 1<br>1 / 0 | 2/2<br>3/3 |
+| 6.17 | Remove Object Instance | callback † | `RemoveObjectInstance`<br>`RemoveObjectInstanceWithTime` | emitted<br>emitted | handled<br>handled | 22 / 24<br>11 / 12 | 3 / 2<br>1 / 0 | -<br>- |
 | 6.18 | Local Delete Object Instance | service | `LocalDeleteObjectInstanceRequest` | implemented | method | 6 / 5 | 1 / 1 | 3/3 |
 | 6.19 | Attributes In Scope | callback † | `AttributesInScope` | emitted | handled | 6 / 2 | **none** | - |
 | 6.20 | Attributes Out Of Scope | callback † | `AttributesOutOfScope` | emitted | handled | 6 / 2 | **none** | - |
@@ -238,8 +238,8 @@ missing, † marks the RTI-initiated services.
 | 10.41 | Set Interaction Relevance Advisory Switch | service | `SetInteractionRelevanceAdvisorySwitchRequest` | implemented | method | 5 / 4 | 1 / 1 | - |
 | 10.42 | Get Convey Region Designator Sets Switch | service | `GetConveyRegionDesignatorSetsSwitchRequest` | implemented | method | 5 / 4 | 1 / 1 | - |
 | 10.43 | Set Convey Region Designator Sets Switch | service | `SetConveyRegionDesignatorSetsSwitchRequest` | implemented | method | 7 / 8 | 1 / 2 | - |
-| 10.44 | Get Automatic Resign Directive | service | `GetAutomaticResignDirectiveRequest` | implemented | method | 4 / 8 | 1 / 1 | - |
-| 10.45 | Set Automatic Resign Directive | service | `SetAutomaticResignDirectiveRequest` | implemented | method | 5 / 9 | 2 / 2 | - |
+| 10.44 | Get Automatic Resign Directive | service | `GetAutomaticResignDirectiveRequest` | implemented | method | 4 / 9 | 1 / 1 | - |
+| 10.45 | Set Automatic Resign Directive | service | `SetAutomaticResignDirectiveRequest` | implemented | method | 6 / 11 | 2 / 2 | - |
 | 10.46 | Get Service Reporting Switch | service | `GetServiceReportingSwitchRequest` | implemented | method | 4 / 7 | 1 / 1 | - |
 | 10.47 | Set Service Reporting Switch | service | `SetServiceReportingSwitchRequest` | implemented | method | 9 / 20 | 2 / 3 | 1/1 |
 | 10.48 | Get Exception Reporting Switch | service | `GetExceptionReportingSwitchRequest` | implemented | method | 3 / 3 | 2 / 1 | - |
