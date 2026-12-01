@@ -9,7 +9,7 @@
 //! [`CallRequest`], [`CallResponse`], [`CallbackRequest`] and [`CallbackResponse`]; this module carries
 //! them as opaque bytes and offers typed constructors and accessors.
 
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 use microrti_proto::{CallRequest, CallResponse, CallbackRequest, CallbackResponse, Message as _};
 
 use crate::seq::SequenceNumber;
@@ -287,7 +287,8 @@ pub enum FrameError {
     /// The packet size field is smaller than the header itself.
     #[error("packet size {0} is smaller than the 24-byte header")]
     PacketTooSmall(u32),
-    /// The packet size field exceeds the configured maximum.
+    /// The packet size field of a control message exceeds the configured maximum (an HLA service message
+    /// is dropped instead, see [`Message::Oversized`]), or a message is too large to be encoded.
     #[error("packet size {size} exceeds the maximum message size {max}")]
     PacketTooLarge {
         /// Announced size of the message.
@@ -446,6 +447,22 @@ pub enum Message {
         /// The encoded response.
         response: Bytes,
     },
+    /// An HLA service message larger than the receiving [`Decoder`] accepts. Its header was valid; its
+    /// payload was read and dropped without being kept, so the next message is decoded in step (the
+    /// header gives the length). The standard sets no size limit (12.13.4.5): the receiver decides what
+    /// to do, the message is not a bad message of 12.13.4.7. Only a decoder produces it, and it cannot be
+    /// encoded.
+    Oversized {
+        /// The type in the header, one of the four HLA service message types.
+        message_type: MessageType,
+        /// The packet size of the header: the size of the whole message.
+        size: u32,
+        /// The maximum message size of the decoder.
+        max: usize,
+        /// The in-response-to field of an `HLA_CALL_RESPONSE` or `HLA_CALLBACK_RESPONSE`, which leads
+        /// the payload; `None` for the two request types.
+        in_response_to: Option<u32>,
+    },
 }
 
 impl Message {
@@ -464,10 +481,12 @@ impl Message {
             Message::CallResponse { .. } => MessageType::CallResponse,
             Message::CallbackRequest(_) => MessageType::CallbackRequest,
             Message::CallbackResponse { .. } => MessageType::CallbackResponse,
+            Message::Oversized { message_type, .. } => *message_type,
         }
     }
 
-    /// Length of the encoded payload in bytes.
+    /// Length of the encoded payload in bytes (for [`Message::Oversized`], of the payload that was
+    /// dropped).
     pub fn payload_len(&self) -> usize {
         match self {
             Message::Heartbeat | Message::TerminateSession | Message::SessionTerminated => 0,
@@ -479,6 +498,7 @@ impl Message {
             Message::CallResponse { response, .. } | Message::CallbackResponse { response, .. } => {
                 4 + response.len()
             }
+            Message::Oversized { size, .. } => (*size as usize).saturating_sub(HEADER_SIZE),
         }
     }
 
@@ -528,6 +548,8 @@ impl Message {
                 out.put_u32(*in_response_to);
                 out.put_slice(response);
             }
+            // Refused by `Frame::header` before any byte is written.
+            Message::Oversized { .. } => {}
         }
     }
 
@@ -621,8 +643,12 @@ impl Frame {
         HEADER_SIZE + self.message.payload_len()
     }
 
-    /// The header of the encoded message; fails when the message does not fit the 32-bit packet size.
+    /// The header of the encoded message; fails when the message does not fit the 32-bit packet size, and
+    /// for a [`Message::Oversized`], whose payload is gone.
     pub fn header(&self) -> Result<Header, FrameError> {
+        if let Message::Oversized { size, max, .. } = self.message {
+            return Err(FrameError::PacketTooLarge { size: u64::from(size), max });
+        }
         let size = self.encoded_len();
         let packet_size = u32::try_from(size)
             .map_err(|_| FrameError::PacketTooLarge { size: size as u64, max: u32::MAX as usize })?;
@@ -681,22 +707,40 @@ pub fn set_last_received(encoded: &mut [u8], last_received: Option<SequenceNumbe
 /// pieces the transport delivers them; [`Decoder::decode`] returns the next complete message, if any. The
 /// header is validated as soon as its 24 bytes are present, before the payload arrives. After an error the
 /// decoder stays failed: a stream that produced a bad message cannot be trusted any more.
+///
+/// An HLA service message larger than the maximum message size is not an error: its payload is dropped
+/// as it arrives, never kept, and the message comes out as [`Message::Oversized`] once its last byte has
+/// been read. A control message larger than the maximum is an error ([`FrameError::PacketTooLarge`]).
 #[derive(Debug)]
 pub struct Decoder {
     buffer: BytesMut,
     max_message_size: usize,
     /// Header of the message being received, once validated.
     pending: Option<Header>,
+    /// The oversized message whose payload is being dropped.
+    skipping: Option<Skipping>,
     failed: bool,
 }
 
+/// An oversized HLA message whose payload the decoder is dropping.
+#[derive(Debug)]
+struct Skipping {
+    header: Header,
+    /// The in-response-to field, once read (responses only).
+    in_response_to: Option<u32>,
+    /// Bytes of the message still to be dropped.
+    remaining: usize,
+}
+
 impl Decoder {
-    /// A decoder that rejects messages larger than `max_message_size` bytes (header included).
+    /// A decoder for messages of at most `max_message_size` bytes (header included); larger HLA service
+    /// messages are dropped and reported as [`Message::Oversized`].
     pub fn new(max_message_size: usize) -> Decoder {
         Decoder {
             buffer: BytesMut::new(),
             max_message_size: max_message_size.max(HEADER_SIZE),
             pending: None,
+            skipping: None,
             failed: false,
         }
     }
@@ -721,10 +765,19 @@ impl Decoder {
         self.buffer.len()
     }
 
+    /// `true` when the bytes received so far end with a complete message: nothing is buffered and no
+    /// oversized message is being dropped.
+    pub fn is_between_messages(&self) -> bool {
+        self.buffer.is_empty() && self.skipping.is_none()
+    }
+
     /// Returns the next complete message, `Ok(None)` when more bytes are needed.
     pub fn decode(&mut self) -> Result<Option<Frame>, FrameError> {
         if self.failed {
             return Err(FrameError::Poisoned);
+        }
+        if self.skipping.is_some() {
+            return Ok(self.skip());
         }
         let header = match self.pending {
             Some(header) => header,
@@ -742,6 +795,14 @@ impl Decoder {
             }
         };
         let size = header.packet_size as usize;
+        if size > self.max_message_size {
+            // `check_header` lets only HLA service messages through: drop this one as it arrives.
+            self.pending = None;
+            self.buffer.advance(HEADER_SIZE);
+            self.skipping =
+                Some(Skipping { header, in_response_to: None, remaining: size.saturating_sub(HEADER_SIZE) });
+            return Ok(self.skip());
+        }
         if self.buffer.len() < size {
             // Reserve ahead, but let a large message arrive before it gets a large allocation.
             self.buffer.reserve((size - self.buffer.len()).min(EAGER_RESERVE));
@@ -758,15 +819,51 @@ impl Decoder {
         }))
     }
 
+    /// Drops the buffered bytes of the oversized message (keeping the in-response-to field of a
+    /// response); returns the message once its last byte is gone.
+    fn skip(&mut self) -> Option<Frame> {
+        let skipping = self.skipping.as_mut()?;
+        let is_response =
+            matches!(skipping.header.message_type, MessageType::CallResponse | MessageType::CallbackResponse);
+        if is_response && skipping.in_response_to.is_none() {
+            // The header validation guarantees that a response payload holds this field.
+            let field = *self.buffer.first_chunk::<4>()?;
+            skipping.in_response_to = Some(u32::from_be_bytes(field));
+            self.buffer.advance(4);
+            skipping.remaining = skipping.remaining.saturating_sub(4);
+        }
+        let dropped = skipping.remaining.min(self.buffer.len());
+        self.buffer.advance(dropped);
+        skipping.remaining -= dropped;
+        if skipping.remaining > 0 {
+            return None;
+        }
+        let Skipping { header, in_response_to, .. } = self.skipping.take()?;
+        Some(Frame {
+            sequence_number: header.sequence_number,
+            session_id: header.session_id,
+            last_received: header.last_received,
+            message: Message::Oversized {
+                message_type: header.message_type,
+                size: header.packet_size,
+                max: self.max_message_size,
+                in_response_to,
+            },
+        })
+    }
+
     fn check_header(&self, raw: &[u8; HEADER_SIZE]) -> Result<Header, FrameError> {
         let announced = be_u32(&raw[0..4]);
-        if announced as usize > self.max_message_size {
+        let header = Header::decode(raw);
+        // Only a well-formed HLA service message may be larger than the maximum (it is then dropped).
+        let droppable = matches!(&header, Ok(header) if header.message_type.is_hla());
+        if announced as usize > self.max_message_size && !droppable {
             return Err(FrameError::PacketTooLarge {
                 size: u64::from(announced),
                 max: self.max_message_size,
             });
         }
-        Header::decode(raw)
+        header
     }
 }
 
@@ -1076,21 +1173,87 @@ mod tests {
     }
 
     #[test]
-    fn oversized_message_is_rejected_from_its_header_alone() {
-        let mut decoder = Decoder::new(1024);
-        assert_eq!(decoder.max_message_size(), 1024);
-        decoder.feed(&raw_message(1025, 20, &[]));
-        assert_eq!(decoder.decode(), Err(FrameError::PacketTooLarge { size: 1025, max: 1024 }));
-        // A message of exactly the maximum size is accepted.
+    fn oversized_control_message_is_rejected_from_its_header_alone() {
+        // Control messages, and headers that are invalid anyway, cannot be larger than the maximum.
+        for message_type in [1, 3, 5, 10, 999] {
+            let mut decoder = Decoder::new(1024);
+            assert_eq!(decoder.max_message_size(), 1024);
+            decoder.feed(&raw_message(1025, message_type, &[]));
+            assert_eq!(decoder.decode(), Err(FrameError::PacketTooLarge { size: 1025, max: 1024 }));
+            assert_eq!(decoder.decode(), Err(FrameError::Poisoned));
+        }
+        // A message of exactly the maximum size is accepted whole.
         let mut decoder = Decoder::new(1024);
         decoder.feed(&raw_message(1024, 20, &[0u8; 1000]));
-        assert!(matches!(decoder.decode(), Ok(Some(_))));
-        let mut decoder = Decoder::new(1024);
-        decoder.feed(&raw_message(u32::MAX, 22, &[]));
-        assert_eq!(
-            decoder.decode(),
-            Err(FrameError::PacketTooLarge { size: u64::from(u32::MAX), max: 1024 })
+        assert!(
+            matches!(decoder.decode(), Ok(Some(Frame { message: Message::CallRequest(body), .. })) if body.len() == 1000)
         );
+    }
+
+    #[test]
+    fn oversized_hla_message_is_dropped_and_the_stream_stays_in_step() {
+        const SIZE: u32 = 5000;
+        for (code, in_response_to) in [(20, None), (21, Some(0x0102_0304)), (22, None), (23, Some(7))] {
+            let mut payload = vec![0xa5u8; SIZE as usize - HEADER_SIZE];
+            if let Some(number) = in_response_to {
+                payload[..4].copy_from_slice(&u32::to_be_bytes(number));
+            }
+            let mut stream = raw_message(SIZE, code, &payload);
+            let next = Frame::new(seq(2), 9, None, Message::Heartbeat).encode().unwrap();
+            stream.extend_from_slice(&next);
+            let mut decoder = Decoder::new(1024);
+            let mut decoded = Vec::new();
+            // Pieces of 3 bytes: the in-response-to field arrives split, and nothing is ever kept.
+            for piece in stream.chunks(3) {
+                decoder.feed(piece);
+                while let Some(frame) = decoder.decode().expect("no error") {
+                    decoded.push(frame);
+                }
+                assert!(decoder.buffered() < HEADER_SIZE + 3, "the dropped payload is not kept");
+            }
+            let message_type = MessageType::from_code(code).unwrap();
+            assert_eq!(
+                decoded,
+                vec![
+                    Frame {
+                        sequence_number: Some(seq(1)),
+                        session_id: 9,
+                        last_received: None,
+                        message: Message::Oversized { message_type, size: SIZE, max: 1024, in_response_to },
+                    },
+                    Frame::new(seq(2), 9, None, Message::Heartbeat),
+                ],
+                "{message_type}"
+            );
+            assert!(decoder.is_between_messages());
+        }
+    }
+
+    #[test]
+    fn a_message_announced_larger_than_the_packet_size_allows_is_dropped_as_it_comes() {
+        let mut decoder = Decoder::new(1024);
+        decoder.feed(&raw_message(u32::MAX, 22, &[1, 2, 3]));
+        assert_eq!(decoder.decode(), Ok(None));
+        assert_eq!(decoder.buffered(), 0);
+        assert!(!decoder.is_between_messages(), "the end of the stream here cuts a message");
+        decoder.feed(&[0u8; 4096]);
+        assert_eq!(decoder.decode(), Ok(None));
+        assert_eq!(decoder.buffered(), 0);
+    }
+
+    #[test]
+    fn an_oversized_message_cannot_be_encoded() {
+        let message = Message::Oversized {
+            message_type: MessageType::CallRequest,
+            size: 2048,
+            max: 1024,
+            in_response_to: None,
+        };
+        assert_eq!(message.message_type(), MessageType::CallRequest);
+        assert_eq!(message.payload_len(), 2048 - HEADER_SIZE);
+        let frame = Frame::new(seq(1), 9, None, message);
+        assert_eq!(frame.encode(), Err(FrameError::PacketTooLarge { size: 2048, max: 1024 }));
+        assert_eq!(frame.header(), Err(FrameError::PacketTooLarge { size: 2048, max: 1024 }));
     }
 
     #[test]

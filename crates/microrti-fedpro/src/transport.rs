@@ -58,7 +58,9 @@ impl MessageReader {
     ///
     /// `Ok(None)` means the peer closed the connection between two messages. A malformed message gives
     /// [`FedProError::Protocol`], a broken connection [`FedProError::Transport`]; in both cases the reader
-    /// must not be used any more.
+    /// must not be used any more. An HLA service message larger than the maximum message size is read
+    /// to its end without being kept and returned as
+    /// [`Message::Oversized`](crate::frame::Message::Oversized).
     pub async fn recv(&mut self) -> Result<Option<Frame>, FedProError> {
         loop {
             if let Some(frame) = self.decoder.decode()? {
@@ -96,7 +98,7 @@ impl MessageReader {
     }
 
     fn end_of_stream(&self) -> Result<Option<Frame>, FedProError> {
-        if self.decoder.buffered() == 0 {
+        if self.decoder.is_between_messages() {
             Ok(None)
         } else {
             Err(FedProError::Transport("connection closed in the middle of a message".to_owned()))
@@ -269,7 +271,9 @@ where
 }
 
 fn websocket_config(max_message_size: usize) -> WebSocketConfig {
-    // One WebSocket message may hold several protocol messages: leave some room above one message.
+    // One WebSocket message may hold several protocol messages: leave some room above one message. The
+    // WebSocket layer holds a whole message in memory, so a larger one still breaks the connection; up to
+    // this limit an oversized protocol message is dropped by the decoder like over TCP.
     let limit = max_message_size.saturating_add(1024 * 1024);
     WebSocketConfig::default().max_message_size(Some(limit)).max_frame_size(Some(limit))
 }
@@ -322,11 +326,106 @@ fn parse_certificates(pem: &[u8], what: &str) -> Result<Vec<CertificateDer<'stat
     Ok(certificates)
 }
 
+/// The kinds of private key the RTI accepts, for the error messages.
+const ACCEPTED_KEYS: &str = "RSA, ECDSA on P-256 or P-384, or Ed25519, unencrypted, in a PEM block \
+     PRIVATE KEY (PKCS#8), RSA PRIVATE KEY (PKCS#1) or EC PRIVATE KEY (SEC1)";
+
+/// Takes the first private key of a PEM text. Other blocks (such as the `EC PARAMETERS` block that
+/// `openssl ecparam -genkey` writes before the key) are skipped.
 fn parse_private_key(pem: &[u8]) -> Result<PrivateKeyDer<'static>, FedProError> {
+    if is_encrypted_private_key(pem) {
+        return Err(FedProError::Config(
+            "private key: the key is encrypted; give it unencrypted (`openssl pkey -in KEY -out PLAIN`)"
+                .to_owned(),
+        ));
+    }
     let mut reader = pem;
     rustls_pemfile::private_key(&mut reader)
         .map_err(|error| FedProError::Config(format!("private key: invalid PEM: {error}")))?
-        .ok_or_else(|| FedProError::Config("private key: no private key found".to_owned()))
+        .ok_or_else(|| {
+            FedProError::Config(format!("private key: no private key found; expected {ACCEPTED_KEYS}"))
+        })
+}
+
+/// `true` when the PEM text holds an encrypted private key: PKCS#8 (`ENCRYPTED PRIVATE KEY`) or the
+/// legacy OpenSSL form (`Proc-Type: 4,ENCRYPTED` inside the block).
+pub(crate) fn is_encrypted_private_key(pem: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(pem);
+    text.contains("-----BEGIN ENCRYPTED PRIVATE KEY-----") || text.contains("Proc-Type: 4,ENCRYPTED")
+}
+
+/// DER of the object identifiers that name the field of an elliptic curve given by its parameters
+/// (id-prime-Field and id-characteristic-two-field of ANSI X9.62). They appear only in explicit curve
+/// parameters, never where the curve is named.
+const EXPLICIT_CURVE_FIELDS: [[u8; 9]; 2] = [
+    [0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x01, 0x01],
+    [0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x01, 0x02],
+];
+
+/// `true` when a key or certificate gives an elliptic curve by explicit parameters instead of by name.
+fn has_explicit_curve(der: &[u8]) -> bool {
+    der.windows(9).any(|window| EXPLICIT_CURVE_FIELDS.iter().any(|field| window == field))
+}
+
+/// How to get a key and certificate with a named curve, for the error messages.
+const NAMED_CURVE_ADVICE: &str = "TLS accepts named curves only (RFC 5480, 2.1.1). LibreSSL's \
+     `openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256` writes such keys and certificates: add \
+     `-pkeyopt ec_param_enc:named_curve`, or make the key with `openssl ecparam -name prime256v1 -genkey`, \
+     and issue the certificate again";
+
+/// The tag, the content and what follows of the DER element at the start of `der`.
+fn der_element(der: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    let (&tag, rest) = der.split_first()?;
+    let (&first, rest) = rest.split_first()?;
+    let (len, rest) = if first < 0x80 {
+        (usize::from(first), rest)
+    } else {
+        let (bytes, rest) = rest.split_at_checked(usize::from(first & 0x7f))?;
+        if bytes.is_empty() || bytes.len() > 4 {
+            return None;
+        }
+        (bytes.iter().fold(0usize, |len, byte| (len << 8) | usize::from(*byte)), rest)
+    };
+    let (content, rest) = rest.split_at_checked(len)?;
+    Some((tag, content, rest))
+}
+
+/// `true` for an X.509 version 1 certificate: its TBSCertificate does not start with the explicit
+/// `[0]` version field.
+fn is_x509_v1(certificate: &[u8]) -> bool {
+    let Some((0x30, certificate, _)) = der_element(certificate) else { return false };
+    let Some((0x30, tbs, _)) = der_element(certificate) else { return false };
+    matches!(der_element(tbs), Some((tag, _, _)) if tag != 0xa0)
+}
+
+/// Why rustls cannot use a private key, in terms an operator can act on.
+fn unusable_key(key: &PrivateKeyDer<'_>, error: &rustls::Error) -> String {
+    if has_explicit_curve(key.secret_der()) {
+        format!(
+            "private key: its elliptic curve is given by explicit parameters instead of by name. {NAMED_CURVE_ADVICE}"
+        )
+    } else {
+        format!("private key: unsupported key ({error}); expected {ACCEPTED_KEYS}")
+    }
+}
+
+/// Why the leaf certificate cannot be used with a key rustls accepted, when that can be told.
+fn unusable_certificate(leaf: &CertificateDer<'_>) -> Option<String> {
+    if is_x509_v1(leaf) {
+        Some(
+            "certificate chain: the certificate is an X.509 version 1 certificate; TLS peers require \
+             version 3. LibreSSL's `openssl req -x509` writes version 1 unless an extension is given: add \
+             for example `-addext subjectAltName=DNS:HOST`"
+                .to_owned(),
+        )
+    } else if has_explicit_curve(leaf) {
+        Some(format!(
+            "certificate chain: the public key of the certificate gives its elliptic curve by explicit \
+             parameters instead of by name. {NAMED_CURVE_ADVICE}"
+        ))
+    } else {
+        None
+    }
 }
 
 /// Builds the TLS 1.3 configuration of the federate side.
@@ -361,15 +460,25 @@ fn client_tls_config(mode: &TlsMode) -> Result<rustls::ClientConfig, FedProError
 }
 
 /// Builds the TLS 1.3 configuration of the RTI side.
-fn server_tls_config(tls: &ServerTls) -> Result<rustls::ServerConfig, FedProError> {
+pub(crate) fn server_tls_config(tls: &ServerTls) -> Result<rustls::ServerConfig, FedProError> {
     let certificates = parse_certificates(&tls.certificate_chain_pem, "certificate chain")?;
     let key = parse_private_key(&tls.private_key_pem)?;
-    rustls::ServerConfig::builder_with_provider(crypto_provider())
+    let provider = crypto_provider();
+    if let Err(error) = provider.key_provider.load_private_key(key.clone_key()) {
+        return Err(FedProError::Config(unusable_key(&key, &error)));
+    }
+    let leaf_problem = certificates.first().and_then(unusable_certificate);
+    rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|error| FedProError::Config(format!("TLS 1.3 is not available: {error}")))?
         .with_no_client_auth()
         .with_single_cert(certificates, key)
-        .map_err(|error| FedProError::Config(format!("certificate and private key do not fit: {error}")))
+        .map_err(|error| {
+            FedProError::Config(match leaf_problem {
+                Some(problem) => problem,
+                None => format!("certificate and private key do not fit: {error}"),
+            })
+        })
 }
 
 /// Certificate verifier of the encryption-only mode (12.13.5.1 a): any certificate is accepted, but the
@@ -442,6 +551,7 @@ impl Listener {
         } else {
             None
         };
+        refuse_shared_port(config.addr)?;
         let tcp = TcpListener::bind(config.addr)
             .await
             .map_err(|error| FedProError::Transport(format!("cannot listen on {}: {error}", config.addr)))?;
@@ -467,6 +577,65 @@ impl Listener {
         let _ = tcp.set_nodelay(true);
         Ok(Incoming { tcp, peer_addr, kind: self.kind, tls: self.tls.clone() })
     }
+}
+
+/// Fails when another socket already listens on an address that covers `addr` or that `addr` covers,
+/// with the same port.
+///
+/// tokio sets `SO_REUSEADDR` on a listening socket, so that a restarted RTI can bind its port while the
+/// connections of the previous one are in TIME_WAIT. On macOS the same option also lets one socket listen
+/// on a specific address while another listens on the wildcard address of the same port, without an
+/// error: a second RTI would silently take part of the connections. A trial bind of the other address,
+/// with `SO_REUSEADDR` too, finds a socket bound to exactly that address (connections never get in the
+/// way). Covered: a specific address under a wildcard one, the IPv4 wildcard under the IPv6 one (which
+/// accepts IPv4 too), and a wildcard address over a loopback one. A wildcard address over another
+/// specific address is not detected. Other systems are not probed: Linux refuses such a bind by itself,
+/// since a listening socket conflicts there with every overlapping address, `SO_REUSEADDR` or not.
+fn refuse_shared_port(addr: SocketAddr) -> Result<(), FedProError> {
+    for other in overlapping_addresses(addr) {
+        let socket = match other {
+            SocketAddr::V4(_) => tokio::net::TcpSocket::new_v4(),
+            SocketAddr::V6(_) => tokio::net::TcpSocket::new_v6(),
+        };
+        let trial = socket.and_then(|socket| {
+            socket.set_reuseaddr(true)?;
+            socket.bind(other)
+        });
+        if let Err(error) = trial
+            && error.kind() == std::io::ErrorKind::AddrInUse
+        {
+            return Err(FedProError::Transport(format!(
+                "cannot listen on {addr}: another socket listens on {other}, which shares the port with \
+                 it ({error})"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The addresses whose listeners the system would let share the port of `addr` without an error.
+#[cfg(target_vendor = "apple")]
+fn overlapping_addresses(addr: SocketAddr) -> Vec<SocketAddr> {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    let port = addr.port();
+    let at = |ip: IpAddr| SocketAddr::new(ip, port);
+    let (v4_any, v4_loopback) = (at(Ipv4Addr::UNSPECIFIED.into()), at(Ipv4Addr::LOCALHOST.into()));
+    let (v6_any, v6_loopback) = (at(Ipv6Addr::UNSPECIFIED.into()), at(Ipv6Addr::LOCALHOST.into()));
+    match addr.ip() {
+        _ if port == 0 => Vec::new(),
+        // The bind itself fails when the IPv6 wildcard address is taken.
+        IpAddr::V4(ip) if ip.is_unspecified() => vec![v4_loopback],
+        // The trial bind also fails when the IPv6 wildcard address is taken (it accepts IPv4 too).
+        IpAddr::V4(_) => vec![v4_any],
+        IpAddr::V6(ip) if ip.is_unspecified() => vec![v4_any, v4_loopback, v6_loopback],
+        IpAddr::V6(_) => vec![v6_any],
+    }
+}
+
+/// Not probed on other systems (see [`refuse_shared_port`]).
+#[cfg(not(target_vendor = "apple"))]
+fn overlapping_addresses(_addr: SocketAddr) -> Vec<SocketAddr> {
+    Vec::new()
 }
 
 /// An accepted TCP connection whose transport handshakes are still to be done.
@@ -633,5 +802,38 @@ mod tests {
         })
         .await;
         assert!(trusted.is_none(), "{trusted:?}");
+    }
+
+    #[test]
+    fn der_elements_are_read_without_trusting_their_lengths() {
+        assert_eq!(
+            der_element(&[0x30, 0x02, 0x05, 0x00, 0xff]),
+            Some((0x30, &[0x05, 0x00][..], &[0xff][..]))
+        );
+        assert_eq!(der_element(&[0x04, 0x81, 0x01, 0x07]), Some((0x04, &[0x07][..], &[][..])));
+        // Empty, cut short, a length longer than the input, a length of five bytes, an empty long form.
+        for bytes in [&[][..], &[0x30], &[0x30, 0x05, 0x00], &[0x30, 0x85, 0, 0, 0, 0, 1, 0], &[0x30, 0x80]] {
+            assert_eq!(der_element(bytes), None, "{bytes:?}");
+        }
+        assert_eq!(der_element(&[0x30, 0x84, 0xff, 0xff, 0xff, 0xff]), None);
+    }
+
+    #[test]
+    fn version_1_certificates_and_explicit_curves_are_recognised() {
+        // Certificate { TBSCertificate { [0] { version 2 }, serial } } and the same without the version.
+        let v3 = [0x30, 0x0a, 0x30, 0x08, 0xa0, 0x03, 0x02, 0x01, 0x02, 0x02, 0x01, 0x01];
+        let v1 = [0x30, 0x05, 0x30, 0x03, 0x02, 0x01, 0x01];
+        assert!(!is_x509_v1(&v3));
+        assert!(is_x509_v1(&v1));
+        for garbage in [&[][..], &[0x30], &[0x04, 0x00], &[0x30, 0x02, 0x04, 0x00], &[0x30, 0x02, 0x30, 0x00]]
+        {
+            assert!(!is_x509_v1(garbage), "{garbage:?}");
+        }
+        let mut explicit = vec![0x30, 0x0b];
+        explicit.extend_from_slice(&EXPLICIT_CURVE_FIELDS[0]);
+        assert!(has_explicit_curve(&explicit));
+        // The OID of prime256v1, which names a curve.
+        assert!(!has_explicit_curve(&[0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07]));
+        assert!(!has_explicit_curve(&[]));
     }
 }

@@ -7,7 +7,8 @@ use std::time::Duration;
 
 use common::{Connect, Federate, SCENARIO_CALLS, TcpProxy, TestRti, basic_scenario, round_trip, wait_until};
 use microrti::TransportKind;
-use microrti_client::{Callback, ExceptionKind, ServiceGroup};
+use microrti_client::fedpro::{FedProConnector, FedProOptions};
+use microrti_client::{Callback, ExceptionKind, FomModule, RtiAmbassador, ServiceGroup};
 
 fn connection_lost(callback: &Callback) -> bool {
     matches!(callback, Callback::ConnectionLost { .. })
@@ -168,6 +169,78 @@ fn a_silent_federate_is_declared_inactive_and_resumes_unnoticed() {
         (1, 1, 1, 0)
     );
     assert_eq!(status.calls, 1 + SCENARIO_CALLS);
+    federate.disconnect();
+    rti.wait_until("the session is gone", |status| status.sessions == 0);
+    rti.shutdown();
+}
+
+#[test]
+fn a_call_larger_than_max_message_size_is_refused_alone() {
+    // The standard sets no message size limit (12.13.4.5); the RTI answers every call request
+    // (12.13.4.6 b) 3), so a Create whose FOM modules exceed `max_message_size` fails with
+    // RTIinternalError and the federate stays connected.
+    const MAX: usize = 64 * 1024;
+    let rti = TestRti::with(|settings| settings.max_message_size = MAX);
+    let restaurant = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../fom/RestaurantFOMmodule-2025.xml"
+    ))
+    .expect("the Restaurant FOM module");
+    let padded = format!("{restaurant}<!-- {} -->", "x".repeat(MAX));
+    for transport in [TransportKind::Tcp, TransportKind::WebSocket] {
+        let federate = Federate::connect(&rti.address(transport));
+        let before = rti.snapshot();
+        let error = federate
+            .rti
+            .create_federation_execution("Oversized", &FomModule::content("Padded.xml", padded.clone()))
+            .unwrap_err();
+        assert_eq!(error.kind, ExceptionKind::RTIinternalError, "{transport}: {error}");
+        assert!(error.message.contains("max_message_size"), "{transport}: {error}");
+        assert!(error.message.contains(&format!("{MAX} bytes")), "{transport}: {error}");
+        // The session goes on: the same module without the padding creates the federation execution.
+        let module = FomModule::content("Restaurant.xml", restaurant.clone());
+        federate.rti.create_federation_execution("Oversized", &module).expect("create");
+        let after = rti.snapshot();
+        assert_eq!(after.session_ids, before.session_ids, "{transport}: the same session");
+        assert_eq!(after.sessions_lost, 0, "{transport}");
+        assert_eq!(after.calls, before.calls + 1, "{transport}: the refused call never reached the engine");
+        assert_eq!(after.federations, vec!["Oversized".to_owned()], "{transport}");
+        assert!(federate.rti.is_connected());
+        assert!(!federate.saw(connection_lost), "{transport}");
+        federate.rti.destroy_federation_execution("Oversized").expect("destroy");
+        federate.disconnect();
+        rti.wait_until("the session is gone", |status| status.sessions == 0);
+    }
+    rti.shutdown();
+}
+
+#[test]
+fn a_response_larger_than_the_federate_accepts_fails_the_call_alone() {
+    // A federate that accepts messages of 4 KiB: an exception that repeats an 8 KB class name does not
+    // fit. The call fails with RTIinternalError, the federate stays connected and joined.
+    let rti = TestRti::start();
+    let mut options = FedProOptions::new();
+    options.max_message_size = 4096;
+    let ambassador = RtiAmbassador::with_connector(FedProConnector::new(options));
+    let federate = Connect::to(&rti.address(TransportKind::Tcp)).connect_with(ambassador).unwrap();
+    let fom = FomModule::file(concat!(env!("CARGO_MANIFEST_DIR"), "/../../fom/RestaurantFOMmodule-2025.xml"));
+    federate.rti.create_federation_execution("Narrow", &fom).expect("create");
+    federate.rti.join_federation_execution_with_name("Narrow", "Narrow", "Narrow").expect("join");
+    let before = rti.snapshot();
+    let long_name = format!("HLAobjectRoot.{}", "x".repeat(8000));
+    let error = federate.rti.get_object_class_handle(&long_name).unwrap_err();
+    assert_eq!(error.kind, ExceptionKind::RTIinternalError, "{error}");
+    assert!(error.message.contains("HLA_CALL_RESPONSE"), "{error}");
+    assert!(error.message.contains("maximum message size of 4096 bytes"), "{error}");
+    assert!(federate.rti.is_connected());
+    assert!(!federate.saw(connection_lost));
+    let after = rti.snapshot();
+    assert_eq!(after.calls, before.calls + 1, "the call was executed");
+    assert_eq!((after.sessions_lost, after.session_ids.len(), after.federates), (0, 1, 1));
+    // The next call is answered normally.
+    assert!(federate.rti.get_object_class_handle("HLAobjectRoot.Food").is_ok());
+    federate.rti.resign_federation_execution(microrti_client::ResignAction::NoAction).expect("resign");
+    federate.rti.destroy_federation_execution("Narrow").expect("destroy");
     federate.disconnect();
     rti.wait_until("the session is gone", |status| status.sessions == 0);
     rti.shutdown();

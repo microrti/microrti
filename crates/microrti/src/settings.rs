@@ -18,7 +18,7 @@ use std::time::Duration;
 use microrti_engine::RtiConfig;
 use microrti_fedpro::frame::DEFAULT_MAX_MESSAGE_SIZE;
 use microrti_fedpro::{
-    ListenerConfig, RTI_TIMEOUT_HEART, RTI_TIMEOUT_PURGE, ServerConfig, ServerTls, TransportKind,
+    FedProError, ListenerConfig, RTI_TIMEOUT_HEART, RTI_TIMEOUT_PURGE, ServerConfig, ServerTls, TransportKind,
 };
 use serde::Deserialize;
 
@@ -279,12 +279,25 @@ impl TlsSettings {
         }
         let mut reader: &[u8] = &tls.private_key_pem;
         match rustls_pemfile::private_key(&mut reader) {
-            Ok(Some(_)) => Ok(Some(tls)),
-            Ok(None) => Err(invalid(
-                "tls_private_key",
-                format!("{key_origin} holds no PEM private key (PKCS#8, PKCS#1 or SEC1)"),
-            )),
-            Err(error) => Err(invalid("tls_private_key", format!("{key_origin}: {error}"))),
+            Ok(Some(_)) => {}
+            // The PEM parser skips or cannot read an encrypted key: the check below names it.
+            Ok(None) | Err(_) if tls.private_key_is_encrypted() => {}
+            Ok(None) => {
+                return Err(invalid(
+                    "tls_private_key",
+                    format!("{key_origin} holds no PEM private key (PKCS#8, PKCS#1 or SEC1)"),
+                ));
+            }
+            Err(error) => return Err(invalid("tls_private_key", format!("{key_origin}: {error}"))),
+        }
+        // What TLS can use: the kind of key, the leaf certificate, the two together.
+        match tls.check() {
+            Ok(()) => Ok(Some(tls)),
+            Err(FedProError::Config(text)) => Err(match text.strip_prefix("private key: ") {
+                Some(problem) => invalid("tls_private_key", format!("{key_origin}: {problem}")),
+                None => invalid("tls_certificate_chain", format!("{chain_origin}: {text}")),
+            }),
+            Err(error) => Err(invalid("tls_certificate_chain", format!("{chain_origin}: {error}"))),
         }
     }
 }
@@ -700,7 +713,8 @@ pub struct ServerSettings {
     /// `RTI_TIMEOUT_PURGE` (Table 31): a session inactive for this long is purged and its federate lost
     /// (4.1.6). Default 600 s.
     pub rti_timeout_purge: Duration,
-    /// Largest message accepted from a federate, in bytes, header included. Default 64 MiB.
+    /// Largest message accepted from a federate, in bytes, header included. Default 64 MiB. A larger call
+    /// is read to its end without being kept and refused with `RTIinternalError`; the session goes on.
     pub max_message_size: usize,
     /// Period of the engine tick. Default 100 ms.
     pub tick_period: Duration,

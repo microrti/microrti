@@ -24,8 +24,17 @@
 # of the federate gives the path of the file. The directory is created when the first log is opened.
 # service_report_directory = "microrti-service-reports"
 
+# Federation saves (Request Federation Save, 4.19 to 4.35) are kept in the memory of this process, not
+# on disk: they outlive the federation execution but not the RTI, and are lost when it stops. 4.1.2
+# asks for a persistent medium; an application that embeds the server can give the engine one
+# (microrti_engine::SnapshotStore, Rti::set_snapshot_store, then RtiServer::start_with_rti). There is
+# no setting for it here.
+
 # Largest Federate Protocol message accepted from a federate, in bytes, header included
-# (1024 to 4294967295). The default is 64 MiB.
+# (1024 to 4294967295). The default is 64 MiB. A larger service call (a Create Federation Execution
+# with large FOM modules, for example) is read to its end without being kept and answered with
+# RTIinternalError; the session goes on. Over WebSocket, a message more than 1 MiB above the limit
+# still closes the connection, since the WebSocket layer holds a whole message in memory.
 # max_message_size = 67108864
 
 # Federate Protocol settings of Table 31, in seconds (fractions are accepted).
@@ -40,7 +49,12 @@
 # rti_timeout_purge = 600
 
 # TLS (12.13.5.1), needed by the "tls" and "wss" listeners. Either a certificate chain (leaf
-# certificate first) with its private key (PKCS#8, PKCS#1 or SEC1), both PEM files:
+# certificate first) with its private key (PKCS#8, PKCS#1 or SEC1, unencrypted; RSA, ECDSA on P-256 or
+# P-384, or Ed25519), both PEM files. The leaf certificate must be X.509 version 3 and an elliptic
+# curve must be named, not given by explicit parameters: LibreSSL (the openssl of macOS) writes
+# explicit parameters unless told `-pkeyopt ec_param_enc:named_curve`, and a version 1 certificate
+# from `openssl req -x509` unless an extension is given (`-addext subjectAltName=DNS:HOST`).
+# `microrti check-config` checks the files:
 # tls_certificate_chain = "certs/rti-chain.pem"
 # tls_private_key = "certs/rti-key.pem"
 # or a self-signed certificate generated at every start, for encryption without authentication of

@@ -292,7 +292,9 @@ pub struct ClientConfig {
     pub terminate_timeout: Duration,
     /// Bound of the message history buffer, in messages (default 2000).
     pub history_limit: usize,
-    /// Largest message accepted from the RTI, header included (default 64 MiB).
+    /// Largest message accepted from the RTI, header included (default 64 MiB). A larger
+    /// `HLA_CALL_RESPONSE` fails its call with [`FedProError::MessageTooLarge`] and the session goes on;
+    /// a larger `HLA_CALLBACK_REQUEST` ends the session with that error.
     pub max_message_size: usize,
 }
 
@@ -343,7 +345,8 @@ impl ClientConfig {
 pub struct ServerTls {
     /// The certificate chain, leaf certificate first.
     pub certificate_chain_pem: Vec<u8>,
-    /// The private key (PKCS#8, PKCS#1 or SEC1).
+    /// The private key (PKCS#8, PKCS#1 or SEC1, unencrypted), possibly after other PEM blocks such as
+    /// `EC PARAMETERS`.
     pub private_key_pem: Vec<u8>,
 }
 
@@ -357,6 +360,20 @@ impl ServerTls {
             certificate_chain_pem: certificate_chain_pem.into(),
             private_key_pem: private_key_pem.into(),
         }
+    }
+
+    /// Checks that a TLS listener can use this material: certificates and key are readable PEM, the key
+    /// is unencrypted and of a kind TLS 1.3 accepts, the leaf certificate is usable and matches the key.
+    /// The message of the [`FedProError::Config`] tells what is wrong, and how to make usable material
+    /// when OpenSSL or LibreSSL wrote it that way by default; it starts with `private key:` when the key
+    /// alone is at fault.
+    pub fn check(&self) -> Result<(), FedProError> {
+        crate::transport::server_tls_config(self).map(|_| ())
+    }
+
+    /// `true` when the private key is encrypted (which [`ServerTls::check`] refuses).
+    pub fn private_key_is_encrypted(&self) -> bool {
+        crate::transport::is_encrypted_private_key(&self.private_key_pem)
     }
 
     /// Reads the certificate chain and the private key from two PEM files.
@@ -429,7 +446,9 @@ pub struct ServerConfig {
     pub max_sessions: usize,
     /// Bound of the message history buffer of each session, in messages (default 2000).
     pub history_limit: usize,
-    /// Largest message accepted from a federate, header included (default 64 MiB).
+    /// Largest message accepted from a federate, header included (default 64 MiB). A larger
+    /// `HLA_CALL_REQUEST` is answered with `RTIinternalError` without reaching the service, and the
+    /// session goes on.
     pub max_message_size: usize,
     /// How long a connection that is being closed in an orderly way may take to deliver its last
     /// messages (default 2 s).
