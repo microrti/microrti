@@ -67,9 +67,11 @@ the RTI, `--password` sends `HLAplainTextPassword` credentials.
 # microrti.toml: start with `microrti --config microrti.toml`
 log_level = "info"
 
-# Federate Protocol timeouts, in seconds: when a silent session becomes inactive, and when an inactive
-# session is purged and its federate is lost for the federation execution.
-rti_timeout_heart = 60
+# Federate Protocol timeouts (Table 31), in seconds: when a silent session becomes inactive, and when an
+# inactive session is purged and its federate is lost for the federation execution. An idle federate
+# sends a heartbeat every FED_INT_HEART (60 s by default, Table 32), so rti_timeout_heart must be well
+# above that: at 60, idle sessions would keep turning inactive and resuming.
+rti_timeout_heart = 180
 rti_timeout_purge = 300
 
 # The certificate of the tls and wss listeners (or `tls_self_signed = true` for encryption only).

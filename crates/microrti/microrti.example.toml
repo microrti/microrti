@@ -28,7 +28,9 @@
 
 # Federate Protocol settings of Table 31, in seconds (fractions are accepted).
 # RTI_TIMEOUT_HEART: a session whose federate sent nothing for this long is declared inactive; its
-# connection is closed and the federate may reconnect and resume the session.
+# connection is closed and the federate may reconnect and resume the session. An idle federate sends a
+# heartbeat every FED_INT_HEART (60 s by default, Table 32): keep this timeout well above the
+# FED_INT_HEART of every federate, or idle sessions keep turning inactive.
 # RTI_TIMEOUT_PURGE: a session that stayed inactive for this long is purged; its federate is then lost
 # for the federation execution (4.1.6).
 # The upper-case names of the standard are accepted as well.
