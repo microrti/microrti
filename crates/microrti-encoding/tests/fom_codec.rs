@@ -2018,15 +2018,22 @@ fn hostile_input_never_panics() {
         &[("A", "Number", "HLAinteger32BE")],
     );
     let strict = tables.codec();
-    // 3 is no enumerator: refused. B is one without alternative: the discriminant alone (IEEE 1516.2
-    // 4.14.10.2), so the four octets after it are trailing.
-    let error = strict.decode("Strict", &[0, 0, 0, 3, 0, 0, 0, 1]).unwrap_err();
-    assert!(matches!(error.reason(), Some(Reason::Alternative { .. })), "{error}");
-    assert_eq!(error.offset(), Some(0));
-    let error = strict.decode("Strict", &[0, 0, 0, 2, 0, 0, 0, 1]).unwrap_err();
-    assert_eq!(error.reason(), Some(&Reason::Decoder(DecoderError::TrailingBytes { count: 4 })), "{error}");
+    // No alternative applies to B, an enumerator that no row names, nor to 3, a number that another
+    // module may have added to Kind (annex C): the discriminant alone (IEEE 1516.2 4.14.10.2), so the four
+    // octets after it are trailing.
+    for discriminant in [2, 3] {
+        let error = strict.decode("Strict", &[0, 0, 0, discriminant, 0, 0, 0, 1]).unwrap_err();
+        assert_eq!(
+            error.reason(),
+            Some(&Reason::Decoder(DecoderError::TrailingBytes { count: 4 })),
+            "{error}"
+        );
+    }
     let bare = Value::variant(Enumerator::new("B", 2), None);
     assert_eq!(strict.decode("Strict", &[0, 0, 0, 2]), Ok(bare));
+    let unknown = Value::variant(Enumerator::numbered(3), None);
+    assert_eq!(strict.decode("Strict", &[0, 0, 0, 3]), Ok(unknown.clone()));
+    assert_eq!(strict.encode("Strict", &unknown), Ok(vec![0, 0, 0, 3]));
     assert_eq!(strict.encode("Strict", &Value::variant("B", None)), Ok(vec![0, 0, 0, 2]));
     let error = strict.encode("Strict", &Value::variant("B", Some(Value::from(1)))).unwrap_err();
     assert!(matches!(error.reason(), Some(Reason::Alternative { .. })), "{error}");

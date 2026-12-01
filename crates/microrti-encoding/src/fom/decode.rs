@@ -245,7 +245,6 @@ impl TypeTable {
         } else {
             align(reader, node.boundary)?;
         }
-        let at = reader.position();
         let (discriminant, entry) = decode_enumerator(enumeration, reader)
             .map_err(|fail| fail.inside(format!(".{}", info.discriminant_name)))?;
         let alternative = entry
@@ -289,19 +288,17 @@ impl TypeTable {
             return Ok(Value::Variant(Box::new(VariantValue { discriminant, alternative: name, value })));
         }
 
+        // When no alternative applies to the value of the discriminant, the record is the discriminant
+        // alone (4.14.10.2). That is the case of an enumerator that no row names and, without HLAother,
+        // of a number that no enumerator has here: annex C lets other FOM modules add enumerators, and
+        // all modules give an HLAvariantRecord the same alternatives (4.14.8), so such an enumerator
+        // has none of its own.
         let Some(alternative) = alternative else {
-            // An enumerator that no alternative names is the discriminant alone (4.14.10.2). A number
-            // that is no enumerator is no value of the discriminant type (4.14.5); the clauses say
-            // nothing of a receiver that finds one, and it is refused.
-            if entry.is_some() {
-                return Ok(Value::Variant(Box::new(VariantValue {
-                    discriminant,
-                    alternative: None,
-                    value: None,
-                })));
-            }
-            let detail = format!("the discriminant {discriminant} selects no alternative of {}", node.name);
-            return Err(Fail::new(at, Reason::Alternative { detail }));
+            return Ok(Value::Variant(Box::new(VariantValue {
+                discriminant,
+                alternative: None,
+                value: None,
+            })));
         };
         let value = match alternative.node {
             Some(alternative_node) => {

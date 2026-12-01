@@ -1207,12 +1207,38 @@ fn variant_record_example_of_4_14_10_2_in_the_fom_codec() {
     both_ways(&codec, "Framed", &framed(nothing.clone()), &[3, 9]);
     both_ways(&codec, "Framed", &framed(pair), &[2, 0, 0, 0, 5, 6, 9]);
 
-    // An enumerator without alternative carries no value, and a number that is no enumerator is refused.
+    // An enumerator without alternative carries no value.
     let error = codec.encode("Example", &Value::variant("N", Some(Value::Octet(1)))).unwrap_err();
     assert!(matches!(error.reason(), Some(Reason::Alternative { .. })), "{error}");
-    assert!(codec.encode("Example", &Value::variant(Enumerator::numbered(4), None)).is_err());
-    let error = codec.decode("Example", &[4]).unwrap_err();
+    // A number that no enumerator has here: another module may have added it to Choice (annex C), and as
+    // every module gives an HLAvariantRecord the same alternatives (4.14.8), none applies to it: the
+    // discriminant alone, decoded and passed on.
+    let unknown = Value::variant(Enumerator::numbered(4), None);
+    both_ways(&codec, "Example", &unknown, &[4]);
+    both_ways(&codec, "Framed", &framed(unknown), &[4, 9]);
+    let error =
+        codec.encode("Example", &Value::variant(Enumerator::numbered(4), Some(Value::Octet(1)))).unwrap_err();
     assert!(matches!(error.reason(), Some(Reason::Alternative { .. })), "{error}");
+}
+
+/// With HLAother, a number that no enumerator has here takes the HLAother alternative: in the merged FOM
+/// of the federation, HLAother covers the enumerators that other modules add.
+#[cfg(feature = "fom")]
+#[test]
+fn variant_record_hlaother_covers_unknown_enumerators() {
+    let codec = Tables::default()
+        .enumerated("Choice", "HLAoctet", &[("I", &[1]), ("N", &[3])])
+        .variant(
+            "WithOther",
+            "HLAvariantRecord",
+            "Choice",
+            &[("I", "Integer", "HLAinteger32BE"), ("HLAother", "Rest", "HLAoctet")],
+        )
+        .codec();
+    let rest = Value::variant_named(Enumerator::numbered(7), "Rest", Value::Octet(5));
+    both_ways(&codec, "WithOther", &rest, &[7, 0, 0, 0, 5]);
+    let known = Value::variant_named(Enumerator::new("N", 3), "Rest", Value::Octet(5));
+    both_ways(&codec, "WithOther", &known, &[3, 0, 0, 0, 5]);
 }
 
 // ---------------------------------------------------------------------------------------------------

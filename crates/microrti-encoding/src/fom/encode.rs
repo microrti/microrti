@@ -345,16 +345,14 @@ impl TypeTable {
             return Err(mismatch(node, value, writer));
         };
         let given = &variant.discriminant;
-        // A number without enumerator can only be passed on, which the extendable encoding allows.
-        let (bits, entry) = enumerator_number(
-            discriminant_node,
-            enumeration,
-            given.name.as_deref(),
-            given.value,
-            info.extendable,
-        )
-        .and_then(|(number, entry)| Ok((integer_bits(discriminant_node, enumeration.repr, number)?, entry)))
-        .map_err(|reason| fail(writer, reason).inside(format!(".{}", info.discriminant_name)))?;
+        // A number without enumerator here is passed on: another FOM module may define it (annex C
+        // merges the enumerators of an enumerated data type).
+        let (bits, entry) =
+            enumerator_number(discriminant_node, enumeration, given.name.as_deref(), given.value, true)
+                .and_then(|(number, entry)| {
+                    Ok((integer_bits(discriminant_node, enumeration.repr, number)?, entry))
+                })
+                .map_err(|reason| fail(writer, reason).inside(format!(".{}", info.discriminant_name)))?;
         let alternative = entry
             .and_then(|entry| info.by_entry.get(entry).copied().flatten())
             .or(info.other)
@@ -381,8 +379,8 @@ impl TypeTable {
 
         let Some(alternative) = alternative else {
             if !info.extendable {
-                // An enumerator that no alternative names: the discriminant alone, without padding
-                // (4.14.10.2). Numbers that are no enumerator were refused above.
+                // No alternative applies, to an enumerator that no row names or to a number that no
+                // enumerator has here: the discriminant alone, without padding (4.14.10.2).
                 if variant.value.is_some() {
                     let detail = format!("the discriminant {given} of {} carries no value", node.name);
                     return Err(alternative_error(writer, detail));

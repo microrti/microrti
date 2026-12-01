@@ -23,8 +23,8 @@ for what counts as a breaking change.
 - `microrti-encoding`, against IEEE 1516.2 4.14: the FOM-driven codec resolves basic data
   representations of any size up to 1024 bits with the octet boundary of 4.14.10 (only 8, 16, 32 and
   64 bits were, so the 24-bit example of 4.14.10.5 stayed raw); a discriminant of an `HLAvariantRecord`
-  that no alternative applies to is encoded and decoded as the discriminant alone (4.14.10.2), it was
-  refused; alternatives that another FOM module adds to an `HLAextendableVariantRecord` enumerator
+  that no alternative applies to, including a number that another module added to its enumerated type,
+  is encoded and decoded as the discriminant alone (4.14.10.2), it was refused; alternatives that another FOM module adds to an `HLAextendableVariantRecord` enumerator
   declared without data are passed on in every layer instead of failing; an alternative of octet boundary
   above 8 is refused for `HLAextendableVariantRecord`.
 

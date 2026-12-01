@@ -59,10 +59,11 @@
 //! alternative that does not fill its announced length), and is lenient where the octets are well
 //! formed but the value is outside the FOM: a number that is no enumerator becomes an `Enum` without
 //! name, an element count outside the cardinality range of a variable array is accepted. Encoding
-//! rejects both. A discriminant of an `HLAvariantRecord` that is no enumerator and has no `HLAother` is
-//! refused. An enumerator that no alternative of an `HLAvariantRecord` names is the discriminant alone
-//! (4.14.10.2): a `Variant` without alternative and without value. Encoding accepts the obvious
-//! substitutes: an
+//! rejects both, except in variant records, where a number without enumerator is passed on (annex C
+//! lets other modules add enumerators). A discriminant of an `HLAvariantRecord` that no alternative
+//! applies to, an enumerator that no row names or, without `HLAother`, a number that no enumerator has,
+//! is the discriminant alone (4.14.10.2): a `Variant` without alternative and without value. Encoding
+//! accepts the obvious substitutes: an
 //! enumerator given as a name (`String`) or a number (`Integer`), an integer where a float or an octet
 //! is needed, a one-character string for a character, record fields in any order.
 //!
