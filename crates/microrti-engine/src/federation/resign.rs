@@ -100,7 +100,10 @@ pub(crate) fn resign(
     // Table 1) is delivered while they still know the object instances the directive deletes. After the
     // deletions, they would not know them and would drop the updates the federate sent before it
     // resigned (6.11.3 c). 4.12 does not order the two. It also comes before coordination: the save
-    // state machine then sees the others without the constraint of the federate that leaves.
+    // state machine then sees the others without the constraint of the federate that leaves. A federate
+    // whose messages this releases is not instructed to save here, though: the messages are on their way
+    // until the commit hands them over, and the commit instructs it behind them (4.19,
+    // `TimeManager::has_received_through`).
     federation.time_federate_removed(federate);
 
     if cancel {

@@ -226,7 +226,10 @@
 //! * Save with timestamp (4.19): `set_save_barrier(Some(t))` while federates are left to instruct. A
 //!   constrained federate is instructed in the Time Advancing state, when it has received everything up
 //!   to `t` and its grant is at `t` (Time Advance Request, Next Message Request) or beyond it;
-//!   `set_save_barrier(None)` when everybody is instructed.
+//!   `set_save_barrier(None)` when everybody is instructed. A message that a `Deliver` event not taken
+//!   yet hands to the federate has not been received: the save state machine also runs inside a
+//!   service (a federate that resigns releases messages and is removed from the save in the same
+//!   service), and the federate is instructed at the commit, behind the message.
 //! * A federate that saves or restores is not suspended here: the engine keeps its callbacks, the
 //!   grants and messages of this component included, in its hold layer (`federation/hold.rs`), in the
 //!   order of delivery. `set_suspended` does the same inside this component, for a host without such a
