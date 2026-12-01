@@ -7,13 +7,14 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
-use clap::{Parser, Subcommand};
+use clap::parser::ValueSource;
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use microrti_client::embedded::{EmbeddedRti, RtiConfig};
 use microrti_examples::restaurant::{
     DEFAULT_FEDERATION, Guest, GuestOptions, WaiterOptions, WallClock, check_demo, run_waiter,
 };
 use microrti_examples::session::{
-    ANSWER_TIMEOUT, ConnectOptions, Model, Session, finish, print_line, shutdown_flag,
+    ANSWER_TIMEOUT, ConnectOptions, LEAVE_GRACE, Model, Session, counted, finish, print_line, shutdown_flag,
 };
 
 const ABOUT: &str = "The Restaurant sample FOM of HLA 4 as a running federation";
@@ -33,12 +34,16 @@ an RTI delivers at the class a federate subscribed to.
 
 `demo` runs both in one process and fails when the guest did not see exactly what the waiter sent.
 
+The waiter and the guest leave on Ctrl-C, SIGTERM or SIGHUP. When the RTI does not answer any more they
+quit two seconds after the signal without resigning, or at once on a second signal; so does `demo` on a
+second signal.
+
 The FOM module is built into the program; the first federate creates the federation execution.";
 
 const EXAMPLES: &str = "\
 Examples:
   restaurant demo                                 a three second run on an RTI inside the process
-  restaurant demo --external --rti tls://rti:15165 --seconds 10
+  restaurant demo --rti tls://rti:15165 --seconds 10
                                                   the same through a running RTI
   restaurant guest --verbose                      terminal 1: watch (Ctrl-C to leave)
   restaurant waiter --period-ms 1000              terminal 2: serve once a second";
@@ -111,7 +116,7 @@ enum Command {
             value_parser = clap::value_parser!(u64).range(1..)
         )]
         period_ms: u64,
-        /// Use the RTI at --rti instead of an RTI inside this process
+        /// Use the RTI at --rti instead of an RTI inside this process (implied by --rti)
         #[arg(long)]
         external: bool,
         /// Print what the guest receives
@@ -121,7 +126,14 @@ enum Command {
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let matches = Cli::command().get_matches();
+    let mut cli = Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
+    // An RTI address on the command line is the RTI the demo is meant to use.
+    if let Command::Demo { external, .. } = &mut cli.command
+        && matches.value_source("rti") == Some(ValueSource::CommandLine)
+    {
+        *external = true;
+    }
     finish("restaurant", run(&cli))
 }
 
@@ -134,7 +146,7 @@ fn run(cli: &Cli) -> Result<()> {
     let model = cli.callback_model.into();
     match &cli.command {
         Command::Waiter { name, period_ms, rounds, keep_federation, verbose } => {
-            let stop = shutdown_flag()?;
+            let stop = shutdown_flag("restaurant", Some(LEAVE_GRACE))?;
             let session = cli.connect.connect(model)?;
             let options = WaiterOptions {
                 federation: cli.federation.clone(),
@@ -149,7 +161,7 @@ fn run(cli: &Cli) -> Result<()> {
         }
         Command::Guest { name, seconds: limit, verbose } => {
             let limit = limit.map(seconds).transpose()?;
-            let stop = shutdown_flag()?;
+            let stop = shutdown_flag("restaurant", Some(LEAVE_GRACE))?;
             let session = cli.connect.connect(model)?;
             let options =
                 GuestOptions { federation: cli.federation.clone(), name: name.clone(), verbose: *verbose };
@@ -168,7 +180,9 @@ fn run(cli: &Cli) -> Result<()> {
 }
 
 fn demo(cli: &Cli, duration: Duration, period: Duration, external: bool, verbose: bool) -> Result<()> {
-    let stop = shutdown_flag()?;
+    // The demo stops itself and may still be waiting for the last values when a signal comes: only a
+    // second signal ends it without leaving.
+    let stop = shutdown_flag("restaurant", None)?;
     let model = cli.callback_model.into();
     let embedded = (!external).then(|| EmbeddedRti::new(RtiConfig::default()));
     let connect = || -> Result<Session> {
@@ -225,10 +239,11 @@ fn demo(cli: &Cli, duration: Duration, period: Duration, external: bool, verbose
 
     let interactions: u64 = sent.interactions.values().sum();
     print_line(format!(
-        "demo: the waiter did {} rounds: {} object instances, {} updates, {interactions} interactions",
-        sent.rounds,
-        sent.objects.len(),
-        sent.updates
+        "demo: the waiter did {}: {}, {}, {}",
+        counted(sent.rounds, "round", "rounds"),
+        counted(sent.objects.len() as u64, "object instance", "object instances"),
+        counted(sent.updates, "update", "updates"),
+        counted(interactions, "interaction", "interactions"),
     ))?;
     print_line(format!("demo: the guest saw {}", seen.summary()))?;
     let problems = check_demo(&sent, &seen);
@@ -243,5 +258,6 @@ fn demo(cli: &Cli, duration: Duration, period: Duration, external: bool, verbose
     for problem in &problems {
         print_line(format!("demo: MISMATCH: {problem}"))?;
     }
-    bail!("the guest did not see what the waiter sent ({} differences)", problems.len())
+    let differences = counted(problems.len() as u64, "difference", "differences");
+    bail!("the guest did not see what the waiter sent ({differences})")
 }

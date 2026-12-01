@@ -3,9 +3,9 @@
 
 mod common;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use common::{Process, RESTAURANT, TestRti, run};
+use common::{Process, RESTAURANT, RtiProcess, TestRti, WAIT, run};
 use microrti::TransportKind;
 use microrti_examples::restaurant::{FlavorType, round_state};
 
@@ -48,35 +48,23 @@ fn the_demo_passes_on_the_rti_inside_its_process() {
 fn the_demo_passes_through_a_server_on_every_transport() {
     let rti = TestRti::start();
     let anchor = rti.anchor();
+    // --rti alone is enough: it implies --external. Every demo opens its two sessions at the server.
     let cases = [
-        (TransportKind::Tcp, "evoked"),
-        (TransportKind::Tls, "immediate"),
-        (TransportKind::WebSocket, "immediate"),
-        (TransportKind::WebSocketSecure, "evoked"),
+        (TransportKind::Tcp, "evoked", false),
+        (TransportKind::Tls, "immediate", true),
+        (TransportKind::WebSocket, "immediate", false),
+        (TransportKind::WebSocketSecure, "evoked", true),
     ];
-    for (transport, model) in cases {
+    for (transport, model, external) in cases {
         let address = rti.address(transport);
         let federation = format!("Demo-{model}-{}", address.split(':').next().unwrap_or_default());
-        let demo = run(
-            RESTAURANT,
-            &[
-                "demo",
-                "--external",
-                "--rti",
-                &address,
-                "--tls-trust-anchors",
-                &anchor,
-                "--callback-model",
-                model,
-                "--federation",
-                &federation,
-                "--seconds",
-                "0.5",
-                "--period-ms",
-                "10",
-            ],
-        )
-        .success();
+        let mut arguments = vec!["demo", "--rti", &address, "--tls-trust-anchors", &anchor];
+        arguments.extend(["--callback-model", model, "--federation", &federation]);
+        arguments.extend(["--seconds", "0.5", "--period-ms", "10"]);
+        if external {
+            arguments.push("--external");
+        }
+        let demo = run(RESTAURANT, &arguments).success();
         assert!(rounds(&demo.stdout) >= 3, "{address}: {:#?}", demo.stdout);
         assert!(demo.has_line(|line| line.starts_with("demo: PASS")), "{address}: {:#?}", demo.stdout);
         assert!(demo.has_line(|line| line.contains(&address)), "{address}: {:#?}", demo.stdout);
@@ -112,6 +100,12 @@ fn a_waiter_and_a_guest_in_two_processes_show_decoded_values() {
     for line in &expected {
         assert!(waiter.stdout.contains(line), "`{line}` is missing in {:#?}", waiter.stdout);
     }
+    // One round, in a federation execution of its own.
+    let single = ["waiter", "--rti", &tcp, "--federation", "Single", "--rounds", "1", "--period-ms", "10"];
+    let single = run(RESTAURANT, &single).success();
+    let left =
+        "[Waiter] left after 1 round: 4 updates and 4 interactions sent; federation execution destroyed";
+    assert_eq!(single.stdout.last().map(String::as_str), Some(left), "{:#?}", single.stdout);
 
     // The guest has seen the waiter leave when the fourth object instance is removed.
     let mut removed = 0;
@@ -189,8 +183,31 @@ fn the_objects_of_a_killed_waiter_are_removed_for_the_guest() {
 }
 
 #[test]
+fn a_second_signal_ends_a_demo_whose_rti_is_gone() {
+    // The demo has no time limit for leaving: after a first signal it waits for an RTI that has vanished
+    // (its sessions wait to be resumed, FED_TIMEOUT_RECONNECT). A second signal ends it.
+    let mut rti = RtiProcess::start(&["--listen", "tcp://127.0.0.1:0", "--log-level", "warn"]);
+    let tcp = rti.address("tcp");
+    let arguments =
+        ["demo", "--external", "--rti", &tcp, "--seconds", "600", "--period-ms", "20", "--verbose"];
+    let mut demo = Process::spawn(RESTAURANT, &arguments);
+    demo.expect_line("the guest receiving", |line| line.starts_with("[Guest] reflect "));
+    rti.process.kill();
+    // Two signals sent close together may arrive as one: they are sent until the demo ends.
+    let deadline = Instant::now() + WAIT;
+    while !demo.exits_within(Duration::from_millis(200)) {
+        assert!(Instant::now() < deadline, "the demo did not end on repeated signals");
+        demo.terminate();
+    }
+    let demo = demo.finish();
+    assert_eq!(demo.code(), Some(1), "{}", demo.stderr);
+    assert_eq!(demo.stderr, "restaurant: second signal: quitting without waiting for the RTI\n");
+    assert!(!demo.has_line(|line| line.starts_with("demo: PASS")), "{:#?}", demo.stdout);
+}
+
+#[test]
 fn wrong_use_of_restaurant_is_explained_without_a_panic() {
-    let cases: [(&[&str], i32, &str); 6] = [
+    let cases: [(&[&str], i32, &str); 8] = [
         (&[], 2, "Usage: restaurant"),
         (&["cook"], 2, "unrecognized subcommand 'cook'"),
         (&["waiter", "--period-ms", "0"], 2, "0 is not in 1.."),
@@ -202,6 +219,17 @@ fn wrong_use_of_restaurant_is_explained_without_a_panic() {
         ),
         (
             &["demo", "--external", "--rti", "tcp://127.0.0.1:1", "--setting", "FED_TIMEOUT_CONNECT=2"],
+            1,
+            "restaurant: cannot connect to the RTI at tcp://127.0.0.1:1: ConnectionFailed",
+        ),
+        // --rti implies --external, before or after the subcommand: the demo goes to that RTI.
+        (
+            &["demo", "--rti", "tcp://127.0.0.1:1", "--setting", "FED_TIMEOUT_CONNECT=2"],
+            1,
+            "restaurant: cannot connect to the RTI at tcp://127.0.0.1:1: ConnectionFailed",
+        ),
+        (
+            &["--rti", "tcp://127.0.0.1:1", "demo", "--setting", "FED_TIMEOUT_CONNECT=2"],
             1,
             "restaurant: cannot connect to the RTI at tcp://127.0.0.1:1: ConnectionFailed",
         ),
@@ -217,7 +245,7 @@ fn wrong_use_of_restaurant_is_explained_without_a_panic() {
         assert!(help.contains(expected), "`{expected}` is missing in the help:\n{help}");
     }
     let demo_help = run(RESTAURANT, &["demo", "--help"]).success().stdout.join("\n");
-    for expected in ["--seconds <SECONDS>", "--external", "--period-ms <MILLISECONDS>"] {
+    for expected in ["--seconds <SECONDS>", "--external", "implied by --rti", "--period-ms <MILLISECONDS>"] {
         assert!(demo_help.contains(expected), "`{expected}` is missing in the help:\n{demo_help}");
     }
 }

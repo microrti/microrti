@@ -36,7 +36,7 @@ use microrti_encoding::{
 
 use crate::model::{Decoded, FomModel};
 use crate::observer::{Event, Observer};
-use crate::session::{Session, print_line};
+use crate::session::{Session, counted, print_line};
 
 /// The Restaurant FOM module of IEEE 1516.2-2025 (`fom/RestaurantFOMmodule-2025.xml`).
 pub const RESTAURANT_FOM: &[u8] = include_bytes!("../../../fom/RestaurantFOMmodule-2025.xml");
@@ -488,8 +488,10 @@ pub fn run_waiter(
     let sent: u64 = report.interactions.values().sum();
     let end = if destroyed { "; federation execution destroyed" } else { "" };
     say(format!(
-        "left after {} rounds: {} updates and {sent} interactions sent{end}",
-        report.rounds, report.updates
+        "left after {}: {} and {} sent{end}",
+        counted(report.rounds, "round", "rounds"),
+        counted(report.updates, "update", "updates"),
+        counted(sent, "interaction", "interactions"),
     ))?;
     Ok(report)
 }
@@ -528,11 +530,11 @@ impl GuestReport {
     /// One line with the counts.
     pub fn summary(&self) -> String {
         format!(
-            "{} object instances discovered, {} removed, {} reflects, {} interactions",
-            self.discovered.len(),
+            "{} discovered, {} removed, {}, {}",
+            counted(self.discovered.len() as u64, "object instance", "object instances"),
             self.removed.len(),
-            self.reflects.values().sum::<u64>(),
-            self.interactions.values().sum::<u64>()
+            counted(self.reflects.values().sum::<u64>(), "reflect", "reflects"),
+            counted(self.interactions.values().sum::<u64>(), "interaction", "interactions"),
         )
     }
 }
@@ -666,7 +668,9 @@ pub fn check_demo(waiter: &WaiterReport, guest: &GuestReport) -> Vec<String> {
         }
         let reflects = guest.reflects.get(object).copied().unwrap_or(0);
         if reflects != waiter.rounds {
-            problems.push(format!("{object} ({class}): {reflects} reflects for {} updates", waiter.rounds));
+            let (reflects, updates) =
+                (counted(reflects, "reflect", "reflects"), counted(waiter.rounds, "update", "updates"));
+            problems.push(format!("{object} ({class}): {reflects} for {updates}"));
         }
         if !guest.removed.contains(object) {
             problems.push(format!("{object} ({class}) was not removed when the waiter resigned"));

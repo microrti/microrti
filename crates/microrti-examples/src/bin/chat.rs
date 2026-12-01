@@ -16,7 +16,7 @@ use microrti_client::{
 };
 use microrti_encoding::{HLAunicodeString, decode_from_slice_strict, encode_to_vec};
 use microrti_examples::session::{
-    ANSWER_TIMEOUT, ConnectOptions, Model, Session, finish, print_line, shutdown_flag,
+    ANSWER_TIMEOUT, ConnectOptions, LEAVE_GRACE, Model, Session, finish, print_line, shutdown_flag,
 };
 use microrti_examples::{
     CHAT_COMMUNICATION, CHAT_FOM, CHAT_MESSAGE, CHAT_NAME, CHAT_PARTICIPANT, CHAT_SENDER,
@@ -34,7 +34,8 @@ class Participant, so that the others see `* name joined` (Discover Object Insta
 
 The federation execution is created when it does not exist, with the FOM module built into this
 program, and destroyed again by the last participant who leaves. Leave with the end of the input
-(Ctrl-D) or with Ctrl-C.";
+(Ctrl-D) or with Ctrl-C. Leaving needs the RTI: when it does not answer any more, chat quits two seconds
+after Ctrl-C without resigning, or at once on a second Ctrl-C.";
 
 const EXAMPLES: &str = "\
 Examples:
@@ -74,7 +75,7 @@ fn default_name() -> String {
 
 fn run(cli: &Cli) -> Result<()> {
     let name = cli.name.clone().unwrap_or_else(default_name);
-    let stop = shutdown_flag()?;
+    let stop = shutdown_flag("chat", Some(LEAVE_GRACE))?;
     let session = cli.connect.connect(cli.callback_model.into())?;
     let rti = &session.rti;
     session.create_federation_if_needed(&cli.federation, &FomModule::content("Chat.xml", CHAT_FOM))?;

@@ -310,6 +310,20 @@ impl Process {
         let _ = self.wait();
     }
 
+    /// Whether the child exits within `time`. Never panics on a child that is still running.
+    pub fn exits_within(&mut self, time: Duration) -> bool {
+        let deadline = Instant::now() + time;
+        loop {
+            if self.child.try_wait().expect("wait for the child").is_some() {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     /// Waits for the child to exit; panics after [`WAIT`].
     pub fn wait(&mut self) -> ExitStatus {
         let deadline = Instant::now() + WAIT;

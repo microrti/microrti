@@ -235,14 +235,46 @@ impl Session {
     }
 }
 
-/// Installs the handler of SIGINT (Ctrl-C), SIGTERM and SIGHUP and returns the flag it sets. A process
-/// can do this once.
-pub fn shutdown_flag() -> Result<Arc<AtomicBool>> {
+/// How long a tool may take to leave the federation execution and disconnect after the signal that asked
+/// it to stop.
+///
+/// Leaving needs the RTI. When the connection to the RTI breaks, the session waits to be resumed for up
+/// to `FED_TIMEOUT_RECONNECT` (ten minutes by default, Table 32), and every service invocation waits with
+/// it: a federate whose RTI has gone away would sit there for that long.
+pub const LEAVE_GRACE: Duration = Duration::from_secs(2);
+
+/// Installs the handler of SIGINT (Ctrl-C), SIGTERM and SIGHUP and returns the flag that the first signal
+/// sets: the tool sees it and leaves in an orderly way. A process can do this once.
+///
+/// When leaving does not end, the process quits without waiting for the RTI any longer, with a message
+/// on the standard error and exit status 1: at once on a second signal, and `grace` after the first one
+/// when `grace` is given (see [`LEAVE_GRACE`]). The federate has then not resigned; an RTI that is still
+/// there treats it as lost once it purges the session (4.1.6).
+pub fn shutdown_flag(program: &'static str, grace: Option<Duration>) -> Result<Arc<AtomicBool>> {
     let flag = Arc::new(AtomicBool::new(false));
     let raised = Arc::clone(&flag);
-    ctrlc::set_handler(move || raised.store(true, Ordering::SeqCst))
-        .context("cannot install the signal handler")?;
+    let mut signals = 0u32;
+    ctrlc::set_handler(move || {
+        signals += 1;
+        if signals > 1 {
+            quit(program, "second signal");
+        }
+        raised.store(true, Ordering::SeqCst);
+        if let Some(grace) = grace {
+            std::thread::spawn(move || {
+                std::thread::sleep(grace);
+                quit(program, &format!("still not done {} s after the signal", grace.as_secs_f64()));
+            });
+        }
+    })
+    .context("cannot install the signal handler")?;
     Ok(flag)
+}
+
+/// Ends the process from the signal handler: the main thread may be waiting for the RTI.
+fn quit(program: &str, why: &str) -> ! {
+    print_error(format!("{program}: {why}: quitting without waiting for the RTI"));
+    std::process::exit(1)
 }
 
 /// Writes one line to the standard output and flushes it. A closed pipe (`tool | head -1`) is an error
@@ -252,19 +284,47 @@ pub fn print_line(line: impl Display) -> Result<()> {
     writeln!(out, "{line}").and_then(|()| out.flush()).context("cannot write to the standard output")
 }
 
+/// Writes one line to the standard error. Unlike `eprintln!` it does not panic when nobody reads the
+/// standard error any more (`tool 2>&1 | head -1`): the line is lost, which is all that can be done.
+pub fn print_error(line: impl Display) {
+    let mut err = std::io::stderr().lock();
+    let _ = writeln!(err, "{line}").and_then(|()| err.flush());
+}
+
 /// Ends a tool: exit status 0, or the error chain on the standard error and exit status 1. (Exit status 2
 /// is a wrong command line, reported by the argument parser.)
 pub fn finish(program: &str, outcome: Result<()>) -> ExitCode {
     match outcome {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("{program}: {error:#}");
+            print_error(format!("{program}: {error:#}"));
             ExitCode::FAILURE
         }
+    }
+}
+
+/// A number with what it counts, in the singular for one: `1 object class`, `2 object classes`.
+pub fn counted(count: impl Into<u64>, singular: &str, plural: &str) -> String {
+    match count.into() {
+        1 => format!("1 {singular}"),
+        count => format!("{count} {plural}"),
     }
 }
 
 /// Octets as lower-case hexadecimal digits.
 pub fn hex(octets: &[u8]) -> String {
     octets.iter().map(|octet| format!("{octet:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counts_agree_with_their_noun() {
+        assert_eq!(counted(0u32, "object class", "object classes"), "0 object classes");
+        assert_eq!(counted(1u32, "object class", "object classes"), "1 object class");
+        assert_eq!(counted(2u64, "reflect", "reflects"), "2 reflects");
+        assert_eq!(counted(1u64, "parameter", "parameters"), "1 parameter");
+    }
 }

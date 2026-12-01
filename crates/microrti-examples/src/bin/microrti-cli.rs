@@ -8,12 +8,14 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, Parser, Subcommand};
 use microrti_client::{
-    Bytes, Callback, CallbackModel, ExceptionKind, ParameterHandleValueMap, ResignAction, RtiAmbassador,
+    AttributeHandleSet, Bytes, Callback, CallbackModel, ExceptionKind, ParameterHandleValueMap, ResignAction,
 };
+use microrti_encoding::{HLAunicodeString, decode_from_slice_strict};
 use microrti_examples::model::{FomModel, split_assignment};
 use microrti_examples::observer::Observer;
 use microrti_examples::session::{
-    ANSWER_TIMEOUT, ConnectOptions, Session, finish, print_line, shutdown_flag,
+    ANSWER_TIMEOUT, ConnectOptions, LEAVE_GRACE, Session, counted, finish, print_error, print_line,
+    shutdown_flag,
 };
 use serde_json::json;
 
@@ -31,10 +33,17 @@ Operator tool for an HLA 4 (IEEE 1516.1-2025) RTI, speaking the standard Federat
 
 Exit status: 0 success, 1 failure (the reason is on the standard error), 2 wrong command line.
 
+`monitor` runs until Ctrl-C, SIGTERM or SIGHUP, then resigns and disconnects. When the RTI does not answer
+any more it quits two seconds after the signal without resigning, or at once on a second signal.
+
 FOM MODULES. The RTI moves attribute and parameter values as opaque octets. To show them decoded, and
-to encode what `send` is given, `monitor` and `send` need the FOM modules of the federation execution:
-pass every module file with --fom (the standard MIM is built in). Reading the current FDD from the RTI
-itself, through the MOM attribute HLAcurrentFDD, will replace this when the RTI provides the MOM.
+to encode what `send` is given, `monitor` and `send` need the data types of the federation execution.
+Once joined, they read the current FDD from the RTI: the MOM attribute HLAcurrentFDD of the object
+HLAmanager.HLAfederation (IEEE 1516.1-2025, 4.1.4.2). With --fom they use the FOM module files given
+instead, and nothing is read from the RTI (repeat --fom for every module; the standard MIM is built in):
+for an RTI that does not give out the current FDD, or to decode with other modules. `monitor` reads the
+FDD once, when it joins: classes that a federate adds later, by joining with more FOM modules, are not
+watched.
 
 VALUES. `send` takes parameters as NAME=VALUE. VALUE is JSON or plain text:
   numbers                3, 12.5               integer and float data types
@@ -55,10 +64,10 @@ const EXAMPLES: &str = "\
 Examples:
   microrti-cli list
   microrti-cli --rti tls://rti.example --tls-trust-anchors ca.pem --password secret members Restaurant
+  microrti-cli monitor Restaurant
+  microrti-cli monitor Restaurant --class Food.Drink --json
   microrti-cli monitor Restaurant --fom fom/RestaurantFOMmodule-2025.xml
-  microrti-cli monitor Restaurant --fom fom/RestaurantFOMmodule-2025.xml --class Food.Drink --json
-  microrti-cli send Restaurant CustomerTransactions.FoodServed.MainCourseServed \\
-      --fom fom/RestaurantFOMmodule-2025.xml TimelinessOk=true \\
+  microrti-cli send Restaurant CustomerTransactions.FoodServed.MainCourseServed TimelinessOk=true \\
       'TemperatureOk={\"EntreeOk\":true,\"Veggy1Ok\":true,\"Veggy2Ok\":false}'
   microrti-cli ping --rti ws://rti.example:8080 && echo the RTI is up";
 
@@ -107,13 +116,14 @@ struct MonitorArgs {
     /// Name of the federation execution
     federation: String,
 
-    /// FOM module file of the federation execution (repeat for every module; the MIM is built in)
+    /// FOM module file to decode with, instead of the current FDD of the federation execution (repeat
+    /// for every module; the MIM is built in) [default: the current FDD, read from the RTI]
     #[arg(long, value_name = "FILE")]
     fom: Vec<PathBuf>,
 
     /// Subscribe to this object class or interaction class only (may be repeated); the leading
     /// HLAobjectRoot. or HLAinteractionRoot. is optional. Subclasses are received as this class
-    /// [default: every class of the FOM modules, each as itself]
+    /// [default: every class of the FDD, each as itself]
     #[arg(long, value_name = "NAME")]
     class: Vec<String>,
 
@@ -146,8 +156,8 @@ struct SendArgs {
     #[arg(value_name = "NAME=VALUE")]
     parameters: Vec<String>,
 
-    /// FOM module file of the federation execution, needed to encode parameters (repeat for every
-    /// module)
+    /// FOM module file to encode parameters with, instead of the current FDD of the federation
+    /// execution (repeat for every module) [default: the current FDD, read from the RTI]
     #[arg(long, value_name = "FILE")]
     fom: Vec<PathBuf>,
 
@@ -192,7 +202,7 @@ fn list(cli: &Cli) -> Result<()> {
         }
     }
     if report.is_empty() && !cli.json {
-        eprintln!("microrti-cli: the RTI at {} has no federation executions", cli.connect.rti);
+        print_error(format!("microrti-cli: the RTI at {} has no federation executions", cli.connect.rti));
     }
     Ok(())
 }
@@ -229,7 +239,7 @@ fn members(cli: &Cli, federation: &str) -> Result<()> {
         }
     }
     if report.is_empty() && !cli.json {
-        eprintln!("microrti-cli: federation execution {federation} has no joined federates");
+        print_error(format!("microrti-cli: federation execution {federation} has no joined federates"));
     }
     Ok(())
 }
@@ -269,9 +279,63 @@ fn leave(session: Session, outcome: Result<()>) -> Result<()> {
     session.disconnect()
 }
 
-const NEEDS_FOM: &str = "give the FOM modules of the federation execution with --fom FILE (reading the \
-                         current FDD from the RTI, through the MOM attribute HLAcurrentFDD, is not \
-                         possible yet)";
+/// The object class of the MOM that describes the federation execution (11.2 b), and its attribute with
+/// the current FDD (4.1.4.2 a 3, Table 8 of 11.6).
+const FEDERATION_OBJECT: &str = "HLAmanager.HLAfederation";
+const CURRENT_FDD: &str = "HLAcurrentFDD";
+
+/// Reads the current FDD of the joined federation execution from the RTI.
+///
+/// The RTI registers one HLAmanager.HLAfederation object per federation execution (11.2 b) and publishes
+/// its attribute `HLAcurrentFDD`, an `HLAunicodeString` with the FDD as an XML document. The tool
+/// subscribes to that attribute, waits for the discovery, asks for the value (Request Attribute Value
+/// Update, 6.21) and reads the reflection. Then it forgets the object again (Unsubscribe Object Class
+/// Attributes, 5.9, and Local Delete Object Instance, 6.18): what it subscribes to afterwards behaves as
+/// if it had never looked, and `monitor --mom` discovers the object like any other.
+///
+/// The callbacks that arrive meanwhile are dropped: nothing else is subscribed yet.
+fn read_current_fdd(session: &Session) -> Result<FomModel> {
+    let read = || -> Result<FomModel> {
+        let rti = &session.rti;
+        let class = rti.get_object_class_handle(FEDERATION_OBJECT).context("object class of the MOM")?;
+        let attribute = rti.get_attribute_handle(&class, CURRENT_FDD).context("attribute of the MOM")?;
+        let attributes = AttributeHandleSet::from([attribute.clone()]);
+        rti.subscribe_object_class_attributes(&class, &attributes)
+            .with_context(|| format!("cannot subscribe to {FEDERATION_OBJECT}"))?;
+        let object =
+            session.wait_for("discovery of the HLAfederation object", ANSWER_TIMEOUT, |callback| {
+                match callback {
+                    Callback::DiscoverObjectInstance { object_instance, object_class, .. }
+                        if *object_class == class =>
+                    {
+                        Some(object_instance.clone())
+                    }
+                    _ => None,
+                }
+            })?;
+        rti.request_instance_attribute_value_update(&object, &attributes, b"")
+            .context("Request Attribute Value Update")?;
+        let octets =
+            session.wait_for("value of HLAcurrentFDD", ANSWER_TIMEOUT, |callback| match callback {
+                Callback::ReflectAttributeValues { object_instance, attribute_values, .. }
+                    if *object_instance == object =>
+                {
+                    attribute_values.get(&attribute).cloned()
+                }
+                _ => None,
+            })?;
+        rti.unsubscribe_object_class_attributes(&class, &attributes)
+            .with_context(|| format!("cannot unsubscribe from {FEDERATION_OBJECT}"))?;
+        rti.local_delete_object_instance(&object).context("Local Delete Object Instance")?;
+        let document = decode_from_slice_strict::<HLAunicodeString>(&octets)
+            .map_err(|error| anyhow!("the value of {CURRENT_FDD} is not an HLAunicodeString: {error}"))?;
+        FomModel::from_current_fdd(&document.into_string())
+    };
+    read().context(format!(
+        "cannot read the current FDD of the federation execution from the RTI (MOM attribute \
+         {CURRENT_FDD}); the FOM modules can be given with --fom FILE instead"
+    ))
+}
 
 /// The object classes and interaction classes to subscribe to, by fully qualified name.
 fn selection(model: &FomModel, arguments: &MonitorArgs) -> Result<(Vec<String>, Vec<String>)> {
@@ -297,13 +361,14 @@ fn selection(model: &FomModel, arguments: &MonitorArgs) -> Result<(Vec<String>, 
         let interaction_class =
             fdd.interaction_class_by_name(name).and_then(|id| fdd.interaction_class_name(id));
         if object_class.is_none() && interaction_class.is_none() {
-            bail!("the FOM modules given define no object class and no interaction class named {name}");
+            let defines_no = model.origin().defines_no();
+            bail!("{defines_no} object class and no interaction class named {name}");
         }
         object_classes.extend(object_class.map(str::to_owned));
         interaction_classes.extend(interaction_class.map(str::to_owned));
     }
     if object_classes.is_empty() && interaction_classes.is_empty() {
-        bail!("the FOM modules given define no class to subscribe to");
+        bail!("{} class to subscribe to", model.origin().defines_no());
     }
     // Subclasses first. An object instance that exists already is discovered by the first subscription
     // that covers it and keeps that class afterwards (6.9): subscribing to Employee before
@@ -315,9 +380,6 @@ fn selection(model: &FomModel, arguments: &MonitorArgs) -> Result<(Vec<String>, 
 }
 
 fn monitor(cli: &Cli, arguments: &MonitorArgs) -> Result<()> {
-    if arguments.fom.is_empty() {
-        bail!("monitor names and decodes what it receives with the FOM: {NEEDS_FOM}");
-    }
     let limit = match arguments.seconds {
         Some(seconds) => Some(
             Duration::try_from_secs_f64(seconds)
@@ -325,14 +387,29 @@ fn monitor(cli: &Cli, arguments: &MonitorArgs) -> Result<()> {
         ),
         None => None,
     };
-    let model = FomModel::from_files(&arguments.fom)?;
-    let (object_classes, interaction_classes) = selection(&model, arguments)?;
-    let stop = shutdown_flag()?;
+    // FOM module files and the classes chosen from them are checked before the RTI is involved.
+    let given = if arguments.fom.is_empty() {
+        None
+    } else {
+        let model = FomModel::from_files(&arguments.fom)?;
+        let classes = selection(&model, arguments)?;
+        Some((model, classes))
+    };
+    let stop = shutdown_flag("microrti-cli", Some(LEAVE_GRACE))?;
     let session = cli.connect.connect(CallbackModel::Evoked)?;
     join(&session, &arguments.federation, arguments.name.as_deref())?;
 
     let watch = |session: &Session| -> Result<()> {
         let rti = &session.rti;
+        let (model, (object_classes, interaction_classes)) = match given {
+            Some(given) => given,
+            None => {
+                let model = read_current_fdd(session)?;
+                let classes = selection(&model, arguments)?;
+                (model, classes)
+            }
+        };
+        let origin = model.origin();
         let mut observer = Observer::new(model);
         // With an explicit selection a class the RTI does not know is an error; with the whole FOM it is
         // a module the federation execution does not use, worth a warning.
@@ -342,9 +419,9 @@ fn monitor(cli: &Cli, arguments: &MonitorArgs) -> Result<()> {
             match observer.subscribe_interaction_class(rti, class) {
                 Ok(()) => subscribed.1 += 1,
                 Err(error) if !strict && error.kind == ExceptionKind::NameNotFound => {
-                    eprintln!(
+                    print_error(format!(
                         "microrti-cli: the federation execution has no interaction class {class}: skipped"
-                    );
+                    ));
                 }
                 Err(error) => return Err(anyhow!(error).context(format!("cannot subscribe to {class}"))),
             }
@@ -353,13 +430,15 @@ fn monitor(cli: &Cli, arguments: &MonitorArgs) -> Result<()> {
             match observer.subscribe_object_class(rti, class) {
                 Ok(_) => subscribed.0 += 1,
                 Err(error) if !strict && error.kind == ExceptionKind::NameNotFound => {
-                    eprintln!("microrti-cli: the federation execution has no object class {class}: skipped");
+                    print_error(format!(
+                        "microrti-cli: the federation execution has no object class {class}: skipped"
+                    ));
                 }
                 Err(error) => return Err(anyhow!(error).context(format!("cannot subscribe to {class}"))),
             }
         }
         if subscribed == (0, 0) {
-            bail!("the federation execution has none of the classes of the FOM modules given");
+            bail!("the federation execution has none of the classes of {}", origin.describe());
         }
         let federation = &arguments.federation;
         if cli.json {
@@ -370,10 +449,9 @@ fn monitor(cli: &Cli, arguments: &MonitorArgs) -> Result<()> {
                 "interaction_classes": subscribed.1,
             }))?;
         } else {
-            let (objects, interactions) = subscribed;
-            print_line(format!(
-                "monitoring {federation}: {objects} object classes, {interactions} interaction classes"
-            ))?;
+            let objects = counted(subscribed.0, "object class", "object classes");
+            let interactions = counted(subscribed.1, "interaction class", "interaction classes");
+            print_line(format!("monitoring {federation}: {objects}, {interactions}"))?;
         }
 
         let start = Instant::now();
@@ -397,33 +475,51 @@ fn monitor(cli: &Cli, arguments: &MonitorArgs) -> Result<()> {
     leave(session, outcome)
 }
 
-fn send(cli: &Cli, arguments: &SendArgs) -> Result<()> {
-    // Everything that can be wrong with the command line is found before the RTI is involved.
-    let mut encoded = Vec::with_capacity(arguments.parameters.len());
-    if !arguments.parameters.is_empty() {
-        if arguments.fom.is_empty() {
-            bail!("send encodes parameter values by their FOM data type: {NEEDS_FOM}");
-        }
-        let model = FomModel::from_files(&arguments.fom)?;
-        if model.fdd().interaction_class_by_name(&arguments.class).is_none() {
-            bail!("the FOM modules given define no interaction class named {}", arguments.class);
-        }
-        for parameter in &arguments.parameters {
-            let (name, text) = split_assignment(parameter)?;
-            let Some(data_type) = model.parameter_type(&arguments.class, name) else {
-                bail!(
-                    "the FOM modules given define no parameter {name} for interaction class {}",
-                    arguments.class
-                );
-            };
-            let octets = model.encode_text(data_type, text).with_context(|| format!("parameter {name}"))?;
-            encoded.push((name, Bytes::from(octets)));
-        }
+/// Encodes the parameters of `send` by the data types of `model`.
+fn encode_parameters(
+    model: &FomModel,
+    class: &str,
+    assignments: &[(&str, &str)],
+) -> Result<Vec<(String, Bytes)>> {
+    let defines_no = model.origin().defines_no();
+    if model.fdd().interaction_class_by_name(class).is_none() {
+        bail!("{defines_no} interaction class named {class}");
     }
+    let mut encoded = Vec::with_capacity(assignments.len());
+    for (name, text) in assignments {
+        let Some(data_type) = model.parameter_type(class, name) else {
+            bail!("{defines_no} parameter {name} for interaction class {class}");
+        };
+        let octets = model.encode_text(data_type, text).with_context(|| format!("parameter {name}"))?;
+        encoded.push(((*name).to_owned(), Bytes::from(octets)));
+    }
+    Ok(encoded)
+}
+
+fn send(cli: &Cli, arguments: &SendArgs) -> Result<()> {
+    // Everything that can be wrong with the command line is found before the RTI is involved; with FOM
+    // module files, the values as well.
+    let assignments = arguments
+        .parameters
+        .iter()
+        .map(|parameter| split_assignment(parameter))
+        .collect::<Result<Vec<_>>>()?;
+    let given = if assignments.is_empty() || arguments.fom.is_empty() {
+        None
+    } else {
+        let model = FomModel::from_files(&arguments.fom)?;
+        Some(encode_parameters(&model, &arguments.class, &assignments)?)
+    };
 
     let session = cli.connect.connect(CallbackModel::Evoked)?;
     join(&session, &arguments.federation, None)?;
-    let deliver = |rti: &RtiAmbassador| -> Result<String> {
+    let deliver = |session: &Session| -> Result<(String, usize)> {
+        let encoded = match given {
+            Some(encoded) => encoded,
+            None if assignments.is_empty() => Vec::new(),
+            None => encode_parameters(&read_current_fdd(session)?, &arguments.class, &assignments)?,
+        };
+        let rti = &session.rti;
         let class = rti
             .get_interaction_class_handle(&arguments.class)
             .with_context(|| format!("interaction class {}", arguments.class))?;
@@ -437,16 +533,16 @@ fn send(cli: &Cli, arguments: &SendArgs) -> Result<()> {
         }
         rti.publish_interaction_class(&class).with_context(|| format!("publish {class_name}"))?;
         rti.send_interaction(&class, &values, arguments.tag.as_bytes()).context("Send Interaction")?;
-        Ok(class_name)
+        Ok((class_name, encoded.len()))
     };
-    let sent = deliver(&session.rti);
-    let class_name = sent.as_ref().ok().cloned();
+    let sent = deliver(&session);
+    let done = sent.as_ref().ok().cloned();
     leave(session, sent.map(|_| ()))?;
-    let class_name = class_name.unwrap_or_default();
+    let (class_name, count) = done.unwrap_or_default();
     if cli.json {
-        print_line(json!({ "sent": class_name, "parameters": encoded.len() }))
+        print_line(json!({ "sent": class_name, "parameters": count }))
     } else {
-        print_line(format!("sent {class_name} with {} parameters", encoded.len()))
+        print_line(format!("sent {class_name} with {}", counted(count as u64, "parameter", "parameters")))
     }
 }
 
