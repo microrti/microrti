@@ -251,10 +251,10 @@ impl Log {
 }
 
 /// Hands the records of the crates that log with `log` to `tracing`, as [`LogTracer`] does, except those of
-/// rustls, which go one level lower than `info`: at `debug`, and its own `debug` and `trace` records at
-/// `trace`. Its warnings are about TLS peers, whose failed handshakes `microrti-fedpro` reports itself
-/// with the address of the peer, or harmless, such as the `user_canceled` alert some clients send before
-/// they close a connection.
+/// rustls, which go at `debug` whatever their level (its own `debug` and `trace` records at `trace`). Its
+/// warnings are about TLS peers, whose failed handshakes `microrti-fedpro` reports itself with the address
+/// of the peer, or harmless, such as the `user_canceled` alert some clients send before they close a
+/// connection.
 struct LogBridge(LogTracer);
 
 impl log::Log for LogBridge {
