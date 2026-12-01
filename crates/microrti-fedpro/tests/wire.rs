@@ -414,6 +414,9 @@ async fn callback_responses_and_calls_reach_the_service_in_arrival_order() {
         connection.send(encode(9, id, None, Message::Heartbeat)).await.expect("send");
         let alive = recv_frame(&mut connection).await;
         assert_eq!(alive.message, Message::HeartbeatResponse { in_response_to: 9 });
+        // The session has handed the first call over, but the service records it from its own thread:
+        // wait for that record instead of assuming it is already there.
+        wait_until("the first call to reach the service", || server.service.events().len() >= 2).await;
         assert_eq!(server.service.events(), ["call:burst:4", "call:gate-a"]);
         server.service.open_gate();
 
