@@ -184,7 +184,7 @@ use microrti_encoding::fom::{Enumerator, Reason, Value};
 // 4.14.3, table 29: the predefined basic data representations
 // ---------------------------------------------------------------------------------------------------
 
-/// 3.01 to 3.06 and 3.09 to 3.16: integers in two's complement (signed) or plain binary (unsigned), most
+/// Integers in two's complement (signed) or plain binary (unsigned), most
 /// significant octet first for Big, last for Little; the octet boundary is the size (4.14.10, table 43).
 #[test]
 fn table_29_integers_in_the_typed_layer() {
@@ -236,7 +236,7 @@ fn table_29_integers_in_the_typed_layer() {
     }
 }
 
-/// 3.07, 3.08, 3.17, 3.18: IEEE 754 single and double precision, in both byte orders. -2.5 is
+/// IEEE 754 single and double precision, in both byte orders. -2.5 is
 /// sign 1, exponent 1 (biased 0x80 / 0x400), fraction 0.25.
 #[test]
 fn table_29_floats_in_the_typed_layer() {
@@ -254,7 +254,7 @@ fn table_29_floats_in_the_typed_layer() {
     assert!(decode_from_slice_strict::<HLAfloat64LE>(&[0, 0, 0, 0, 0, 0, 0xf8, 0x7f]).unwrap().0.is_nan());
 }
 
-/// 3.01 to 3.20 through the FOM codec: each predefined representation by name, with its octet boundary
+/// Table 29 through the FOM codec: each predefined representation by name, with its octet boundary
 /// and the range of its interpretation column.
 #[cfg(feature = "fom")]
 #[test]
@@ -335,7 +335,7 @@ fn table_29_in_the_fom_codec() {
 // 4.14.3 and 4.14.10: basic data representations of any size
 // ---------------------------------------------------------------------------------------------------
 
-/// 3.21: a size that is no multiple of 8 bits is padded with zero bits up to the next multiple of 8, and
+/// A size that is no multiple of 8 bits is padded with bits up to the next multiple of 8, and
 /// the octet boundary is the smallest power of two `b` with `8 * b` at least the size in bits.
 #[cfg(feature = "fom")]
 #[test]
@@ -418,7 +418,7 @@ fn basic_representations_of_any_size() {
     assert!(codec.raw_reason("Huge").is_some_and(|reason| reason.contains("2048 bits")));
 }
 
-/// 3.21: the octet boundary formula of 4.14.10 for sizes around each power of two.
+/// The octet boundary formula of 4.14.10 for sizes around each power of two.
 #[cfg(feature = "fom")]
 #[test]
 fn octet_boundary_formula() {
@@ -442,7 +442,7 @@ fn octet_boundary_formula() {
 // 4.14.4: simple data types
 // ---------------------------------------------------------------------------------------------------
 
-/// 3.22: the five predefined simple data types of table 31 are their representations.
+/// The five predefined simple data types of table 31 are their representations.
 #[test]
 fn table_31_in_the_typed_layer() {
     check(HLAASCIIchar(b'a'), &[0x61]);
@@ -458,7 +458,7 @@ fn table_31_in_the_typed_layer() {
     assert_eq!(HLAbyte::OCTET_BOUNDARY, 1);
 }
 
-/// 3.22: the same through the FOM codec, and a user-defined simple data type (table 32) is encoded as
+/// The same through the FOM codec, and a user-defined simple data type (table 32) is encoded as
 /// its representation, with its octet boundary.
 #[cfg(feature = "fom")]
 #[test]
@@ -515,7 +515,7 @@ hla_enumerated! {
     }
 }
 
-/// 3.23: an enumerator travels as its value in the representation of the enumerated data type, and
+/// An enumerator travels as its value in the representation of the enumerated data type, and
 /// HLAboolean is HLAfalse = 0, HLAtrue = 1 in an HLAinteger32BE (table 33).
 #[test]
 fn enumerated_types_in_the_typed_layer() {
@@ -530,7 +530,7 @@ fn enumerated_types_in_the_typed_layer() {
     assert!(matches!(decode_from_slice::<HLAboolean>(&[0, 0, 0, 2]), Err(DecoderError::InvalidValue { .. })));
 }
 
-/// 3.23: the same through the FOM codec, with enumerators of several values each (4.14.5, Values column)
+/// The same through the FOM codec, with enumerators of several values each (4.14.5, Values column)
 /// and representations of other sizes.
 #[cfg(feature = "fom")]
 #[test]
@@ -569,7 +569,7 @@ fn enumerated_types_in_the_fom_codec() {
 // 4.14.6: array data types
 // ---------------------------------------------------------------------------------------------------
 
-/// 3.24: the four predefined arrays of table 35. The strings and the opaque data are HLAvariableArrays
+/// The four predefined arrays of table 35. The strings and the opaque data are HLAvariableArrays
 /// (an HLAinteger32BE count, then the elements); HLAtoken has no octets at all.
 #[test]
 fn table_35_in_the_typed_layer() {
@@ -592,7 +592,7 @@ fn table_35_in_the_typed_layer() {
     assert!(decode_from_slice::<HLAunicodeString>(&[0, 0, 0, 1, 0xd8, 0x3d]).is_err());
 }
 
-/// 3.24: the same through the FOM codec, with the cardinalities of 4.14.6: a fixed number, a range, Dynamic
+/// The same through the FOM codec, with the cardinalities of 4.14.6: a fixed number, a range, Dynamic
 /// and several dimensions (one array per dimension, the first one outermost).
 #[cfg(feature = "fom")]
 #[test]
@@ -672,7 +672,7 @@ fn address_octets() -> Vec<u8> {
     octets
 }
 
-/// 3.25: the fields in the order of their declaration, the first at offset 0 (table 38).
+/// The fields in the order of their declaration, the first at offset 0 (table 38).
 #[test]
 fn fixed_records_in_the_typed_and_dynamic_layers() {
     let stat = ServiceStat {
@@ -695,7 +695,7 @@ fn fixed_records_in_the_typed_and_dynamic_layers() {
     check_dynamic(&dynamic, blank, &[0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1]);
 }
 
-/// 3.25: the same through the FOM codec; the value may name the fields in any order, the octets follow
+/// The same through the FOM codec; the value may name the fields in any order, the octets follow
 /// the declaration.
 #[cfg(feature = "fom")]
 #[test]
@@ -760,7 +760,7 @@ fn table_34() -> Tables {
         .simple("FruitCount", "HLAinteger32BE")
 }
 
-/// 3.26: the two examples of table 40. ServerValue is an HLAvariantRecord with an HLAother alternative,
+/// The two examples of table 40. ServerValue is an HLAvariantRecord with an HLAother alternative,
 /// DrinkGarnish an HLAextendableVariantRecord.
 #[cfg(feature = "fom")]
 #[test]
@@ -806,7 +806,7 @@ fn table_40_in_the_fom_codec() {
     ));
 }
 
-/// 3.26: the enumerator column holds single enumerators, comma separated lists and ranges; a range covers
+/// The enumerator column holds single enumerators, comma separated lists and ranges; a range covers
 /// the enumerators between its ends in the order of the enumerated data type, not by value.
 #[cfg(feature = "fom")]
 #[test]
@@ -857,7 +857,7 @@ fn enumerator_sets_of_a_variant_record() {
 // 4.14.9: reference data types
 // ---------------------------------------------------------------------------------------------------
 
-/// 3.27: a reference is encoded as its representation, which may be any data type (6.2.17): a name as an
+/// A reference is encoded as its representation, which may be any data type (6.2.17): a name as an
 /// HLAunicodeString (table 42), a handle as HLAobjectInstanceHandle.
 #[cfg(feature = "fom")]
 #[test]
@@ -923,7 +923,7 @@ hla_variant_record! {
     }
 }
 
-/// 3.28: the octet boundary of a constructed data type is the largest octet boundary of its components:
+/// The octet boundary of a constructed data type is the largest octet boundary of its components:
 /// 8 for the example of 4.14.10, and at least 8 for anything that contains it.
 #[test]
 fn octet_boundary_of_constructed_types() {
@@ -994,7 +994,7 @@ fn non_zero_padding_is_ignored() {
     assert_eq!(dynamic.to_bytes(), Ok(zero.to_vec()));
 }
 
-/// 3.28: the same rules through the FOM codec.
+/// The same rules through the FOM codec.
 #[cfg(feature = "fom")]
 #[test]
 fn constructed_types_in_the_fom_codec_follow_4_14_10() {
@@ -1080,7 +1080,7 @@ fn float_boolean_octet_octets() -> Vec<u8> {
     octets
 }
 
-/// 3.29: the example of 4.14.10.1 in the typed layer and the dynamic container.
+/// The example of 4.14.10.1 in the typed layer and the dynamic container.
 #[test]
 fn fixed_record_example_of_4_14_10_1() {
     let forward =
@@ -1109,7 +1109,7 @@ fn fixed_record_example_of_4_14_10_1() {
     ));
 }
 
-/// 3.29: the example of 4.14.10.1 through the FOM codec.
+/// The example of 4.14.10.1 through the FOM codec.
 #[cfg(feature = "fom")]
 #[test]
 fn fixed_record_example_of_4_14_10_1_in_the_fom_codec() {
@@ -1177,7 +1177,7 @@ fn variant_record_example_of_4_14_10_2() {
     check_dynamic(&dynamic, blank(), &[1, 0, 0, 0, 1, 2, 3, 4]);
 }
 
-/// 3.30: the same through the FOM codec. An enumerator that no alternative names, without HLAother, is
+/// The same through the FOM codec. An enumerator that no alternative names, without HLAother, is
 /// encoded as the discriminant alone; inside a record, the next field follows it directly.
 #[cfg(feature = "fom")]
 #[test]
@@ -1292,7 +1292,7 @@ hla_fixed_record! {
     }
 }
 
-/// 3.31: the two layouts drawn in 4.14.10.3. Equation (3): (1 + P) mod 4 = 0, P = 3; equation (4):
+/// The two layouts drawn in 4.14.10.3. Equation (3): (1 + P) mod 4 = 0, P = 3; equation (4):
 /// (8 + P) mod 8 = 0, P = 0; encoded_length counts the alternative only.
 #[test]
 fn extendable_variant_record_example_of_4_14_10_3() {
@@ -1324,8 +1324,9 @@ fn extendable_variant_record_example_of_4_14_10_3() {
     check_dynamic(&dynamic, blank(), &[2, 0, 0, 0, 0, 0, 0, 2, 5, 6]);
 }
 
-/// 3.31: discriminants of other sizes. Equation (4) has no condition: after a 64-bit discriminant the
-/// four octets of padding are there also when the alternative is empty or when none applies.
+/// Discriminants of other sizes. Equation (4) does not depend on the presence of an alternative: after a
+/// 64-bit discriminant the four octets of padding are there also when the alternative is empty or when
+/// none applies.
 #[test]
 fn extendable_padding_after_the_length_field() {
     let wide_head = [0, 0, 0, 0, 0, 0, 0];
@@ -1374,7 +1375,7 @@ fn extendable_padding_after_the_length_field() {
     assert_eq!(dynamic.to_bytes(), Ok(with(3, &[0, 0, 0, 0, 0, 0, 0, 0])));
 }
 
-/// 3.31: encoded_length is an HLAinteger32BE: a negative length is refused, and no alternative longer
+/// Encoded_length is an HLAinteger32BE: a negative length is refused, and no alternative longer
 /// than `i32::MAX` octets can be encoded. A length that the alternative does not fill exactly is refused
 /// too; the clause says nothing of a receiver that meets one.
 #[test]
@@ -1406,7 +1407,7 @@ fn extendable_length_field() {
     );
 }
 
-/// 3.31: an enumerator declared without data may receive data, because another FOM module can give it
+/// An enumerator declared without data may receive data, because another FOM module can give it
 /// an alternative (annex C merges the alternatives of an HLAextendableVariantRecord): the octets are
 /// passed on, like those of an unknown enumerator.
 #[test]
@@ -1482,7 +1483,7 @@ impl Decode for Aligned16 {
     }
 }
 
-/// 3.31: an alternative whose octet boundary exceeds 8 cannot use HLAextendableVariantRecord.
+/// An alternative whose octet boundary exceeds 8 cannot use HLAextendableVariantRecord.
 #[test]
 fn extendable_alternatives_above_boundary_8_are_refused() {
     let mut dynamic = HLAextendableVariantRecord::new(HLAoctet(0));
@@ -1490,7 +1491,7 @@ fn extendable_alternatives_above_boundary_8_are_refused() {
     assert!(matches!(dynamic.to_bytes(), Err(EncoderError::TypeMismatch { .. })));
 }
 
-/// 3.31: the same rules through the FOM codec.
+/// The same rules through the FOM codec.
 #[cfg(feature = "fom")]
 #[test]
 fn extendable_variant_records_in_the_fom_codec() {
@@ -1563,7 +1564,7 @@ hla_fixed_record! {
 /// Equation (5): (5 + P) mod 4 = 0, P = 3 after every element but the last; 13 octets for two.
 const EXAMPLE_4_OCTETS: [u8; 13] = [0, 0, 0, 1, 0xa1, 0, 0, 0, 0, 0, 0, 2, 0xa2];
 
-/// 3.32: the example of 4.14.10.4 in the typed layer and the dynamic container.
+/// The example of 4.14.10.4 in the typed layer and the dynamic container.
 #[test]
 fn fixed_array_example_of_4_14_10_4() {
     let array = [
@@ -1586,7 +1587,7 @@ fn fixed_array_example_of_4_14_10_4() {
     check_dynamic(&dynamic, HLAfixedArray::new(element(0, 0), 2), &EXAMPLE_4_OCTETS);
 }
 
-/// 3.32: the same through the FOM codec.
+/// The same through the FOM codec.
 #[cfg(feature = "fom")]
 #[test]
 fn fixed_array_example_of_4_14_10_4_in_the_fom_codec() {
@@ -1638,7 +1639,7 @@ const NESTED_OCTETS: [u8; 23] = [
     0, 0, 0, 2, 0x04, 0x05, 0x06, 0, 0x07, 0x08, 0x09, // second inner array
 ];
 
-/// 3.33: the three examples of 4.14.10.5 in the typed layer and the dynamic container.
+/// The three examples of 4.14.10.5 in the typed layer and the dynamic container.
 #[test]
 fn variable_array_examples_of_4_14_10_5() {
     check(vec![HLAfloat64BE(-2.5)], &FLOATS_OCTETS);
@@ -1669,7 +1670,7 @@ fn variable_array_examples_of_4_14_10_5() {
     assert_eq!(blank.decode_slice(&[0x80, 0, 0, 0]), Err(DecoderError::InvalidCount { count: i32::MIN }));
 }
 
-/// 3.33: the same through the FOM codec, with a real 24-bit basic representation.
+/// The same through the FOM codec, with a real 24-bit basic representation.
 #[cfg(feature = "fom")]
 #[test]
 fn variable_array_examples_of_4_14_10_5_in_the_fom_codec() {
@@ -1691,7 +1692,7 @@ fn variable_array_examples_of_4_14_10_5_in_the_fom_codec() {
 }
 
 // ---------------------------------------------------------------------------------------------------
-// Case 4: the FOM-driven codec on nested user-defined data types
+// The FOM-driven codec on nested user-defined data types
 // ---------------------------------------------------------------------------------------------------
 
 /// A module with nested user-defined data types: a 24-bit simple type, an enumerated type on a 16-bit
@@ -1721,7 +1722,7 @@ fn nested_fdd() -> microrti_fom::Fdd {
     fom_support::fdd_with(&format!("{objects}{}", tables.xml()))
 }
 
-/// Case 4: every padding of a nested value, computed by hand from 4.14.10.1, 4.14.10.2 and 4.14.10.5.
+/// Every padding of a nested value, computed by hand from 4.14.10.1, 4.14.10.2 and 4.14.10.5.
 #[cfg(feature = "fom")]
 #[test]
 fn nested_user_defined_types_in_the_fom_codec() {
@@ -1806,7 +1807,7 @@ fn boundary_by_the_rules(fdd: &microrti_fom::Fdd, name: &str) -> Option<usize> {
     }
 }
 
-/// Case 4: the codec gives every data type of the MIM, of the Restaurant FOM and of the nested module the
+/// The codec gives every data type of the MIM, of the Restaurant FOM and of the nested module the
 /// octet boundary that the rules give.
 #[cfg(feature = "fom")]
 #[test]
@@ -1836,7 +1837,7 @@ fn octet_boundaries_of_every_data_type_follow_4_14_10() {
 }
 
 // ---------------------------------------------------------------------------------------------------
-// Case 6: hostile input on the rules this file changed
+// Hostile input on the rules this file changed
 // ---------------------------------------------------------------------------------------------------
 
 /// Decodes `bytes` as `T`; when that works, the canonical encoding decodes and encodes again to itself.
@@ -1874,7 +1875,7 @@ fn typed_and_dynamic(bytes: &[u8], extendable: &mut HLAextendableVariantRecord) 
     accepted
 }
 
-/// Case 6: noise and mutated encodings never make the typed layer or the dynamic containers panic, and
+/// Noise and mutated encodings never make the typed layer or the dynamic containers panic, and
 /// what they accept has a stable canonical encoding.
 #[test]
 fn hostile_octets_on_the_changed_rules() {
@@ -1919,7 +1920,7 @@ fn hostile_octets_on_the_changed_rules() {
     assert!(accepted > 500, "only {accepted} inputs accepted");
 }
 
-/// Case 6: the same through the FOM codec, on data types with odd sizes, padding bits, variant records
+/// The same through the FOM codec, on data types with odd sizes, padding bits, variant records
 /// with enumerators without alternative and extendable records with a 64-bit discriminant; and hostile
 /// definitions (huge sizes) stay raw instead of costing memory.
 #[cfg(feature = "fom")]
