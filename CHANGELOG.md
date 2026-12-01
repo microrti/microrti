@@ -47,7 +47,8 @@ for what counts as a breaking change.
   or its normalization function (white space aside; neither was compared); reliability; maximum update
   rate; switches. The other columns of attributes and parameters (data type, update type,
   value required, ownership, sharing), the time representation table and prose are not compared, as
-  before: the first definition stays.
+  before: the first definition stays; a data type they name must still exist (one named by a definition
+  that was not kept was not checked).
 - A column that a repeated definition leaves out is taken from a later definition instead of staying
   empty, including the publish/subscribe indicator of an interaction class or directed interaction:
   merging a definition without it and one with it gives the same indicator in either order, also across
@@ -56,13 +57,19 @@ for what counts as a breaking change.
   rejected); variant records unite their alternatives by name, each with the union of its discriminant
   enumerators (alternatives were matched by enumerator text). Enumerators a later module adds come after
   the known ones, and a range of discriminant enumerators is read in that order. A definition that lists
-  an alternative twice is rejected with InconsistentFOM.
+  an alternative twice is rejected with InvalidFOM.
 - The FDD written back (MOM attribute `HLAcurrentFDD`) references every loaded module as "Composed From"
   in its identification table, which it otherwise leaves blank (it carried an invented name and
   description).
 - Class names in directed interactions and reference data types may carry their superclasses only as
-  deep as needed to identify the class (IEEE 1516.2-2025 4.4.2, 4.5.2); a name that matches several
-  classes is rejected with InconsistentFOM (only full names and names without the root were found).
+  deep as needed to identify the class in the module's table (IEEE 1516.2-2025 4.4.2, 4.5.2; only full
+  names and names without the root were found). Such a name is looked up first among the classes of the
+  module that writes it, then among those of the current FDD and the other modules of the call, and is
+  then fixed: classes added later do not change it, and the FDD written back carries the full name. A
+  name that matches several classes of its module makes it InvalidFOM; one that the module does not
+  define and that matches several classes of the FDD and the call makes the call InconsistentFOM.
+- A module whose content is that of a module already merged is not merged again: joining with it
+  changes nothing.
 
 ### Fixed
 

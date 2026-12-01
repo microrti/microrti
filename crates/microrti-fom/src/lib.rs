@@ -94,7 +94,8 @@
 //!   have the same structural columns. Enumerated types unite their enumerators and the values of each
 //!   enumerator; a value may then still name one enumerator only (see **Values**). Variant records unite
 //!   their alternatives by name, each with the union of its discriminant enumerators, but only with the
-//!   encoding `HLAextendableVariantRecord`; a definition lists an alternative once; what the united
+//!   encoding `HLAextendableVariantRecord`; a definition lists an alternative once (otherwise the module is
+//!   invalid); what the united
 //!   selectors must satisfy is under **Data type kinds**. Enumerators a
 //!   later module adds come after the known ones, in the order of the calls and of the modules of a call,
 //!   and a range is read by position in that list, so whether a range takes in an added enumerator can
@@ -116,10 +117,19 @@
 //! * **References** (1516.2 4.4.2, 4.5.2, 4.6.2, 4.7.2, 4.8, 4.14): transportation types, dimensions,
 //!   data types, directed interaction targets, the class of a reference data type and the enumerators of
 //!   an extendable variant record must resolve once all modules of the call are merged; `NA` stands for
-//!   "none". A class name may carry its superclasses only as deep as needed to identify the class: the
-//!   full name, the name without the root, or the last components of exactly one class (4.4.2, 4.5.2).
-//!   The referenced attribute of a reference data type is checked as described under **Data type kinds**,
-//!   in the class found that way.
+//!   "none". A class name may carry its superclasses only as deep as needed to identify the class in the
+//!   table of its module (4.4.2, 4.5.2): the full name, the name without the root, or the last components
+//!   of exactly one class. It is looked up first among the classes of the module that writes it (two of
+//!   them make the module invalid), and only if none matches among those of the current FDD and the other
+//!   modules of the call (two of them make the call inconsistent, blamed on the module that writes the
+//!   name). Once resolved the name is fixed: a directed interaction keeps its class, a reference data type
+//!   is kept and written back under the full name, and classes that later modules add do not move them
+//!   (*inferred*: 4.4.2 speaks of the table of one module, not of an FOM that grows; a later module that
+//!   writes the same name without defining it must identify a class in the FDD of its own call). The
+//!   referenced attribute of a reference data type is checked as described under **Data type kinds**, in
+//!   the data type the attribute keeps: that of its first definition (see **Repeated definitions**), so
+//!   with two definitions of different types the order of the modules decides (*inferred*: 6.2.17 judges
+//!   one model, where an attribute has one type).
 //! * **Inheritance** (1516.2 4.4.2, 4.6.2; 1516.1 clause 3, 5.1): available dimensions and available
 //!   directed interactions include the inherited ones, for object classes and interaction classes alike.
 //! * **Merge result** (1516.2 Table 56, C.1, 4.1.2): [`Fdd::to_xml`] references every loaded module,
@@ -127,6 +137,8 @@
 //!   blank (the spelling of 4.1.2; C.1 and clause 7 spell the value differently). Synchronization
 //!   points, user-supplied tags, notes and the service usage table are not part of the FDD (1516.1 4.1.4)
 //!   and are not combined (4.1.4.1 considers only the FDD); the MOM gives each module verbatim (4.1.4.2).
+//!   A module whose content is that of a module merged before (or earlier in the call) is not merged
+//!   again: it adds nothing (4.1.4.2 counts modules of identical content once).
 //! * **Exceptions** (*inferred*: 1516.1 4.5.5 and 4.11.5 name the exceptions, not the defects they stand
 //!   for): unreadable or not well-formed content is `ErrorReading...`, a document that is not a compliant
 //!   module on its own is `Invalid...`, anything that depends on other modules is `InconsistentFOM`.
