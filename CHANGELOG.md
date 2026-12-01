@@ -7,6 +7,11 @@ for what counts as a breaking change.
 
 ## [Unreleased]
 
+### Changed
+
+- The architecture diagram of `docs/ARCHITECTURE.md` is now a Mermaid diagram written in the document,
+  drawn in the colours of the reader's theme on GitHub and on the site; `docs/architecture.svg` is gone.
+
 ## [0.2.1] - 2026-12-01
 
 No change to the code: this release carries documentation only.

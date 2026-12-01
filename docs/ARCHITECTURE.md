@@ -7,9 +7,36 @@ and a federate client library that talk to each other over the standard HLA Fede
 
 This document is the contract between the crates. Change it only together with the code it describes.
 
-[![The federate process (federate code, microrti-client, and either FedProLink or EmbeddedRti), the HLA
-Federate Protocol, the RTI server process (microrti-fedpro, microrti, microrti-engine), and the base
-crates](architecture.svg)](architecture.svg)
+```mermaid
+flowchart TB
+  subgraph federate["Federate process"]
+    code["<b>Federate code</b><br/>Rust, or Python via microrti-python"]
+    client["<b>microrti-client</b><br/>RtiAmbassador: one method per service<br/>FederateAmbassador: one per callback"]
+    fedprolink["<b>FedProLink</b>, default feature<br/>a microrti-fedpro session, with resume"]
+    embedded["<b>EmbeddedRti</b>, feature embedded<br/>microrti-engine inside the federate"]
+    code --> client
+    client --> fedprolink
+    client --> embedded
+  end
+  other["<b>Any other HLA 4 federate</b><br/>a Federate Protocol client, any language"]
+  subgraph server["RTI server process"]
+    listeners["<b>microrti-fedpro</b>, RTI role<br/>listeners, framing, heartbeats, session resume"]
+    service["<b>microrti</b><br/>RID, one lock around the engine,<br/>ordered callback flush, tick thread"]
+    engine["<b>microrti-engine</b><br/>Rti::call(CallRequest) → CallResponse<br/>Rti::take_callbacks → CallbackRequest<br/>deterministic: no I/O, no clock"]
+    listeners --> service --> engine
+  end
+  fedprolink <-->|"HLA Federate Protocol<br/>TCP, TLS, WebSocket, WSS"| listeners
+  other -->|"Federate Protocol"| listeners
+  subgraph base["Base crates"]
+    proto["<b>microrti-proto</b><br/>Federate Protocol messages"]
+    core["<b>microrti-core</b><br/>exceptions, logical time"]
+    fom["<b>microrti-fom</b><br/>FOM modules, merged FDD"]
+    encoding["<b>microrti-encoding</b><br/>HLA data encoding"]
+  end
+  engine ~~~ proto & core & fom & encoding
+  classDef core stroke-width:2.5px
+  class engine core
+```
 
 ## 1. Reference material (local, outside this repository)
 
