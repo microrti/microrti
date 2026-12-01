@@ -433,7 +433,10 @@ fn damaged_save_files(campaign: &Campaign) -> (usize, usize) {
     for number in campaign.numbers() {
         let mut rng = campaign.rng(number);
         let mut bytes = good.clone();
-        match rng.below(4) {
+        // Now and then the intact file, which must be restored: the witness that restores do happen.
+        let intact = number % 10 == 0;
+        match if intact { 4 } else { rng.below(4) } {
+            4 => {}
             0 => bytes.truncate(rng.below(bytes.len())),
             1 => {
                 let len = rng.size(64);
@@ -453,16 +456,32 @@ fn damaged_save_files(campaign: &Campaign) -> (usize, usize) {
             federates.iter().map(|federate| (count(federate, to_restore), count(federate, ended))).collect();
         requester.rti.request_federation_restore("S").expect("restore requested");
         wait_more(requester, "the answer to the restore request", answers, answered);
+        let restored_now =
+            |federate: &Federate| count(federate, |c| matches!(c, Callback::FederationRestored));
+        let restorations = restored_now(requester);
         if count(requester, succeeded) > successes {
-            restored += 1;
-            for (federate, (instructions, _)) in federates.iter().zip(&progress) {
-                wait_more(federate, "the instruction to restore", *instructions, to_restore);
-                federate.rti.federate_restore_complete().expect("restore complete");
+            // Confirmed: each federate is told to restore, or the RTI could not use the saved state
+            // after all (Federation Not Restored, `RTI_UNABLE_TO_RESTORE`).
+            for (federate, (instructions, ends)) in federates.iter().zip(&progress) {
+                let told_or_ended = |c: &Callback| to_restore(c) || ended(c);
+                wait_more(
+                    federate,
+                    "the instruction to restore or the end",
+                    instructions + ends,
+                    told_or_ended,
+                );
+                if count(federate, to_restore) > *instructions {
+                    federate.rti.federate_restore_complete().expect("restore complete");
+                }
             }
             for (federate, (_, ends)) in federates.iter().zip(&progress) {
                 wait_more(federate, "the end of the restore", *ends, ended);
             }
+        }
+        if restored_now(requester) > restorations {
+            restored += 1;
         } else {
+            assert!(!intact, "the intact save file was not restored; {}", campaign.replay_hint(number));
             refused += 1;
         }
         // The federation is served after the restore or its refusal.
@@ -514,6 +533,6 @@ fn a_real_server_survives_hostile_peers_and_serves_the_others() {
 
     let (refused, restored) = damaged_save_files(&Campaign::new("server-save-files", 40));
     eprintln!("server-save-files: {refused} damaged save files refused, {restored} restored");
-    assert!(refused > 0, "no damaged save file was refused");
+    assert!(refused > 0 && restored > 0, "{refused} save files refused, {restored} restored");
     assert_eq!(fuzz::panics(), before, "a thread of the server panicked");
 }
