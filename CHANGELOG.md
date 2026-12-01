@@ -7,6 +7,21 @@ for what counts as a breaking change.
 
 ## [Unreleased]
 
+### Fixed
+
+- Create Federation Execution reads an empty logical time implementation name as "not provided" and uses
+  `HLAfloat64Time` (4.5.1 d). The C++ API of the standard has the empty string as its default argument, so
+  a C++ federate that named no implementation could not create a federation execution.
+
+### Added
+
+- An interoperability harness for the C++ variant of the third-party Federate Protocol client
+  (`interop/pitch-fedpro-cpp`).
+
+### Changed
+
+- The project name is written MicroRTI in the documentation.
+
 ## [0.1.1] - 2026-12-01
 
 First version published on crates.io.

@@ -41,11 +41,6 @@ with the client talking to the `chat` example of this repository (`NOTES.md`, se
 
 What does **not** work, and why:
 
-- **`--logical-time default` fails at Create Federation Execution**
-  (`RESULT FAIL ok=4 failed=2 skipped=11`). The client sends the default argument of the C++ API, an
-  empty name, and the RTI answers `CouldNotCreateLogicalTimeFactory`. The chat sample shipped with the
-  client stops there for the same reason when it has to create the federation execution itself. The other
-  runs name the logical time implementation. See `NOTES.md`, section 1, item 1.
 - **TLS, WebSocket and secure WebSocket cannot be tested**: this version of the C++ client implements
   plain TCP only. `--protocol tls`, `websocket` and `websocketsecure` end in
   `STEP connect FAIL ConnectionFailed: ... Unimplemented transport type` before anything is sent.

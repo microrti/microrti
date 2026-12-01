@@ -18,9 +18,8 @@ Each item says how it is known:
    `CreateFederationExecutionWithTimeRequest` or `CreateFederationExecutionWithModulesAndTimeRequest`; it
    never sends the request forms without a time. A federate that relies on the default argument, such as
    the chat sample shipped with the client, therefore sends the empty string. An RTI must read the empty
-   name as "not provided" (4.5.1 d). `microrti` built from `48c640e` answers
-   `CouldNotCreateLogicalTimeFactory` instead: the harness names `HLAfloat64Time` unless told otherwise,
-   and `--logical-time default` shows the failure.
+   name as "not provided" (4.5.1 d). MicroRTI does since this harness found that it did not (it answered
+   `CouldNotCreateLogicalTimeFactory` up to version 0.1.1); `--logical-time default` exercises it.
 2. **Only plain TCP exists** [S][R]. `connect.protocol` accepts `tls`, `websocket` and `websocketsecure`,
    but the three transports throw `Unimplemented transport type`; `connect` then raises `ConnectionFailed`
    without a packet on the wire. An RTI reached by this client needs a TCP listener (12.13.5).
@@ -128,7 +127,7 @@ TCP. `tools/with_server.sh` starts a fresh server for each run.
 | `single --mom`, `pair --mom` | `RESULT PASS ok=25`, `ok=35` |
 | `single --time --sync --mom`, also `--immediate` | `RESULT PASS ok=37` |
 | `pair --time --sync --ownership --mom`, also `--immediate` | `RESULT PASS ok=72` |
-| `single --logical-time default` | `STEP createFederationExecution FAIL CouldNotCreateLogicalTimeFactory`, `RESULT FAIL ok=4 failed=2 skipped=11` |
+| `single --logical-time default` | `RESULT PASS ok=17` (after the fix of the empty name; `RESULT FAIL ok=4 failed=2 skipped=11` before) |
 | `single --strict` with `--protocol websocket`, `tls`, `websocketsecure` (server listening on that transport) | `STEP connect FAIL ConnectionFailed: ... Unimplemented transport type`, `RESULT FAIL ok=0 failed=1` |
 | `single --trace --evoke-seconds 6` through the relay, connection cut after 3 s | resumed, `RESULT PASS ok=17` |
 | `single --trace --settings FedPro.FED_INT_HEART=1 --evoke-seconds 4` | 3 heartbeats answered, `RESULT PASS ok=17` |
