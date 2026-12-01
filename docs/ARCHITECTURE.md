@@ -366,9 +366,10 @@ listeners and serves on its own threads; `RunningServer` gives `local_addrs()`, 
   without creating it), `microrti --version`. One `listening on <address>` line per listener on the
   standard output, the log on the standard error. A thread of its own writes the log and holds at most
   4096 lines: when nobody reads the standard error, lines are dropped rather than the federates kept
-  waiting, and their number is logged at shutdown. The records of crates that log with `log` join the
-  log, those of rustls one level lower (`debug`, its own `debug` records at `trace`): the failed
-  handshakes are logged by `microrti-fedpro`, and some of its warnings are harmless, such as the
+  waiting, and their number is logged at shutdown; that line is lost as well when the standard error is
+  still blocked then, since the process does not wait for it. The records of crates that log with
+  `log` join the log, those of rustls one level lower (`debug`, its own `debug` records at `trace`): the
+  failed handshakes are logged by `microrti-fedpro`, and some of its warnings are harmless, such as the
   `user_canceled` alert some clients send before closing. SIGINT / SIGTERM shut down in an orderly way.
 * End-to-end tests: `crates/microrti/tests/`, helpers in `tests/common/mod.rs` (`TestRti`,
   `Connect`, `Federate`, `TcpProxy`, `basic_scenario`).

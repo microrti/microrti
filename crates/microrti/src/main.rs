@@ -23,8 +23,9 @@ WebSocket and secure WebSocket. Without any option it listens for TCP on 0.0.0.0
 The settings come from a RID file in TOML (see microrti.example.toml for every key) and from the
 options below, which take precedence over the file. The log goes to the standard error stream; when
 nobody reads that stream, log lines are dropped rather than the federates kept waiting, and their number
-is logged at shutdown. The addresses the RTI listens on are also printed to the standard output, one
-`listening on <address>` line per listener. Ctrl-C or SIGTERM stops the RTI in an orderly way.";
+is logged at shutdown (unless the stream is still blocked then: the RTI does not wait for it). The
+addresses the RTI listens on are also printed to the standard output, one `listening on <address>` line
+per listener. Ctrl-C or SIGTERM stops the RTI in an orderly way.";
 
 const EXAMPLES: &str = "\
 Examples:
@@ -232,7 +233,9 @@ impl Log {
         Log { lost, writer: guard }
     }
 
-    /// Reports the lines that were dropped, then lets the writer finish, for about a second at most.
+    /// Reports the lines that were dropped, then lets the writer finish, for about a second at most. When
+    /// the standard error stream is still blocked, that report is lost with the rest: the process does
+    /// not wait for a reader.
     fn stop(self) {
         let lost = self.lost.dropped_lines();
         if lost == 0 {
