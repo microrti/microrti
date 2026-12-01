@@ -71,6 +71,12 @@ fi
 
 # 3. The client library (HLA 4 variant) and our test federate; make rebuilds only what changed.
 mkdir -p "$OUT"
+# The build directory lives in the cache and outlives a checkout: configure again when it was made for
+# another copy of this harness.
+if [ -f "$OUT/harness/CMakeCache.txt" ] \
+   && ! grep -qxF "CMAKE_HOME_DIRECTORY:INTERNAL=$HERE" "$OUT/harness/CMakeCache.txt"; then
+  rm -rf "$OUT/harness"
+fi
 if [ ! -f "$OUT/harness/CMakeCache.txt" ]; then
   echo "configuring FedProClient (C++) and the test federate in $OUT/harness" >&2
   logged "$OUT/configure.log" cmake -S "$HERE" -B "$OUT/harness" -DCMAKE_BUILD_TYPE=Release \
