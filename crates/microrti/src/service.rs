@@ -228,6 +228,11 @@ impl Registry {
     }
 }
 
+/// The exceptions of a service refused by the authorization service (4.1.7; 4.2.5 a and b).
+fn is_authorization_refusal(exception_name: &str) -> bool {
+    matches!(exception_name, "Unauthorized" | "InvalidCredentials")
+}
+
 fn internal_error(details: &str) -> CallResponse {
     let exception =
         ExceptionData { exception_name: "RTIinternalError".to_owned(), details: details.to_owned() };
@@ -282,6 +287,11 @@ impl EngineService {
                 self.outbox.stage(entry.callbacks.clone(), callbacks);
             }
         }
+    }
+
+    /// The address the session was created from.
+    fn peer_of(&self, session: SessionId) -> Option<std::net::SocketAddr> {
+        self.lock_registry().sessions.get(&session).and_then(|entry| entry.callbacks.peer_addr())
     }
 
     /// The engine waits for no callback outcome of `conn` any more.
@@ -379,10 +389,20 @@ impl RtiService for EngineService {
         };
         self.finish(events);
         if let Some(Response::ExceptionData(exception)) = &response.call_response {
-            debug!(
-                %session, service, exception = %exception.exception_name, details = %exception.details,
-                "service raised an exception"
-            );
+            if is_authorization_refusal(&exception.exception_name) {
+                // 4.1.7: Connect, Create, Join or Destroy refused for the credentials of the federate.
+                let peer =
+                    self.peer_of(session).map_or_else(|| "unknown".to_owned(), |peer| peer.to_string());
+                warn!(
+                    %session, %peer, service, exception = %exception.exception_name,
+                    details = %exception.details, "authorization refused"
+                );
+            } else {
+                debug!(
+                    %session, service, exception = %exception.exception_name, details = %exception.details,
+                    "service raised an exception"
+                );
+            }
         }
         response
     }

@@ -195,15 +195,18 @@ fn help_and_version() {
 
 #[cfg(unix)]
 mod child_process {
-    use std::io::{BufRead, BufReader, Read};
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpStream;
     use std::process::{Child, Command, ExitStatus, Stdio};
-    use std::sync::mpsc;
+    use std::sync::{Arc, Mutex, mpsc};
     use std::time::{Duration, Instant};
 
-    use microrti_client::{Callback, FomModule, ResignAction, ServiceGroup};
+    use microrti_client::{Callback, ExceptionKind, FomModule, ResignAction, ServiceGroup};
 
     use super::BINARY;
-    use crate::common::{Connect, Federate, WAIT, basic_scenario, round_trip};
+    use crate::common::{
+        Connect, Federate, TempFile, TestCertificate, WAIT, basic_scenario, round_trip, wait_until,
+    };
 
     /// Kills the child if the test ends before the child does.
     struct Running(Child);
@@ -311,6 +314,14 @@ mod child_process {
     /// Starts the binary on a loopback TCP port with the given extra arguments, the standard error stream
     /// on a pipe that the caller may leave unread; returns the child and the RTI address it announced.
     fn start(arguments: &[&str]) -> (Running, String) {
+        let (child, mut addresses) = start_listening(arguments);
+        (child, addresses.remove(0))
+    }
+
+    /// [`start`] for several listeners: the loopback TCP one first, then those `arguments` add with
+    /// `--listen`, in that order.
+    fn start_listening(arguments: &[&str]) -> (Running, Vec<String>) {
+        let listeners = 1 + arguments.iter().filter(|argument| **argument == "--listen").count();
         let child = Command::new(BINARY)
             .args(["--listen", "tcp://127.0.0.1:0"])
             .args(arguments)
@@ -325,17 +336,53 @@ mod child_process {
         let out = child.0.stdout.take().expect("stdout of the child");
         let (lines, announced) = mpsc::channel();
         std::thread::spawn(move || {
-            let mut out = BufReader::new(out);
-            let mut line = String::new();
-            let _ = out.read_line(&mut line);
-            let _ = lines.send(line);
-            // Keep the standard output open and drained until the child ends.
-            let _ = std::io::copy(&mut out, &mut std::io::sink());
+            // Read to the end: the standard output stays open and drained until the child ends.
+            for line in BufReader::new(out).lines().map_while(Result::ok) {
+                let _ = lines.send(line);
+            }
         });
-        let line = announced.recv_timeout(WAIT).expect("the listener is announced");
-        let address =
-            line.trim().strip_prefix("listening on ").unwrap_or_else(|| panic!("unexpected: {line}"));
-        (child, address.to_owned())
+        let addresses = (0..listeners)
+            .map(|_| {
+                let line = announced.recv_timeout(WAIT).expect("the listeners are announced");
+                let address =
+                    line.strip_prefix("listening on ").unwrap_or_else(|| panic!("unexpected: {line}"));
+                address.to_owned()
+            })
+            .collect();
+        (child, addresses)
+    }
+
+    /// The log of the child as it comes, read by a thread of its own.
+    struct Followed(Arc<Mutex<String>>);
+
+    impl Followed {
+        fn start(child: &mut Running) -> Followed {
+            let log = Arc::new(Mutex::new(String::new()));
+            let stderr = child.0.stderr.take().expect("stderr of the child");
+            let text = Arc::clone(&log);
+            std::thread::spawn(move || {
+                for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                    let mut text = text.lock().unwrap();
+                    text.push_str(&line);
+                    text.push('\n');
+                }
+            });
+            Followed(log)
+        }
+
+        /// Waits for a line that contains every one of `words` and returns it; panics after [`WAIT`].
+        fn line_with(&self, words: &[&str]) -> String {
+            let found = || {
+                let text = self.0.lock().unwrap();
+                text.lines().find(|line| words.iter().all(|word| line.contains(word))).map(str::to_owned)
+            };
+            wait_until(&format!("a log line with {words:?}"), || found().is_some());
+            found().unwrap_or_default()
+        }
+
+        fn text(&self) -> String {
+            self.0.lock().unwrap().clone()
+        }
     }
 
     /// Stops the child with SIGTERM and returns its whole log, read only from now on.
@@ -433,6 +480,73 @@ mod child_process {
         assert!(has_line(&["federate joined", "federate=Chef ", "federate_type=Cook"]), "{log}");
         assert!(has_line(&["federate resigned", "federate=Chef ", "federate_type=Cook"]), "{log}");
         assert!(!has_line(&["federate=Monitor"]), "the type is not a name:\n{log}");
+    }
+
+    #[test]
+    fn refused_credentials_and_failed_tls_handshakes_are_logged_with_the_peer() {
+        let password = TempFile::new("password", "secret\n");
+        let (mut child, addresses) = start_listening(&[
+            "--listen",
+            "tls://127.0.0.1:0",
+            "--tls-self-signed",
+            "--authorization",
+            "true",
+            "--password-file",
+            &password.path_text(),
+            "--log-level",
+            "debug",
+        ]);
+        let log = Followed::start(&mut child);
+        let (tcp, tls) = (&addresses[0], &addresses[1]);
+
+        // Connect refused by the authorization service (4.1.7, 4.2.5): a warning with the peer.
+        for (federate, details) in [
+            (Connect::to(tcp).password("guess"), "wrong password"),
+            (Connect::to(tcp), "requires credentials"),
+        ] {
+            let refused = federate.connect().err().expect("refused");
+            assert_eq!(refused.kind, ExceptionKind::Unauthorized, "{refused}");
+            let line = log.line_with(&["authorization refused", details]);
+            for field in [" WARN ", "peer=127.0.0.1:", "service=\"Connect\"", "exception=Unauthorized"] {
+                assert!(line.contains(field), "`{field}` is missing in: {line}");
+            }
+        }
+        Connect::to(tcp).password("secret").connect().unwrap().disconnect();
+
+        // A port scan opens a connection to the TLS listener and closes it: a debug line only.
+        let tls_addr = tls.strip_prefix("tls://").unwrap();
+        let scan = TcpStream::connect(tls_addr).unwrap();
+        let scan_peer = format!("peer={} ", scan.local_addr().unwrap());
+        drop(scan);
+        let scanned = log.line_with(&[&scan_peer]);
+        assert!(scanned.contains("DEBUG ") && !scanned.contains("TLS handshake failed"), "{scanned}");
+
+        // A federate that does not speak TLS: reported, with its address.
+        let mut plain = TcpStream::connect(tls_addr).unwrap();
+        let plain_peer = format!("peer={} ", plain.local_addr().unwrap());
+        plain.write_all(&[0; 24]).unwrap();
+        let failed = log.line_with(&["TLS handshake failed", &plain_peer]);
+        assert!(failed.contains(" INFO ") && failed.contains("transport=tls"), "{failed}");
+        drop(plain);
+
+        // A federate that does not trust the certificate of the RTI.
+        let stranger = TestCertificate::generate().trust_anchor_file();
+        let distrust = Connect::to(tls)
+            .setting("TLS_TRUST_ANCHORS", stranger.path_text())
+            .setting("FED_TIMEOUT_CONNECT", 5)
+            .connect()
+            .err()
+            .expect("the certificate is not trusted");
+        assert_eq!(distrust.kind, ExceptionKind::ConnectionFailed, "{distrust}");
+        let alert = log.line_with(&["TLS handshake failed", "alert"]);
+        assert!(alert.contains(" INFO ") && alert.contains("peer=127.0.0.1:"), "{alert}");
+
+        let pid = child.0.id().to_string();
+        assert!(Command::new("kill").args(["-TERM", &pid]).status().expect("send SIGTERM").success());
+        assert!(child.wait().success());
+        let text = log.text();
+        assert_eq!(text.matches("authorization refused").count(), 2, "{text}");
+        assert!(!text.lines().any(|line| line.contains(&scan_peer) && !line.contains("DEBUG ")), "{text}");
     }
 
     #[test]

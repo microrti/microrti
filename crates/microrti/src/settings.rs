@@ -94,7 +94,7 @@ pub enum LogLevel {
     Error,
     /// Failures and anomalies.
     Warn,
-    /// Listeners, sessions, federation executions, joins and resigns (the default).
+    /// Listeners, sessions, federation executions, joins and resigns, failed TLS handshakes (the default).
     #[default]
     Info,
     /// Every service call that fails, protocol details.

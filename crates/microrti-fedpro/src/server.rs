@@ -49,7 +49,7 @@ use crate::frame::{
 use crate::history::{HistoryBuffer, HistoryError};
 use crate::link::{Link, LinkEvent};
 use crate::seq::{SequenceCounter, SequenceNumber};
-use crate::transport::{Incoming, Listener, MessageStream};
+use crate::transport::{HandshakeError, Incoming, Listener, MessageStream};
 
 /// The sequence number of the first message of a session the RTI sends (its `CTRL_NEW_SESSION_STATUS`).
 /// 12.13.4.5 gives the range (0 to 2^31 - 1) and the restart at 0 after the largest number, not the first
@@ -357,12 +357,13 @@ async fn accept_loop(listener: Listener, context: ServerContext) {
 /// Figure 30, CON-HANDLING-1: read the first message and branch to session start-up or resume.
 async fn handle_connection(incoming: Incoming, context: ServerContext) {
     let peer = incoming.peer_addr();
+    let transport = incoming.kind();
     let mut shutdown = context.shared.shutdown.subscribe();
     let max_message_size = context.config.max_message_size;
     let first_message = async {
-        let mut stream = incoming.handshake(max_message_size).await?;
+        let mut stream = incoming.accept_transport(max_message_size).await?;
         let frame = stream.recv().await?;
-        Ok::<_, FedProError>((stream, frame))
+        Ok::<_, HandshakeError>((stream, frame))
     };
     let outcome = tokio::select! {
         () = shutdown_requested(&mut shutdown) => return,
@@ -374,7 +375,13 @@ async fn handle_connection(incoming: Incoming, context: ServerContext) {
             debug!(%peer, "connection closed before the first message");
             return;
         }
-        Ok(Err(error)) => {
+        Ok(Err(HandshakeError::Tls(error))) => {
+            // A federate that does not trust the certificate, or that does not speak TLS. A peer that
+            // only opens and closes the connection (a port scan) is not reported here.
+            info!(%peer, %transport, %error, "TLS handshake failed; connection dropped");
+            return;
+        }
+        Ok(Err(HandshakeError::Other(error))) => {
             debug!(%peer, %error, "connection dropped before a session was identified");
             return;
         }

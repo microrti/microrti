@@ -325,7 +325,11 @@ listeners and serves on its own threads; `RunningServer` gives `local_addrs()`, 
   Disconnect, Create, Destroy, Join and Resign requests that succeed and from the Federate Resigned and
   Connection Lost callbacks. The engine is asked one thing only: after a join, the federate name
   (`Rti::federate_name`), which the RTI chooses when the federate gives none (4.11). Logged with `tracing`
-  at `info`; a federate is named by its federate name and its federate type.
+  at `info`; a federate is named by its federate name and its federate type. A service refused by the
+  authorization service (`Unauthorized`, `InvalidCredentials`, 4.1.7) is a warning with the address of
+  the peer; the other exceptions are logged at `debug`. `microrti-fedpro` logs a failed TLS handshake at
+  `info` with the address of the peer, except when the peer closed or reset the connection during it
+  (port scans), which stays at `debug`.
 * Binary: `microrti [--config FILE] [--listen [TRANSPORT://]IP[:PORT]]... [options]`,
   `microrti check-config [FILE]` (validates, prints the effective settings in RID syntax, exit status 2
   on an unusable RID), `microrti --version`. One `listening on <address>` line per listener on the
