@@ -564,3 +564,71 @@ fn enumerated_types_in_the_fom_codec() {
     let error = codec.encode("Color", &Value::enumerator_value(9)).unwrap_err();
     assert!(matches!(error.reason(), Some(Reason::UnknownEnumerator { .. })), "{error}");
 }
+
+// ---------------------------------------------------------------------------------------------------
+// 4.14.6: array data types
+// ---------------------------------------------------------------------------------------------------
+
+/// 3.24: the four predefined arrays of table 35. The strings and the opaque data are HLAvariableArrays
+/// (an HLAinteger32BE count, then the elements); HLAtoken has no octets at all.
+#[test]
+fn table_35_in_the_typed_layer() {
+    check(HLAASCIIstring::new("ab").unwrap(), &[0, 0, 0, 2, 0x61, 0x62]);
+    check(HLAASCIIstring::default(), &[0, 0, 0, 0]);
+    // UTF-16 code units, most significant octet first; the count is the number of code units.
+    check(HLAunicodeString::new("a\u{e9}"), &[0, 0, 0, 2, 0x00, 0x61, 0x00, 0xe9]);
+    check(HLAunicodeString::new("\u{1f600}"), &[0, 0, 0, 2, 0xd8, 0x3d, 0xde, 0x00]);
+    check(HLAopaqueData::new([1u8, 2, 3]), &[0, 0, 0, 3, 1, 2, 3]);
+    let token: HLAtoken = [];
+    check(token, &[]);
+    assert_eq!(HLAASCIIstring::OCTET_BOUNDARY, 4);
+    assert_eq!(HLAunicodeString::OCTET_BOUNDARY, 4);
+    assert_eq!(HLAopaqueData::OCTET_BOUNDARY, 4);
+    assert_eq!(HLAtoken::OCTET_BOUNDARY, 1);
+    // A fixed cardinality: the elements without a count.
+    check([HLAinteger16BE(1), HLAinteger16BE(-1), HLAinteger16BE(2)], &[0, 1, 0xff, 0xff, 0, 2]);
+
+    assert!(decode_from_slice::<HLAASCIIstring>(&[0, 0, 0, 1, 0x80]).is_err());
+    assert!(decode_from_slice::<HLAunicodeString>(&[0, 0, 0, 1, 0xd8, 0x3d]).is_err());
+}
+
+/// 3.24: the same through the FOM codec, with the cardinalities of 4.14.6: a fixed number, a range, Dynamic
+/// and several dimensions (one array per dimension, the first one outermost).
+#[cfg(feature = "fom")]
+#[test]
+fn arrays_in_the_fom_codec() {
+    let codec = Tables::default()
+        .array("Three", "HLAinteger16BE", "3", "HLAfixedArray")
+        .array("Bounded", "HLAinteger16BE", "[1..2]", "HLAvariableArray")
+        .array("Grid", "HLAinteger16BE", "2,3", "HLAfixedArray")
+        .array("Ragged", "HLAinteger16BE", "Dynamic,Dynamic", "HLAvariableArray")
+        .record("TokenInside", &[("A", "HLAoctet"), ("T", "HLAtoken"), ("B", "HLAoctet")])
+        .codec();
+    both_ways(&codec, "HLAASCIIstring", &Value::from("ab"), &[0, 0, 0, 2, 0x61, 0x62]);
+    both_ways(&codec, "HLAunicodeString", &Value::from("a\u{e9}"), &[0, 0, 0, 2, 0x00, 0x61, 0x00, 0xe9]);
+    both_ways(&codec, "HLAunicodeString", &Value::from("\u{1f600}"), &[0, 0, 0, 2, 0xd8, 0x3d, 0xde, 0x00]);
+    both_ways(&codec, "HLAopaqueData", &Value::bytes([1u8, 2, 3]), &[0, 0, 0, 3, 1, 2, 3]);
+    both_ways(&codec, "HLAtoken", &Value::bytes([]), &[]);
+    assert_eq!(codec.octet_boundary("HLAtoken"), Some(1));
+    for name in ["HLAASCIIstring", "HLAunicodeString", "HLAopaqueData"] {
+        assert_eq!(codec.octet_boundary(name), Some(4), "{name}");
+    }
+    let record = Value::record([("A", Value::Octet(1)), ("T", Value::bytes([])), ("B", Value::Octet(2))]);
+    both_ways(&codec, "TokenInside", &record, &[1, 2]);
+
+    both_ways(&codec, "Three", &Value::array([1, -1, 2]), &[0, 1, 0xff, 0xff, 0, 2]);
+    assert!(codec.encode("Three", &Value::array([1, 2])).is_err());
+    both_ways(&codec, "Bounded", &Value::array([1, 2]), &[0, 0, 0, 2, 0, 1, 0, 2]);
+    assert!(codec.encode("Bounded", &Value::array([1, 2, 3])).is_err());
+    // Outside the range, but well formed: passed on when decoding (4.14.6 says nothing of the decoder).
+    assert_eq!(codec.decode("Bounded", &[0, 0, 0, 0]), Ok(Value::Array(vec![])));
+
+    // Two fixed dimensions: the same octets as six elements in a row.
+    let grid = Value::array([Value::array([1, 2, 3]), Value::array([4, 5, 6])]);
+    both_ways(&codec, "Grid", &grid, &[0, 1, 0, 2, 0, 3, 0, 4, 0, 5, 0, 6]);
+    // Two variable dimensions: each inner array has its count. Outer: count, no padding (boundary 4);
+    // first inner array 6 octets, padded to 8; second inner array 8 octets.
+    let ragged = Value::array([Value::array([1]), Value::array([2, 3])]);
+    let expected = [0, 0, 0, 2, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 2, 0, 2, 0, 3];
+    both_ways(&codec, "Ragged", &ragged, &expected);
+}
