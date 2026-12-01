@@ -7,6 +7,8 @@ for what counts as a breaking change.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-01
+
 Corrections found while writing the documentation of the site: every finding was reproduced first, then
 fixed or, when the standard requires the current behaviour, explained.
 
@@ -33,7 +35,9 @@ fixed or, when the standard requires the current behaviour, explained.
 - `microrti-engine`: `Rti::federate_name(conn)`, the name of the federate joined on a connection, the one
   the RTI chose when the federate gave none (4.11).
 - `microrti-client`: the provided method `RtiLink::configuration_usage` and the type `ConfigurationUsage`;
-  `FedProOptions::apply_usable_settings`; `microrti-core`: the module `settings`.
+  `FedProOptions::apply_usable_settings`; `FedProConnector::open_link`, which opens the link as
+  `LinkFactory::open` does and gives the `FedProLink` itself, so that an application can watch
+  `FedProLink::is_reconnecting`; `microrti-core`: the module `settings`.
 - `microrti-fedpro`: `ServerTls::check` and `ServerTls::private_key_is_encrypted`; `microrti check-config`
   now checks that TLS can use the certificate and the private key.
 - `microrti`: a RID string value written without quotes gets a hint in the error, for example
@@ -53,15 +57,20 @@ fixed or, when the standard requires the current behaviour, explained.
   size, the limit and the setting; the call is not executed and the session goes on (12.13.4.6 b) 3; the
   standard sets no size limit, 12.13.4.5). The federate side does the same with a response larger than its
   own limit. A callback request larger than the federate's limit still ends the session, with a message
-  that says so. Over WebSocket a message more than 1 MiB above the limit still closes the connection.
+  that says so. Over WebSocket, a message more than 1 MiB above the limit cannot be read past (the
+  WebSocket layer holds a whole message): the receiving side ends the session as for a bad message. A call
+  that large makes the RTI delete the session; the federate cannot resume it, gets Connection Lost and, if
+  joined, is lost to its federation execution.
 - Connect: the `ConfigurationResult` a federate receives is completed by `microrti-client` with what its
   link did (4.2): `address_used` is true when the Federate Protocol link reached the RTI at the given
   address (or the address scheme chose the connector), and the `FED_*`/`TLS_*` keys it applied give
   `SettingsApplied` and are named in the message.
 - Connect: an unknown `FED_*`/`TLS_*` key or an unusable value no longer fails Connect with
   `ConnectionFailed`: the connection is made and the result is `SettingsFailedToParse` with the line and
-  the reason (4.2). An unusable `TLS_TRUST_ANCHORS` on `tls://` or `wss://` still fails, so that
-  certificate validation is never dropped silently.
+  the reason (4.2). On `tls://` and `wss://`, when no trust anchors are set in code, any `TLS_*` line the
+  federate side cannot use (an unknown key such as `TLS_TRUST_ANCHOR`, an empty value, a line without `=`)
+  fails Connect with `ConnectionFailed` naming the line, since it may be the trust anchors written wrong
+  and certificate validation must never be dropped silently. This is a deliberate deviation from 4.2.
 - The RTI no longer says "the RTI address is not used" nor reports the federate-side settings as ignored;
   it names the other keys it ignores.
 - The `microrti` log names joined, resigned and lost federates by their federate name, the one the RTI
@@ -77,8 +86,10 @@ fixed or, when the standard requires the current behaviour, explained.
   password, as 12.5 requires.
 - `restaurant demo --rti URL` runs on the RTI at that address: `--rti` implies `--external`.
 - The tools quit on a signal even when their RTI is gone: `chat`, `restaurant waiter` and `guest` and
-  `microrti-cli monitor` quit with exit status 1 when leaving has not ended two seconds after the first
-  SIGINT, SIGTERM or SIGHUP, and every tool quits at once on a second signal.
+  `microrti-cli monitor` quit with exit status 1 once their RTI has been out of reach (the session is
+  being resumed, or Connect has not got through) for two seconds after the first SIGINT, SIGTERM or
+  SIGHUP; an RTI that answers, however slowly, is waited for and the tool resigns. Every tool quits at
+  once on a second signal.
 
 ### Fixed
 
@@ -91,6 +102,12 @@ fixed or, when the standard requires the current behaviour, explained.
   (what LibreSSL, the `openssl` of macOS, writes for `req -newkey ec -pkeyopt ec_paramgen_curve:P-256`),
   X.509 version 1 certificates, encrypted keys, unsupported keys.
 - `chat` ignored Ctrl-C for up to `FED_TIMEOUT_RECONNECT` (ten minutes) once its RTI had gone.
+- The error of a RID that cannot be parsed no longer shows the password: the hint for a string written
+  without quotes writes `password = "..."`, and when the line of the error gives a secret the parser's
+  excerpt of that line is left out (position and description stay).
+- A federate terminating its session (Disconnect) no longer ends it in error when the RTI sends a
+  callback larger than the federate's `max_message_size` before confirming: callbacks are not delivered
+  during the termination, that one is ignored like the others (12.13.4.3 e).
 - A tool whose standard error nobody reads (`tool 2>&1 | head -1`) ends with exit status 1 instead of a
   panic; counts printed by the tools agree with their noun ("1 object class").
 - The help of `microrti-cli` no longer says that reading `HLAcurrentFDD` waits for the MOM.

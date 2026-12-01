@@ -210,6 +210,12 @@ What is not established:
   verified").
 * Logical time: the two standard time types of IEEE 1516.1 12.4, `HLAinteger64Time` and `HLAfloat64Time`.
   A federation cannot supply a logical time implementation of its own, which 4.1.5 allows.
+* Connect completes the connection whatever additional settings the RTI side cannot parse (IEEE
+  1516.1-2025, 4.2), with one deliberate exception on the federate side: over `tls://` and `wss://`, when
+  no trust anchors are set in code, a `TLS_*` line that cannot be used (an unknown key such as
+  `TLS_TRUST_ANCHOR`, an empty value) fails Connect with `ConnectionFailed`, since it may be the trust
+  anchors written wrong and connecting would silently drop the validation of the RTI certificate
+  (12.13.5.1).
 * The 14 read services of the switches of clause 10 answer during a save, as their clauses say (10.34.3
   and 10.34.5, and the same subclauses of the other thirteen), whereas the official Java and C++ APIs
   declare `SaveInProgress` for them.
