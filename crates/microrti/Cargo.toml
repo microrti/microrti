@@ -1,6 +1,6 @@
 [package]
 name = "microrti"
-description = "The MicroRTI server: hosts the HLA 4 engine behind Federate Protocol listeners (binary `microrti`)."
+description = "The MicroRTI server, an HLA 4 RTI (IEEE 1516-2025, 1516.1-2025, 1516.2-2025): the engine behind Federate Protocol listeners (binary `microrti`)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

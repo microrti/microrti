@@ -4,6 +4,9 @@ The RTI as a synchronous state machine: `Rti::call(conn, CallRequest) -> CallRes
 through `Rti::take_callbacks`. Contract: `docs/ARCHITECTURE.md` 3 and 4. This file is the working guide for
 whoever fills in a service group.
 
+Part of [MicroRTI](https://github.com/microrti/microrti), an implementation of HLA 4 (IEEE Std
+1516-2025, 1516.1-2025 and 1516.2-2025) in Rust. Licensed under Apache-2.0.
+
 ## Where things are
 
 | File | Content | Edited by |

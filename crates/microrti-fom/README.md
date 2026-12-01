@@ -6,5 +6,5 @@ Modules are validated against the rules of IEEE Std 1516.2-2025 that bear on the
 3.3.1, values and data type rules of clause 4 and 6.2); the crate documentation lists each rule with its
 clause, and what is tolerated or not checked.
 
-Part of [MicroRTI](https://github.com/microrti/microrti), an implementation of the HLA 4 Federate
-Interface Specification (IEEE Std 1516.1-2025) in Rust. Licensed under Apache-2.0.
+Part of [MicroRTI](https://github.com/microrti/microrti), an implementation of HLA 4 (IEEE Std
+1516-2025, 1516.1-2025 and 1516.2-2025) in Rust. Licensed under Apache-2.0.

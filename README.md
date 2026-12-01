@@ -2,11 +2,12 @@
 
 # MicroRTI
 
-MicroRTI is an implementation of IEEE Std 1516.1-2025, the Federate Interface Specification of the High
-Level Architecture (HLA 4), in Rust: a Run-Time Infrastructure (the server `microrti`) and a federate
-client library. The two talk to each other over the standard HLA Federate Protocol (clause 12.13 of the
-standard), on TCP, TLS, WebSocket and secure WebSocket, so each of them is meant to work with the other
-side of any HLA 4 product that speaks the protocol.
+MicroRTI is an implementation of HLA 4, the High Level Architecture of IEEE Std 1516-2025 (Framework and
+Rules), IEEE Std 1516.1-2025 (Federate Interface Specification) and IEEE Std 1516.2-2025 (Object Model
+Template), in Rust: a Run-Time Infrastructure (the server `microrti`) and a federate client library. The
+two talk to each other over the standard HLA Federate Protocol (clause 12.13 of IEEE 1516.1), on TCP, TLS,
+WebSocket and secure WebSocket, so each of them is meant to work with the other side of any HLA 4 product
+that speaks the protocol.
 
 ## Crates
 
@@ -155,15 +156,18 @@ object instances for the participants, both callback models, a clean exit on Ctr
 
 ## State of the implementation
 
-The RTI implements every service of clauses 4 to 10 of the standard (federation, declaration, object,
+The RTI implements every service of clauses 4 to 10 of IEEE 1516.1-2025 (federation, declaration, object,
 ownership, time and data distribution management, support services) and the Management Object Model of
-clause 11, over all four transports with session resume. Federation save and restore covers the whole
+clause 11, over all four transports with session resume. It reads, checks and merges FOM modules and
+encodes data as IEEE 1516.2-2025 prescribes (the OMT DIF, the MIM, the merging rules of clause 7 and
+Annex C, the data representations of 4.14). The rules of IEEE 1516-2025 that bear on an RTI were checked
+against the code; the others bind federations and federates. Federation save and restore covers the whole
 state, MOM included. [`docs/COMPLIANCE.md`](docs/COMPLIANCE.md) lists every service with its status and
 the tests that name it; it is a text search over the tree, not a certificate.
 
 What has been checked, and how:
 
-* The test suite (about 1 580 tests) drives the engine through its public API and the server over TCP
+* The test suite (about 1 700 tests) drives the engine through its public API and the server over TCP
   and WebSocket. Each clause was audited against the text of the standard, and the audit tests were
   then checked by breaking the engine on purpose.
 * A third-party client, Pitch FedProClient (Java), passes the scripted scenarios of
@@ -172,11 +176,14 @@ What has been checked, and how:
 
 What is not established:
 
-* No formal conformance test has been run, and nothing has been checked against another RTI.
+* No formal conformance test has been run, and nothing has been checked against another RTI. MicroRTI is
+  not certified: the "HLA Conforming" label needs results certified by a recognized authority (IEEE
+  1516.1 13.2).
 * MOM is verified against a third-party client only for the `HLAfederate` object and one request. The
   points the standard leaves open and the choices made are listed in `crates/microrti-engine/README.md`
   (section "MOM: what the standard leaves open, and what is not verified").
-* Only `HLAinteger64Time` and `HLAfloat64Time` are supported as logical time types.
+* Logical time: the two implementations every RTI provides (`HLAinteger64Time` and `HLAfloat64Time`,
+  IEEE 1516.1 4.1.5); a federation cannot supply its own.
 * The 14 switch getters of clause 10 raise `SaveInProgress`, as the official Java and C++ APIs declare,
   although the clause text names only the restore case.
 * The engine runs behind one lock; the 20-federate load test reaches about 6 500 interactions per second

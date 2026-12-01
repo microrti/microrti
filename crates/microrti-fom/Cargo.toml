@@ -1,6 +1,6 @@
 [package]
 name = "microrti-fom"
-description = "HLA 4 FOM modules: OMT DIF XML parser, module merging, merged FDD model and FDD writer."
+description = "HLA 4 FOM modules (IEEE 1516.2-2025): OMT DIF XML parser, module merging, merged FDD model and FDD writer."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

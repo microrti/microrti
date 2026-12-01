@@ -1,6 +1,6 @@
 [package]
 name = "microrti-engine"
-description = "The HLA 4 RTI as a synchronous, deterministic state machine without I/O."
+description = "The HLA 4 RTI (IEEE 1516-2025, 1516.1-2025, 1516.2-2025) as a synchronous, deterministic state machine without I/O."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

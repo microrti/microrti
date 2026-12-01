@@ -1,6 +1,6 @@
 [package]
 name = "microrti-encoding"
-description = "HLA data encoding helpers of IEEE 1516-2025: basic types, strings, handles, arrays, records and variant records."
+description = "HLA 4 data encoding of IEEE 1516.2-2025: basic types, strings, handles, arrays, records, variant records and a FOM-driven codec."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

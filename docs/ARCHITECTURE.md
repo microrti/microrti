@@ -1,8 +1,9 @@
 # MicroRTI architecture
 
-MicroRTI is an implementation of IEEE Std 1516.1-2025 (HLA 4, Federate Interface Specification) in Rust:
-a Run-Time Infrastructure (RTI) server and a federate client library that talk to each other over the
-standard HLA Federate Protocol (clause 12.13).
+MicroRTI is an implementation of HLA 4 in Rust (IEEE Std 1516-2025 Framework and Rules, 1516.1-2025
+Federate Interface Specification, 1516.2-2025 Object Model Template): a Run-Time Infrastructure (RTI) server
+and a federate client library that talk to each other over the standard HLA Federate Protocol (clause
+12.13 of IEEE 1516.1).
 
 This document is the contract between the crates. Change it only together with the code it describes.
 
