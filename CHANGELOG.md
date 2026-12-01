@@ -12,7 +12,6 @@ for what counts as a breaking change.
 - Create Federation Execution reads an empty logical time implementation name as "not provided" and uses
   `HLAfloat64Time` (4.5.1 d). The C++ API of the standard has the empty string as its default argument, so
   a C++ federate that named no implementation could not create a federation execution.
-
 - A time-constrained federate waiting for the grant of a Time Advance Request or Time Advance Request
   Available no longer receives a message stamped with its GALT while another federate can still send with
   that timestamp; it receives it when no more can follow, at the latest before the grant (8.8, 8.9). The
@@ -22,6 +21,9 @@ for what counts as a breaking change.
 
 ### Added
 
+- A reproducibility test with real federates over TCP (`crates/microrti/tests/reproducibility.rs`) and
+  the section "Reproducibility" of `docs/ARCHITECTURE.md`: what a time-managed federation receives the
+  same in every execution, under which conditions, and where the standard ends that (8.1.4).
 - An interoperability harness for the C++ variant of the third-party Federate Protocol client
   (`interop/pitch-fedpro-cpp`).
 

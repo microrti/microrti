@@ -276,3 +276,46 @@ cargo test --workspace
 
 Every service has tests for its normal behaviour and for each exception it can raise. End-to-end tests run
 real federates against a real server over each transport.
+
+## 10. Reproducibility
+
+The engine is a deterministic state machine (section 4): the same sequence of service calls gives the
+same callbacks. Between federates on separate connections the order in which the calls reach the RTI is
+not fixed, so what follows is about a federation, and it is what
+`crates/microrti/tests/reproducibility.rs` checks by experiment, not more: five federates on their own
+TCP sessions, whose behaviour depends on everything they receive, played many times with a different
+join order and random pauses.
+
+What a federate receives in timestamp order (timestamps, classes, values, producing federates by name)
+and the logical times it is granted are the same in every execution when the federation keeps to this:
+
+* every federate is time-regulating and time-constrained before the first timestamped message is sent,
+  and stays so (clause 8); in the test a start signal plays the part of a synchronization point (4.14);
+* everything a result depends on is sent in timestamp order, and the federates advance with Time Advance
+  Request (8.8);
+* a federate acts on the timestamp-order messages and on its grants only: not on receive-order messages,
+  not on the moment an instance is discovered, not on handle values, not on the wall clock;
+* no two federates send with the same timestamp, or each federate sorts the messages of one timestamp by
+  a key of its own (their content, for example) before it acts on them at the grant.
+
+The last condition comes from the standard: timestamp order says nothing about messages with equal
+timestamps (clause 3, "timestamp order"; 8.1.4). MicroRTI delivers them in the order in which they
+reached it, a Remove Object Instance behind the others of its timestamp. From one federate that is the
+order of its calls, hence reproducible; between federates it is the order of arrival, and in the test it
+differed in every execution. Federates that neither avoid shared timestamps nor sort diverged in every
+execution of the experiment.
+
+Not reproducible, by nature: the order of receive-order messages, the handles of federates and object
+instances (given in order of arrival), whatever the wall clock drives (MOM periodic reports, update rate
+reduction, timeouts). Not covered by the test: Time Advance Request Available, Next Message Request
+Available and Flush Queue Request, which by definition deliver messages of a timestamp at which more can
+follow (8.9, 8.11, 8.12); zero lookahead; save and restore; ownership transfer; DDM.
+
+```
+cargo test -p microrti --test reproducibility                       # 4 executions per variant
+MICRORTI_REPRO_RUNS=200 cargo test -p microrti --test reproducibility -- --nocapture
+MICRORTI_REPRO_RUNS=200 cargo test -p microrti --test reproducibility -- --ignored --nocapture
+```
+
+The last line runs the federates that do not sort; it reports how many executions differ and asserts
+nothing. `MICRORTI_REPRO_DUMP=<directory>` writes the journals of the compared executions.
