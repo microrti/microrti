@@ -1658,10 +1658,16 @@ fn enumerators_by_name_and_by_number() {
 
     // An enumerator with several values, and a value written in hexadecimal.
     let levels = FomCodec::new(&fdd_with(
-        "<dataTypes><enumeratedDataTypes><enumeratedData><name>Level</name>\
+        "<dataTypes><basicDataRepresentations><basicData><name>U8</name><size>8</size>\
+         <interpretation>Integer in the range [0, 255]</interpretation><endian>Big</endian></basicData>\
+         </basicDataRepresentations><enumeratedDataTypes><enumeratedData><name>Level</name>\
          <representation>HLAunsignedInteger8</representation>\
          <enumerator><name>Low</name><value>1</value><value>2</value></enumerator>\
          <enumerator><name>High</name><value>0x10</value></enumerator>\
+         </enumeratedData>\
+         <enumeratedData><name>Small</name><representation>U8</representation>\
+         <enumerator><name>Fits</name><value>255</value></enumerator>\
+         <enumerator><name>TooHigh</name><value>256</value></enumerator>\
          </enumeratedData></enumeratedDataTypes></dataTypes>",
     ))
     .unwrap();
@@ -1669,10 +1675,15 @@ fn enumerators_by_name_and_by_number() {
     assert_eq!(levels.encode("Level", &Value::enumerator_with("Low", 2)), Ok(vec![2]));
     assert_eq!(levels.decode("Level", &[2]), Ok(Value::enumerator_with("Low", 2)));
     assert_eq!(levels.decode("Level", &[16]), Ok(Value::enumerator_with("High", 16)));
-    // A value outside the representation cannot be an enumerator value (the FOM reader refuses it,
-    // IEEE 1516.2-2025 4.14.5): "TooHigh" is unknown, 256 is no enumerator.
     for value in [Value::enumerator_with("Low", 3), Value::enumerator("TooHigh"), Value::from(256)] {
         let error = levels.encode("Level", &value).unwrap_err();
+        assert!(matches!(error.reason(), Some(Reason::UnknownEnumerator { .. })), "{error}");
+    }
+    // The FOM reader refuses a value outside a predefined representation (IEEE 1516.2-2025 4.14.5), but
+    // not outside a user-defined one, whose range it does not know: the codec refuses to encode it.
+    assert_eq!(levels.encode("Small", &Value::enumerator("Fits")), Ok(vec![255]));
+    for value in [Value::enumerator("TooHigh"), Value::from(256)] {
+        let error = levels.encode("Small", &value).unwrap_err();
         assert!(matches!(error.reason(), Some(Reason::UnknownEnumerator { .. })), "{error}");
     }
 }
@@ -1689,6 +1700,7 @@ fn arrays_follow_their_cardinality_and_encoding() {
         .array("Digest", "HLAbyte", "4", "HLAfixedArray")
         .array("Floats", "HLAfloat64BE", "Dynamic", "HLAvariableArray")
         .array("Open", "HLAfloat64BE", "Dynamic", "HLAfixedArray")
+        .array("Odd", "HLAinteger32BE", "99999999999999999999999", "HLAvariableArray")
         .codec();
     let check = |name: &str, value: Value, expected: &[u8]| {
         assert_eq!(codec.encode(name, &value).as_deref(), Ok(expected), "{name}: {value}");
@@ -1738,8 +1750,9 @@ fn arrays_follow_their_cardinality_and_encoding() {
     assert_eq!(codec.octet_boundary("Floats"), Some(8));
 
     assert_eq!(codec.raw_reason("Open"), Some("HLAfixedArray needs a fixed cardinality, not 'Dynamic'"));
-    // A cardinality such as 'lots' does not reach the codec: the FOM reader refuses the module
-    // (IEEE 1516.2-2025 4.14.6, 6.2.18; see microrti-fom tests/omt_tables.rs).
+    // A cardinality the FOM reader accepts (digits, IEEE 1516.2-2025 4.14.6) but no memory could hold.
+    // (A cardinality such as 'lots' does not reach the codec: the reader refuses the module.)
+    assert_eq!(codec.raw_reason("Odd"), Some("the cardinality '99999999999999999999999' is not understood"));
 }
 
 #[test]

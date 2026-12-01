@@ -66,7 +66,16 @@ fn has_class(conn: &TestConn, name: &str) -> bool {
 
 /// Federates `A` (owner of one Water instance with a known name), `B` (subscribed to it) and `C`.
 fn owner_and_subscriber(rti: &TestRti) -> ([TestFederate; 3], ObjectInstanceHandle) {
-    let [a, b, c] = rti.restaurant("F");
+    owner_and_subscriber_with(rti, [restaurant_module()])
+}
+
+/// As [`owner_and_subscriber`], with the federation execution created from the given FOM modules.
+fn owner_and_subscriber_with(
+    rti: &TestRti,
+    modules: impl IntoIterator<Item = proto::FomModule>,
+) -> ([TestFederate; 3], ObjectInstanceHandle) {
+    rti.create_federation("F", modules);
+    let [a, b, c] = ["A", "B", "C"].map(|name| rti.join("F", name));
     b.subscribe("Food.Drink", &["NumberCups"]);
     a.publish("Food.Drink.Water", &["NumberCups"]);
     let instance = a.register("Food.Drink.Water");
@@ -537,8 +546,45 @@ fn an_instance_nobody_knows_or_owns_disappears() {
 // ---------------------------------------------------------------------------------------------------
 // lost federates (4.1.6)
 
+/// A FOM module that only sets the Automatic Resign Directive of the switches table to No Action.
+const NO_ACTION_SWITCH: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+    <objectModel xmlns=\"http://standards.ieee.org/IEEE1516-2025\">\
+    <switches><automaticResignAction resignAction=\"NoAction\"/></switches></objectModel>";
+
 #[test]
 fn lost_federate_is_resigned_with_the_directive_of_the_fdd() {
+    let rti = TestRti::new();
+    let ([a, b, _c], instance) =
+        owner_and_subscriber_with(&rti, [restaurant_module(), file_module("NoAction.xml", NO_ACTION_SWITCH)]);
+    // The FOM sets the Automatic Resign Directive to No Action.
+    let directive = a.call_ok(proto::GetAutomaticResignDirectiveRequest {}).result;
+    assert_eq!(directive, ResignAction::NoAction as i32);
+    a.lose("heartbeat timeout");
+    let lost: proto::ConnectionLost = a.expect();
+    assert_eq!(lost.fault_description, "heartbeat timeout");
+    assert_eq!(members(&b, "F"), ["B", "C"]);
+    // Nothing was deleted; what the lost federate owned is unowned now.
+    b.expect_no_callbacks();
+    b.expect_exception(
+        proto::DeleteObjectInstanceRequest {
+            object_instance: Some(instance.to_proto()),
+            user_supplied_tag: bytes(""),
+        },
+        ExceptionKind::DeletePrivilegeNotHeld,
+    );
+    // The lost federate can connect and join again; it gets a new handle and does not know the instance
+    // that outlived it.
+    a.call_ok(proto::ConnectRequest {});
+    let again = a.call_ok(join_named("F", "A")).result.unwrap();
+    assert_eq!(federate_of(&again.federate_handle), FederateHandle(4));
+    a.expect_exception(
+        proto::GetObjectInstanceNameRequest { object_instance: Some(instance.to_proto()) },
+        ExceptionKind::ObjectInstanceNotKnown,
+    );
+}
+
+#[test]
+fn lost_federate_is_resigned_with_the_default_directive() {
     let rti = TestRti::new();
     let ([a, b, _c], instance) = owner_and_subscriber(&rti);
     // The Restaurant FOM does not specify the Automatic Resign Directive: the default is
@@ -553,23 +599,17 @@ fn lost_federate_is_resigned_with_the_directive_of_the_fdd() {
     assert_eq!(instance_of(&removal.object_instance), instance);
     b.expect_no_callbacks();
     assert_eq!(members(&b, "F"), ["B", "C"]);
-    // The lost federate can connect and join again; it gets a new handle and knows nothing.
-    a.call_ok(proto::ConnectRequest {});
-    let again = a.call_ok(join_named("F", "A")).result.unwrap();
-    assert_eq!(federate_of(&again.federate_handle), FederateHandle(4));
-    a.expect_exception(
-        proto::GetObjectInstanceNameRequest { object_instance: Some(instance.to_proto()) },
-        ExceptionKind::ObjectInstanceNotKnown,
-    );
 }
 
 #[test]
 fn lost_federate_with_no_action_leaves_its_instances_unowned() {
     let rti = TestRti::new();
     let ([a, b, _c], instance) = owner_and_subscriber(&rti);
+    // No Action set by the federate itself (10.45), not by the FOM.
     a.call_ok(proto::SetAutomaticResignDirectiveRequest { value: ResignAction::NoAction as i32 });
-    a.lose("heartbeat timeout");
-    let _: proto::ConnectionLost = a.expect();
+    a.lose("cable cut");
+    let lost: proto::ConnectionLost = a.expect();
+    assert_eq!(lost.fault_description, "cable cut");
     assert_eq!(members(&b, "F"), ["B", "C"]);
     // Nothing was deleted; what the lost federate owned is unowned now.
     b.expect_no_callbacks();
