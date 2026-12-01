@@ -312,7 +312,7 @@ fn the_monitor_selects_classes_and_prints_text() {
         ],
     )
     .success();
-    assert_eq!(monitor.stdout[0], "monitoring Diner: 1 object classes, 1 interaction classes");
+    assert_eq!(monitor.stdout[0], "monitoring Diner: 1 object class, 1 interaction class");
     let events = &monitor.stdout[1..];
     assert_eq!(events.len(), 14, "{events:#?}");
     let discovers: Vec<&String> = events.iter().filter(|line| line.starts_with("discover ")).collect();
@@ -343,6 +343,11 @@ fn the_monitor_selects_classes_and_prints_text() {
     // The 40 classes of the FOM module plus the root, HLAmanager and its two subclasses.
     assert_eq!(first["object_classes"], 44, "{first}");
     assert!(first["interaction_classes"].as_u64() > Some(100), "{first}");
+    // The counts agree with their nouns.
+    let two = ["--class", "Food.Drink", "--class", "Employee.Server", "--events", "1"];
+    let counted =
+        run(CLI, &[&["monitor", "Diner", "--rti", &tcp, "--fom", FOM][..], &two].concat()).success();
+    assert_eq!(counted.stdout[0], "monitoring Diner: 2 object classes, 0 interaction classes");
 
     waiter.terminate();
     waiter.finish().success();
@@ -554,6 +559,9 @@ fn without_fom_modules_the_tools_read_the_current_fdd_from_the_rti() {
         "AccuracyOk": { "EntreeOk": false, "Veggy1Ok": false, "Veggy2Ok": true },
     });
     assert_eq!((&event["class"], &event["parameters"]), (&json!(MAIN_COURSE_SERVED), &expected), "{event}");
+
+    let one = run(CLI, &["send", "Brasserie", served, "--rti", &tcp, "TimelinessOk=true"]).success();
+    assert_eq!(one.stdout, [format!("sent {MAIN_COURSE_SERVED} with 1 parameter")]);
 
     // What the FDD does not have is refused after joining, and the tool resigns all the same.
     for (arguments, expected) in [

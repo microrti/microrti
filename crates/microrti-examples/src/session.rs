@@ -277,7 +277,28 @@ pub fn finish(program: &str, outcome: Result<()>) -> ExitCode {
     }
 }
 
+/// A number with what it counts, in the singular for one: `1 object class`, `2 object classes`.
+pub fn counted(count: impl Into<u64>, singular: &str, plural: &str) -> String {
+    match count.into() {
+        1 => format!("1 {singular}"),
+        count => format!("{count} {plural}"),
+    }
+}
+
 /// Octets as lower-case hexadecimal digits.
 pub fn hex(octets: &[u8]) -> String {
     octets.iter().map(|octet| format!("{octet:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counts_agree_with_their_noun() {
+        assert_eq!(counted(0u32, "object class", "object classes"), "0 object classes");
+        assert_eq!(counted(1u32, "object class", "object classes"), "1 object class");
+        assert_eq!(counted(2u64, "reflect", "reflects"), "2 reflects");
+        assert_eq!(counted(1u64, "parameter", "parameters"), "1 parameter");
+    }
 }

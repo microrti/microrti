@@ -14,7 +14,7 @@ use microrti_encoding::{HLAunicodeString, decode_from_slice_strict};
 use microrti_examples::model::{FomModel, split_assignment};
 use microrti_examples::observer::Observer;
 use microrti_examples::session::{
-    ANSWER_TIMEOUT, ConnectOptions, LEAVE_GRACE, Session, finish, print_line, shutdown_flag,
+    ANSWER_TIMEOUT, ConnectOptions, LEAVE_GRACE, Session, counted, finish, print_line, shutdown_flag,
 };
 use serde_json::json;
 
@@ -446,10 +446,9 @@ fn monitor(cli: &Cli, arguments: &MonitorArgs) -> Result<()> {
                 "interaction_classes": subscribed.1,
             }))?;
         } else {
-            let (objects, interactions) = subscribed;
-            print_line(format!(
-                "monitoring {federation}: {objects} object classes, {interactions} interaction classes"
-            ))?;
+            let objects = counted(subscribed.0, "object class", "object classes");
+            let interactions = counted(subscribed.1, "interaction class", "interaction classes");
+            print_line(format!("monitoring {federation}: {objects}, {interactions}"))?;
         }
 
         let start = Instant::now();
@@ -540,7 +539,7 @@ fn send(cli: &Cli, arguments: &SendArgs) -> Result<()> {
     if cli.json {
         print_line(json!({ "sent": class_name, "parameters": count }))
     } else {
-        print_line(format!("sent {class_name} with {count} parameters"))
+        print_line(format!("sent {class_name} with {}", counted(count as u64, "parameter", "parameters")))
     }
 }
 
