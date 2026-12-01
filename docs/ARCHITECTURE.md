@@ -325,7 +325,9 @@ listeners and serves on its own threads; `RunningServer` gives `local_addrs()`, 
   `ServerSettings`. Keys: `[[listener]]` (`transport` = tcp / tls / ws / wss, `address`),
   `tls_certificate_chain`, `tls_private_key`, `tls_self_signed`, `rti_timeout_heart`, `rti_timeout_purge`
   (Table 31, seconds), `max_message_size`, `tick_period_ms`, `service_report_directory` (one MOM service
-  report log file per federate, 11.5.2), `log_level`, `[authorization]` (`enabled`,
+  report log file per federate, 11.5.2), `save_directory` (federation saves as files, 4.1.2:
+  `FileSnapshotStore`, given to the engine by `RtiServer::start`; without it they stay in memory),
+  `log_level`, `[authorization]` (`enabled`,
   `authorizer`, `password` or `password_env` or `password_file`). Every other key the engine's
   `RtiConfig` serializes is accepted and handed to the engine; an unknown key is an error. Defaults: TCP
   on `0.0.0.0:15164`, plus TLS on `0.0.0.0:15165` when a certificate is configured. Every key is

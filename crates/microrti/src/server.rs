@@ -12,6 +12,7 @@ use tokio::runtime::Runtime;
 use tracing::{info, warn};
 
 use crate::report_log::FileServiceReportLog;
+use crate::save_store::FileSnapshotStore;
 use crate::service::{EngineService, ServerStatus};
 use crate::settings::{ListenerSettings, ServerSettings, SettingsError};
 
@@ -71,20 +72,55 @@ impl RtiServer {
     /// Starts an RTI with the given settings: validates them, creates the engine, binds every listener
     /// and serves federates on threads of its own. Returns once the listeners accept connections.
     ///
+    /// With a `save_directory`, federation saves are files in it ([`FileSnapshotStore`]); the directory is
+    /// created here, and one in which no file can be written is the error
+    /// [`SettingsError::Invalid`] for `save_directory`. Without it they are kept in memory, which is
+    /// logged once.
+    ///
     /// Must not be called from inside an asynchronous task.
     pub fn start(settings: ServerSettings) -> Result<RunningServer, ServerError> {
         let mut rti = Rti::new(settings.engine.clone());
         // MOM service reports that go to a file (11.5.2): one file per federate in this directory.
         let reports = FileServiceReportLog::new(settings.service_report_directory.clone());
         rti.set_service_report_log(Box::new(reports));
-        RtiServer::start_with_rti(settings, rti)
+        RtiServer::serve(settings, rti, true)
     }
 
     /// Like [`RtiServer::start`] with an engine the application has built itself, for example with its
     /// own authorization service; the engine settings in `settings` are then only validated and shown,
-    /// and the engine keeps the service report log the application gave it (in memory by default).
+    /// and the engine keeps the service report log and the snapshot store the application gave it (in
+    /// memory by default): `save_directory` is not applied; give the engine a [`FileSnapshotStore`] for
+    /// that.
     pub fn start_with_rti(settings: ServerSettings, rti: Rti) -> Result<RunningServer, ServerError> {
+        RtiServer::serve(settings, rti, false)
+    }
+
+    /// Validates the settings, gives the engine the store of the federation saves the settings name when
+    /// `apply_save_directory`, binds the listeners and serves.
+    fn serve(
+        settings: ServerSettings,
+        mut rti: Rti,
+        apply_save_directory: bool,
+    ) -> Result<RunningServer, ServerError> {
         let config = settings.fedpro_config()?;
+        if apply_save_directory {
+            // Federation saves on a persistent medium (4.1.2), when the RID names one.
+            match &settings.save_directory {
+                Some(directory) => {
+                    let store =
+                        FileSnapshotStore::open(directory).map_err(|error| SettingsError::Invalid {
+                            key: "save_directory".to_owned(),
+                            message: error.to_string(),
+                        })?;
+                    info!(directory = %directory.display(), "federation saves are written to files");
+                    rti.set_snapshot_store(Box::new(store));
+                }
+                None => info!(
+                    "federation saves are kept in memory and lost when the RTI stops: set save_directory \
+                     to keep them in files"
+                ),
+            }
+        }
         let workers = thread::available_parallelism().map_or(2, |count| count.get().clamp(2, 4));
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(workers)

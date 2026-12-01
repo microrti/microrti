@@ -36,7 +36,7 @@ pub const MAX_MESSAGE_SIZE: usize = u32::MAX as usize;
 pub const DEFAULT_SERVICE_REPORT_DIRECTORY: &str = "microrti-service-reports";
 
 /// The top-level RID keys that belong to the server; every other accepted key belongs to the engine.
-const SERVER_KEYS: [&str; 12] = [
+const SERVER_KEYS: [&str; 13] = [
     "listener",
     "tls_certificate_chain",
     "tls_private_key",
@@ -48,6 +48,7 @@ const SERVER_KEYS: [&str; 12] = [
     "max_message_size",
     "tick_period_ms",
     "service_report_directory",
+    "save_directory",
     "log_level",
 ];
 
@@ -56,12 +57,13 @@ const PASSWORD_SOURCE_KEYS: [&str; 2] = ["password_env", "password_file"];
 
 /// The keys of the server, in whichever table, that take a string; those of the engine are found in its
 /// settings.
-const SERVER_STRING_KEYS: [&str; 8] = [
+const SERVER_STRING_KEYS: [&str; 9] = [
     "transport",
     "address",
     "tls_certificate_chain",
     "tls_private_key",
     "service_report_directory",
+    "save_directory",
     "log_level",
     "password_env",
     "password_file",
@@ -399,6 +401,8 @@ pub struct Rid {
     pub tick_period_ms: Option<u64>,
     /// Directory of the MOM service report logs (11.5.2).
     pub service_report_directory: Option<PathBuf>,
+    /// Directory of the federation saves (4.1.2); without it they are kept in memory.
+    pub save_directory: Option<PathBuf>,
     /// `error`, `warn`, `info`, `debug` or `trace`.
     pub log_level: Option<String>,
     /// The `[authorization]` table.
@@ -431,6 +435,7 @@ impl Rid {
             anchor(&mut rid.tls_certificate_chain);
             anchor(&mut rid.tls_private_key);
             anchor(&mut rid.service_report_directory);
+            anchor(&mut rid.save_directory);
             anchor(&mut rid.authorization.password_file);
         }
         Ok(rid)
@@ -476,6 +481,7 @@ impl Rid {
         take(&mut self.max_message_size, overrides.max_message_size);
         take(&mut self.tick_period_ms, overrides.tick_period_ms);
         take(&mut self.service_report_directory, overrides.service_report_directory);
+        take(&mut self.save_directory, overrides.save_directory);
         take(&mut self.log_level, overrides.log_level);
         let replace_password = overrides.authorization.has_password_source();
         take(&mut self.authorization.enabled, overrides.authorization.enabled);
@@ -573,6 +579,7 @@ impl Rid {
             service_report_directory: self
                 .service_report_directory
                 .unwrap_or_else(|| PathBuf::from(DEFAULT_SERVICE_REPORT_DIRECTORY)),
+            save_directory: self.save_directory,
             log_level: match self.log_level {
                 Some(level) => level.parse()?,
                 None => LogLevel::default(),
@@ -722,6 +729,12 @@ pub struct ServerSettings {
     /// To File Switch is enabled (11.5.2), one file per federate. Created when the first log is opened.
     /// Default `microrti-service-reports` in the working directory.
     pub service_report_directory: PathBuf,
+    /// Directory in which every federation save is written, one file per federation execution name and
+    /// save label, and from which Request Federation Restore reads it, also after a restart of the RTI
+    /// (4.1.2, [`crate::FileSnapshotStore`]). Created at the start of the RTI, which also checks that it
+    /// can write in it. Default: none, the saves are kept in the memory of the process and are lost when
+    /// it stops.
+    pub save_directory: Option<PathBuf>,
     /// Verbosity of the log of the `microrti` binary. Default `info`.
     pub log_level: LogLevel,
     /// The settings of the engine, authorization included, with the password already fetched.
@@ -738,6 +751,7 @@ impl Default for ServerSettings {
             max_message_size: DEFAULT_MAX_MESSAGE_SIZE,
             tick_period: DEFAULT_TICK_PERIOD,
             service_report_directory: PathBuf::from(DEFAULT_SERVICE_REPORT_DIRECTORY),
+            save_directory: None,
             log_level: LogLevel::default(),
             engine: RtiConfig::default(),
         }
@@ -774,8 +788,15 @@ impl ServerSettings {
         }
     }
 
-    /// Checks everything that can be checked without binding the listeners; reads the certificate files.
+    /// Checks everything that can be checked without binding the listeners and without creating anything:
+    /// reads the certificate files, and checks that the save directory, when it exists, is a directory.
     pub fn validate(&self) -> Result<(), SettingsError> {
+        if let Some(directory) = &self.save_directory
+            && directory.exists()
+            && !directory.is_dir()
+        {
+            return Err(invalid("save_directory", format!("{} is not a directory", directory.display())));
+        }
         self.fedpro_config().map(|_| ())
     }
 
@@ -858,6 +879,13 @@ impl fmt::Display for ServerSettings {
         writeln!(f, "tick_period_ms = {}", self.tick_period.as_millis())?;
         let reports = self.service_report_directory.display().to_string();
         writeln!(f, "service_report_directory = {}", quoted(&reports))?;
+        match &self.save_directory {
+            Some(directory) => writeln!(f, "save_directory = {}", quoted(&directory.display().to_string()))?,
+            None => writeln!(
+                f,
+                "# no save_directory: federation saves are kept in memory, lost when the RTI stops"
+            )?,
+        }
         writeln!(f, "max_message_size = {}", self.max_message_size)?;
         writeln!(f, "rti_timeout_heart = {}", self.rti_timeout_heart.as_secs_f64())?;
         writeln!(f, "rti_timeout_purge = {}", self.rti_timeout_purge.as_secs_f64())?;
@@ -953,6 +981,7 @@ mod tests {
         assert_eq!(settings.tick_period, Duration::from_millis(100));
         assert_eq!(settings.max_message_size, 64 * 1024 * 1024);
         assert_eq!(settings.log_level, LogLevel::Info);
+        assert_eq!(settings.save_directory, None, "federation saves stay in memory by default");
         assert!(!settings.engine.authorization.enabled);
         assert_eq!(settings.engine.authorization.authorizer, "HLAauthorizer");
         let config = settings.fedpro_config().unwrap();
@@ -965,6 +994,7 @@ mod tests {
         let text = r#"
             log_level = "debug"
             tick_period_ms = 20
+            save_directory = "/var/lib/microrti/saves"
             max_message_size = 1048576
             RTI_TIMEOUT_HEART = 30
             rti_timeout_purge = 90.5
@@ -989,6 +1019,7 @@ mod tests {
         let settings = ServerSettings::from_toml(text).unwrap();
         assert_eq!(settings.log_level, LogLevel::Debug);
         assert_eq!(settings.tick_period, Duration::from_millis(20));
+        assert_eq!(settings.save_directory, Some(PathBuf::from("/var/lib/microrti/saves")));
         assert_eq!(settings.max_message_size, 1 << 20);
         assert_eq!(settings.rti_timeout_heart, Duration::from_secs(30));
         assert_eq!(settings.rti_timeout_purge, Duration::from_millis(90_500));
@@ -1006,6 +1037,7 @@ mod tests {
         let shown = settings.to_string();
         assert!(!shown.contains("s3cret"), "{shown}");
         assert!(shown.contains("# password: set (not shown)"), "{shown}");
+        assert!(shown.contains("save_directory = \"/var/lib/microrti/saves\"\n"), "{shown}");
         assert!(!format!("{settings:?}").contains("s3cret"));
     }
 
@@ -1021,12 +1053,12 @@ mod tests {
         };
         settings.rti_timeout_heart = Duration::from_millis(1500);
         settings.log_level = LogLevel::Trace;
+        settings.save_directory = Some(PathBuf::from("saves \"quoted\" here"));
         settings.validate().unwrap();
         assert_eq!(ServerSettings::from_toml(&settings.to_string()).unwrap(), settings);
-        assert_eq!(
-            ServerSettings::from_toml(&ServerSettings::default().to_string()).unwrap(),
-            ServerSettings::default()
-        );
+        let shown = ServerSettings::default().to_string();
+        assert!(shown.contains("# no save_directory: federation saves are kept in memory"), "{shown}");
+        assert_eq!(ServerSettings::from_toml(&shown).unwrap(), ServerSettings::default());
     }
 
     #[test]
@@ -1065,12 +1097,13 @@ mod tests {
         let rid = TempFile::new(
             "rid.toml",
             "tls_certificate_chain = \"certs/chain.pem\"\ntls_private_key = \"/abs/key.pem\"\n\
-             [authorization]\npassword_file = \"password.txt\"\n",
+             save_directory = \"saves\"\n[authorization]\npassword_file = \"password.txt\"\n",
         );
         let directory = rid.0.parent().unwrap();
         let parsed = Rid::from_file(&rid.0).unwrap();
         assert_eq!(parsed.tls_certificate_chain, Some(directory.join("certs/chain.pem")));
         assert_eq!(parsed.tls_private_key, Some(PathBuf::from("/abs/key.pem")));
+        assert_eq!(parsed.save_directory, Some(directory.join("saves")));
         assert_eq!(parsed.authorization.password_file, Some(directory.join("password.txt")));
         let unreadable = Rid::from_file(Path::new("/nonexistent/microrti.toml")).unwrap_err();
         assert!(unreadable.to_string().starts_with("cannot read /nonexistent/microrti.toml: "));
@@ -1115,6 +1148,17 @@ mod tests {
         assert_invalid("tick_period_ms = 0", "tick_period_ms", "out of range");
         assert_invalid("tick_period_ms = 60001", "tick_period_ms", "out of range");
         assert_invalid("log_level = \"loud\"", "log_level", "error, warn, info, debug or trace");
+        // A save directory that is a file; one that does not exist yet is created at the start.
+        let file = TempFile::new("not-a-directory", "");
+        let text = format!("save_directory = {}", quoted(&file.0.display().to_string()));
+        assert_invalid(&text, "save_directory", "is not a directory");
+        let missing = "save_directory = \"/nonexistent/microrti/saves\"";
+        assert_eq!(
+            ServerSettings::from_toml(missing).unwrap().save_directory,
+            Some(PathBuf::from("/nonexistent/microrti/saves")),
+            "checking the settings creates nothing"
+        );
+        assert!(!Path::new("/nonexistent/microrti").exists());
         assert_invalid("tls_certificate_chain = \"a.pem\"", "tls_private_key", "missing");
         assert_invalid("tls_private_key = \"a.pem\"", "tls_certificate_chain", "missing");
         assert_invalid(
@@ -1167,6 +1211,7 @@ mod tests {
             ("[[listener]]\ntransport = tcp\naddress = \"0.0.0.0\"", "transport = \"tcp\""),
             ("[[listener]]\ntransport = \"tcp\"\naddress = 0.0.0.0", "address = \"0.0.0.0\""),
             ("tls_private_key = key.pem", "tls_private_key = \"key.pem\""),
+            ("save_directory = saves", "save_directory = \"saves\""),
             // The keys of the engine too.
             ("[authorization]\nauthorizer = HLAauthorizer", "authorizer = \"HLAauthorizer\""),
             ("[authorization]\npassword = 1234", "password = \"1234\""),
@@ -1239,12 +1284,13 @@ mod tests {
     fn overrides_replace_what_the_file_says() {
         let rid = TempFile::new(
             "base.toml",
-            "log_level = \"warn\"\nrti_timeout_heart = 20\n\
+            "log_level = \"warn\"\nrti_timeout_heart = 20\nsave_directory = \"/from/the/file\"\n\
              [[listener]]\ntransport = \"tcp\"\naddress = \"127.0.0.1:1\"\n\
              [authorization]\nenabled = true\npassword = \"from the file\"\n",
         );
         let unchanged = ServerSettings::load(Some(&rid.0), Rid::default()).unwrap();
         assert_eq!(unchanged.log_level, LogLevel::Warn);
+        assert_eq!(unchanged.save_directory, Some(PathBuf::from("/from/the/file")));
         assert_eq!(unchanged.engine.authorization.password, "from the file");
 
         let password = TempFile::new("override-password", "from the command line\n");
@@ -1254,6 +1300,7 @@ mod tests {
                 RidListener::from_url("[::1]:7"),
             ]),
             rti_timeout_purge: Some(2.5),
+            save_directory: Some(PathBuf::from("/from/the/command/line")),
             log_level: Some("trace".to_owned()),
             authorization: RidAuthorization {
                 password_file: Some(password.0.clone()),
@@ -1267,6 +1314,7 @@ mod tests {
         assert_eq!(settings.rti_timeout_heart, Duration::from_secs(20), "kept from the file");
         assert_eq!(settings.rti_timeout_purge, Duration::from_millis(2500));
         assert_eq!(settings.log_level, LogLevel::Trace);
+        assert_eq!(settings.save_directory, Some(PathBuf::from("/from/the/command/line")));
         assert!(settings.engine.authorization.enabled);
         assert_eq!(settings.engine.authorization.password, "from the command line");
 

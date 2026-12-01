@@ -24,11 +24,22 @@
 # of the federate gives the path of the file. The directory is created when the first log is opened.
 # service_report_directory = "microrti-service-reports"
 
-# Federation saves (Request Federation Save, 4.19 to 4.35) are kept in the memory of this process, not
-# on disk: they outlive the federation execution but not the RTI, and are lost when it stops. 4.1.2
-# asks for a persistent medium; an application that embeds the server can give the engine one
-# (microrti_engine::SnapshotStore, Rti::set_snapshot_store, then RtiServer::start_with_rti). There is
-# no setting for it here.
+# Directory of the federation saves (Request Federation Save and Request Federation Restore, 4.19 to
+# 4.35). 4.1.2 asks for saves on a persistent medium that outlive the federation execution. With this
+# key, every save the RTI takes is a file in this directory, and Request Federation Restore reads it
+# from there, also after the RTI was stopped and started again: recreate the federation execution with
+# the same FOM modules and join the same number of federates of each federate type. A file is named
+# after the federation execution name and the save label (only their letters, digits, - and _, cut to
+# 40 characters) followed by a SHA-256 of both, for example Lunch.S.<64 hexadecimal digits>.snapshot;
+# it is written to a temporary file first and then renamed, and a save with the same name and label
+# replaces it. The directory is created at start; the RTI does not start when it cannot write in it.
+# A save that cannot be written ends with Federation Not Saved (RTI_UNABLE_TO_SAVE) and a warning in
+# the log; a file that cannot be read or decoded, for example one cut short or written by a version of
+# MicroRTI with another snapshot format, is refused through Confirm Federation Restoration Request.
+# The RTI never deletes a save.
+# Without this key the saves are kept in the memory of the process and are lost when it stops; the RTI
+# says so in its log at start.
+# save_directory = "microrti-saves"
 
 # Largest Federate Protocol message accepted from a federate, in bytes, header included
 # (1024 to 4294967295). The default is 64 MiB. A larger service call (a Create Federation Execution
