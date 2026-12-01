@@ -7,6 +7,24 @@ for what counts as a breaking change.
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-01
+
+No change to the code: this release carries documentation only.
+
+### Added
+
+- `docs/ARCHITECTURE.md` opens with a diagram of the architecture: the federate process and the two links
+  of `microrti-client`, the Federate Protocol, the RTI server process and the base crates.
+
+### Changed
+
+- A new logo, in relief.
+
+### Fixed
+
+- `docs/ARCHITECTURE.md` said that `microrti-client` depends on `microrti-encoding`; it does not, and the
+  sentence now gives its real dependencies.
+
 ## [0.2.0] - 2026-12-01
 
 ### Changed
