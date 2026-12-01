@@ -87,8 +87,10 @@
 //! * Late arrivals: time regulation is enabled at the smallest time from which the new regulator cannot
 //!   send below what any constrained federate was promised (its logical time, one step later after Time
 //!   Advance Request or Next Message Request, and every timestamp it already received in order); for a
-//!   constrained federate that is an implicit Time Advance Request Available (8.2). Time constrained is
-//!   enabled, at the unchanged logical time, once that time does not exceed GALT (8.6, E.8.6).
+//!   constrained federate that is an implicit Time Advance Request Available (8.2). That time is the one
+//!   of the moment the request is honoured: a pending request is looked at again when a constrained
+//!   federate stops being one or leaves, and may then be honoured at an earlier time. Time constrained
+//!   is enabled, at the unchanged logical time, once that time does not exceed GALT (8.6, E.8.6).
 //! * Resign or loss: the federate stops constraining the others, which are re-evaluated; the messages
 //!   it sent stay queued at their receivers and are delivered under the normal rules, so every logical
 //!   time is a valid last known time position (4.1.6) and its logical time is reported.

@@ -301,6 +301,11 @@ impl<M> TimeManager<M> {
             self.summary_dirty = true;
         }
         self.dirty.insert(federate);
+        // Its floor no longer bounds where a new time-regulating federate starts (8.2): a pending
+        // request to enable time regulation may be honoured now, or at an earlier time.
+        let enabling = self.federates.iter().filter(|(_, other)| other.regulation_pending.is_some());
+        let enabling: Vec<FederateHandle> = enabling.map(|(handle, _)| *handle).collect();
+        self.dirty.extend(enabling);
         Ok(())
     }
 
