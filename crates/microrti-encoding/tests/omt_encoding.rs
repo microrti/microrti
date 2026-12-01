@@ -1722,3 +1722,161 @@ fn octet_boundaries_of_every_data_type_follow_4_14_10() {
     }
     assert!(checked > 150, "only {checked} data types checked");
 }
+
+// ---------------------------------------------------------------------------------------------------
+// Case 6: hostile input on the rules this file changed
+// ---------------------------------------------------------------------------------------------------
+
+/// Decodes `bytes` as `T`; when that works, the canonical encoding decodes and encodes again to itself.
+fn round_trip_if_accepted<T: Decode + std::fmt::Debug>(bytes: &[u8]) -> usize {
+    let Ok((value, used)) = decode_prefix::<T>(bytes) else {
+        return 0;
+    };
+    assert!(used <= bytes.len());
+    let canonical = encode_to_vec(&value);
+    let again =
+        decode_from_slice_strict::<T>(&canonical).unwrap_or_else(|error| panic!("{value:?}: {error}"));
+    assert_eq!(encode_to_vec(&again), canonical);
+    1
+}
+
+fn typed_and_dynamic(bytes: &[u8], extendable: &mut HLAextendableVariantRecord) -> usize {
+    let mut accepted = round_trip_if_accepted::<Example2>(bytes)
+        + round_trip_if_accepted::<Example3>(bytes)
+        + round_trip_if_accepted::<Wide>(bytes)
+        + round_trip_if_accepted::<Narrow>(bytes)
+        + round_trip_if_accepted::<Framed3>(bytes)
+        + round_trip_if_accepted::<Vec<U24>>(bytes)
+        + round_trip_if_accepted::<Vec<Vec<U24>>>(bytes)
+        + round_trip_if_accepted::<[IntegerThenOctet; 2]>(bytes)
+        + round_trip_if_accepted::<OctetBooleanFloat>(bytes)
+        + round_trip_if_accepted::<Vec<Wide>>(bytes);
+    if extendable.decode_slice(bytes).is_ok()
+        && let Ok(canonical) = extendable.to_bytes()
+    {
+        let mut again = extendable.clone();
+        again.decode_slice_strict(&canonical).expect("canonical encoding decodes");
+        assert_eq!(again.to_bytes().as_ref(), Ok(&canonical));
+        accepted += 1;
+    }
+    accepted
+}
+
+/// Case 6: noise and mutated encodings never make the typed layer or the dynamic containers panic, and
+/// what they accept has a stable canonical encoding.
+#[test]
+fn hostile_octets_on_the_changed_rules() {
+    let mut random = common::XorShift(0x4_1410_0003);
+    let mut extendable = HLAextendableVariantRecord::new(HLAinteger64BE(0));
+    extendable.set_variant(HLAinteger64BE(1), HLAinteger16BE(0)).unwrap();
+    extendable.set_empty_variant(HLAinteger64BE(3)).unwrap();
+    let mut accepted = 0;
+    for _ in 0..3000 {
+        let len = random.below(64);
+        let mut bytes = random.bytes(len);
+        // Small discriminants and lengths now and then, so that decoding gets further.
+        for at in [0, 7, 11] {
+            if bytes.len() > at && random.below(2) == 0 {
+                bytes[at] = random.below(4) as u8;
+            }
+        }
+        accepted += typed_and_dynamic(&bytes, &mut extendable);
+    }
+    let seeds = [
+        encode_to_vec(&vec![Wide::Short(HLAinteger16BE(7)), Wide::Nothing, Wide::Token([])]),
+        encode_to_vec(&Framed3 {
+            head: HLAoctet(1),
+            body: Example3::Float(HLAfloat32LE(1.0)),
+            tail: HLAoctet(2),
+        }),
+        encode_to_vec(&vec![vec![U24(1)], vec![U24(2), U24(3)]]),
+        encode_to_vec(&Example2::Pair(TwoOctets::default())),
+    ];
+    for seed in &seeds {
+        for position in 0..seed.len() {
+            for replacement in [0x00, 0x01, 0x03, 0x7f, 0x80, 0xff, random.next() as u8] {
+                let mut bytes = seed.clone();
+                bytes[position] = replacement;
+                accepted += typed_and_dynamic(&bytes, &mut extendable);
+            }
+        }
+        for len in 0..seed.len() {
+            typed_and_dynamic(&seed[..len], &mut extendable);
+        }
+    }
+    assert!(accepted > 500, "only {accepted} inputs accepted");
+}
+
+/// Case 6: the same through the FOM codec, on data types with odd sizes, padding bits, variant records
+/// with enumerators without alternative and extendable records with a 64-bit discriminant; and hostile
+/// definitions (huge sizes) stay raw instead of costing memory.
+#[cfg(feature = "fom")]
+#[test]
+fn hostile_octets_on_the_changed_rules_in_the_fom_codec() {
+    use microrti_encoding::fom::{CodecError, FomCodec};
+
+    let tables = Tables::default()
+        .basic("U12", 12, "Integer in the range [0, 2^12 - 1]", "Big")
+        .basic("S24", 24, "Two's complement integer", "Little")
+        .basic("Opaque100", 100, "100-bit value", "Big")
+        .basic("Huge", u32::MAX, "Very large", "Big")
+        .enumerated("Choice", "HLAoctet", &[("A", &[1]), ("B", &[2]), ("C", &[3])])
+        .enumerated("WideChoice", "HLAinteger64BE", &[("S", &[1]), ("N", &[3])])
+        .array("U12s", "U12", "Dynamic", "HLAvariableArray")
+        .array("Opaques", "Opaque100", "2", "HLAfixedArray")
+        .record("Mixed", &[("A", "HLAoctet"), ("B", "S24"), ("C", "U12s"), ("D", "Opaques")])
+        .variant("Plain", "HLAvariantRecord", "Choice", &[("A", "X", "S24"), ("B", "Y", "Opaque100")])
+        .variant("Open", "HLAextendableVariantRecord", "WideChoice", &[("S", "Short", "U12")])
+        .array("Opens", "Open", "Dynamic", "HLAvariableArray")
+        .array("Plains", "Plain", "Dynamic", "HLAvariableArray");
+    let fdd = fom_support::fdd_with(&tables.xml());
+    let codec = FomCodec::new(&fdd).unwrap();
+    assert!(codec.raw_reason("Huge").is_some());
+    let names = ["U12", "S24", "Opaque100", "U12s", "Opaques", "Mixed", "Plain", "Open", "Opens", "Plains"];
+    let mut random = common::XorShift(0x0001_5162_4141);
+    let mut accepted = 0;
+    let mut attempt = |bytes: &[u8]| {
+        for name in names {
+            match codec.decode_prefix(name, bytes) {
+                Ok((value, used)) => {
+                    assert!(used <= bytes.len());
+                    accepted += 1;
+                    let canonical =
+                        codec.encode(name, &value).unwrap_or_else(|error| panic!("{name}: {error}"));
+                    let again =
+                        codec.decode(name, &canonical).unwrap_or_else(|error| panic!("{name}: {error}"));
+                    assert_eq!(codec.encode(name, &again), Ok(canonical), "{name}");
+                }
+                Err(error) => {
+                    assert!(matches!(error, CodecError::Decode(_)), "{error}");
+                    assert!(error.offset().is_some_and(|offset| offset <= bytes.len()), "{error}");
+                }
+            }
+        }
+    };
+    for _ in 0..2000 {
+        let len = random.below(64);
+        let mut bytes = random.bytes(len);
+        for at in [0, 3, 7, 11] {
+            if bytes.len() > at && random.below(2) == 0 {
+                bytes[at] = random.below(4) as u8;
+            }
+        }
+        attempt(&bytes);
+    }
+    let seeds = [
+        vec![0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 0, 0x0f, 0xff],
+        vec![0, 0, 0, 2, 2, 0, 0, 0, 0x0f, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0, 0, 0, 3],
+        vec![1, 0xfe, 0xff, 0xff, 0, 0, 0, 1, 0x0a, 0xbc],
+    ];
+    for seed in &seeds {
+        for position in 0..seed.len() {
+            for replacement in [0x00, 0x01, 0x10, 0x80, 0xff, random.next() as u8] {
+                let mut bytes = seed.clone();
+                bytes[position] = replacement;
+                attempt(&bytes);
+            }
+        }
+    }
+    assert!(accepted > 500, "only {accepted} inputs accepted");
+}
