@@ -852,3 +852,38 @@ fn enumerator_sets_of_a_variant_record() {
     let low = Value::variant_named(Enumerator::new("Q", 5), "Low", Value::Octet(1));
     both_ways(&codec, "ByOrder", &low, &[5, 0, 1]);
 }
+
+// ---------------------------------------------------------------------------------------------------
+// 4.14.9: reference data types
+// ---------------------------------------------------------------------------------------------------
+
+/// 3.27: a reference is encoded as its representation, which may be any data type (6.2.17): a name as an
+/// HLAunicodeString (table 42), a handle as HLAobjectInstanceHandle.
+#[cfg(feature = "fom")]
+#[test]
+fn reference_types_in_the_fom_codec() {
+    use microrti_encoding::fom::FomCodec;
+
+    let objects = "<objects><objectClass><name>HLAobjectRoot</name><objectClass><name>Employee</name>\
+         <sharing>PublishSubscribe</sharing><attribute><name>Name</name><dataType>HLAunicodeString</dataType>\
+         <updateType>Static</updateType><updateCondition>NA</updateCondition><ownership>NoTransfer</ownership>\
+         <sharing>PublishSubscribe</sharing><transportation>HLAreliable</transportation><order>Receive</order>\
+         </attribute></objectClass></objectClass></objects>";
+    let tables = Tables::default()
+        .reference("EmployeeReference", "HLAunicodeString", "HLAobjectRoot.Employee", "Name")
+        .reference(
+            "EmployeeHandle",
+            "HLAobjectInstanceHandle",
+            "HLAobjectRoot.Employee",
+            "HLAobjectInstanceHandle",
+        )
+        .record("Shift", &[("Hours", "HLAoctet"), ("Who", "EmployeeReference")]);
+    let codec = FomCodec::new(&fom_support::fdd_with(&format!("{objects}{}", tables.xml()))).unwrap();
+
+    both_ways(&codec, "EmployeeReference", &Value::from("Al"), &[0, 0, 0, 2, 0, b'A', 0, b'l']);
+    both_ways(&codec, "EmployeeHandle", &Value::handle([0u8, 0, 0, 7]), &[0, 0, 0, 4, 0, 0, 0, 7]);
+    assert_eq!(codec.octet_boundary("EmployeeReference"), Some(4));
+    // Inside a record the reference has the octet boundary of its representation.
+    let shift = Value::record([("Hours", Value::Octet(8)), ("Who", Value::from("Al"))]);
+    both_ways(&codec, "Shift", &shift, &[8, 0, 0, 0, 0, 0, 0, 2, 0, b'A', 0, b'l']);
+}
