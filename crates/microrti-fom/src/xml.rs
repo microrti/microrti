@@ -881,7 +881,7 @@ impl<'d> Parser<'d> {
         let local: BTreeMap<&str, &DataType> =
             result.iter().map(|data_type| (data_type.name(), data_type)).collect();
         for data_type in &result {
-            check::kinds(data_type, |name| local.get(name).copied())
+            check::local(data_type, |name| local.get(name).copied())
                 .map_err(|reason| self.invalid(&format!("dataType {}", data_type.name()), reason))?;
         }
         Ok(result)
@@ -952,7 +952,6 @@ impl<'d> Parser<'d> {
                     semantics: self.opt_text(node, "semantics", path)?,
                     enumerators,
                 };
-                check::enumerator_values(&data).map_err(|reason| self.invalid(path, reason))?;
                 DataType::Enumerated(data)
             }
             DataTypeKind::Array => DataType::Array(ArrayData {

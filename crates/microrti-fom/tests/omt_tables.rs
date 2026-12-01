@@ -327,7 +327,7 @@ fn the_value_when_unspecified_lies_within_the_upper_bound() {
             &["dimension D", "4.7.2"],
         );
     }
-    // Without an upper bound there is nothing to compare (tolerated, see FINDINGS #17).
+    // Without an upper bound there is nothing to compare (tolerated: Annex D allows incomplete documents).
     let fdd =
         accepted("<dimensions><dimension><name>D</name><value>[0..1000)</value></dimension></dimensions>");
     let id = fdd.dimension_by_name("D").unwrap();
@@ -388,6 +388,24 @@ fn switches_left_out_take_the_defaults_of_4_13_3() {
         }
     }
     assert_eq!(*defaults, Switches::default());
+
+    // The table is final after Create Federation Execution (1516.1 4.1.4.1): a Join may repeat the default
+    // but not give No Action, neither explicitly nor through the default of the schema.
+    let mut fdd = Fdd::with_standard_mim();
+    fdd.merge(&[module("create.xml", &objects(&object_class("A", "")))]).unwrap();
+    for switches in [
+        "<switches><automaticResignAction resignAction=\"NoAction\"/></switches>",
+        "<switches><automaticResignAction/></switches>",
+    ] {
+        let error = fdd.merge(&[module("join.xml", switches)]).expect_err("the directive is final");
+        assert_eq!(error.kind(), ExceptionKind::InconsistentFOM, "{error}");
+        assert!(error.to_string().contains("switch automaticResignAction"), "{error}");
+    }
+    fdd.merge(&[module(
+        "join.xml",
+        "<switches><automaticResignAction resignAction=\"CancelThenDeleteThenDivest\"/></switches>",
+    )])
+    .unwrap_or_else(|error| panic!("{error}"));
 
     // A module that specifies the directive overrides the default.
     let fdd = accepted("<switches><automaticResignAction resignAction=\"NoAction\"/></switches>");
@@ -486,6 +504,103 @@ fn an_extension_may_not_reuse_a_value_of_another_enumerator() {
     inconsistent(&extension("4294967296"), &["dataType HLAboolean", "HLAinteger32BE"]);
 }
 
+#[test]
+fn the_module_that_completes_a_duplicate_value_is_blamed() {
+    // Create Federation Execution with [a.xml, b.xml]: b.xml extends the enumerated type of a.xml with a
+    // value a.xml gave already. The error names b.xml, as a Join of b.xml alone would.
+    let a = module(
+        "a.xml",
+        &data_types(&format!(
+            "<enumeratedDataTypes>{}</enumeratedDataTypes>",
+            enumerated("Color", "HLAinteger32BE", &[("Red", "1")])
+        )),
+    );
+    let b = module(
+        "b.xml",
+        &data_types(&format!(
+            "<enumeratedDataTypes>{}</enumeratedDataTypes>",
+            enumerated("Color", "", &[("Rouge", "1")])
+        )),
+    );
+    let mut fdd = Fdd::with_standard_mim();
+    let error = fdd.merge(&[a.clone(), b.clone()]).expect_err("a value for two enumerators");
+    assert_eq!(error.kind(), ExceptionKind::InconsistentFOM);
+    assert_eq!(error.designator(), "b.xml", "{error}");
+    fdd.merge(&[a]).unwrap();
+    let error = fdd.merge(&[b]).expect_err("the same by Join");
+    assert_eq!(error.designator(), "b.xml", "{error}");
+}
+
+#[test]
+fn representations_do_not_form_a_cycle_and_enumerators_rest_on_discrete_values() {
+    let simples = |pairs: &[(&str, &str)]| -> String {
+        pairs
+            .iter()
+            .map(|(name, representation)| {
+                format!("<simpleData><name>{name}</name><representation>{representation}</representation></simpleData>")
+            })
+            .collect()
+    };
+    // A -> B -> A in one module: invalid.
+    invalid(
+        &data_types(&format!("<simpleDataTypes>{}</simpleDataTypes>", simples(&[("A", "B"), ("B", "A")]))),
+        &["dataType A", "cycle", "A -> B -> A"],
+    );
+    invalid(
+        &data_types(&format!("<simpleDataTypes>{}</simpleDataTypes>", simples(&[("Self", "Self")]))),
+        &["dataType Self", "cycle"],
+    );
+    // A in one module, B in another of the same call: inconsistent.
+    let first = module(
+        "first.xml",
+        &data_types(&format!("<simpleDataTypes>{}</simpleDataTypes>", simples(&[("A", "B")]))),
+    );
+    let second = module(
+        "second.xml",
+        &data_types(&format!("<simpleDataTypes>{}</simpleDataTypes>", simples(&[("B", "A")]))),
+    );
+    let mut fdd = Fdd::with_standard_mim();
+    let error = fdd.merge(&[first, second]).expect_err("a cycle across modules");
+    assert_eq!(error.kind(), ExceptionKind::InconsistentFOM);
+    assert!(error.to_string().contains("cycle"), "{error}");
+    // A chain that ends on a basic representation is fine.
+    let fdd = accepted(&data_types(&format!(
+        "<simpleDataTypes>{}</simpleDataTypes>",
+        simples(&[("Meters", "Length"), ("Length", "HLAfloat64BE")])
+    )));
+    assert!(fdd.data_type("Meters").is_some());
+
+    // An enumerated type that rests on a floating point representation through a simple type.
+    invalid(
+        &data_types(&format!(
+            "<simpleDataTypes>{}</simpleDataTypes><enumeratedDataTypes>{}</enumeratedDataTypes>",
+            simples(&[("Real", "HLAfloat64BE")]),
+            enumerated("E", "Real", &[("A", "1")])
+        )),
+        &["dataType E", "'HLAfloat64BE'", "discrete", "6.2.16"],
+    );
+    // The same through HLAfloat64Time of the MIM: inconsistent.
+    inconsistent(
+        &data_types(&format!(
+            "<enumeratedDataTypes>{}</enumeratedDataTypes>",
+            enumerated("E", "HLAfloat64Time", &[("A", "1")])
+        )),
+        &["dataType E", "'HLAfloat64BE'", "discrete"],
+    );
+    // Through an integer simple type of the MIM: accepted, and the range of HLAinteger32BE applies.
+    accepted(&data_types(&format!(
+        "<enumeratedDataTypes>{}</enumeratedDataTypes>",
+        enumerated("E", "HLAcount", &[("A", "1")])
+    )));
+    inconsistent(
+        &data_types(&format!(
+            "<enumeratedDataTypes>{}</enumeratedDataTypes>",
+            enumerated("E", "HLAcount", &[("A", "2147483648")])
+        )),
+        &["dataType E", "2147483648", "HLAinteger32BE"],
+    );
+}
+
 // --- 4.14.6 array data types (6.2.18) ---------------------------------------------------------------
 
 #[test]
@@ -551,26 +666,98 @@ fn variant_record_selectors_are_enumerators_ranges_or_hla_other() {
         &level_and(&variant("V", "Level", "HLAvariantRecord", &[("HLAother", "A"), ("HLAother", "B")])),
         &["HLAother", "6.2.20"],
     );
-    // One enumerator, one alternative.
+    // One enumerator, one alternative, single or in a range, whatever the names of the alternatives.
     invalid(
         &level_and(&variant("V", "Level", "HLAvariantRecord", &[("Low", "A"), ("Mid, Low", "B")])),
-        &["'Low'"],
+        &["dataType V", "'Low'", "two alternatives"],
     );
-    inconsistent(
+    invalid(
         &level_and(&variant("V", "Level", "HLAvariantRecord", &[("[Low..High]", "A"), ("Mid", "B")])),
-        &["'Mid'", "'A'", "'B'", "4.14.8"],
+        &["dataType V", "'Mid'", "'A'", "'B'", "4.14.8"],
     );
-    // Every name is an enumerator of the discriminant type.
+    // Every name is an enumerator of the discriminant type (which other modules may extend: decided once
+    // merged).
     inconsistent(
         &level_and(&variant("V", "Level", "HLAvariantRecord", &[("Huge", "A")])),
         &["'Huge'", "'Level'"],
     );
-    // A range takes the enumerators defined between its bounds, bounds included, in either order.
-    inconsistent(
-        &level_and(&variant("V", "Level", "HLAvariantRecord", &[("[High..Low]", "A"), ("Mid", "B")])),
-        &["'Mid'", "'A'", "'B'"],
+    // A range names its first bound first, in the order of definition, like a cardinality '[lower..upper]'.
+    accepted(&level_and(&variant("V", "Level", "HLAvariantRecord", &[("[Mid..High]", "A"), ("Low", "B")])));
+    invalid(
+        &level_and(&variant("V", "Level", "HLAvariantRecord", &[("[High..Mid]", "A"), ("Low", "B")])),
+        &["dataType V", "[High..Mid]", "'Mid' comes first"],
     );
-    accepted(&level_and(&variant("V", "Level", "HLAvariantRecord", &[("[High..Mid]", "A"), ("Low", "B")])));
+}
+
+#[test]
+fn two_alternatives_of_the_same_name_do_not_share_an_enumerator() {
+    // Two alternatives 'A' of different types on 'Low': which one 'Low' selects is undecided (4.14.8).
+    let body = data_types(
+        "<enumeratedDataTypes><enumeratedData><name>Level</name><representation>HLAinteger32BE</representation>\
+         <enumerator><name>Low</name><value>1</value></enumerator><enumerator><name>High</name><value>2</value>\
+         </enumerator></enumeratedData></enumeratedDataTypes><variantRecordDataTypes><variantRecordData>\
+         <name>V</name><discriminant>D</discriminant><dataType>Level</dataType>\
+         <alternative><enumerator>Low</enumerator><name>A</name><dataType>HLAboolean</dataType></alternative>\
+         <alternative><enumerator>Low</enumerator><name>A</name><dataType>HLAinteger32BE</dataType></alternative>\
+         <encoding>HLAvariantRecord</encoding></variantRecordData></variantRecordDataTypes>",
+    );
+    invalid(&body, &["dataType V", "'Low'", "two alternatives", "'A'"]);
+    // The same through a range, and across alternatives of the same name: still two alternatives.
+    invalid(
+        &level_and(&variant("V", "Level", "HLAvariantRecord", &[("[Low..High]", "A"), ("High", "A")])),
+        &["dataType V", "'High'", "two alternatives"],
+    );
+}
+
+#[test]
+fn ranges_over_a_discriminant_of_another_module_are_checked_once_merged() {
+    // HLAboolean comes from the MIM: HLAfalse is defined before HLAtrue.
+    let over_boolean = |sets: &[(&str, &str)]| {
+        data_types(&format!(
+            "<variantRecordDataTypes>{}</variantRecordDataTypes>",
+            variant("V", "HLAboolean", "HLAvariantRecord", sets)
+        ))
+    };
+    accepted(&over_boolean(&[("[HLAfalse..HLAtrue]", "A")]));
+    inconsistent(&over_boolean(&[("[HLAtrue..HLAfalse]", "A")]), &["dataType V", "'HLAfalse' comes first"]);
+    inconsistent(
+        &over_boolean(&[("[HLAfalse..HLAtrue]", "A"), ("HLAtrue", "B")]),
+        &["'HLAtrue'", "two alternatives"],
+    );
+}
+
+#[test]
+fn a_large_variant_record_is_read_without_expanding_its_ranges() {
+    // 20 000 enumerators and 2 000 alternatives of the same name, each over the whole range: about 1 MB.
+    // Expanding every range would take 40 million steps; the first clash is found at the second entry.
+    const ENUMERATORS: usize = 20_000;
+    const ALTERNATIVES: usize = 2_000;
+    let enumerators: String = (0..ENUMERATORS)
+        .map(|i| format!("<enumerator><name>E{i}</name><value>{i}</value></enumerator>"))
+        .collect();
+    let whole = format!("[E0..E{}]", ENUMERATORS - 1);
+    let alternatives: String = (0..ALTERNATIVES)
+        .map(|_| format!("<alternative><enumerator>{whole}</enumerator><name>A</name><dataType>HLAboolean</dataType></alternative>"))
+        .collect();
+    let body = data_types(&format!(
+        "<enumeratedDataTypes><enumeratedData><name>Wide</name><representation>HLAinteger32BE</representation>\
+         {enumerators}</enumeratedData></enumeratedDataTypes><variantRecordDataTypes><variantRecordData><name>V</name>\
+         <discriminant>D</discriminant><dataType>Wide</dataType>{alternatives}<encoding>HLAvariantRecord</encoding>\
+         </variantRecordData></variantRecordDataTypes>"
+    ));
+    assert!(body.len() > 1_000_000, "{}", body.len());
+    invalid(&body, &["dataType V", "'E0'", "two alternatives"]);
+    // One alternative that repeats the whole range 2 000 times is valid and read the same way.
+    let repeated = vec![whole.as_str(); ALTERNATIVES].join(", ");
+    let body = data_types(&format!(
+        "<enumeratedDataTypes><enumeratedData><name>Wide</name><representation>HLAinteger32BE</representation>\
+         {enumerators}</enumeratedData></enumeratedDataTypes><variantRecordDataTypes><variantRecordData><name>V</name>\
+         <discriminant>D</discriminant><dataType>Wide</dataType><alternative><enumerator>{repeated}</enumerator>\
+         <name>A</name><dataType>HLAboolean</dataType></alternative><encoding>HLAvariantRecord</encoding>\
+         </variantRecordData></variantRecordDataTypes>"
+    ));
+    let fdd = accepted(&body);
+    assert!(matches!(fdd.data_type("V"), Some(DataType::VariantRecord(_))));
 }
 
 #[test]
@@ -676,7 +863,7 @@ fn a_reference_names_an_attribute_of_its_class_with_the_same_data_type() {
 #[test]
 fn tables_outside_the_fdd_are_not_validated() {
     // 1516.1 4.1.4 lists the tables of the FDD; the RTI considers only the FDD (4.1.4.1). The identification,
-    // user-supplied tags, synchronization points, notes and service usage are read past (FINDINGS #21).
+    // user-supplied tags, synchronization points, notes and service usage are read past.
     let body = "<modelIdentification><name>not a name</name><type>Neither</type><modificationDate>yesterday\
                 </modificationDate></modelIdentification>\
                 <serviceUtilization><createFederationExecution isUsed=\"perhaps\"/></serviceUtilization>\
