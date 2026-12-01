@@ -53,9 +53,10 @@ jobs:
           retention-days: 7
 
   # The third-party sources and their build live in ~/.cache/microrti-interop; run.sh checks them itself
-  # (commit, SHA-256, build markers), so an old cache is harmless. They are saved even when a run fails,
-  # to make a run again by hand cheap. GitHub drops a cache unused for 7 days: a weekly run alone often
-  # starts cold (a few minutes more, mostly the protobuf build of the C++ job).
+  # (commit, SHA-256, build markers), so an older cache is harmless: one is restored when the key has
+  # changed. They are saved even when a run fails, to make a run again by hand cheap. GitHub drops a cache
+  # unused for 7 days: a weekly run alone often starts cold (a few minutes more, mostly the protobuf build
+  # of the C++ job).
   java:
     name: Java client, ${{ matrix.transport }}
     needs: server
@@ -85,6 +86,7 @@ jobs:
         with:
           path: ~/.cache/microrti-interop
           key: interop-java-${{ runner.os }}-${{ hashFiles('interop/pitch-fedpro/run.sh', 'interop/pitch-fedpro/checksums.sha256') }}
+          restore-keys: interop-java-${{ runner.os }}-
       - name: single
         id: single
         run: interop/ci.sh java ${{ matrix.transport }} single
@@ -134,6 +136,7 @@ jobs:
         with:
           path: ~/.cache/microrti-interop
           key: interop-cpp-${{ runner.os }}-${{ hashFiles('interop/pitch-fedpro-cpp/run.sh', 'interop/pitch-fedpro-cpp/CMakeLists.txt', 'interop/pitch-fedpro-cpp/checksums.sha256') }}
+          restore-keys: interop-cpp-${{ runner.os }}-
       - name: single
         id: single
         run: interop/ci.sh cpp tcp single
