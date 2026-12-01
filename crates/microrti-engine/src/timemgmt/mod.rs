@@ -121,9 +121,19 @@
 //!   Advance Request (Available) still delivers the messages up to the requested time, and Next Message
 //!   Request (Available) the next message, as 8.8 to 8.11 and Table 1 require before a grant. This is
 //!   also what happens when the last other time-regulating federate leaves while a request waits. The
-//!   implicit advance of 8.2 delivers no timestamp-order message in that state, unlike an explicit Time
-//!   Advance Request Available to the same time: 8.2 lets the federate receive messages during it and
-//!   does not require them. It matters only when a federate that has left regulation left messages
+//!   implicit advance of 8.2 is the exception, in that state as in every other: see the next point.
+//! * The implicit Time Advance Request Available of Enable Time Regulation at a constrained federate
+//!   (8.2, footnote 17 of 8.1.2) delivers receive-order messages while it waits and its timestamp-order
+//!   messages together with Time Regulation Enabled †, its implicit grant, never before. Its time is not
+//!   the federate's: the RTI takes the smallest time allowed when it honours the request (8.2), and while
+//!   the request waits that time follows the floors of the other constrained federates, down as well as
+//!   up. Table 1 (8.1.2) lets a Time Advance Request Available deliver messages up to its time only, and
+//!   8.1.2 grants it at that time: a message delivered while the request waits could lie beyond the time
+//!   finally given. With an undefined GALT and the Non-Regulated Grant switch disabled, an implicit
+//!   advance beyond the current logical time therefore delivers no timestamp-order message, where an
+//!   explicit Time Advance Request Available, whose time is fixed, delivers them and waits for its grant
+//!   (`the_implicit_advance_of_enable_time_regulation_delivers_timestamp_order_messages_with_its_grant`
+//!   in `tests/audit_c8.rs`). It matters only when a federate that has left regulation left messages
 //!   behind.
 //! * Messages that are final are delivered while Time Advance Request (Available) still waits for its
 //!   grant. A message stamped GALT is not final: the federate GALT comes from can still send with that
