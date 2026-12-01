@@ -22,6 +22,12 @@
 # of the federate gives the path of the file. The directory is created when the first log is opened.
 # service_report_directory = "microrti-service-reports"
 
+# Federation saves (Request Federation Save, 4.19 to 4.35) are kept in the memory of this process, not
+# on disk: they outlive the federation execution but not the RTI, and are lost when it stops. 4.1.2
+# asks for a persistent medium; an application that embeds the server can give the engine one
+# (microrti_engine::SnapshotStore, Rti::set_snapshot_store, then RtiServer::start_with_rti). There is
+# no setting for it here.
+
 # Largest Federate Protocol message accepted from a federate, in bytes, header included
 # (1024 to 4294967295). The default is 64 MiB. A larger service call (a Create Federation Execution
 # with large FOM modules, for example) is read to its end without being kept and answered with
