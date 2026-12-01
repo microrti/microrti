@@ -7,8 +7,9 @@
 //! The service also keeps the books the server reports and logs: which sessions are connected, which are
 //! joined to which federation execution, which federation executions exist. It learns this from the
 //! requests, responses and callbacks that pass through, looking only at the alternatives of the few
-//! services concerned. The engine is asked one thing only: after a join, the name of the federate, which
-//! the RTI chooses when the federate gives none (4.11).
+//! services concerned. The engine is asked two things only: after a join, the name of the federate, which
+//! the RTI chooses when the federate gives none (4.11); after Request Federation Restore, why the restore
+//! failed, which no callback tells (4.28, 4.32).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -39,6 +40,11 @@ enum Observed {
         federate_type: String,
     },
     Resign,
+    /// Request Federation Restore (4.27); `error` is why it failed, once the engine has told.
+    Restore {
+        label: String,
+        error: Option<String>,
+    },
     Other,
 }
 
@@ -78,6 +84,9 @@ fn observe(request: &Request) -> Observed {
             join(&r.federation_name, &r.federate_name, &r.federate_type)
         }
         Request::ResignFederationExecutionRequest(_) => Observed::Resign,
+        Request::RequestFederationRestoreRequest(r) => {
+            Observed::Restore { label: r.label.clone(), error: None }
+        }
         _ => Observed::Other,
     }
 }
@@ -91,8 +100,17 @@ enum Event {
     FederationCreated(String),
     FederationDestroyed(String),
     Joined(Membership),
-    Resigned { member: Membership, by_rti: bool },
+    Resigned {
+        member: Membership,
+        by_rti: bool,
+    },
     FederateLost(Membership),
+    /// The restore a federate requested was refused or could not be carried out.
+    RestoreFailed {
+        member: Membership,
+        label: String,
+        reason: String,
+    },
 }
 
 impl Event {
@@ -118,6 +136,9 @@ impl Event {
             }
             Event::FederateLost(Membership { federation, federate, federate_type }) => {
                 warn!(%session, %federation, %federate, %federate_type, "federate lost");
+            }
+            Event::RestoreFailed { member: Membership { federation, federate, .. }, label, reason } => {
+                warn!(%session, %federation, %federate, %label, %reason, "federation restore failed");
             }
         }
     }
@@ -167,7 +188,12 @@ impl Registry {
                 self.federations.remove(&federation);
                 note(Event::FederationDestroyed(federation));
             }
-            Observed::Connect | Observed::Disconnect | Observed::Join { .. } | Observed::Resign => {
+            Observed::Restore { error: None, .. } => {}
+            Observed::Connect
+            | Observed::Disconnect
+            | Observed::Join { .. }
+            | Observed::Resign
+            | Observed::Restore { .. } => {
                 let Some(entry) = self.sessions.get_mut(&session) else { return };
                 match observed {
                     Observed::Connect => {
@@ -192,7 +218,15 @@ impl Registry {
                             note(Event::Resigned { member, by_rti: false });
                         }
                     }
-                    Observed::Create(_) | Observed::Destroy(_) | Observed::Other => {}
+                    Observed::Restore { label, error: Some(reason) } => {
+                        if let Some(member) = entry.membership.clone() {
+                            note(Event::RestoreFailed { member, label, reason });
+                        }
+                    }
+                    Observed::Restore { error: None, .. }
+                    | Observed::Create(_)
+                    | Observed::Destroy(_)
+                    | Observed::Other => {}
                 }
             }
         }
@@ -373,11 +407,17 @@ impl RtiService for EngineService {
             let mut rti = self.lock_rti();
             let response = rti.call(conn, request);
             let succeeded = !matches!(response.call_response, Some(Response::ExceptionData(_)) | None);
-            if succeeded
-                && let Observed::Join { federate, .. } = &mut observed
-                && let Some(name) = rti.federate_name(conn)
-            {
-                name.clone_into(federate);
+            if succeeded {
+                match &mut observed {
+                    Observed::Join { federate, .. } => {
+                        if let Some(name) = rti.federate_name(conn) {
+                            name.clone_into(federate);
+                        }
+                    }
+                    // The callbacks of a failed restore carry no reason: the log tells it.
+                    Observed::Restore { error, .. } => *error = rti.restore_error(conn).map(str::to_owned),
+                    _ => {}
+                }
             }
             let mut registry = self.lock_registry();
             registry.calls += 1;

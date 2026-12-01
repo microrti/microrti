@@ -1147,6 +1147,62 @@ fn a_save_whose_state_holds_another_fdd_is_refused() {
     assert_eq!(restore_status(&a), [(1, None, NO_RESTORE)]);
 }
 
+/// The callbacks of a failed restore carry no reason (4.28, 4.32): the host asks the engine for it, to
+/// log it, until a restore is carried out.
+#[test]
+fn the_host_learns_why_a_restore_failed() {
+    let rti = TestRti::new();
+    let [a, b] = rti.restaurant("F");
+    let reason =
+        |federate: &TestFederate| rti.with_rti(|rti| rti.restore_error(federate.id()).map(str::to_owned));
+    assert_eq!(reason(&a), None, "no request yet");
+    save_all(&[&a, &b], "S");
+
+    // Refused: no such save, then a save that cannot be decoded.
+    b.call_ok(restore("unknown"));
+    assert_eq!(seen(&b), ["restore refused unknown"]);
+    assert_eq!(reason(&b).as_deref(), Some("federation execution 'F' has no save labelled 'unknown'"));
+    let load = |rti: &mut Rti| rti.snapshot_store().load("F", "S");
+    let saved = rti.with_rti(load).expect("the store answers").expect("the save");
+    rti.with_rti(|rti| rti.snapshot_store_mut().store("F", "S", &saved[..saved.len() / 2])).expect("stored");
+    a.call_ok(restore("S"));
+    assert_eq!(seen(&a), ["restore refused S"]);
+    let refused = reason(&a).expect("a reason");
+    assert!(refused.starts_with("not a readable snapshot: "), "{refused}");
+    // The reason belongs to the federation execution: every joined federate sees the same.
+    assert_eq!(reason(&b), Some(refused));
+
+    // Confirmed, then not carried out (`RTI_UNABLE_TO_RESTORE`): the saved state holds another FDD.
+    let mut altered = saved.clone();
+    let name = b"NumberCups";
+    let at = altered.windows(name.len()).position(|window| window == name).expect("the name in the save");
+    altered[at] = b'X';
+    rti.with_rti(|rti| rti.snapshot_store_mut().store("F", "S", &altered)).expect("stored");
+    a.call_ok(restore("S"));
+    drain(&[&a, &b]);
+    assert_eq!(
+        reason(&a).as_deref(),
+        Some("the saved state holds another FDD than the federation execution")
+    );
+
+    // Carried out: no reason any more.
+    rti.with_rti(|rti| rti.snapshot_store_mut().store("F", "S", &saved)).expect("stored");
+    a.call_ok(restore("S"));
+    drain(&[&a, &b]);
+    restore_own_states(&[&a, &b]);
+    assert_eq!(reason(&a), None);
+    assert_eq!(reason(&b), None);
+
+    // A connection that is not joined has none.
+    b.call_ok(restore("unknown"));
+    drain(&[&b]);
+    assert!(reason(&a).is_some());
+    let outsider = rti.connect();
+    assert!(rti.with_rti(|rti| rti.restore_error(outsider.id()).is_none()));
+    b.resign(ResignAction::NoAction);
+    assert_eq!(reason(&b), None);
+}
+
 #[test]
 fn a_save_outlives_its_federation_execution() {
     let rti = TestRti::new();

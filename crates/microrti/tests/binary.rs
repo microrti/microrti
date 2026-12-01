@@ -649,11 +649,32 @@ mod child_process {
         let (child, address) = start(&["--save-directory", &saves_text, "--log-level", "info"]);
         assert_eq!(restore_persist(&address, "S"), Some(vec!["A".to_owned(), "B".to_owned()]));
         assert_eq!(restore_persist(&address, "unknown"), None);
+        // A damaged file is refused, and the log says why (no callback does).
+        let file = files[0].path();
+        let bytes = std::fs::read(&file).unwrap();
+        std::fs::write(&file, &bytes[..bytes.len() / 2]).unwrap();
+        assert_eq!(restore_persist(&address, "S"), None);
         let log = stop_and_read_log(child);
         assert!(
             log.lines().any(|line| line.contains("federation save read") && line.contains("label=S")),
             "{log}"
         );
+        let failed = |label: &str| {
+            log.lines()
+                .find(|line| line.contains("federation restore failed") && line.contains(label))
+                .unwrap_or_else(|| panic!("no failed restore with {label} in the log:\n{log}"))
+        };
+        let unknown = failed("label=unknown");
+        let damaged = failed("label=S");
+        for (line, reason) in [
+            (unknown, "reason=federation execution 'Persist' has no save labelled 'unknown'"),
+            (damaged, "reason=not a readable snapshot: "),
+        ] {
+            for field in [" WARN ", "federation=Persist", "federate=D ", reason] {
+                assert!(line.contains(field), "`{field}` is missing in: {line}");
+            }
+        }
+        assert_eq!(log.matches("federation restore failed").count(), 2, "{log}");
         let (child, address) = start(&[]);
         assert_eq!(restore_persist(&address, "S"), None);
         drop(child);
