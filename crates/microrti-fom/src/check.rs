@@ -647,9 +647,9 @@ fn referenced_attribute(fdd: &Fdd, reference: &ReferenceData) -> Result<(), Stri
     if attribute == INSTANCE_NAME || attribute == INSTANCE_HANDLE {
         return Ok(());
     }
-    // The class is named as the OMT tables name classes (see `Fdd::object_class_by_partial_name`); an
-    // unknown or ambiguous name is reported by the reference checks of the merge, which run first.
-    let Ok(Some(class)) = fdd.object_class_by_partial_name(&reference.reference_class) else { return Ok(()) };
+    // The merge stores the class under its full name once resolved (a name written to the depth needed to
+    // identify the class, 1516.2 4.4.2, 4.5.2); an unknown or ambiguous name is reported before.
+    let Some(class) = fdd.object_class_by_name(&reference.reference_class) else { return Ok(()) };
     let Some(id) = fdd.attribute_by_name(class, attribute) else {
         return Err(format!(
             "the referenced attribute '{attribute}' is not an attribute of '{}' (and not {INSTANCE_NAME} or \

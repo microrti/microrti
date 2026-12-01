@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use crate::error::FomError;
+use crate::error::{FomError, ModuleRole};
 use crate::fdd::*;
 use crate::ids::*;
 use crate::model::*;
@@ -138,10 +138,19 @@ impl Fdd {
     ///   enumerated types gain enumerators and values, but a value may name one enumerator only;
     ///   extendable variant records gain alternatives and enumerators, but an enumerator selects one
     ///   alternative only and `HLAother` is not allowed; other variant records must repeat the same
-    ///   alternatives; a definition lists an alternative once;
+    ///   alternatives;
     /// * a class that ends up without a full definition, and any reference that does not resolve
     ///   (transportation type, dimension, data type, directed interaction, referenced class,
-    ///   enumerator of an extendable variant record) or that names several classes.
+    ///   enumerator of an extendable variant record), also in a definition that is not kept;
+    /// * a partially qualified class name that the module writing it does not define and that names
+    ///   several classes of the FDD and the call, or a repeated reference data type whose class resolves
+    ///   to another class.
+    ///
+    /// Rejected with an `Invalid` error, as defects of one module: a definition that lists an alternative
+    /// twice, a partially qualified class name that names several classes of the module's own tables.
+    ///
+    /// A class name is resolved first in the module that writes it, then in the FDD, and is fixed once
+    /// resolved. A module whose content was merged before is not merged again.
     ///
     /// The other columns of attributes and parameters, the time representation table and prose are not
     /// compared: the first definition stays. A column that a definition leaves out is taken from a later
@@ -165,7 +174,18 @@ impl Fdd {
         let mut work = self.clone();
         self.modules = loaded;
 
-        let mut merger = Merger::new(&mut work, modules);
+        // A module whose content is that of a module already merged (before or earlier in this call) adds
+        // nothing and is not merged again: its names were resolved when it was (4.1.4.2 counts modules of
+        // identical content once).
+        let skip: Vec<bool> = modules
+            .iter()
+            .enumerate()
+            .map(|(index, module)| {
+                self.modules.iter().any(|known| known.content == module.content)
+                    || modules[..index].iter().any(|earlier| earlier.content == module.content)
+            })
+            .collect();
+        let mut merger = Merger::new(&mut work, modules, skip);
         merger.run()?;
         let Merger { changes, .. } = merger;
 
@@ -197,14 +217,13 @@ impl Fdd {
     }
 }
 
-impl Fdd {
-    /// An object class named the way OMT tables name classes: in full, without the root, or by the last
-    /// components that identify it (1516.2 4.4.2, 4.5.2). `Err` lists the classes when several match.
-    pub(crate) fn object_class_by_partial_name(
-        &self,
-        name: &str,
-    ) -> Result<Option<ObjectClassId>, Vec<String>> {
-        resolve_class_name(&self.object_class_index, OBJECT_ROOT, name)
+/// A defect of one module on its own, found while merging (the rule "Exceptions" of the crate docs).
+fn invalid(module: &FomModule, path: &str, reason: impl Into<String>) -> FomError {
+    FomError::Invalid {
+        role: ModuleRole::Fom,
+        designator: module.designator().to_owned(),
+        path: path.to_owned(),
+        reason: reason.into(),
     }
 }
 
@@ -234,6 +253,135 @@ struct PendingReference {
     name: String,
 }
 
+/// The class named by a definition of a reference data type, resolved once the call is merged.
+struct ReferenceUse {
+    module: usize,
+    path: String,
+    data_type: String,
+    written: String,
+}
+
+/// The two class trees.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Tree {
+    Objects,
+    Interactions,
+}
+
+impl Tree {
+    fn root(self) -> &'static str {
+        match self {
+            Tree::Objects => OBJECT_ROOT,
+            Tree::Interactions => INTERACTION_ROOT,
+        }
+    }
+
+    fn noun(self) -> &'static str {
+        match self {
+            Tree::Objects => "object classes",
+            Tree::Interactions => "interaction classes",
+        }
+    }
+}
+
+/// Qualified class names indexed by their last component, so that a name written to the depth needed to
+/// identify a class (1516.2 4.4.2, 4.5.2) is looked up among the classes of that simple name only.
+#[derive(Default)]
+struct NameIndex {
+    by_last: BTreeMap<String, Vec<String>>,
+}
+
+impl NameIndex {
+    fn insert(&mut self, qualified: String) {
+        let last = qualified.rsplit('.').next().unwrap_or_default().to_owned();
+        self.by_last.entry(last).or_default().push(qualified);
+    }
+
+    /// The classes of a module's own tree (scaffolding included).
+    fn of_module(module: &FomModule, tree: Tree) -> NameIndex {
+        fn walk<'d, D>(
+            def: &'d D,
+            parent: &str,
+            index: &mut NameIndex,
+            parts: &dyn Fn(&'d D) -> (&'d str, Vec<&'d D>),
+        ) {
+            let (name, subclasses) = parts(def);
+            let qualified = if parent.is_empty() { name.to_owned() } else { format!("{parent}.{name}") };
+            for subclass in subclasses {
+                walk(subclass, &qualified, index, parts);
+            }
+            index.insert(qualified);
+        }
+        let mut index = NameIndex::default();
+        match tree {
+            Tree::Objects => {
+                if let Some(root) = module.object_root() {
+                    walk(root, "", &mut index, &|def: &ObjectClassDef| {
+                        (def.name.as_str(), def.subclasses.iter().collect())
+                    });
+                }
+            }
+            Tree::Interactions => {
+                if let Some(root) = module.interaction_root() {
+                    walk(root, "", &mut index, &|def: &InteractionClassDef| {
+                        (def.name.as_str(), def.subclasses.iter().collect())
+                    });
+                }
+            }
+        }
+        index
+    }
+
+    /// The classes of the FDD (which holds every module of the call once the call is merged).
+    fn of_fdd(fdd: &Fdd, tree: Tree) -> NameIndex {
+        let mut index = NameIndex::default();
+        match tree {
+            Tree::Objects => {
+                fdd.object_classes.iter().for_each(|class| index.insert(class.qualified_name.clone()))
+            }
+            Tree::Interactions => {
+                fdd.interaction_classes.iter().for_each(|class| index.insert(class.qualified_name.clone()))
+            }
+        }
+        index
+    }
+
+    /// The full name, then the name without the root, then the classes whose name ends with it as whole
+    /// components. `Ok(None)` when no class matches, `Err` with the candidates (sorted) when several do.
+    fn resolve(&self, root: &str, name: &str) -> Result<Option<&str>, Vec<String>> {
+        let last = name.rsplit('.').next().unwrap_or_default();
+        let Some(candidates) = self.by_last.get(last) else { return Ok(None) };
+        let rooted = format!("{root}.{name}");
+        if let Some(exact) = candidates.iter().find(|qualified| **qualified == name || **qualified == rooted)
+        {
+            return Ok(Some(exact));
+        }
+        let suffix = format!(".{name}");
+        let mut matches: Vec<&String> =
+            candidates.iter().filter(|qualified| qualified.ends_with(&suffix)).collect();
+        match matches.as_slice() {
+            [] => Ok(None),
+            [one] => Ok(Some(one.as_str())),
+            _ => {
+                matches.sort();
+                Err(matches.into_iter().cloned().collect())
+            }
+        }
+    }
+}
+
+/// The outcome of resolving a class name for a module.
+enum Resolved {
+    /// The full name of the class.
+    Found(String),
+    /// No class of the module, the FDD or the call has that name.
+    Unknown,
+    /// Several classes of the module's own tree have that name: the module alone is defective.
+    SeveralInModule(Vec<String>),
+    /// Several classes of the FDD and the call have that name.
+    Several(Vec<String>),
+}
+
 struct Merger<'a> {
     fdd: &'a mut Fdd,
     modules: &'a [FomModule],
@@ -252,11 +400,19 @@ struct Merger<'a> {
     /// Variant records whose definitions list different alternatives or enumerator sets.
     extended_variants: BTreeMap<String, usize>,
     data_type_references: Vec<PendingReference>,
-    object_class_references: Vec<PendingReference>,
+    /// Classes named by reference data types, in the order of the definitions.
+    reference_uses: Vec<ReferenceUse>,
+    /// Reference data types this call defines first (their class name is fixed by this call).
+    new_reference_types: BTreeSet<String>,
+    /// Modules whose content was merged already (see `merge_modules`).
+    skip: Vec<bool>,
+    /// Class names of each module's own trees, and of the FDD once its tree is complete for the call.
+    module_names: BTreeMap<(usize, Tree), NameIndex>,
+    fdd_names: BTreeMap<Tree, NameIndex>,
 }
 
 impl<'a> Merger<'a> {
-    fn new(fdd: &'a mut Fdd, modules: &'a [FomModule]) -> Self {
+    fn new(fdd: &'a mut Fdd, modules: &'a [FomModule], skip: Vec<bool>) -> Self {
         let attribute_index = fdd
             .attributes
             .iter()
@@ -280,7 +436,11 @@ impl<'a> Merger<'a> {
             partial_types: BTreeMap::new(),
             extended_variants: BTreeMap::new(),
             data_type_references: Vec::new(),
-            object_class_references: Vec::new(),
+            reference_uses: Vec::new(),
+            new_reference_types: BTreeSet::new(),
+            skip,
+            module_names: BTreeMap::new(),
+            fdd_names: BTreeMap::new(),
         }
     }
 
@@ -306,19 +466,41 @@ impl<'a> Merger<'a> {
         }
     }
 
+    /// Resolves a class name written by module `m` (1516.2 4.4.2: the name identifies the class in the
+    /// module's table): first among the module's own classes, and only if none matches among the classes
+    /// of the FDD, which by then holds every module of the call. Called for interaction classes once all
+    /// interaction classes of the call are merged, for object classes once the whole call is.
+    fn resolve_class(&mut self, m: usize, tree: Tree, name: &str) -> Resolved {
+        let module = self.module(m);
+        let own = self.module_names.entry((m, tree)).or_insert_with(|| NameIndex::of_module(module, tree));
+        match own.resolve(tree.root(), name) {
+            Ok(Some(qualified)) => return Resolved::Found(qualified.to_owned()),
+            Ok(None) => {}
+            Err(candidates) => return Resolved::SeveralInModule(candidates),
+        }
+        let fdd: &Fdd = self.fdd;
+        let all = self.fdd_names.entry(tree).or_insert_with(|| NameIndex::of_fdd(fdd, tree));
+        match all.resolve(tree.root(), name) {
+            Ok(Some(qualified)) => Resolved::Found(qualified.to_owned()),
+            Ok(None) => Resolved::Unknown,
+            Err(candidates) => Resolved::Several(candidates),
+        }
+    }
+
     fn run(&mut self) -> Result<(), FomError> {
         // The tables are merged first so that classes of any module can refer to transportation types
         // and dimensions of any other module of the same call; then interaction classes (directed
         // interactions refer to them), then object classes.
-        for index in 0..self.modules.len() {
+        let merged: Vec<usize> = (0..self.modules.len()).filter(|&index| !self.skip[index]).collect();
+        for &index in &merged {
             self.tables(index)?;
         }
-        for index in 0..self.modules.len() {
+        for &index in &merged {
             if let Some(root) = self.module(index).interaction_root() {
                 self.interaction_class(index, root, None)?;
             }
         }
-        for index in 0..self.modules.len() {
+        for &index in &merged {
             if let Some(root) = self.module(index).object_root() {
                 self.object_class(index, root, None)?;
             }
@@ -517,8 +699,9 @@ impl<'a> Merger<'a> {
             if current.is_none() {
                 *current = Some(name.clone());
                 self.change(m, ChangeCategory::Time, format!("{row} {name}"));
-                self.data_type_reference(m, &format!("time/{row}"), Some(name));
             }
+            // Kept or not, the row names a data type that must exist.
+            self.data_type_reference(m, &format!("time/{row}"), Some(name));
         }
 
         for data_type in module.data_types() {
@@ -528,7 +711,7 @@ impl<'a> Merger<'a> {
             if let DataType::VariantRecord(variant) = data_type
                 && let Some(repeated) = repeated_alternative(variant)
             {
-                return Err(inconsistent(
+                return Err(invalid(
                     module,
                     &path,
                     format!("the alternative '{repeated}' is listed twice in one definition"),
@@ -539,6 +722,9 @@ impl<'a> Merger<'a> {
                     let index = u32::try_from(self.fdd.data_types.len()).unwrap_or(u32::MAX);
                     self.fdd.data_types.push(data_type.clone());
                     self.fdd.data_type_index.insert(name.to_owned(), index);
+                    if matches!(data_type, DataType::Reference(_)) {
+                        self.new_reference_types.insert(name.to_owned());
+                    }
                     if is_extension_only(data_type) {
                         self.partial_types.insert(name.to_owned(), m);
                     }
@@ -582,10 +768,11 @@ impl<'a> Merger<'a> {
             }
             DataType::Reference(reference) => {
                 self.data_type_reference(m, path, Some(&reference.representation));
-                self.object_class_references.push(PendingReference {
+                self.reference_uses.push(ReferenceUse {
                     module: m,
                     path: path.to_owned(),
-                    name: reference.reference_class.clone(),
+                    data_type: reference.name.clone(),
+                    written: reference.reference_class.clone(),
                 });
             }
         }
@@ -744,11 +931,10 @@ impl<'a> Merger<'a> {
                 // 56 asks for more), the first definition stays and a column it left out is completed.
                 let parameter_path = format!("parameter {qualified}.{}", parameter.name);
                 let existing = &mut self.fdd.parameters[existing.index()];
-                let typed = complete(&mut existing.data_type, &parameter.data_type);
+                complete(&mut existing.data_type, &parameter.data_type);
                 complete(&mut existing.semantics, &parameter.semantics);
-                if typed {
-                    self.data_type_reference(m, &parameter_path, parameter.data_type.as_deref());
-                }
+                // Kept or not, the data type a definition names must exist.
+                self.data_type_reference(m, &parameter_path, parameter.data_type.as_deref());
                 continue;
             }
             let parameter_id = ParameterId::next(self.fdd.parameters.len());
@@ -881,16 +1067,15 @@ impl<'a> Merger<'a> {
                 // The attribute table of the FDD keeps only transportation and order (1516.1 4.1.4): the
                 // other columns are not compared (1516.2 Table 56 asks for more), the first definition
                 // stays and a column it left out is completed.
-                let typed = complete(&mut existing.data_type, &attribute.data_type);
+                complete(&mut existing.data_type, &attribute.data_type);
                 complete(&mut existing.update_type, &attribute.update_type);
                 complete(&mut existing.update_condition, &attribute.update_condition);
                 complete(&mut existing.value_required, &attribute.value_required);
                 complete(&mut existing.ownership, &attribute.ownership);
                 complete(&mut existing.sharing, &attribute.sharing);
                 complete(&mut existing.semantics, &attribute.semantics);
-                if typed {
-                    self.data_type_reference(m, &attribute_path, attribute.data_type.as_deref());
-                }
+                // Kept or not, the data type a definition names must exist.
+                self.data_type_reference(m, &attribute_path, attribute.data_type.as_deref());
                 continue;
             }
             let attribute_id = AttributeId::next(self.fdd.attributes.len());
@@ -916,13 +1101,22 @@ impl<'a> Merger<'a> {
         }
 
         for directed in &def.directed_interactions {
-            let target = match resolve_class_name(
-                &self.fdd.interaction_class_index,
-                INTERACTION_ROOT,
-                &directed.name,
-            ) {
-                Ok(Some(target)) => target,
-                Ok(None) => {
+            let resolved = self.resolve_class(m, Tree::Interactions, &directed.name);
+            let target = match &resolved {
+                Resolved::Found(qualified) => self.fdd.interaction_class_index.get(qualified).copied(),
+                _ => None,
+            };
+            let target = match (target, resolved_error(&resolved, Tree::Interactions)) {
+                (Some(target), _) => target,
+                (None, Some((own, reason))) => {
+                    let reason = format!("the directed interaction '{}' {reason}", directed.name);
+                    return Err(if own {
+                        invalid(module, &path, reason)
+                    } else {
+                        inconsistent(module, &path, reason)
+                    });
+                }
+                (None, None) => {
                     return Err(inconsistent(
                         module,
                         &path,
@@ -930,17 +1124,6 @@ impl<'a> Merger<'a> {
                             "the directed interaction '{}' does not name an interaction class of the current \
                              FDD or of the supplied modules",
                             directed.name
-                        ),
-                    ));
-                }
-                Err(candidates) => {
-                    return Err(inconsistent(
-                        module,
-                        &path,
-                        format!(
-                            "the directed interaction '{}' names several interaction classes: {}",
-                            directed.name,
-                            candidates.join(", ")
                         ),
                     ));
                 }
@@ -1061,21 +1244,54 @@ impl<'a> Merger<'a> {
                 ));
             }
         }
-        for reference in &self.object_class_references {
-            let reason = match self.fdd.object_class_by_partial_name(&reference.name) {
-                Ok(Some(_)) => continue,
-                Ok(None) => format!(
-                    "the referenced object class '{}' is not defined in the current FDD or in the supplied \
-                     modules",
-                    reference.name
-                ),
-                Err(candidates) => format!(
-                    "the referenced object class '{}' names several object classes: {}",
-                    reference.name,
-                    candidates.join(", ")
-                ),
+        // The class of a reference data type is resolved like a directed interaction and stored under its
+        // full name, so that later modules cannot change what it designates; a repeated definition must
+        // designate the same class (1516.2 Table 56, C.3 8)).
+        let mut fixed: BTreeSet<String> = BTreeSet::new();
+        for reference in std::mem::take(&mut self.reference_uses) {
+            let module = self.module(reference.module);
+            let resolved = self.resolve_class(reference.module, Tree::Objects, &reference.written);
+            let full = match (&resolved, resolved_error(&resolved, Tree::Objects)) {
+                (Resolved::Found(full), _) => full.clone(),
+                (_, Some((own, reason))) => {
+                    let reason = format!("the referenced object class '{}' {reason}", reference.written);
+                    return Err(if own {
+                        invalid(module, &reference.path, reason)
+                    } else {
+                        inconsistent(module, &reference.path, reason)
+                    });
+                }
+                (_, None) => {
+                    return Err(inconsistent(
+                        module,
+                        &reference.path,
+                        format!(
+                            "the referenced object class '{}' is not defined in the current FDD or in the \
+                             supplied modules",
+                            reference.written
+                        ),
+                    ));
+                }
             };
-            return Err(inconsistent(self.module(reference.module), &reference.path, reason));
+            let Some(&index) = self.fdd.data_type_index.get(&reference.data_type) else { continue };
+            let Some(DataType::Reference(stored)) = self.fdd.data_types.get_mut(index as usize) else {
+                continue;
+            };
+            if self.new_reference_types.contains(&reference.data_type)
+                && fixed.insert(reference.data_type.clone())
+            {
+                stored.reference_class = full;
+            } else if stored.reference_class != full {
+                let current = stored.reference_class.clone();
+                return Err(inconsistent(
+                    module,
+                    &reference.path,
+                    format!(
+                        "referenceClass '{}' designates '{full}' but the current FDD defines '{current}'",
+                        reference.written
+                    ),
+                ));
+            }
         }
 
         match self.fdd.rebuild_derived() {
@@ -1131,27 +1347,17 @@ impl<'a> Merger<'a> {
     }
 }
 
-/// Resolves a class name written to the depth needed to identify the class (1516.2 4.4.2, 4.5.2, 4.6.2):
-/// the full name, the name without the root, or failing these the classes whose name ends with it, as
-/// whole components. `Ok(None)` when no class matches, `Err` with the candidates when several do.
-fn resolve_class_name<T: Copy>(
-    index: &BTreeMap<String, T>,
-    root: &str,
-    name: &str,
-) -> Result<Option<T>, Vec<String>> {
-    if let Some(&id) = index.get(name) {
-        return Ok(Some(id));
-    }
-    if let Some(&id) = index.get(&format!("{root}.{name}")) {
-        return Ok(Some(id));
-    }
-    let suffix = format!(".{name}");
-    let matches: Vec<(&String, &T)> =
-        index.iter().filter(|(qualified, _)| qualified.ends_with(&suffix)).collect();
-    match matches.as_slice() {
-        [] => Ok(None),
-        [(_, id)] => Ok(Some(**id)),
-        several => Err(several.iter().map(|(qualified, _)| (*qualified).clone()).collect()),
+/// What is wrong with an unsuccessful resolution: whether the module alone is at fault, and the reason.
+/// `None` for a class that no table names.
+fn resolved_error(resolved: &Resolved, tree: Tree) -> Option<(bool, String)> {
+    match resolved {
+        Resolved::Found(_) | Resolved::Unknown => None,
+        Resolved::SeveralInModule(candidates) => {
+            Some((true, format!("names several {} of the module: {}", tree.noun(), candidates.join(", "))))
+        }
+        Resolved::Several(candidates) => {
+            Some((false, format!("names several {}: {}", tree.noun(), candidates.join(", "))))
+        }
     }
 }
 
@@ -1294,12 +1500,7 @@ fn merge_data_type(existing: &mut DataType, new: &DataType) -> Result<DataTypeMe
                     new.representation, old.representation
                 ));
             }
-            if new.reference_class != old.reference_class {
-                return Err(format!(
-                    "referenceClass is '{}' but the current FDD defines '{}'",
-                    new.reference_class, old.reference_class
-                ));
-            }
+            // The class is compared once both names are resolved (see `validate`).
             if new.referenced_attribute != old.referenced_attribute {
                 return Err(format!(
                     "referencedAttribute is '{}' but the current FDD defines '{}'",

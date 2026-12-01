@@ -178,6 +178,48 @@ fn reject(modules: &[(&str, &str)], blamed: &str, needles: &[&str]) {
     assert_eq!(fdd, before, "a rejected call must not change the FDD");
 }
 
+/// Like [`reject`], for a defect of one module on its own: InvalidFOM.
+fn reject_invalid(modules: &[(&str, &str)], blamed: &str, needles: &[&str]) {
+    let mut fdd = base_fdd();
+    let before = fdd.clone();
+    let modules: Vec<FomModule> = modules.iter().map(|(designator, body)| module(designator, body)).collect();
+    let error = fdd.merge(&modules).expect_err("the call must be rejected");
+    assert_eq!(error.kind(), ExceptionKind::InvalidFOM, "{error}");
+    assert!(matches!(error, FomError::Invalid { .. }), "{error:?}");
+    assert_eq!(error.designator(), blamed, "{error}");
+    let message = error.to_string();
+    for needle in needles {
+        assert!(message.contains(needle), "'{needle}' not in: {message}");
+    }
+    assert_eq!(fdd, before, "a rejected call must not change the FDD");
+}
+
+/// Asserts that two FDDs have the same tables, row by row and in the same order (no sorting); the lists
+/// of loaded modules may differ.
+fn assert_same_rows(left: &Fdd, right: &Fdd) {
+    assert_eq!(left.object_classes(), right.object_classes());
+    assert_eq!(left.attributes(), right.attributes());
+    assert_eq!(left.interaction_classes(), right.interaction_classes());
+    assert_eq!(left.parameters(), right.parameters());
+    assert_eq!(left.dimensions(), right.dimensions());
+    assert_eq!(left.transportations(), right.transportations());
+    assert_eq!(left.update_rates(), right.update_rates());
+    assert_eq!(left.switches(), right.switches());
+    assert_eq!(left.time(), right.time());
+    assert_eq!(left.data_types(), right.data_types());
+}
+
+/// Create Federation Execution with `create` (after the base module), then one Join per module of `joins`.
+fn create_then_join(create: &[(&str, &str)], joins: &[(&str, &str)]) -> Fdd {
+    let mut modules = vec![base()];
+    modules.extend(create.iter().map(|(designator, body)| module(designator, body)));
+    let (mut fdd, _) = Fdd::create(None, &modules).unwrap_or_else(|error| panic!("create: {error}"));
+    for (designator, body) in joins {
+        fdd.merge(&[module(designator, body)]).unwrap_or_else(|error| panic!("join {designator}: {error}"));
+    }
+    fdd
+}
+
 fn categories(report: &MergeReport, module: usize) -> Vec<(ChangeCategory, String)> {
     report.modules[module].changes.iter().map(|change| (change.category, change.item.clone())).collect()
 }
@@ -932,13 +974,14 @@ fn an_alternative_is_listed_once_per_definition() {
         &[("Blue", "Cool", "HLAboolean"), ("Green", "Cool", "Meters")][..],
         &[("Blue", "Cool", "HLAboolean"), ("Green", "Cool", "HLAboolean")][..],
     ] {
-        reject(
+        // A defect of the module on its own (the rule "Exceptions" of the crate docs).
+        reject_invalid(
             &[("late.xml", &data_types(&variant("Shade", None, alternatives)))],
             "late.xml",
             &["dataType Shade", "'Cool'", "twice"],
         );
         let header = Some(("C", "Color", "HLAextendableVariantRecord"));
-        reject(
+        reject_invalid(
             &[("late.xml", &data_types(&variant("Tint", header, alternatives)))],
             "late.xml",
             &["dataType Tint", "'Cool'", "twice"],
@@ -1077,48 +1120,103 @@ fn an_omitted_sharing_is_completed_whatever_the_order() {
     assert_eq!(toot_sharing(&restored), (Sharing::Publish, Sharing::Subscribe));
 }
 
+/// Interaction class `Honk.Beep`.
+fn honk_beep() -> String {
+    interactions(&interaction_scaffold("Honk", &interaction_class("Beep", "HLAreliable", "Receive", "")))
+}
+
+/// Object class `Vehicle.Car` with a directed interaction named `name`.
+fn car_directed(name: &str) -> String {
+    objects(&object_scaffold(
+        "Vehicle",
+        &object_class(
+            "Car",
+            &format!(
+                "<directedInteraction><name>{name}</name><sharing>Publish</sharing></directedInteraction>"
+            ),
+        ),
+    ))
+}
+
+/// Reference data type `CarRef` naming the class `class` and its attribute `attribute`.
+fn car_reference(class: &str, attribute: &str) -> String {
+    data_types(&format!(
+        "<referenceDataTypes><referenceDataType><name>CarRef</name><representation>HLAboolean</representation>\
+         <referenceClass>{class}</referenceClass><referencedAttribute>{attribute}</referencedAttribute>\
+         </referenceDataType></referenceDataTypes>"
+    ))
+}
+
+/// The directed interactions `Vehicle.Car` declares, by full name, and the class `CarRef` designates.
+fn car_names(fdd: &Fdd) -> (Vec<String>, Option<String>) {
+    let car = fdd.object_class_by_name("Vehicle.Car").expect("Vehicle.Car");
+    let directed = fdd
+        .object_class(car)
+        .expect("Car")
+        .declared_directed_interactions
+        .iter()
+        .map(|d| fdd.interaction_class_name(d.interaction_class).unwrap_or_default().to_owned())
+        .collect();
+    let reference = match fdd.data_type("CarRef") {
+        Some(DataType::Reference(reference)) => Some(reference.reference_class.clone()),
+        _ => None,
+    };
+    (directed, reference)
+}
+
 #[test]
 fn class_names_may_be_qualified_to_the_depth_that_identifies_them() {
-    // 1516.2 4.4.2 and 4.5.2: a class name carries its superclasses as deep as needed to identify it.
-    let beep =
-        interactions(&interaction_scaffold("Honk", &interaction_class("Beep", "HLAreliable", "Receive", "")));
-    let directed = |name: &str| {
-        objects(&object_scaffold(
-            "Vehicle",
-            &object_class(
-                "Car",
-                &format!(
-                    "<directedInteraction><name>{name}</name><sharing>Publish</sharing></directedInteraction>"
-                ),
-            ),
-        ))
-    };
-    let reference = |class: &str| {
-        data_types(&format!(
-            "<referenceDataTypes><referenceDataType><name>CarRef</name><representation>HLAboolean</representation>\
-             <referenceClass>{class}</referenceClass><referencedAttribute>Speed</referencedAttribute>\
-             </referenceDataType></referenceDataTypes>"
-        ))
-    };
-    let body = beep.clone() + &directed("Beep") + &reference("Car");
+    // 1516.2 4.4.2 and 4.5.2: a class name carries its superclasses as deep as needed to identify the class
+    // in the module's table.
+    let body = honk_beep() + &car_directed("Beep") + &car_reference("Car", "Speed");
     let (fdd, _) = accept(&[("late.xml", &body)]);
-    let car = fdd.object_class_by_name("Vehicle.Car").unwrap();
-    let beep_id = fdd.interaction_class_by_name("Honk.Beep").unwrap();
-    assert_eq!(fdd.directed_interaction(car, beep_id).map(|d| d.sharing), Some(Sharing::Publish));
-    let body = beep.clone() + &directed("Honk.Beep") + &reference("Vehicle.Car");
+    let full =
+        (vec!["HLAinteractionRoot.Honk.Beep".to_owned()], Some("HLAobjectRoot.Vehicle.Car".to_owned()));
+    assert_eq!(car_names(&fdd), full);
+    // The reference is kept, and written, under its full name.
+    assert!(fdd.to_xml().contains("<referenceClass>HLAobjectRoot.Vehicle.Car</referenceClass>"));
+    // Full names give the same FDD.
+    let body =
+        honk_beep() + &car_directed("HLAinteractionRoot.Honk.Beep") + &car_reference("Vehicle.Car", "Speed");
     let (other, _) = accept(&[("late.xml", &body)]);
-    assert_eq!(other.object_classes(), fdd.object_classes());
+    assert_same_rows(&other, &fdd);
+    // The referenced attribute is checked in the class found that way (6.2.17): Car has Speed, not Hull.
+    let body = honk_beep() + &car_directed("Beep") + &car_reference("Car", "Hull");
+    reject(&[("late.xml", &body)], "late.xml", &["dataType CarRef", "'Hull'", "HLAobjectRoot.Vehicle.Car"]);
 
-    // A name that several classes end with identifies none of them.
-    let second = interactions(&interaction_class(
+    // A module whose own table has several classes of that name is invalid on its own.
+    let two = interactions(&format!(
+        "{}{}",
+        interaction_scaffold("Honk", &interaction_class("Beep", "HLAreliable", "Receive", "")),
+        interaction_class(
+            "Toot",
+            "HLAreliable",
+            "Receive",
+            &interaction_class("Beep", "HLAreliable", "Receive", "")
+        )
+    ));
+    reject_invalid(
+        &[("late.xml", &(two + &car_directed("Beep")))],
+        "late.xml",
+        &[
+            "objectClass HLAobjectRoot.Vehicle.Car",
+            "'Beep'",
+            "of the module",
+            "HLAinteractionRoot.Honk.Beep",
+            "HLAinteractionRoot.Toot.Beep",
+        ],
+    );
+
+    // A name the module does not define is looked up in the FDD and the other modules of the call; a call
+    // that gives it several classes is refused, blaming the module that writes it.
+    let toot_beep = interactions(&interaction_class(
         "Toot",
         "HLAreliable",
         "Receive",
         &interaction_class("Beep", "HLAreliable", "Receive", ""),
     ));
-    let body = beep.clone() + &directed("Beep");
     reject(
-        &[("toot.xml", &second), ("late.xml", &body)],
+        &[("beep.xml", &honk_beep()), ("toot.xml", &toot_beep), ("late.xml", &car_directed("Beep"))],
         "late.xml",
         &[
             "objectClass HLAobjectRoot.Vehicle.Car",
@@ -1128,25 +1226,192 @@ fn class_names_may_be_qualified_to_the_depth_that_identifies_them() {
         ],
     );
     let boat = objects(&object_class("Boat", &object_class("Car", "")));
-    let body = beep.clone() + &directed("Beep") + &reference("Car");
+    let vehicle_car = objects(&object_scaffold("Vehicle", &object_class("Car", "")));
     reject(
-        &[("boat.xml", &boat), ("late.xml", &body)],
+        &[
+            ("car.xml", &vehicle_car),
+            ("boat.xml", &boat),
+            ("late.xml", &car_reference("Car", "HLAobjectInstanceName")),
+        ],
         "late.xml",
         &["dataType CarRef", "'Car'", "HLAobjectRoot.Boat.Car", "HLAobjectRoot.Vehicle.Car"],
     );
-    // The referenced attribute is checked in the class found that way (6.2.17): Car has Speed, not Hull.
-    let wrong = data_types(
-        "<referenceDataTypes><referenceDataType><name>CarRef</name><representation>HLAboolean</representation>\
-         <referenceClass>Car</referenceClass><referencedAttribute>Hull</referencedAttribute>\
-         </referenceDataType></referenceDataTypes>",
-    );
-    let body = beep.clone() + &directed("Beep") + &wrong;
-    reject(&[("late.xml", &body)], "late.xml", &["dataType CarRef", "'Hull'", "'Car'"]);
     // A suffix must be made of whole names.
-    let body = beep + &directed("eep");
-    reject(&[("late.xml", &body)], "late.xml", &["'eep'", "does not name"]);
+    reject(&[("late.xml", &(honk_beep() + &car_directed("eep")))], "late.xml", &["'eep'", "does not name"]);
 }
 
+#[test]
+fn a_name_resolved_in_its_module_does_not_depend_on_other_modules() {
+    // Second review, scenario a: A resolves `Beep` in its own table, B adds a root class `Beep`.
+    let a = honk_beep() + &car_directed("Beep");
+    let b = interactions(&interaction_class("Beep", "HLAreliable", "Receive", ""));
+    let expected = vec!["HLAinteractionRoot.Honk.Beep".to_owned()];
+    let together = create_then_join(&[("a.xml", &a), ("b.xml", &b)], &[]);
+    let joined = create_then_join(&[("a.xml", &a)], &[("b.xml", &b)]);
+    assert_eq!(together, joined, "Create{{A, B}} and Create{{A}} then Join{{B}}");
+    let reversed = create_then_join(&[("b.xml", &b), ("a.xml", &a)], &[]);
+    let reversed_joined = create_then_join(&[("b.xml", &b)], &[("a.xml", &a)]);
+    assert_eq!(reversed, reversed_joined, "Create{{B, A}} and Create{{B}} then Join{{A}}");
+    for fdd in [&together, &reversed] {
+        assert_eq!(car_names(fdd).0, expected);
+        assert!(fdd.interaction_class_by_name("Beep").is_some());
+    }
+    for fdd in [together, reversed] {
+        joining_again_changes_nothing(&fdd, &[("a.xml", &a), ("b.xml", &b)]);
+    }
+}
+
+#[test]
+fn a_reference_resolved_in_its_module_stays_resolved() {
+    // Second review, scenario b: A names `Car` and `Beep`, which its own table defines; B adds Toot.Beep and
+    // Boat.Car, which would make both names ambiguous in the FDD.
+    let a = honk_beep() + &car_directed("Beep") + &car_reference("Car", "Speed");
+    let b = interactions(&interaction_class(
+        "Toot",
+        "HLAreliable",
+        "Receive",
+        &interaction_class("Beep", "HLAreliable", "Receive", ""),
+    )) + &objects(&object_class("Boat", &object_class("Car", "")));
+    let full =
+        (vec!["HLAinteractionRoot.Honk.Beep".to_owned()], Some("HLAobjectRoot.Vehicle.Car".to_owned()));
+    let together = create_then_join(&[("a.xml", &a), ("b.xml", &b)], &[]);
+    let joined = create_then_join(&[("a.xml", &a)], &[("b.xml", &b)]);
+    assert_eq!(together, joined);
+    let reversed = create_then_join(&[("b.xml", &b), ("a.xml", &a)], &[]);
+    let reversed_joined = create_then_join(&[("b.xml", &b)], &[("a.xml", &a)]);
+    assert_eq!(reversed, reversed_joined);
+    for fdd in [together, reversed] {
+        assert_eq!(car_names(&fdd), full);
+        joining_again_changes_nothing(&fdd, &[("a.xml", &a), ("b.xml", &b)]);
+    }
+}
+
+#[test]
+fn a_name_resolved_against_the_fdd_is_fixed_once_resolved() {
+    // C names `Beep` and `Car` without defining them: they are resolved against the FDD of its call.
+    let c = objects(&object_scaffold(
+        "Vehicle",
+        &object_scaffold(
+            "Car",
+            "<directedInteraction><name>Beep</name><sharing>Publish</sharing></directedInteraction>",
+        ),
+    )) + &car_reference("Car", "Speed");
+    let vehicle_car = objects(&object_scaffold("Vehicle", &object_class("Car", "")));
+    let toot_beep = interactions(&interaction_class(
+        "Toot",
+        "HLAreliable",
+        "Receive",
+        &interaction_class("Beep", "HLAreliable", "Receive", ""),
+    ));
+    let boat = objects(&object_class("Boat", &object_class("Car", "")));
+    let full =
+        (vec!["HLAinteractionRoot.Honk.Beep".to_owned()], Some("HLAobjectRoot.Vehicle.Car".to_owned()));
+    let mut fdd =
+        create_then_join(&[("beep.xml", &honk_beep()), ("car.xml", &vehicle_car), ("c.xml", &c)], &[]);
+    assert_eq!(car_names(&fdd), full);
+    // Later modules that give the names more classes do not move what is resolved.
+    fdd.merge(&[module("toot.xml", &toot_beep), module("boat.xml", &boat)]).expect("more classes");
+    assert_eq!(car_names(&fdd), full);
+    joining_again_changes_nothing(&fdd, &[("c.xml", &c)]);
+    // A new module that writes those names without defining them no longer identifies a class.
+    let again = c.replace("<sharing>Publish</sharing>", "<sharing>Publish</sharing><!-- again -->");
+    let error = fdd.clone().merge(&[module("again.xml", &again)]).expect_err("ambiguous now");
+    assert_eq!(error.kind(), ExceptionKind::InconsistentFOM, "{error}");
+    assert_eq!(error.designator(), "again.xml");
+    assert!(error.to_string().contains("HLAinteractionRoot.Toot.Beep"), "{error}");
+}
+
+/// Joining with modules of the same content (under the same or another designator) changes no row, and
+/// the FDD written back (MOM `HLAcurrentFDD`) still merges into itself and into a fresh FDD.
+fn joining_again_changes_nothing(fdd: &Fdd, modules: &[(&str, &str)]) {
+    for (designator, body) in modules {
+        let mut same = fdd.clone();
+        let report = same.merge(&[module(designator, body)]).expect("the same module again");
+        assert!(report.modules[0].changes.is_empty() && report.modules[0].already_loaded, "{report:?}");
+        assert_eq!(&same, fdd, "{designator} again");
+        let report = same.merge(&[module("copy.xml", body)]).expect("a copy under another name");
+        assert!(report.modules[0].changes.is_empty() && !report.modules[0].contributed, "{report:?}");
+        assert_same_rows(&same, fdd);
+    }
+    let written = parse_module("current.xml", fdd.to_xml().as_bytes()).expect("the written FDD parses");
+    let report =
+        fdd.clone().merge(std::slice::from_ref(&written)).expect("the written FDD merges into its source");
+    assert!(report.modules[0].changes.is_empty(), "{:?}", report.modules[0].changes);
+    let mut fresh = Fdd::with_standard_mim();
+    fresh.merge(&[written]).expect("the written FDD merges into a fresh FDD");
+    assert_eq!(car_names(&fresh), car_names(fdd));
+}
+
+#[test]
+fn a_repeated_definition_must_name_existing_data_types() {
+    // Kept or not, a data type a definition names must exist: in either order of the definitions.
+    let first = objects(&object_class("Boat", &attribute_with("Hull", ("dataType", "HLAboolean"))));
+    let second = objects(&object_scaffold("Boat", &attribute_with("Hull", ("dataType", "Furlongs"))));
+    for modules in
+        [[("first.xml", &first), ("second.xml", &second)], [("second.xml", &second), ("first.xml", &first)]]
+    {
+        let modules: Vec<(&str, &str)> = modules.iter().map(|(d, b)| (*d, b.as_str())).collect();
+        reject(&modules, "second.xml", &["attribute HLAobjectRoot.Boat.Hull", "data type 'Furlongs'"]);
+    }
+    let first = interactions(&interaction_class("Toot", "HLAreliable", "Receive", &parameter("Tone")));
+    let second = interactions(&interaction_scaffold(
+        "Toot",
+        "<parameter><name>Tone</name><dataType>Ticks</dataType></parameter>",
+    ));
+    for modules in
+        [[("first.xml", &first), ("second.xml", &second)], [("second.xml", &second), ("first.xml", &first)]]
+    {
+        let modules: Vec<(&str, &str)> = modules.iter().map(|(d, b)| (*d, b.as_str())).collect();
+        reject(&modules, "second.xml", &["parameter HLAinteractionRoot.Toot.Tone", "data type 'Ticks'"]);
+    }
+    // The base module gives logicalTime first; a second table that names an unknown type is refused, and
+    // so is the first of a call when it is the unknown one.
+    let known = "<time><logicalTime><dataType>HLAinteger64Time</dataType></logicalTime></time>";
+    let unknown = "<time><logicalTime><dataType>Ticks</dataType></logicalTime></time>";
+    reject(
+        &[("known.xml", known), ("second.xml", unknown)],
+        "second.xml",
+        &["time/logicalTime", "data type 'Ticks'"],
+    );
+    reject(
+        &[("second.xml", unknown), ("known.xml", known)],
+        "second.xml",
+        &["time/logicalTime", "data type 'Ticks'"],
+    );
+}
+
+#[test]
+fn a_reference_checks_the_kept_data_type_of_its_attribute() {
+    // The attribute keeps the data type of its first definition (only transportation and order are
+    // compared, 1516.1 4.1.4), and 6.2.17 is checked against that one: which of two definitions comes first
+    // decides whether the reference is accepted.
+    let unicode =
+        objects(&object_scaffold("Vehicle", &attribute_with("Id", ("dataType", "HLAunicodeString"))));
+    let integer = objects(&object_scaffold("Vehicle", &attribute_with("Id", ("dataType", "HLAinteger32BE"))));
+    let reference = data_types(
+        "<referenceDataTypes><referenceDataType><name>IdRef</name><representation>HLAinteger32BE</representation>\
+         <referenceClass>HLAobjectRoot.Vehicle</referenceClass><referencedAttribute>Id</referencedAttribute>\
+         </referenceDataType></referenceDataTypes>",
+    );
+    reject(
+        &[("unicode.xml", &unicode), ("integer.xml", &integer), ("reference.xml", &reference)],
+        "reference.xml",
+        &["dataType IdRef", "'Id'", "'HLAunicodeString'", "'HLAinteger32BE'"],
+    );
+    let (fdd, _) =
+        accept(&[("integer.xml", &integer), ("unicode.xml", &unicode), ("reference.xml", &reference)]);
+    assert_eq!(attribute(&fdd, "Vehicle", "Id").data_type.as_deref(), Some("HLAinteger32BE"));
+    // The same over a Create and a Join.
+    let fdd = create_then_join(
+        &[("integer.xml", &integer)],
+        &[("unicode.xml", &unicode), ("reference.xml", &reference)],
+    );
+    assert!(fdd.data_type("IdRef").is_some());
+    let mut fdd = create_then_join(&[("unicode.xml", &unicode)], &[("integer.xml", &integer)]);
+    let error =
+        fdd.merge(&[module("reference.xml", &reference)]).expect_err("the kept type is HLAunicodeString");
+    assert_eq!(error.kind(), ExceptionKind::InconsistentFOM, "{error}");
+}
 // --- Clause 7, fifth rule (MIM) -----------------------------------------------------------------------
 
 #[test]
@@ -1184,6 +1449,8 @@ fn a_user_mim_must_contain_the_fdd_of_the_standard_mim() {
 
 #[test]
 fn the_union_does_not_depend_on_the_order_of_the_modules() {
+    // Modules that complete each other, merged in both orders: the same rows in the same order, compared
+    // without sorting (only the list of loaded modules differs).
     let enumerators = data_types(&enumerated("Color", None, &[("Red", &["7"]), ("Black", &["4"])]));
     let alternatives = data_types(&variant(
         "Shade",
@@ -1203,9 +1470,15 @@ fn the_union_does_not_depend_on_the_order_of_the_modules() {
     let mut reversed = modules;
     reversed.reverse();
     let (backward, _) = accept(&reversed);
-    assert_same_tables(&forward, &backward);
+    assert_same_rows(&forward, &backward);
+    match data_type(&forward, "Shade") {
+        DataType::VariantRecord(shade) => {
+            let names: Vec<Option<&str>> = shade.alternatives.iter().map(|a| a.name.as_deref()).collect();
+            assert_eq!(names, [Some("Warm"), Some("Dark")]);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
 }
-
 #[test]
 fn a_combination_that_breaks_a_rule_adds_nothing_at_all() {
     // The first module alone is fine; the second contradicts it: the whole call fails and the FDD keeps

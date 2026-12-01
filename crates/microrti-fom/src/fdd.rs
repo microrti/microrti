@@ -235,8 +235,10 @@ pub(crate) enum NameCollision {
 /// The merged FOM Document Data of one federation execution.
 ///
 /// * Every `...Id` is the index into the matching table and is used unchanged as the RTI handle.
-/// * The FDD is append-only: [`Fdd::merge`] never changes or removes an existing id, and the same modules
-///   merged in the same order always produce the same ids (document order).
+/// * Ids are append-only: [`Fdd::merge`] never changes or removes an existing id, and the same modules
+///   merged in the same order always produce the same ids (document order). An existing row keeps every
+///   value it has; a later module may only fill in what no module gave yet (a column, a sharing, the
+///   values and alternatives of an enumerated type or extendable variant record).
 /// * The first module is always the MIM ([`Fdd::with_standard_mim`], [`Fdd::with_mim`]).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Fdd {
