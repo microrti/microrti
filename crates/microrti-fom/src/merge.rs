@@ -896,7 +896,9 @@ impl<'a> Merger<'a> {
         }
 
         match self.fdd.rebuild_derived() {
-            Ok(()) => Ok(()),
+            // The rules of the OMT tables that need the merged FDD (omt-fom-tables, see `check::merged`).
+            Ok(()) => crate::check::merged(self.fdd, self.modules)
+                .map_err(|(m, path, reason)| inconsistent(self.module(m), &path, reason)),
             Err(NameCollision::Attribute { class, declared, inherited }) => {
                 // The newer of the two attributes was added by this call; blame its module.
                 let newer = declared.max(inherited);

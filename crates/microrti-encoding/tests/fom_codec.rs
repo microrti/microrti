@@ -1656,7 +1656,6 @@ fn enumerators_by_name_and_by_number() {
          <representation>HLAunsignedInteger8</representation>\
          <enumerator><name>Low</name><value>1</value><value>2</value></enumerator>\
          <enumerator><name>High</name><value>0x10</value></enumerator>\
-         <enumerator><name>TooHigh</name><value>256</value></enumerator>\
          </enumeratedData></enumeratedDataTypes></dataTypes>",
     ))
     .unwrap();
@@ -1664,6 +1663,8 @@ fn enumerators_by_name_and_by_number() {
     assert_eq!(levels.encode("Level", &Value::enumerator_with("Low", 2)), Ok(vec![2]));
     assert_eq!(levels.decode("Level", &[2]), Ok(Value::enumerator_with("Low", 2)));
     assert_eq!(levels.decode("Level", &[16]), Ok(Value::enumerator_with("High", 16)));
+    // A value outside the representation cannot be an enumerator value (the FOM reader refuses it,
+    // IEEE 1516.2-2025 4.14.5): "TooHigh" is unknown, 256 is no enumerator.
     for value in [Value::enumerator_with("Low", 3), Value::enumerator("TooHigh"), Value::from(256)] {
         let error = levels.encode("Level", &value).unwrap_err();
         assert!(matches!(error.reason(), Some(Reason::UnknownEnumerator { .. })), "{error}");
@@ -1682,7 +1683,6 @@ fn arrays_follow_their_cardinality_and_encoding() {
         .array("Digest", "HLAbyte", "4", "HLAfixedArray")
         .array("Floats", "HLAfloat64BE", "Dynamic", "HLAvariableArray")
         .array("Open", "HLAfloat64BE", "Dynamic", "HLAfixedArray")
-        .array("Odd", "HLAinteger32BE", "lots", "HLAvariableArray")
         .codec();
     let check = |name: &str, value: Value, expected: &[u8]| {
         assert_eq!(codec.encode(name, &value).as_deref(), Ok(expected), "{name}: {value}");
@@ -1732,7 +1732,8 @@ fn arrays_follow_their_cardinality_and_encoding() {
     assert_eq!(codec.octet_boundary("Floats"), Some(8));
 
     assert_eq!(codec.raw_reason("Open"), Some("HLAfixedArray needs a fixed cardinality, not 'Dynamic'"));
-    assert_eq!(codec.raw_reason("Odd"), Some("the cardinality 'lots' is not understood"));
+    // A cardinality such as 'lots' does not reach the codec: the FOM reader refuses the module
+    // (IEEE 1516.2-2025 4.14.6, 6.2.18; see microrti-fom tests/omt_tables.rs).
 }
 
 #[test]
@@ -2080,7 +2081,8 @@ fn recursive_data_types_are_rejected() {
 
     let through_variant = Tables::default()
         .enumerated("Kind", "HLAinteger32BE", &[("Leaf", 0), ("Pair", 1)])
-        .simple("Alias", "Tree")
+        // An alias of one element: a simple data type cannot be based on a variant record (6.2.15).
+        .array("Alias", "Tree", "1", "HLAfixedArray")
         .record("Branch", "HLAfixedRecord", &[("Left", "Alias"), ("Right", "Alias")])
         .variant(
             "Tree",

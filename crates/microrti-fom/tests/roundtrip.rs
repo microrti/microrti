@@ -78,8 +78,12 @@ fn to_xml_escapes_markup_in_names_and_text() {
     let body = objects(
         "<objectClass><name>A</name><sharing>Publish</sharing>\
          <semantics>a &lt; b &amp;&amp; c &gt; d, \"quoted\" &#169; line one\n   line two</semantics></objectClass>",
-    ) + "<transportations><transportation><name>T&amp;T</name><reliable>Yes</reliable>\
+    ) + "<transportations><transportation><name>TT</name><reliable>Yes</reliable>\
          <semantics>&lt;![CDATA[ not cdata ]]&gt;</semantics></transportation></transportations>";
+    // Markup characters cannot occur in names (IEEE 1516.2-2025 3.3.1), only in text.
+    let named = "<transportations><transportation><name>T&amp;T</name><reliable>Yes</reliable>\
+                 </transportation></transportations>";
+    assert!(parse_module("named.xml", doc(named).as_bytes()).is_err());
     let mut fdd = Fdd::with_standard_mim();
     fdd.merge(&[module("odd.xml", &body)]).unwrap();
     let a = fdd.object_class_by_name("A").unwrap();
@@ -87,10 +91,10 @@ fn to_xml_escapes_markup_in_names_and_text() {
         fdd.object_class(a).unwrap().semantics.as_deref(),
         Some("a < b && c > d, \"quoted\" \u{a9} line one\n   line two")
     );
-    assert!(fdd.transportation_by_name("T&T").is_some());
+    assert!(fdd.transportation_by_name("TT").is_some());
 
     let xml = fdd.to_xml();
-    assert!(xml.contains("<name>T&amp;T</name>"));
+    assert!(xml.contains("&lt;![CDATA[ not cdata ]]&gt;"));
     assert!(xml.contains("a &lt; b &amp;&amp; c &gt; d"));
     let mut again = Fdd::with_standard_mim();
     again.merge(&[parse_module("odd2.xml", xml.as_bytes()).unwrap()]).unwrap();

@@ -77,6 +77,7 @@
 //! ```
 #![warn(missing_docs)]
 
+mod check;
 mod error;
 mod fdd;
 mod ids;
