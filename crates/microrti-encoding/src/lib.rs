@@ -81,8 +81,8 @@
 //! the parts of a constructed datatype and none after the last part: a constructed datatype starts at a
 //! multiple of its own boundary, the largest of its parts, so offsets counted from the outermost value
 //! and from the start of the datatype give the same padding. [`ByteWriter`] and [`ByteReader`] keep
-//! track of the offset. Padding octets are zero; the standard does not say what a receiver does with
-//! other octets, and decoding refuses them ([`DecoderError::NonZeroPadding`]).
+//! track of the offset. Encoding writes zero padding, as 4.14.10 requires of the sender; the clause says
+//! nothing of a receiver that finds other octets there, and decoding ignores what padding holds.
 //!
 //! # Robustness
 //!

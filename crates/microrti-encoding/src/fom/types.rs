@@ -51,9 +51,10 @@ pub(crate) const MAX_BASIC_BITS: u32 = 1024;
 
 /// A basic representation (4.14.3) of any size up to [`MAX_BASIC_BITS`].
 ///
-/// A size that is not a multiple of 8 bits is padded with zero bits up to the next multiple of 8
-/// (4.14.10). Where the padding bits go is not said; here they are the most significant bits of the
-/// field in the byte order of the representation, so the value is the field read as an integer.
+/// A size that is not a multiple of 8 bits is padded with bits up to the next multiple of 8 (4.14.10),
+/// zeros when encoding, ignored when decoding. Where the padding bits go is not said; here they are the
+/// most significant bits of the field in the byte order of the representation, so the value is the field
+/// read as an integer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Scalar {
     pub kind: ScalarKind,

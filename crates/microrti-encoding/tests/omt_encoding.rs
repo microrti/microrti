@@ -383,14 +383,15 @@ fn basic_representations_of_any_size() {
         let error = codec.encode(name, &Value::from(value)).unwrap_err();
         assert!(matches!(error.reason(), Some(Reason::OutOfRange { .. })), "{name}: {error}");
     }
-    // A padding bit that is set: refused, whatever the value would be without it.
-    for (name, octets) in [("U12", &[0x1a, 0xbc][..]), ("S12", &[0xff, 0xff]), ("U4", &[0x1f])] {
-        let error = codec.decode(name, octets).unwrap_err();
-        assert_eq!(
-            error.reason(),
-            Some(&Reason::Decoder(DecoderError::NonZeroPadding { offset: 0 })),
-            "{name}"
-        );
+    // A padding bit that is set is ignored when decoding, like a padding octet: the value is the one the
+    // same octets give with zero padding bits.
+    let set_padding: [(&str, &[u8], Value); 3] = [
+        ("U12", &[0x1a, 0xbc], Value::from(0xabc)),
+        ("S12", &[0xff, 0xff], Value::from(-1)),
+        ("U4", &[0x1f], Value::from(15)),
+    ];
+    for (name, octets, value) in set_padding {
+        assert_eq!(codec.decode(name, octets).as_ref(), Ok(&value), "{name}");
     }
 
     // More than 64 bits: the octets as they travel.
@@ -402,17 +403,16 @@ fn basic_representations_of_any_size() {
     let mut hundred = vec![0x0f];
     hundred.extend([0xff; 12]);
     both_ways(&codec, "Opaque100", &Value::bytes(hundred.clone()), &hundred);
-    hundred[0] = 0x1f;
-    assert!(codec.encode("Opaque100", &Value::bytes(hundred.clone())).is_err());
-    assert_eq!(
-        codec.decode("Opaque100", &hundred).unwrap_err().reason(),
-        Some(&Reason::Decoder(DecoderError::NonZeroPadding { offset: 0 }))
-    );
+    let mut padded = hundred.clone();
+    padded[0] = 0x1f;
+    assert!(codec.encode("Opaque100", &Value::bytes(padded.clone())).is_err());
+    assert_eq!(codec.decode("Opaque100", &padded), Ok(Value::bytes(hundred)));
     let mut little = vec![0xff; 12];
     little.push(0x0f);
     both_ways(&codec, "Opaque100LE", &Value::bytes(little.clone()), &little);
-    little[12] = 0x10;
-    assert!(codec.decode("Opaque100LE", &little).is_err());
+    let mut padded = little.clone();
+    padded[12] = 0xff;
+    assert_eq!(codec.decode("Opaque100LE", &padded), Ok(Value::bytes(little)));
 
     // A size beyond what the codec resolves stays raw.
     assert!(codec.raw_reason("Huge").is_some_and(|reason| reason.contains("2048 bits")));
@@ -959,37 +959,39 @@ fn octet_boundary_of_constructed_types() {
     check(container, &expected);
 }
 
-/// 3.28: padding octets are zero; the standard says nothing of a receiver that finds other octets there,
-/// and all three layers refuse them, naming the first offending octet.
+/// Padding octets are written as zeros (4.14.10 asks them of the sender); the clause says nothing of a
+/// receiver that finds other octets there, and the typed layer and the dynamic containers ignore them:
+/// the value is the one the same octets give with zero padding, and it encodes back with zeros.
 #[test]
-fn non_zero_padding_is_refused() {
-    let good = [1, 0, 0, 0, 0, 0, 0, 2];
-    assert_eq!(
-        decode_from_slice_strict::<OctetThenInteger>(&good),
-        Ok(OctetThenInteger { octet: HLAoctet(1), integer: HLAinteger32BE(2) })
-    );
-    let bad = [1, 0, 9, 0, 0, 0, 0, 2];
-    assert_eq!(decode_from_slice::<OctetThenInteger>(&bad), Err(DecoderError::NonZeroPadding { offset: 2 }));
+fn non_zero_padding_is_ignored() {
+    let zero = [1, 0, 0, 0, 0, 0, 0, 2];
+    let value = OctetThenInteger { octet: HLAoctet(1), integer: HLAinteger32BE(2) };
+    let other = [1, 0xaa, 0xbb, 0xcc, 0, 0, 0, 2];
+    assert_eq!(decode_from_slice_strict::<OctetThenInteger>(&other), Ok(value.clone()));
+    assert_eq!(encode_to_vec(&value), zero);
     // After the count of a variable array of 64-bit elements.
-    let floats = [0, 0, 0, 1, 0, 0, 0, 1, 0x3f, 0xf0, 0, 0, 0, 0, 0, 0];
+    let floats = [0, 0, 0, 1, 0xff, 0xff, 0xff, 0xff, 0x3f, 0xf0, 0, 0, 0, 0, 0, 0];
+    assert_eq!(decode_from_slice_strict::<Vec<HLAfloat64BE>>(&floats), Ok(vec![HLAfloat64BE(1.0)]));
+    // Between the elements of a fixed array (the example of 4.14.10.4).
+    let mut pairs = EXAMPLE_4_OCTETS;
+    pairs[5..8].copy_from_slice(&[0xee, 0xee, 0xee]);
     assert_eq!(
-        decode_from_slice::<Vec<HLAfloat64BE>>(&floats),
-        Err(DecoderError::NonZeroPadding { offset: 7 })
+        decode_from_slice_strict::<[IntegerThenOctet; 2]>(&pairs),
+        decode_from_slice_strict::<[IntegerThenOctet; 2]>(&EXAMPLE_4_OCTETS)
     );
-    // Between the elements of a fixed array.
-    let pairs = [1, 0, 0, 0, 0, 0, 0, 2, 3, 0, 0, 1, 0, 0, 0, 4];
-    assert_eq!(
-        decode_from_slice::<[OctetThenInteger; 2]>(&pairs),
-        Err(DecoderError::NonZeroPadding { offset: 11 })
-    );
+    assert!(decode_from_slice_strict::<[IntegerThenOctet; 2]>(&pairs).is_ok());
     // After the discriminant of a variant record.
-    let variant = [2, 0, 0, 0, 0, 0, 0, 0x80, 0x3f, 0xf0, 0, 0, 0, 0, 0, 0];
-    assert_eq!(decode_from_slice::<OctetOrFloat>(&variant), Err(DecoderError::NonZeroPadding { offset: 7 }));
+    let variant = [2, 1, 2, 3, 4, 5, 6, 7, 0x3f, 0xf0, 0, 0, 0, 0, 0, 0];
+    assert_eq!(
+        decode_from_slice_strict::<OctetOrFloat>(&variant),
+        Ok(OctetOrFloat::Float(HLAfloat64BE(1.0)))
+    );
 
     let mut dynamic = HLAfixedRecord::new().with(HLAoctet(0)).with(HLAinteger32BE(0));
-    assert_eq!(dynamic.decode_slice(&bad), Err(DecoderError::NonZeroPadding { offset: 2 }));
-    dynamic.decode_slice_strict(&good).unwrap();
+    dynamic.decode_slice_strict(&other).unwrap();
+    assert_eq!(dynamic.get_as::<HLAoctet>(0), Some(&HLAoctet(1)));
     assert_eq!(dynamic.get_as::<HLAinteger32BE>(1), Some(&HLAinteger32BE(2)));
+    assert_eq!(dynamic.to_bytes(), Ok(zero.to_vec()));
 }
 
 /// 3.28: the same rules through the FOM codec.
@@ -1017,12 +1019,27 @@ fn constructed_types_in_the_fom_codec_follow_4_14_10() {
     expected.extend([0x3f, 0xf0, 0, 0, 0, 0, 0, 0]);
     both_ways(&codec, "Container", &container, &expected);
 
-    let error = codec.decode("OctetThenInteger", &[1, 0, 9, 0, 0, 0, 0, 2]).unwrap_err();
-    assert_eq!(error.reason(), Some(&Reason::Decoder(DecoderError::NonZeroPadding { offset: 2 })));
-    let error =
-        codec.decode("Container", &[0xaa, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0xbb, 0, 1, 0]).unwrap_err();
-    assert_eq!(error.reason(), Some(&Reason::Decoder(DecoderError::NonZeroPadding { offset: 14 })));
-    assert_eq!(error.path(), Some("Container.Inner.Value"));
+    // Padding that is not zero is ignored when decoding; encoding writes zeros again.
+    let mut other = expected.clone();
+    other[1..8].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7]);
+    other[13..16].copy_from_slice(&[0xff, 0xff, 0xff]);
+    assert_eq!(codec.decode("Container", &other).as_ref(), Ok(&container));
+    let pair = Value::record([("Octet", Value::Octet(1)), ("Integer", Value::from(2))]);
+    assert_eq!(codec.decode("OctetThenInteger", &[1, 9, 9, 9, 0, 0, 0, 2]).as_ref(), Ok(&pair));
+    assert_eq!(codec.encode("OctetThenInteger", &pair), Ok(vec![1, 0, 0, 0, 0, 0, 0, 2]));
+}
+
+/// The MOM goes through the FOM codec: an attribute handle list whose first handle of one octet is
+/// followed by padding that is not zero decodes as the same list with zero padding.
+#[cfg(feature = "fom")]
+#[test]
+fn non_zero_padding_in_a_mom_value_is_ignored() {
+    let codec = mim();
+    let zero = [0, 0, 0, 2, 0, 0, 0, 1, 7, 0, 0, 0, 0, 0, 0, 1, 8];
+    let other = [0, 0, 0, 2, 0, 0, 0, 1, 7, 0xaa, 0xbb, 0xcc, 0, 0, 0, 1, 8];
+    let list = Value::array([Value::handle([7u8]), Value::handle([8u8])]);
+    both_ways(&codec, "HLAattributeHandleList", &list, &zero);
+    assert_eq!(codec.decode("HLAattributeHandleList", &other), Ok(list));
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -1137,10 +1154,10 @@ fn variant_record_example_of_4_14_10_2() {
     check(Example2::Pair(TwoOctets { first: HLAoctet(5), second: HLAoctet(6) }), &[2, 0, 0, 0, 5, 6]);
     check(Example2::Nothing, &[3]);
     assert_eq!(Example2::OCTET_BOUNDARY, 4);
-    assert!(matches!(
-        decode_from_slice::<Example2>(&[2, 0, 0, 1, 5, 6]),
-        Err(DecoderError::NonZeroPadding { .. })
-    ));
+    assert_eq!(
+        decode_from_slice_strict::<Example2>(&[2, 0, 0, 1, 5, 6]),
+        Ok(Example2::Pair(TwoOctets { first: HLAoctet(5), second: HLAoctet(6) }))
+    );
 
     let mut dynamic = HLAvariantRecord::new(HLAoctet(0));
     dynamic.set_variant(HLAoctet(1), HLAinteger32BE(0x0102_0304)).unwrap();

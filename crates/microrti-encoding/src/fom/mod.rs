@@ -49,18 +49,20 @@
 //! bits), the octets as they travel (`Bytes`) above. A size that is no multiple of 8 bits takes the next
 //! multiple of 8 and its octet boundary is the smallest power of two that holds it (IEEE 1516.2
 //! 4.14.10); the clause does not say where the padding bits go, here they are the most significant bits
-//! of the field, and they must be zero. Sizes above 1024 bits are raw. The layout rules, padding
+//! of the field, written as zeros and ignored when read. Sizes above 1024 bits are raw. The layout rules, padding
 //! included, are those of the typed layer of this crate; `HLAextendableVariantRecord` uses the layout of
 //! the [`extendable`](crate::extendable) module.
 //!
 //! IEEE 1516.2 says how values are laid out, not what a receiver does with octets that break the rules.
-//! Decoding refuses what breaks the layout (padding that is not zero, a negative count or length, an
-//! alternative that does not fill its announced length, a discriminant of an `HLAvariantRecord` that
-//! is no enumerator and has no `HLAother`), and is lenient where the octets are well formed but the
-//! value is outside the FOM: a number that is no enumerator becomes an `Enum` without name, an element
-//! count outside the cardinality range of a variable array is accepted. Encoding rejects both. An
-//! enumerator that no alternative of an `HLAvariantRecord` names is the discriminant alone (4.14.10.2):
-//! a `Variant` without alternative and without value. Encoding accepts the obvious substitutes: an
+//! Decoding ignores what padding octets and padding bits hold (4.14.10 asks zeros of the sender only;
+//! encoding writes zeros), refuses what makes the layout unreadable (a negative count or length, an
+//! alternative that does not fill its announced length), and is lenient where the octets are well
+//! formed but the value is outside the FOM: a number that is no enumerator becomes an `Enum` without
+//! name, an element count outside the cardinality range of a variable array is accepted. Encoding
+//! rejects both. A discriminant of an `HLAvariantRecord` that is no enumerator and has no `HLAother` is
+//! refused. An enumerator that no alternative of an `HLAvariantRecord` names is the discriminant alone
+//! (4.14.10.2): a `Variant` without alternative and without value. Encoding accepts the obvious
+//! substitutes: an
 //! enumerator given as a name (`String`) or a number (`Integer`), an integer where a float or an octet
 //! is needed, a one-character string for a character, record fields in any order.
 //!

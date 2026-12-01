@@ -30,7 +30,8 @@ fn invalid(at: usize, detail: String) -> Fail {
 }
 
 /// Reads the octets of a scalar of at most 64 bits; returns where they start and their value, zero
-/// extended. Padding bits, the most significant ones of a size that is no multiple of 8, must be zero.
+/// extended. Padding bits, the most significant ones of a size that is no multiple of 8, are ignored
+/// like padding octets (4.14.10 requires zeros of the sender only).
 fn take_bits(scalar: Scalar, reader: &mut ByteReader<'_>) -> Result<(usize, u64), Fail> {
     align(reader, scalar.boundary)?;
     let at = reader.position();
@@ -44,23 +45,19 @@ fn take_bits(scalar: Scalar, reader: &mut ByteReader<'_>) -> Result<(usize, u64)
         wide[8 - size..].copy_from_slice(octets);
         u64::from_be_bytes(wide)
     };
-    if scalar.bits < 64 && value >> scalar.bits != 0 {
-        return Err(Fail::decoder(at, DecoderError::NonZeroPadding { offset: at }));
-    }
+    let value = if scalar.bits < 64 { value & ((1u64 << scalar.bits) - 1) } else { value };
     Ok((at, value))
 }
 
-/// Reads the octets of a scalar of more than 64 bits as they are; the padding bits must be zero.
+/// Reads the octets of a scalar of more than 64 bits as they travel, with its padding bits cleared.
 fn take_opaque(scalar: Scalar, reader: &mut ByteReader<'_>) -> Result<Vec<u8>, Fail> {
     align(reader, scalar.boundary)?;
-    let at = reader.position();
-    let octets = take(reader, scalar.size)?;
-    let most_significant = if scalar.little { octets.last() } else { octets.first() };
-    let padding = scalar.padding_bits();
-    if padding > 0 && most_significant.is_some_and(|octet| octet >> (8 - padding) != 0) {
-        return Err(Fail::decoder(at, DecoderError::NonZeroPadding { offset: at }));
+    let mut octets = take(reader, scalar.size)?.to_vec();
+    let most_significant = if scalar.little { octets.last_mut() } else { octets.first_mut() };
+    if let Some(octet) = most_significant {
+        *octet &= 0xff >> scalar.padding_bits();
     }
-    Ok(octets.to_vec())
+    Ok(octets)
 }
 
 /// The integer a scalar carries: the sign bit of a signed representation is its most significant bit.

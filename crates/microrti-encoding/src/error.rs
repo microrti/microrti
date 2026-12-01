@@ -115,13 +115,6 @@ pub enum DecoderError {
         /// Octets the alternative datatype consumed.
         consumed: usize,
     },
-    /// A padding octet, or a padding bit of a representation whose size is no multiple of 8 bits, is not
-    /// zero. Padding is always zero (IEEE 1516.2 4.14.10).
-    #[error("padding at offset {offset} is not zero")]
-    NonZeroPadding {
-        /// Offset of the octet that holds the padding, from the start of the outermost value.
-        offset: usize,
-    },
     /// Octets are left after the value (strict decoding only).
     #[error("{count} trailing octet(s) after the value")]
     TrailingBytes {
