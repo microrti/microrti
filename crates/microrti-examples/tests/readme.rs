@@ -34,7 +34,15 @@ fn the_rid_of_the_readme_is_accepted_by_the_server() {
     let listeners = rid.listeners.expect("listeners");
     let transports: Vec<&str> = listeners.iter().map(|listener| listener.transport.as_str()).collect();
     assert_eq!(transports, ["tcp", "tls", "wss"]);
-    assert_eq!((rid.rti_timeout_heart, rid.rti_timeout_purge), (Some(60.0), Some(300.0)));
+    assert_eq!((rid.rti_timeout_heart, rid.rti_timeout_purge), (Some(180.0), Some(300.0)));
+    // Tables 31 and 32: an idle federate sends a heartbeat every FED_INT_HEART. A heartbeat timeout of
+    // the RTI that leaves no room for it turns idle sessions inactive.
+    let heartbeat = microrti_client::fedpro::FedProOptions::default().fed_int_heart.as_secs_f64();
+    let timeout = rid.rti_timeout_heart.unwrap_or_default();
+    assert!(
+        timeout >= 2.0 * heartbeat,
+        "rti_timeout_heart {timeout} s is too close to FED_INT_HEART {heartbeat} s"
+    );
     assert_eq!(rid.authorization.enabled, Some(true));
     assert_eq!(rid.authorization.password_env.as_deref(), Some("MICRORTI_PASSWORD"));
 }
