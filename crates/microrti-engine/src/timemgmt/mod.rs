@@ -118,22 +118,30 @@
 //!   8.1.6 holds back the grant, not the messages: nothing can come below them any more, so Time
 //!   Advance Request (Available) still delivers the messages up to the requested time, and Next Message
 //!   Request (Available) the next message, as 8.8 to 8.11 and Table 1 require before a grant. This is
-//!   also what happens when the last other time-regulating federate leaves while a request waits.
+//!   also what happens when the last other time-regulating federate leaves while a request waits. The
+//!   implicit advance of 8.2 delivers no timestamp-order message in that state, unlike an explicit Time
+//!   Advance Request Available to the same time: 8.2 lets the federate receive messages during it and
+//!   does not require them. It matters only when a federate that has left regulation left messages
+//!   behind.
 //! * Messages that are final are delivered while Time Advance Request (Available) still waits for its
 //!   grant. A message stamped GALT is not final: the federate GALT comes from can still send with that
 //!   timestamp, and a message that goes behind the others of its timestamp would be delivered before
 //!   them. It waits until GALT has passed it, or for the grant of a request that takes it (8.9). For
 //!   the federates that were time-regulating before the first message of a timestamp was delivered,
 //!   what a federate receives at that timestamp through Time Advance Request or Next Message Request
-//!   then does not depend on the moment of its request. Two exceptions: a federate that becomes
+//!   then does not depend on the moment of its request. Exceptions: a federate that becomes
 //!   time-regulating later is admitted where it cannot send below what the constrained federates have
-//!   received (8.2), which can be that very timestamp; and GALT never passes the final time (8.1.1), so
-//!   messages with the final time do not wait. The cost is latency: a message stamped with the logical
-//!   time of its sender plus its lookahead reaches a receiver that waits for a grant only when the
-//!   promise of the sender passes that timestamp, at its next request to advance in practice, or when
-//!   it stops being time-regulating. The condition of a grant of Time Advance Request (Available) does
-//!   not depend on what was delivered, so this delays no grant. Receive-order messages are delivered
-//!   during the implicit advance of 8.2.
+//!   received (8.2), which can be that very timestamp; GALT never passes the final time (8.1.1), so
+//!   messages with the final time do not wait; and the receive-order deletions of a resign directive
+//!   (4.12) make a federate that has not received the updates of those instances yet drop them
+//!   (6.11.3 c), so what it receives then depends on when the resignation arrives. The cost is
+//!   latency: a message stamped with the logical time of its sender plus its lookahead reaches a
+//!   receiver that waits for a grant only when GALT passes that timestamp, that is when every
+//!   time-regulating federate that could still send with it has asked to advance beyond it or stopped
+//!   being time-regulating (with one other time-regulating federate, at the next request of the
+//!   sender). The condition of a grant of Time Advance Request (Available) does not depend on what was
+//!   delivered, so this delays no grant. Receive-order messages are delivered during the implicit
+//!   advance of 8.2.
 //! * Request Retraction † goes only to federates with an accepted delivery. This is a precision
 //!   policy; 8.23 requires that a retracted copy never be delivered, but permits spurious notices.
 //!   A handle whose message has been passed or retracted answers `MessageCanNoLongerBeRetracted`;

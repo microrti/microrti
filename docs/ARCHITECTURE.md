@@ -311,17 +311,21 @@ execution of the experiment.
 Not reproducible, by nature: the order of receive-order messages, the handles of federates and object
 instances (given in order of arrival), whatever the wall clock drives (MOM periodic reports, update rate
 reduction, timeouts). This includes the Remove Object Instance callbacks of a federate that resigns or
-is lost (4.12): they are receive-order messages, so a federate that asks to advance only after them drops
-the updates of those instances still in its queue (6.11.3 c). Not covered by the test: Time Advance
+is lost (4.12): they are receive-order messages and take effect when they are sent, so a federate drops
+the updates of those instances that are still in its queue and not due yet (6.11.3 c), because it has not
+asked to advance that far or because another time-regulating federate holds its GALT below them. Which
+updates it receives then depends on the order in which the resignation and the calls of the other
+federates reach the RTI; the condition "stays so" above excludes it. Not covered by the test: Time Advance
 Request Available, Next Message Request Available and Flush Queue Request, which by definition deliver
 messages of a timestamp at which more can follow (8.9, 8.11, 8.12); messages with the final logical time,
 which GALT never passes (8.1.1); zero lookahead; save and restore; ownership transfer; DDM.
 
 The price is latency. A federate waiting for the grant of a Time Advance Request receives a message
-stamped with its GALT only when no more can follow at that timestamp: when the federate GALT comes from
-asks to advance, or stops being time-regulating, and at the latest before the grant (8.8). A message
-stamped with the logical time of its sender plus its lookahead thus arrives one request of the sender
-later than it could. No grant comes later for it, since the condition of a grant does not depend on what
+stamped with its GALT only when no more can follow at that timestamp, that is when GALT passes it: when
+the federates that could still send with that timestamp ask to advance beyond it or stop being
+time-regulating, and at the latest before the grant (8.8). A message stamped with the logical time of its
+sender plus its lookahead thus arrives at least one request of the sender later than it could. No grant
+comes later for it, since the condition of a grant does not depend on what
 was delivered, and federates that wait for the answer of each other through their requests keep
 advancing (`two_federates_that_wait_for_the_answer_of_each_other_keep_advancing` in
 `timemgmt/tests/held.rs`, with each of the four advance services). A federate that stays in the Time
