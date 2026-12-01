@@ -135,7 +135,8 @@ impl ClientSession {
     /// Connects to the RTI and establishes a session with protocol version 1 (Figure 27).
     ///
     /// Fails when the connection cannot be established, when the RTI refuses the session
-    /// ([`FedProError::SessionRefused`]) or when it answers with anything but a new session status.
+    /// ([`FedProError::SessionRefused`]) or when it answers with anything but a new session status with a
+    /// valid header (session identifier and sequence number, 12.13.4.6 a) 8).
     pub async fn connect(config: ClientConfig) -> Result<(ClientSession, CallbackStream), FedProError> {
         config.validate()?;
         let (stream, session_id, counter) = start_session(&config).await?;
@@ -482,6 +483,11 @@ async fn start_session(config: &ClientConfig) -> Result<(MessageStream, u64, Seq
                     if frame.session_id == NO_SESSION_ID {
                         Err(FedProError::Protocol(
                             "CTRL_NEW_SESSION_STATUS reports success without a session id".into(),
+                        ))
+                    } else if frame.sequence_number.is_none() {
+                        // 12.13.4.6 a) 8: only CTRL_NEW_SESSION is exempt from the sequence number check.
+                        Err(FedProError::Protocol(
+                            "CTRL_NEW_SESSION_STATUS with an invalid sequence number".into(),
                         ))
                     } else {
                         Ok((stream, frame.session_id, counter))
