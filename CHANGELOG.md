@@ -7,6 +7,8 @@ for what counts as a breaking change.
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-01
+
 ### Fixed
 
 - Create Federation Execution reads an empty logical time implementation name as "not provided" and uses
