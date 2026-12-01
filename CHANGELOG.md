@@ -7,6 +7,44 @@ for what counts as a breaking change.
 
 ## [Unreleased]
 
+### Changed
+
+- The automatic resign directive of a federation execution whose FOM modules leave it unspecified is now
+  CancelThenDeleteThenDivest, as IEEE 1516.2-2025 4.13.3 requires (it was No Action): a lost federate's
+  object instances are deleted unless a module or the federate chooses another directive. As before, the
+  switches table is final after Create Federation Execution (IEEE 1516.1-2025 4.1.4.1): when the Create
+  modules leave the directive unspecified, a Join module that gives No Action, or an
+  `automaticResignAction` element without `resignAction` (No Action is the default of the schema), is
+  now rejected with InconsistentFOM.
+- FOM modules are checked against more rules of IEEE 1516.2-2025 and rejected with InvalidFOM (a defect
+  of the module itself) or InconsistentFOM (a defect with the other modules or the current FDD): the
+  naming rules of 3.3.1 for every defined name (XML name, no period, no colon, "NA" reserved; the
+  reservation of names beginning with "hla" is not checked), the value when unspecified of a dimension
+  within its upper bound, update rates greater than zero, enumerator values that are integers within the
+  representation and map to one enumerator, array cardinalities, discriminant sets of variant records
+  (an enumerator selects one alternative, a range names its bounds in the order of definition), the
+  kinds of the data types a data type refers to and cycles among them, the referenced attribute of
+  reference data types, and an interaction class with a publish/subscribe indicator but without
+  transportation and order.
+- **Wire format of `HLAextendableVariantRecord` (`microrti-encoding`)**: the padding after the
+  encoded_length field is now always written, as IEEE 1516.2 4.14.10.3 equation (4) computes it, also when
+  the length is 0. This only changes records whose discriminant has more than four octets (64-bit
+  enumerations) and that carry no alternative: 0.1.2 wrote 12 octets for the record, this version writes
+  16. Decoding still accepts the 0.1.2 form at the end of the input or before fewer than four octets;
+  followed by more, those octets are read as padding.
+- `HLAextendableVariantRecord`: the encoded_length field is an `HLAinteger32BE` (it was handled as
+  unsigned): a negative length is refused, and no alternative longer than `i32::MAX` octets is encoded.
+
+### Fixed
+
+- `microrti-encoding`, against IEEE 1516.2 4.14: the FOM-driven codec resolves basic data
+  representations of any size up to 1024 bits with the octet boundary of 4.14.10 (only 8, 16, 32 and
+  64 bits were, so the 24-bit example of 4.14.10.5 stayed raw); a discriminant of an `HLAvariantRecord`
+  that no alternative applies to, including a number that another module added to its enumerated type,
+  is encoded and decoded as the discriminant alone (4.14.10.2), it was refused; alternatives that another FOM module adds to an `HLAextendableVariantRecord` enumerator
+  declared without data are passed on in every layer instead of failing; an alternative of octet boundary
+  above 8 is refused for `HLAextendableVariantRecord`.
+
 ## [0.1.2] - 2026-12-01
 
 ### Fixed

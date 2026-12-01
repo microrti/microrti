@@ -292,10 +292,14 @@ fn class_without_full_definition_is_rejected() {
     assert_rejected(&body, &["objectClass HLAobjectRoot.Ghost", "no full definition"]);
     let body = interactions(&interaction_scaffold("Ghost", &parameter("P")));
     assert_rejected(&body, &["interactionClass HLAinteractionRoot.Ghost", "no full definition"]);
-    // Sharing alone does not define an interaction class: transportation and order are needed.
+    // Sharing alone does not define an interaction class: transportation and order are needed. With
+    // sharing the description is a regular one (IEEE 1516.2-2025 clause 3), which 4.6.2 requires to have
+    // transportation and order: the module is invalid on its own.
     let body =
         interactions("<interactionClass><name>Ghost</name><sharing>Publish</sharing></interactionClass>");
-    assert_rejected(&body, &["interactionClass HLAinteractionRoot.Ghost", "no full definition"]);
+    let error = parse_module("late.xml", doc(&body).as_bytes()).expect_err("sharing without transportation");
+    assert_eq!(error.kind(), ExceptionKind::InvalidFOM, "{error}");
+    assert!(error.to_string().contains("interactionClass HLAinteractionRoot.Ghost"), "{error}");
 }
 
 #[test]

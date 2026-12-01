@@ -29,26 +29,41 @@ fn invalid(at: usize, detail: String) -> Fail {
     Fail::new(at, Reason::InvalidValue { detail })
 }
 
-/// Reads the octets of a scalar; returns where they start and their value, zero extended.
+/// Reads the octets of a scalar of at most 64 bits; returns where they start and their value, zero
+/// extended. Padding bits, the most significant ones of a size that is no multiple of 8, are ignored
+/// like padding octets (4.14.10 requires zeros of the sender only).
 fn take_bits(scalar: Scalar, reader: &mut ByteReader<'_>) -> Result<(usize, u64), Fail> {
-    align(reader, scalar.size)?;
+    align(reader, scalar.boundary)?;
     let at = reader.position();
     let size = scalar.size.min(8);
     let octets = take(reader, size)?;
     let mut wide = [0u8; 8];
-    if scalar.little {
+    let value = if scalar.little {
         wide[..size].copy_from_slice(octets);
-        Ok((at, u64::from_le_bytes(wide)))
+        u64::from_le_bytes(wide)
     } else {
         wide[8 - size..].copy_from_slice(octets);
-        Ok((at, u64::from_be_bytes(wide)))
-    }
+        u64::from_be_bytes(wide)
+    };
+    let value = if scalar.bits < 64 { value & ((1u64 << scalar.bits) - 1) } else { value };
+    Ok((at, value))
 }
 
-/// The integer a scalar carries.
+/// Reads the octets of a scalar of more than 64 bits as they travel, with its padding bits cleared.
+fn take_opaque(scalar: Scalar, reader: &mut ByteReader<'_>) -> Result<Vec<u8>, Fail> {
+    align(reader, scalar.boundary)?;
+    let mut octets = take(reader, scalar.size)?.to_vec();
+    let most_significant = if scalar.little { octets.last_mut() } else { octets.first_mut() };
+    if let Some(octet) = most_significant {
+        *octet &= 0xff >> scalar.padding_bits();
+    }
+    Ok(octets)
+}
+
+/// The integer a scalar carries: the sign bit of a signed representation is its most significant bit.
 fn integer_of(scalar: Scalar, bits: u64) -> i128 {
     if scalar.kind == ScalarKind::Signed {
-        let shift = 64 - 8 * scalar.size.min(8);
+        let shift = 64 - scalar.bits.min(64);
         i128::from(((bits << shift) as i64) >> shift)
     } else {
         i128::from(bits)
@@ -56,7 +71,10 @@ fn integer_of(scalar: Scalar, bits: u64) -> i128 {
 }
 
 fn decode_scalar(scalar: Scalar, reader: &mut ByteReader<'_>) -> Result<Value, Fail> {
-    let (at, bits) = take_bits(scalar, reader)?;
+    let (at, bits) = match scalar.kind {
+        ScalarKind::Opaque => return take_opaque(scalar, reader).map(Value::Bytes),
+        _ => take_bits(scalar, reader)?,
+    };
     match scalar.kind {
         ScalarKind::Signed | ScalarKind::Unsigned => Ok(Value::Integer(integer_of(scalar, bits))),
         ScalarKind::Octet => Ok(Value::Octet(bits as u8)),
@@ -70,6 +88,8 @@ fn decode_scalar(scalar: Scalar, reader: &mut ByteReader<'_>) -> Result<Value, F
             Some(character) => Ok(Value::Char(character)),
             None => Err(invalid(at, format!("the code unit {bits:#06x} is a surrogate, not a character"))),
         },
+        // Returned above.
+        ScalarKind::Opaque => Ok(Value::Bytes(Vec::new())),
     }
 }
 
@@ -225,7 +245,6 @@ impl TypeTable {
         } else {
             align(reader, node.boundary)?;
         }
-        let at = reader.position();
         let (discriminant, entry) = decode_enumerator(enumeration, reader)
             .map_err(|fail| fail.inside(format!(".{}", info.discriminant_name)))?;
         let alternative = entry
@@ -240,16 +259,24 @@ impl TypeTable {
             let (name, value) = match alternative {
                 Some(alternative) => {
                     let value = match alternative.node {
-                        Some(alternative_node) => Some(
-                            self.decode(alternative_node, window.reader())
-                                .map_err(|fail| fail.inside(alternative.segment()))?,
-                        ),
-                        None => None,
+                        Some(alternative_node) => {
+                            let value = self
+                                .decode(alternative_node, window.reader())
+                                .map_err(|fail| fail.inside(alternative.segment()))?;
+                            let end = window.reader().position();
+                            window
+                                .finish()
+                                .map_err(|error| Fail::decoder(end, error).inside(alternative.segment()))?;
+                            Some(value)
+                        }
+                        // No data here, but octets arrive: another FOM module gives this enumerator an
+                        // alternative (annex C merges them). They are kept as they are, as by the typed
+                        // layer and the dynamic container.
+                        None => {
+                            let octets = window.into_bytes();
+                            (!octets.is_empty()).then_some(Value::Raw(octets))
+                        }
                     };
-                    let end = window.reader().position();
-                    window
-                        .finish()
-                        .map_err(|error| Fail::decoder(end, error).inside(alternative.segment()))?;
                     (alternative.name.clone(), value)
                 }
                 // An alternative this FDD does not define: its octets are kept as they are.
@@ -261,9 +288,17 @@ impl TypeTable {
             return Ok(Value::Variant(Box::new(VariantValue { discriminant, alternative: name, value })));
         }
 
+        // When no alternative applies to the value of the discriminant, the record is the discriminant
+        // alone (4.14.10.2). That is the case of an enumerator that no row names and, without HLAother,
+        // of a number that no enumerator has here: annex C lets other FOM modules add enumerators, and
+        // all modules give an HLAvariantRecord the same alternatives (4.14.8), so such an enumerator
+        // has none of its own.
         let Some(alternative) = alternative else {
-            let detail = format!("the discriminant {discriminant} selects no alternative of {}", node.name);
-            return Err(Fail::new(at, Reason::Alternative { detail }));
+            return Ok(Value::Variant(Box::new(VariantValue {
+                discriminant,
+                alternative: None,
+                value: None,
+            })));
         };
         let value = match alternative.node {
             Some(alternative_node) => {

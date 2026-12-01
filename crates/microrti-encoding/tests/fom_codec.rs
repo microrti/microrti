@@ -1593,11 +1593,17 @@ fn basic_representations_by_size_endian_and_interpretation() {
         let error = codec.encode(name, &Value::from(value)).unwrap_err();
         assert!(matches!(error.reason(), Some(Reason::OutOfRange { .. })), "{error}");
     }
-    // A size the codec has no rule for: the value stays raw, and so does an array of such values.
-    assert_eq!(codec.raw_reason("Wide128"), Some("a basic representation of 128 bits is not supported"));
-    assert_eq!(codec.decode("Wide128", &[1, 2, 3]), Ok(Value::raw([1u8, 2, 3])));
-    assert!(codec.raw_reason("Wides").is_some_and(|reason| reason.contains("Wide128")));
-    assert_eq!(codec.octet_boundary("Wide128"), Some(1));
+    // More than 64 bits: 16 octets at the octet boundary 16 (IEEE 1516.2 4.14.10), kept as octets, and an
+    // array of such values resolves too: its count is followed by 12 octets of padding.
+    assert_eq!(codec.raw_reason("Wide128"), None);
+    assert_eq!(codec.octet_boundary("Wide128"), Some(16));
+    let wide: Vec<u8> = (1..=16).collect();
+    assert_eq!(codec.decode("Wide128", &wide), Ok(Value::bytes(wide.clone())));
+    assert!(codec.decode("Wide128", &[1, 2, 3]).is_err());
+    assert_eq!(codec.raw_reason("Wides"), None);
+    let mut wides = vec![0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    wides.extend(&wide);
+    assert_eq!(codec.encode("Wides", &Value::array([Value::bytes(wide)])), Ok(wides));
 }
 
 #[test]
@@ -1652,10 +1658,15 @@ fn enumerators_by_name_and_by_number() {
 
     // An enumerator with several values, and a value written in hexadecimal.
     let levels = FomCodec::new(&fdd_with(
-        "<dataTypes><enumeratedDataTypes><enumeratedData><name>Level</name>\
+        "<dataTypes><basicDataRepresentations><basicData><name>U8</name><size>8</size>\
+         <interpretation>Integer in the range [0, 255]</interpretation><endian>Big</endian></basicData>\
+         </basicDataRepresentations><enumeratedDataTypes><enumeratedData><name>Level</name>\
          <representation>HLAunsignedInteger8</representation>\
          <enumerator><name>Low</name><value>1</value><value>2</value></enumerator>\
          <enumerator><name>High</name><value>0x10</value></enumerator>\
+         </enumeratedData>\
+         <enumeratedData><name>Small</name><representation>U8</representation>\
+         <enumerator><name>Fits</name><value>255</value></enumerator>\
          <enumerator><name>TooHigh</name><value>256</value></enumerator>\
          </enumeratedData></enumeratedDataTypes></dataTypes>",
     ))
@@ -1666,6 +1677,13 @@ fn enumerators_by_name_and_by_number() {
     assert_eq!(levels.decode("Level", &[16]), Ok(Value::enumerator_with("High", 16)));
     for value in [Value::enumerator_with("Low", 3), Value::enumerator("TooHigh"), Value::from(256)] {
         let error = levels.encode("Level", &value).unwrap_err();
+        assert!(matches!(error.reason(), Some(Reason::UnknownEnumerator { .. })), "{error}");
+    }
+    // The FOM reader refuses a value outside a predefined representation (IEEE 1516.2-2025 4.14.5), but
+    // not outside a user-defined one, whose range it does not know: the codec refuses to encode it.
+    assert_eq!(levels.encode("Small", &Value::enumerator("Fits")), Ok(vec![255]));
+    for value in [Value::enumerator("TooHigh"), Value::from(256)] {
+        let error = levels.encode("Small", &value).unwrap_err();
         assert!(matches!(error.reason(), Some(Reason::UnknownEnumerator { .. })), "{error}");
     }
 }
@@ -1682,7 +1700,7 @@ fn arrays_follow_their_cardinality_and_encoding() {
         .array("Digest", "HLAbyte", "4", "HLAfixedArray")
         .array("Floats", "HLAfloat64BE", "Dynamic", "HLAvariableArray")
         .array("Open", "HLAfloat64BE", "Dynamic", "HLAfixedArray")
-        .array("Odd", "HLAinteger32BE", "lots", "HLAvariableArray")
+        .array("Odd", "HLAinteger32BE", "99999999999999999999999", "HLAvariableArray")
         .codec();
     let check = |name: &str, value: Value, expected: &[u8]| {
         assert_eq!(codec.encode(name, &value).as_deref(), Ok(expected), "{name}: {value}");
@@ -1732,7 +1750,9 @@ fn arrays_follow_their_cardinality_and_encoding() {
     assert_eq!(codec.octet_boundary("Floats"), Some(8));
 
     assert_eq!(codec.raw_reason("Open"), Some("HLAfixedArray needs a fixed cardinality, not 'Dynamic'"));
-    assert_eq!(codec.raw_reason("Odd"), Some("the cardinality 'lots' is not understood"));
+    // A cardinality the FOM reader accepts (digits, IEEE 1516.2-2025 4.14.6) but no memory could hold.
+    // (A cardinality such as 'lots' does not reach the codec: the reader refuses the module.)
+    assert_eq!(codec.raw_reason("Odd"), Some("the cardinality '99999999999999999999999' is not understood"));
 }
 
 #[test]
@@ -1990,9 +2010,13 @@ fn hostile_input_never_panics() {
     assert!(decoded > 1000, "only {decoded} inputs decoded");
 
     // Lengths that promise more than there is.
-    let huge_alternative = [0, 0, 0, 1, 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 1];
+    let huge_alternative = [0, 0, 0, 1, 0x7f, 0xff, 0xff, 0xff, 0, 0, 0, 1];
     let error = codec.decode("DrinkGarnish", &huge_alternative).unwrap_err();
     assert!(matches!(error.reason(), Some(Reason::Decoder(DecoderError::Truncated { .. }))), "{error}");
+    // The length is an HLAinteger32BE (IEEE 1516.2 4.14.10.3): with the high bit set it is negative.
+    let negative = [0, 0, 0, 1, 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 1];
+    let error = codec.decode("DrinkGarnish", &negative).unwrap_err();
+    assert!(matches!(error.reason(), Some(Reason::Decoder(DecoderError::InvalidValue { .. }))), "{error}");
     // An alternative that does not fill the length it announces.
     let error = codec.decode("DrinkGarnish", &[0, 0, 0, 1, 0, 0, 0, 6, 0, 0, 0, 1, 0, 0]).unwrap_err();
     assert_eq!(error.path(), Some("DrinkGarnish.HasSaltRim"));
@@ -2008,12 +2032,24 @@ fn hostile_input_never_panics() {
         &[("A", "Number", "HLAinteger32BE")],
     );
     let strict = tables.codec();
+    // No alternative applies to B, an enumerator that no row names, nor to 3, a number that another
+    // module may have added to Kind (annex C): the discriminant alone (IEEE 1516.2 4.14.10.2), so the four
+    // octets after it are trailing.
     for discriminant in [2, 3] {
         let error = strict.decode("Strict", &[0, 0, 0, discriminant, 0, 0, 0, 1]).unwrap_err();
-        assert!(matches!(error.reason(), Some(Reason::Alternative { .. })), "{error}");
-        assert_eq!(error.offset(), Some(0));
+        assert_eq!(
+            error.reason(),
+            Some(&Reason::Decoder(DecoderError::TrailingBytes { count: 4 })),
+            "{error}"
+        );
     }
-    let error = strict.encode("Strict", &Value::variant("B", None)).unwrap_err();
+    let bare = Value::variant(Enumerator::new("B", 2), None);
+    assert_eq!(strict.decode("Strict", &[0, 0, 0, 2]), Ok(bare));
+    let unknown = Value::variant(Enumerator::numbered(3), None);
+    assert_eq!(strict.decode("Strict", &[0, 0, 0, 3]), Ok(unknown.clone()));
+    assert_eq!(strict.encode("Strict", &unknown), Ok(vec![0, 0, 0, 3]));
+    assert_eq!(strict.encode("Strict", &Value::variant("B", None)), Ok(vec![0, 0, 0, 2]));
+    let error = strict.encode("Strict", &Value::variant("B", Some(Value::from(1)))).unwrap_err();
     assert!(matches!(error.reason(), Some(Reason::Alternative { .. })), "{error}");
 }
 
@@ -2080,7 +2116,8 @@ fn recursive_data_types_are_rejected() {
 
     let through_variant = Tables::default()
         .enumerated("Kind", "HLAinteger32BE", &[("Leaf", 0), ("Pair", 1)])
-        .simple("Alias", "Tree")
+        // An alias of one element: a simple data type cannot be based on a variant record (6.2.15).
+        .array("Alias", "Tree", "1", "HLAfixedArray")
         .record("Branch", "HLAfixedRecord", &[("Left", "Alias"), ("Right", "Alias")])
         .variant(
             "Tree",

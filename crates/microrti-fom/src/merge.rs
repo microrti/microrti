@@ -251,11 +251,6 @@ struct Merger<'a> {
     partial_types: BTreeMap<String, usize>,
     /// Variant records whose definitions list different alternatives or enumerator sets.
     extended_variants: BTreeMap<String, usize>,
-    /// Data types defined or repeated by this call, with the last module that did so (the one a conflict
-    /// found in the united definition is blamed on).
-    touched_types: BTreeMap<String, usize>,
-    /// Sharing given for an interaction class that has no full definition yet (1516.2 C.2 2)).
-    pending_sharing: BTreeMap<InteractionClassId, Sharing>,
     data_type_references: Vec<PendingReference>,
     object_class_references: Vec<PendingReference>,
 }
@@ -284,8 +279,6 @@ impl<'a> Merger<'a> {
             undefined_interactions: BTreeMap::new(),
             partial_types: BTreeMap::new(),
             extended_variants: BTreeMap::new(),
-            touched_types: BTreeMap::new(),
-            pending_sharing: BTreeMap::new(),
             data_type_references: Vec::new(),
             object_class_references: Vec::new(),
         }
@@ -531,7 +524,6 @@ impl<'a> Merger<'a> {
         for data_type in module.data_types() {
             let name = data_type.name();
             let path = format!("dataType {name}");
-            self.touched_types.insert(name.to_owned(), m);
             // A definition names each alternative once (1516.2 Table 56: one type per named alternative).
             if let DataType::VariantRecord(variant) = data_type
                 && let Some(repeated) = repeated_alternative(variant)
@@ -676,35 +668,24 @@ impl<'a> Merger<'a> {
         };
 
         // Sharing is part of the class structure table of the FDD (1516.1 4.1.4) and must agree between
-        // all definitions that give it (1516.2 Table 56, C.2 2)), also before the class has its full
-        // definition. A definition that leaves it out leaves it unspecified: a later one completes it.
-        if let Some(sharing) = def.sharing {
-            let class = &self.fdd.interaction_classes[id.index()];
+        // all definitions that give it (1516.2 Table 56, C.2 2)). A definition that leaves it out leaves
+        // it unspecified: a later one completes it. A definition that gives it is a full definition (the
+        // reader refuses `sharing` without transportation and order), so a class not defined yet takes it
+        // below.
+        if let Some(sharing) = def.sharing
+            && self.fdd.interaction_classes[id.index()].defined
+        {
             let slot = SharingSlot::Interaction(id);
-            let known = if !class.defined {
-                self.pending_sharing.get(&id).copied()
-            } else if self.fdd.unspecified_sharing.contains(&slot) {
-                None
-            } else {
-                Some(class.sharing)
-            };
-            match known {
-                Some(current) if current != sharing => {
-                    return Err(inconsistent(
-                        module,
-                        &path,
-                        format!("sharing is '{sharing}' but the current FDD defines '{current}'"),
-                    ));
-                }
-                Some(_) => {}
-                None if class.defined => {
-                    self.fdd.unspecified_sharing.remove(&slot);
-                    self.fdd.interaction_classes[id.index()].sharing = sharing;
-                    self.change(m, ChangeCategory::InteractionClass, format!("{qualified} (completed)"));
-                }
-                None => {
-                    self.pending_sharing.insert(id, sharing);
-                }
+            let current = self.fdd.interaction_classes[id.index()].sharing;
+            if self.fdd.unspecified_sharing.remove(&slot) {
+                self.fdd.interaction_classes[id.index()].sharing = sharing;
+                self.change(m, ChangeCategory::InteractionClass, format!("{qualified} (completed)"));
+            } else if current != sharing {
+                return Err(inconsistent(
+                    module,
+                    &path,
+                    format!("sharing is '{sharing}' but the current FDD defines '{current}'"),
+                ));
             }
         }
 
@@ -731,7 +712,7 @@ impl<'a> Merger<'a> {
                 }
                 complete(&mut self.fdd.interaction_classes[id.index()].semantics, &def.semantics);
             } else {
-                let sharing = def.sharing.or_else(|| self.pending_sharing.get(&id).copied());
+                let sharing = def.sharing;
                 if sharing.is_none() {
                     self.fdd.unspecified_sharing.insert(SharingSlot::Interaction(id));
                 }
@@ -1097,22 +1078,13 @@ impl<'a> Merger<'a> {
             return Err(inconsistent(self.module(reference.module), &reference.path, reason));
         }
 
-        // Rules that hold for the united definition of a data type (1516.2 table 56, C.3).
-        for (name, &m) in &self.touched_types {
-            let outcome = match self.fdd.data_type(name) {
-                Some(DataType::Enumerated(enumerated)) => check_enumerated(enumerated),
-                Some(DataType::VariantRecord(variant)) if variant.is_extendable() => {
-                    check_extendable_variant(self.fdd, variant)
-                }
-                _ => Ok(()),
-            };
-            if let Err(reason) = outcome {
-                return Err(inconsistent(self.module(m), &format!("dataType {name}"), reason));
-            }
-        }
-
         match self.fdd.rebuild_derived() {
-            Ok(()) => Ok(()),
+            // The rules that hold for the united definitions and need the complete FDD (`check::merged`):
+            // enumerator values after union, selectors of variant records against their united
+            // discriminant (one alternative per enumerator, HLAother), referenced attributes. Everything
+            // happens on the copy of the FDD that `merge_modules` replaces the original with only on success.
+            Ok(()) => crate::check::merged(self.fdd, self.modules)
+                .map_err(|(m, path, reason)| inconsistent(self.module(m), &path, reason)),
             Err(NameCollision::Attribute { class, declared, inherited }) => {
                 // The newer of the two attributes was added by this call; blame its module.
                 let newer = declared.max(inherited);
@@ -1239,12 +1211,13 @@ fn without_white_space(text: &str) -> String {
     text.chars().filter(|c| !c.is_whitespace()).collect()
 }
 
-/// An enumerator value in a form that does not depend on its spelling (`1`, `+1` and `01` are one value).
+/// An enumerator value in a form that does not depend on its spelling (`1`, `+1`, `01` and `0x1` are one
+/// value), read as the reader reads it.
 fn canonical_value(value: &str) -> String {
     let value = value.trim();
-    match value.parse::<i128>() {
-        Ok(number) => number.to_string(),
-        Err(_) => value.to_owned(),
+    match crate::check::integer(value) {
+        Some(number) => number.to_string(),
+        None => value.to_owned(),
     }
 }
 
@@ -1481,92 +1454,4 @@ fn merge_data_type(existing: &mut DataType, new: &DataType) -> Result<DataTypeMe
         }
     }
     Ok(outcome)
-}
-
-/// A value of an enumerated data type maps to exactly one enumerator (1516.2 table 56, C.3).
-fn check_enumerated(enumerated: &EnumeratedData) -> Result<(), String> {
-    let mut owners: BTreeMap<String, &str> = BTreeMap::new();
-    for enumerator in &enumerated.enumerators {
-        for value in &enumerator.values {
-            if let Some(other) = owners.insert(canonical_value(value), &enumerator.name)
-                && other != enumerator.name
-            {
-                return Err(format!(
-                    "the value '{}' is given to the enumerators '{other}' and '{}'",
-                    value.trim(),
-                    enumerator.name
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
-/// An extendable variant record may not use `HLAother`, and each enumerator of its discriminant, alone
-/// or in a range, selects at most one alternative (1516.2 table 56, C.3). Enumerators must be enumerators
-/// of the discriminant type once the call is merged.
-fn check_extendable_variant(fdd: &Fdd, variant: &VariantRecordData) -> Result<(), String> {
-    let label = |alternative: &Alternative| -> String {
-        alternative.name.clone().unwrap_or_else(|| alternative_key(alternative))
-    };
-    for alternative in &variant.alternatives {
-        if enumerator_items(alternative.enumerator.as_deref()).iter().any(|item| item == "HLAother") {
-            return Err(format!(
-                "the alternative '{}' is selected by HLAother, which the encoding \
-                 '{EXTENDABLE_VARIANT_RECORD}' does not allow",
-                label(alternative)
-            ));
-        }
-    }
-    let discriminant_type = variant.data_type.as_deref().unwrap_or("");
-    let Some(DataType::Enumerated(discriminant)) = fdd.data_type(discriminant_type) else {
-        // Unresolved references are reported on their own; a discriminant of another kind is a matter of
-        // the module itself.
-        return Ok(());
-    };
-    // Ranges are read by position in the united enumerator list (later additions come last).
-    let positions: BTreeMap<&str, usize> = discriminant
-        .enumerators
-        .iter()
-        .enumerate()
-        .rev()
-        .map(|(index, enumerator)| (enumerator.name.as_str(), index))
-        .collect();
-    let position = |name: &str| positions.get(name).copied();
-    let mut owners: BTreeMap<usize, String> = BTreeMap::new();
-    for alternative in &variant.alternatives {
-        let label = label(alternative);
-        for item in enumerator_items(alternative.enumerator.as_deref()) {
-            let range = item.strip_prefix('[').and_then(|rest| rest.strip_suffix(']'));
-            let (first, last) = match range.and_then(|range| range.split_once("..")) {
-                Some((first, last)) => (first.to_owned(), last.to_owned()),
-                None => (item.clone(), item.clone()),
-            };
-            let mut ends = Vec::with_capacity(2);
-            for name in [&first, &last] {
-                match position(name) {
-                    Some(index) => ends.push(index),
-                    None => {
-                        return Err(format!(
-                            "the alternative '{label}' is selected by '{name}', which is not an \
-                             enumerator of '{discriminant_type}'"
-                        ));
-                    }
-                }
-            }
-            let (low, high) = (ends[0].min(ends[1]), ends[0].max(ends[1]));
-            for index in low..=high {
-                if let Some(other) = owners.insert(index, label.clone())
-                    && other != label
-                {
-                    return Err(format!(
-                        "the enumerator '{}' selects both the alternative '{other}' and the alternative \
-                         '{label}'",
-                        discriminant.enumerators[index].name
-                    ));
-                }
-            }
-        }
-    }
-    Ok(())
 }

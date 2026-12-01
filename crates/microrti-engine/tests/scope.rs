@@ -180,8 +180,9 @@ fn a_lost_owner_takes_its_attributes_out_of_scope() {
     let instance = a.register(SODA);
     told(&b);
     told(&c);
-    // The automatic resign directive of the Restaurant FOM is No Action: the attributes of the lost
-    // federate become unowned (4.1.6).
+    // With the automatic resign directive No Action the attributes of the lost federate become unowned
+    // (4.1.6). (The Restaurant FOM leaves the directive at its default, CancelThenDeleteThenDivest.)
+    a.call_ok(proto::SetAutomaticResignDirectiveRequest { value: ResignAction::NoAction as i32 });
     a.lose("cable cut");
     assert_eq!(told(&b), [Told::OutOfScope(instance, set([cups]))]);
     assert_eq!(told(&c), [], "c has the switch disabled");

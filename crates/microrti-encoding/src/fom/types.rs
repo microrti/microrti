@@ -41,28 +41,58 @@ pub(crate) enum ScalarKind {
     Octet,
     AsciiChar,
     UnicodeChar,
+    /// More than 64 bits: the octets as they travel, as `Value::Bytes`.
+    Opaque,
 }
 
-/// A basic representation: 1, 2, 4 or 8 octets. The octet boundary is the size.
+/// Largest basic representation the codec resolves, in bits. Larger ones are raw: their octet boundary
+/// would make a single value pad by megabytes.
+pub(crate) const MAX_BASIC_BITS: u32 = 1024;
+
+/// A basic representation (4.14.3) of any size up to [`MAX_BASIC_BITS`].
+///
+/// A size that is not a multiple of 8 bits is padded with bits up to the next multiple of 8 (4.14.10),
+/// zeros when encoding, ignored when decoding. Where the padding bits go is not said; here they are the
+/// most significant bits of the field in the byte order of the representation, so the value is the field
+/// read as an integer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Scalar {
     pub kind: ScalarKind,
+    /// Size in bits, as the basic data representation table gives it.
+    pub bits: u32,
+    /// Size in octets: the bits rounded up to a multiple of 8.
     pub size: usize,
+    /// Octet boundary: the smallest power of two `b` with `8 * b` at least the size in bits (4.14.10).
+    pub boundary: usize,
     pub little: bool,
 }
 
 impl Scalar {
+    /// A representation of `bits` bits, `None` for 0 or more than [`MAX_BASIC_BITS`].
+    pub(crate) fn new(kind: ScalarKind, bits: u32, little: bool) -> Option<Self> {
+        if bits == 0 || bits > MAX_BASIC_BITS {
+            return None;
+        }
+        let size = usize::try_from(bits.div_ceil(8)).ok()?;
+        Some(Scalar { kind, bits, size, boundary: size.next_power_of_two(), little })
+    }
+
     pub(crate) fn is_integer(self) -> bool {
         matches!(self.kind, ScalarKind::Signed | ScalarKind::Unsigned | ScalarKind::Octet)
     }
 
-    /// Smallest and largest integer the representation carries.
+    /// Smallest and largest integer the representation carries (at most 64 bits wide).
     pub(crate) fn integer_range(self) -> (i128, i128) {
-        let bits = 8 * self.size.min(8);
+        let bits = self.bits.min(64);
         match self.kind {
             ScalarKind::Signed => (-(1i128 << (bits - 1)), (1i128 << (bits - 1)) - 1),
             _ => (0, (1i128 << bits) - 1),
         }
+    }
+
+    /// Number of padding bits in the most significant octet of the field.
+    pub(crate) fn padding_bits(self) -> u32 {
+        8 * self.size as u32 - self.bits
     }
 }
 
@@ -204,6 +234,7 @@ impl Node {
                 ScalarKind::Float => "a number",
                 ScalarKind::Octet => "an octet",
                 ScalarKind::AsciiChar | ScalarKind::UnicodeChar => "a character",
+                ScalarKind::Opaque => "bytes",
             },
             Kind::Enumerated(_) => "an enumerator",
             Kind::Text { .. } => "a string",
@@ -341,22 +372,17 @@ fn standard_scalar(name: &str) -> Option<Scalar> {
         "HLAoctetPairLE" => (Unsigned, 2, true),
         _ => return None,
     };
-    Some(Scalar { kind, size, little })
+    Scalar::new(kind, 8 * size, little)
 }
 
 /// A basic representation: the predefined ones by name, any other by its size, its endianness and the
-/// words of its name, interpretation and encoding.
+/// words of its name, interpretation and encoding. Floats are 32 or 64 bits; above 64 bits the octets are
+/// opaque.
 fn scalar_of(data: &BasicData) -> Option<Scalar> {
     if let Some(scalar) = standard_scalar(&data.name) {
         return Some(scalar);
     }
-    let size = match data.size? {
-        8 => 1,
-        16 => 2,
-        32 => 4,
-        64 => 8,
-        _ => return None,
-    };
+    let bits = data.size?;
     let little = matches!(data.endian, Some(Endian::Little));
     let hints = format!(
         "{} {} {}",
@@ -366,18 +392,20 @@ fn scalar_of(data: &BasicData) -> Option<Scalar> {
     )
     .to_ascii_lowercase();
     let has = |word: &str| hints.contains(word);
-    let kind = if size >= 4 && (has("float") || has("ieee") || has("-precision")) {
+    let kind = if bits > 64 {
+        ScalarKind::Opaque
+    } else if matches!(bits, 32 | 64) && (has("float") || has("ieee") || has("-precision")) {
         ScalarKind::Float
     } else if has("unsigned") || has("[0,") || has("[0 ,") || has("non-negative") {
         ScalarKind::Unsigned
     } else if has("signed") || has("integer") || has("complement") {
         ScalarKind::Signed
-    } else if size == 1 {
+    } else if bits == 8 {
         ScalarKind::Octet
     } else {
         ScalarKind::Unsigned
     };
-    Some(Scalar { kind, size, little })
+    Scalar::new(kind, bits, little)
 }
 
 /// An integer as the FOM writes enumerator values: decimal, or hexadecimal with `0x`.
@@ -506,10 +534,14 @@ impl Builder<'_> {
 
     fn basic(&mut self, data: &BasicData) -> Result<usize, CodecError> {
         match scalar_of(data) {
-            Some(scalar) => self.push(&data.name, Kind::Scalar(scalar), (scalar.size, scalar.size), 1, false),
+            Some(scalar) => {
+                self.push(&data.name, Kind::Scalar(scalar), (scalar.boundary, scalar.size), 1, false)
+            }
             None => {
                 let reason = match data.size {
-                    Some(bits) => format!("a basic representation of {bits} bits is not supported"),
+                    Some(bits) => format!(
+                        "a basic representation of {bits} bits is not supported (1 to {MAX_BASIC_BITS} bits are)"
+                    ),
                     None => "the basic representation has no size".to_owned(),
                 };
                 Ok(self.raw(&data.name, reason))
@@ -524,16 +556,16 @@ impl Builder<'_> {
             Err(reason) => return Ok(self.raw(name, reason)),
         };
         let character = match (name, &self.nodes[target].kind) {
-            ("HLAASCIIchar", Kind::Scalar(scalar)) if scalar.size == 1 => {
+            ("HLAASCIIchar", Kind::Scalar(scalar)) if scalar.bits == 8 => {
                 Some(Scalar { kind: ScalarKind::AsciiChar, ..*scalar })
             }
-            ("HLAunicodeChar", Kind::Scalar(scalar)) if scalar.size == 2 => {
+            ("HLAunicodeChar", Kind::Scalar(scalar)) if scalar.bits == 16 => {
                 Some(Scalar { kind: ScalarKind::UnicodeChar, ..*scalar })
             }
             _ => None,
         };
         match character {
-            Some(scalar) => self.push(name, Kind::Scalar(scalar), (scalar.size, scalar.size), 1, false),
+            Some(scalar) => self.push(name, Kind::Scalar(scalar), (scalar.boundary, scalar.size), 1, false),
             None => Ok(target),
         }
     }
@@ -574,7 +606,7 @@ impl Builder<'_> {
         let boolean =
             if data.name == "HLAboolean" { single("HLAfalse").zip(single("HLAtrue")) } else { None };
         let info = EnumInfo { repr, entries, by_name, by_value, boolean };
-        self.push(&data.name, Kind::Enumerated(info), (repr.size, repr.size), 1, false)
+        self.push(&data.name, Kind::Enumerated(info), (repr.boundary, repr.size), 1, false)
     }
 
     /// One node per dimension, the outermost one carrying the name. The innermost dimension of
@@ -654,14 +686,12 @@ impl Builder<'_> {
         };
         let enumeration = match self.lookup(data.data_type.as_deref()) {
             Ok(node) => match &self.nodes[node].kind {
-                Kind::Enumerated(info) => {
-                    Ok((node, info.repr.size, info.entries.len(), info.by_name.clone()))
-                }
+                Kind::Enumerated(info) => Ok((node, info.repr, info.entries.len(), info.by_name.clone())),
                 _ => Err("the discriminant data type is not an enumerated data type".to_owned()),
             },
             Err(reason) => Err(format!("the discriminant data type does not resolve: {reason}")),
         };
-        let (discriminant, discriminant_size, entry_count, by_name) = match enumeration {
+        let (discriminant, discriminant_repr, entry_count, by_name) = match enumeration {
             Ok(enumeration) => enumeration,
             Err(reason) => return Ok(self.raw(name, reason)),
         };
@@ -707,10 +737,18 @@ impl Builder<'_> {
             }
         }
 
+        if extendable && alternative_boundary > extendable::ALTERNATIVE_BOUNDARY {
+            let reason = format!(
+                "an alternative has the octet boundary {alternative_boundary}, more than the {} \
+                 HLAextendableVariantRecord allows",
+                extendable::ALTERNATIVE_BOUNDARY
+            );
+            return Ok(self.raw(name, reason));
+        }
         let (layout, greedy) = if extendable {
-            ((extendable::OCTET_BOUNDARY, discriminant_size + LENGTH_SIZE), false)
+            ((extendable::OCTET_BOUNDARY, discriminant_repr.size + LENGTH_SIZE), false)
         } else {
-            ((discriminant_size.max(alternative_boundary), discriminant_size), greedy)
+            ((discriminant_repr.boundary.max(alternative_boundary), discriminant_repr.size), greedy)
         };
         let info = VariantInfo {
             discriminant_name: data.discriminant.clone().unwrap_or_else(|| "discriminant".to_owned()),

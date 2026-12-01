@@ -34,8 +34,9 @@ element_equality!(
     HLAextendableVariantRecord
 );
 
-/// `HLAfixedRecord`: fields of any datatypes, encoded in order, each at its own octet boundary. Nothing
-/// follows the last field. The octet boundary of the record is the largest boundary of its fields.
+/// `HLAfixedRecord` (IEEE 1516.2 4.14.10.1): fields of any datatypes, encoded in order, each at its own
+/// octet boundary. Nothing follows the last field. The octet boundary of the record is the largest
+/// boundary of its fields.
 #[derive(Debug, Clone, Default)]
 pub struct HLAfixedRecord {
     fields: Vec<Box<DynElement>>,
@@ -207,8 +208,8 @@ macro_rules! array_accessors {
     };
 }
 
-/// `HLAfixedArray`: a fixed number of elements of one datatype, encoded in order without a count.
-/// The octet boundary is the boundary of the element datatype.
+/// `HLAfixedArray` (IEEE 1516.2 4.14.10.4): a fixed number of elements of one datatype, encoded in order
+/// without a count. The octet boundary is the boundary of the element datatype.
 #[derive(Debug, Clone)]
 pub struct HLAfixedArray {
     prototype: Box<DynElement>,
@@ -266,9 +267,9 @@ impl DataElement for HLAfixedArray {
     }
 }
 
-/// `HLAvariableArray`: the element count as `HLAinteger32BE`, then the elements of one datatype, each at
-/// its own octet boundary. An empty array is the count alone. The octet boundary is the larger of 4 and
-/// the boundary of the element datatype.
+/// `HLAvariableArray` (IEEE 1516.2 4.14.10.5): the element count as `HLAinteger32BE`, then the elements
+/// of one datatype, each at its own octet boundary. An empty array is the count alone. The octet boundary
+/// is the larger of 4 and the boundary of the element datatype.
 #[derive(Debug, Clone)]
 pub struct HLAvariableArray {
     prototype: Box<DynElement>,
@@ -507,11 +508,15 @@ macro_rules! variant_record_api {
     };
 }
 
-/// `HLAvariantRecord`: the discriminant, padding to the largest octet boundary of all alternatives, then
-/// the alternative selected by the discriminant. A discriminant without alternative data is encoded
-/// alone. The octet boundary is the largest boundary of the discriminant and of all alternatives.
+/// `HLAvariantRecord` (IEEE 1516.2 4.14.10.2): the discriminant, padding to the largest octet boundary of
+/// all alternatives, then the alternative selected by the discriminant. A discriminant without alternative
+/// data is encoded alone. The octet boundary is the largest boundary of the discriminant and of all
+/// alternatives.
 ///
-/// The layout depends on every alternative, so sender and receiver must register the same ones.
+/// The layout depends on every alternative, so sender and receiver must register the same ones. The
+/// datatype is what is registered: an enumerator that has no alternative must be registered with
+/// [`Self::set_empty_variant`], otherwise encoding fails, as the standard APIs require, and so does
+/// decoding ([`DecoderError::UnknownDiscriminant`]).
 #[derive(Debug, Clone)]
 pub struct HLAvariantRecord {
     table: VariantTable,
@@ -620,14 +625,16 @@ impl DataElement for HLAvariantRecord {
     }
 }
 
-/// `HLAextendableVariantRecord`: a variant record whose encoding states the length of the alternative,
-/// so that a receiver skips alternatives it does not know and other FOM modules can add alternatives.
+/// `HLAextendableVariantRecord` (IEEE 1516.2 4.14.10.3): a variant record whose encoding states the length
+/// of the alternative, so that a receiver skips alternatives it does not know and other FOM modules can
+/// add alternatives (4.14.8, annex C).
 ///
 /// Decoding a discriminant without association is therefore not an error: the discriminant becomes the
 /// active one, the octets of its alternative are kept in [`Self::unknown_alternative`], and
-/// [`Self::value`] fails as the standard APIs prescribe.
+/// [`Self::value`] fails as the standard APIs prescribe. The same holds for data received for a
+/// discriminant registered without data; encoding passes those octets on.
 ///
-/// The exact layout is described, with its caveat, in the [`extendable`] module.
+/// The layout is described in the [`extendable`] module.
 #[derive(Debug, Clone)]
 pub struct HLAextendableVariantRecord {
     table: VariantTable,
@@ -658,7 +665,8 @@ impl HLAextendableVariantRecord {
     }
 
     /// The octets of the alternative that the last decoding skipped because its discriminant has no
-    /// association; `None` when the last decoded discriminant was a registered one.
+    /// association, or one without data; `None` when the last decoding used the registered alternative.
+    /// For a discriminant registered without data, encoding passes these octets on.
     pub fn unknown_alternative(&self) -> Option<&[u8]> {
         self.unknown.as_deref()
     }
@@ -681,15 +689,22 @@ impl DataElement for HLAextendableVariantRecord {
 
     fn encode_into(&self, writer: &mut ByteWriter<'_>) -> Result<(), EncoderError> {
         let value = self.active()?;
+        if value.is_some_and(|value| value.octet_boundary() > extendable::ALTERNATIVE_BOUNDARY) {
+            return Err(mismatch("an HLAextendableVariantRecord alternative has an octet boundary above 8"));
+        }
+        // A discriminant registered without data passes on the octets another module's alternative
+        // brought along when it was decoded.
+        let passed_on = self.unknown.as_deref().filter(|_| value.is_none()).unwrap_or_default();
         let length = match value {
             Some(value) => value.encoded_length()?,
-            None => 0,
+            None => passed_on.len(),
         };
         extendable::begin_encode(writer);
         self.table.discriminant.encode_into(writer)?;
         extendable::write_length(writer, length);
-        if let Some(value) = value {
-            value.encode_into(writer)?;
+        match value {
+            Some(value) => value.encode_into(writer)?,
+            None => writer.put_slice(passed_on),
         }
         writer.status()
     }
@@ -700,14 +715,16 @@ impl DataElement for HLAextendableVariantRecord {
         discriminant.decode_from(reader)?;
         let mut alternative = extendable::read_alternative(reader)?;
         self.unknown = None;
-        match self.table.index_of(&*discriminant) {
-            Some(index) => {
-                if let Some(value) = self.table.variants[index].value.as_deref_mut() {
-                    value.decode_from(alternative.reader())?;
-                }
+        match self.table.index_of(&*discriminant).map(|index| self.table.variants[index].value.as_deref_mut())
+        {
+            Some(Some(value)) => {
+                value.decode_from(alternative.reader())?;
                 alternative.finish()?;
             }
-            None => self.unknown = Some(alternative.into_bytes()),
+            // Without an association, or associated without data while another FOM module gives this
+            // enumerator an alternative (annex C merges alternatives): the octets are kept.
+            Some(None) if alternative.is_empty() => {}
+            Some(None) | None => self.unknown = Some(alternative.into_bytes()),
         }
         self.table.discriminant = discriminant;
         Ok(())

@@ -315,20 +315,23 @@ fn interaction_classes_must_agree_on_sharing_transportation_and_order() {
         "late.xml",
         &["order", "'TimeStamp'", "'Receive'"],
     );
-    // A sharing given before the class has its full definition (same call) is compared too.
-    let early =
-        interactions("<interactionClass><name>Toot</name><sharing>Publish</sharing></interactionClass>");
+    // Two full definitions of one call must agree as well.
+    let early = interactions(
+        "<interactionClass><name>Toot</name><sharing>Publish</sharing><transportation>HLAreliable</transportation>\
+         <order>Receive</order></interactionClass>",
+    );
     let full = interactions(&interaction_class("Toot", "HLAreliable", "Receive", ""));
     reject(
         &[("early.xml", &early), ("full.xml", &full)],
         "full.xml",
         &["interactionClass HLAinteractionRoot.Toot", "'PublishSubscribe'", "'Publish'"],
     );
-    // ...and taken over when the full definition gives none.
-    let full = interactions(
+    // A full definition without sharing leaves it to a later one (see also
+    // an_omitted_sharing_is_completed_whatever_the_order).
+    let bare = interactions(
         "<interactionClass><name>Toot</name><transportation>HLAreliable</transportation><order>Receive</order></interactionClass>",
     );
-    let (fdd, _) = accept(&[("early.xml", &early), ("full.xml", &full)]);
+    let (fdd, _) = accept(&[("bare.xml", &bare), ("early.xml", &early)]);
     let toot = fdd.interaction_class(fdd.interaction_class_by_name("Toot").unwrap()).unwrap();
     assert_eq!(toot.sharing, Sharing::Publish);
 }
@@ -856,9 +859,9 @@ fn extendable_variant_records_unite_named_alternatives() {
         &["dataType Shade", "'Red'", "'Warm'", "'Hot'"],
     );
     reject(
-        &[("late.xml", &data_types(&variant("Shade", None, &[("[Green..Red]", "Mixed", "HLAboolean")])))],
+        &[("late.xml", &data_types(&variant("Shade", None, &[("[Red..Green]", "Mixed", "HLAboolean")])))],
         "late.xml",
-        &["dataType Shade", "'Red'", "'Mixed'"],
+        &["dataType Shade", "'Red'", "'Warm'", "'Mixed'"],
     );
     reject(
         &[
@@ -1063,6 +1066,15 @@ fn an_omitted_sharing_is_completed_whatever_the_order() {
     assert!(report.modules[0].changes.is_empty(), "{:?}", report.modules[0].changes);
     let (completed, _) = accept(&[("bare.xml", &bare), ("given.xml", &given)]);
     assert_eq!(toot_sharing(&completed), (Sharing::Publish, Sharing::Subscribe));
+
+    // What is still unspecified survives a snapshot of the FDD (save and restore), and a Join after the
+    // restore completes it as it would have before.
+    let bytes = postcard::to_allocvec(&fdd).expect("serialize");
+    let mut restored: Fdd = postcard::from_bytes(&bytes).expect("deserialize");
+    assert_eq!(restored, fdd);
+    let report = restored.merge(&[module("given.xml", &given)]).expect("join after a restore");
+    assert!(report.modules[0].contributed);
+    assert_eq!(toot_sharing(&restored), (Sharing::Publish, Sharing::Subscribe));
 }
 
 #[test]
@@ -1122,6 +1134,14 @@ fn class_names_may_be_qualified_to_the_depth_that_identifies_them() {
         "late.xml",
         &["dataType CarRef", "'Car'", "HLAobjectRoot.Boat.Car", "HLAobjectRoot.Vehicle.Car"],
     );
+    // The referenced attribute is checked in the class found that way (6.2.17): Car has Speed, not Hull.
+    let wrong = data_types(
+        "<referenceDataTypes><referenceDataType><name>CarRef</name><representation>HLAboolean</representation>\
+         <referenceClass>Car</referenceClass><referencedAttribute>Hull</referencedAttribute>\
+         </referenceDataType></referenceDataTypes>",
+    );
+    let body = beep.clone() + &directed("Beep") + &wrong;
+    reject(&[("late.xml", &body)], "late.xml", &["dataType CarRef", "'Hull'", "'Car'"]);
     // A suffix must be made of whole names.
     let body = beep + &directed("eep");
     reject(&[("late.xml", &body)], "late.xml", &["'eep'", "does not name"]);

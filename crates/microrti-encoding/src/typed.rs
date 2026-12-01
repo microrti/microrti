@@ -163,8 +163,8 @@ fn decode_fixed<V, const N: usize>(
     })
 }
 
-/// `HLAvariableArray`: element count as `HLAinteger32BE`, then the elements, each at its own boundary.
-/// An empty array is the count alone.
+/// `HLAvariableArray` (IEEE 1516.2 4.14.10.5): element count as `HLAinteger32BE`, then the elements, each
+/// at its own boundary. An empty array is the count alone.
 impl<T: Encode> Encode for [T] {
     const OCTET_BOUNDARY: usize = max_boundary(&[COUNT_BOUNDARY, T::OCTET_BOUNDARY]);
 
@@ -188,7 +188,7 @@ impl<T: Decode> Decode for Vec<T> {
     }
 }
 
-/// `HLAfixedArray` of `N` elements of `T`: the elements without a count.
+/// `HLAfixedArray` (IEEE 1516.2 4.14.10.4) of `N` elements of `T`: the elements without a count.
 impl<T: Encode, const N: usize> Encode for [T; N] {
     const OCTET_BOUNDARY: usize = T::OCTET_BOUNDARY;
 
@@ -266,7 +266,7 @@ impl<V, R: Representation<V>, const N: usize> Representation<[V; N]> for FixedAr
 /// Encodes `value` as an outermost value, reporting values that have no encoding.
 ///
 /// The only typed values without an encoding are collections with more than `i32::MAX` elements and
-/// `HLAextendableVariantRecord` alternatives longer than `u32::MAX` octets.
+/// `HLAextendableVariantRecord` alternatives longer than `i32::MAX` octets.
 pub fn try_encode_to_vec<T: Encode + ?Sized>(value: &T) -> Result<Vec<u8>, EncoderError> {
     let mut buffer = Vec::new();
     encode_into(value, &mut buffer)?;

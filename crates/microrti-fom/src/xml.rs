@@ -1,14 +1,17 @@
 //! Reading OMT DIF XML documents into [`FomModule`]s.
 //!
 //! The parser checks everything that can be judged on a single module: document structure, mandatory
-//! elements, enumeration values and name uniqueness. References to items that may live in other modules
-//! (data types, transportation types, dimensions, classes) are resolved when modules are merged.
+//! elements, enumeration values, name uniqueness, the naming rules of IEEE 1516.2-2025 3.3.1, the forms
+//! of values (4.7, 4.12, 4.14.5, 4.14.6, 4.14.8) and the kinds of data types the module defines and uses
+//! itself (6.2.15 to 6.2.20). References to items that may live in other modules (data types,
+//! transportation types, dimensions, classes) are resolved when modules are merged.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use roxmltree::{Document, Node};
 
+use crate::check;
 use crate::error::{FomError, ModuleRole};
 use crate::model::*;
 
@@ -271,8 +274,8 @@ impl<'d> Parser<'d> {
             .ok_or_else(|| self.invalid(path, format!("the mandatory element '{name}' is missing or empty")))
     }
 
-    /// The mandatory `name` child (or another naming element) checked as an identifier.
-    fn identifier(&self, node: Node<'_, '_>, element: &str, path: &str) -> Result<String, FomError> {
+    /// A mandatory element that names another item (for example a qualified class name): no white space.
+    fn reference(&self, node: Node<'_, '_>, element: &str, path: &str) -> Result<String, FomError> {
         let name = self.req_text(node, element, path)?;
         if name.chars().any(char::is_whitespace) {
             return Err(self.invalid(path, format!("the name '{name}' contains white space")));
@@ -280,15 +283,29 @@ impl<'d> Parser<'d> {
         Ok(name)
     }
 
+    /// The mandatory `name` child (or another naming element) of an item the module defines, checked
+    /// against the naming rules of 3.3.1 (the reserved name "NA" is refused).
+    fn identifier(&self, node: Node<'_, '_>, element: &str, path: &str) -> Result<String, FomError> {
+        let name = self.req_text(node, element, path)?;
+        check::name(&name, false).map_err(|reason| self.invalid(path, reason))?;
+        Ok(name)
+    }
+
     fn class_name(&self, node: Node<'_, '_>, path: &str) -> Result<String, FomError> {
-        let name = self.identifier(node, "name", path)?;
-        if name.contains('.') {
-            return Err(self.invalid(
-                path,
-                format!(
-                    "the class name '{name}' contains a period, which separates the names of a class path"
-                ),
-            ));
+        self.identifier(node, "name", path)
+    }
+
+    /// An optional naming element checked against 3.3.1; `allow_na` tolerates "NA".
+    fn opt_identifier(
+        &self,
+        node: Node<'_, '_>,
+        element: &str,
+        path: &str,
+        allow_na: bool,
+    ) -> Result<Option<String>, FomError> {
+        let name = self.opt_text(node, element, path)?;
+        if let Some(name) = &name {
+            check::name(name, allow_na).map_err(|reason| self.invalid(path, reason))?;
         }
         Ok(name)
     }
@@ -396,6 +413,8 @@ impl<'d> Parser<'d> {
             Some(node) => self.data_types(node)?,
             None => Vec::new(),
         };
+        check::time_kinds(&time, |name| data_types.iter().find(|data_type| data_type.name() == name))
+            .map_err(|(path, reason)| self.invalid(&path, reason))?;
 
         Ok(FomModule {
             designator: self.designator.to_owned(),
@@ -454,7 +473,7 @@ impl<'d> Parser<'d> {
         let mut directed_interactions: Vec<DirectedInteractionDef> = Vec::new();
         for directed in self.elements(node, "directedInteraction") {
             let di_path = format!("a directedInteraction of {path}");
-            let di_name = self.identifier(directed, "name", &di_path)?;
+            let di_name = self.reference(directed, "name", &di_path)?;
             let di_path = format!("directedInteraction {di_name} of {path}");
             let di_sharing = self.enum_value::<Sharing>(directed, "sharing", &di_path)?;
             if directed_interactions.iter().any(|existing| existing.name == di_name) {
@@ -586,6 +605,15 @@ impl<'d> Parser<'d> {
                 format!("the class has '{present}' but not '{missing}': a definition needs both"),
             ));
         }
+        if sharing.is_some() && transportation.is_none() {
+            // Clause 3: a description with a publish/subscribe indicator is a regular one, not
+            // scaffolding; 4.6.2: every interaction class has its transportation and order.
+            return Err(self.invalid(
+                &path,
+                "the class has 'sharing', so it is a regular definition (not scaffolding), but neither \
+                 'transportation' nor 'order' (4.6.2)",
+            ));
+        }
         let semantics = self.opt_text(node, "semantics", &path)?;
         let mut dimensions = Vec::new();
         self.dimension_refs(node, &path, &mut dimensions)?;
@@ -693,6 +721,18 @@ impl<'d> Parser<'d> {
                     )
                 })?),
             };
+            if let (Some(bound), Some(default)) = (upper_bound, value)
+                && let Some((_, upper)) = default.range()
+                && upper > bound
+            {
+                return Err(self.invalid(
+                    &path,
+                    format!(
+                        "the value when unspecified {default} is not within [0, {bound}), the range of the \
+                         upper bound (4.7.2, 6.2.7)"
+                    ),
+                ));
+            }
             result.push(DimensionDef {
                 input_data_types,
                 input_data_description: self.opt_text(node, "inputDataDescription", &path)?,
@@ -800,10 +840,13 @@ impl<'d> Parser<'d> {
                 return Err(self.invalid(&path, "the update rate is defined twice"));
             }
             let text = self.req_text(node, "rate", &path)?;
-            let rate = parse_decimal(&text).filter(|rate| *rate >= 0.0).ok_or_else(|| {
+            let rate = parse_decimal(&text).filter(|rate| *rate > 0.0).ok_or_else(|| {
                 self.invalid(
                     &path,
-                    format!("element 'rate' has the value '{text}', expected a non-negative decimal number"),
+                    format!(
+                        "element 'rate' has the value '{text}', expected a decimal number greater than zero \
+                         (4.12.2, 6.2.12)"
+                    ),
                 )
             })?;
             result.push(UpdateRateDef { rate, semantics: self.opt_text(node, "semantics", &path)?, name });
@@ -833,6 +876,13 @@ impl<'d> Parser<'d> {
                 }
                 result.push(self.data_type(kind, node, name, &path)?);
             }
+        }
+        // Rules between the data types of this module (the merge repeats them with the whole FDD).
+        let local: BTreeMap<&str, &DataType> =
+            result.iter().map(|data_type| (data_type.name(), data_type)).collect();
+        for data_type in &result {
+            check::local(data_type, |name| local.get(name).copied())
+                .map_err(|reason| self.invalid(&format!("dataType {}", data_type.name()), reason))?;
         }
         Ok(result)
     }
@@ -882,7 +932,9 @@ impl<'d> Parser<'d> {
                 let mut enumerators: Vec<Enumerator> = Vec::new();
                 let mut names = BTreeSet::new();
                 for enumerator in self.elements(node, "enumerator") {
-                    let e_name = self.req_text(enumerator, "name", &format!("an enumerator of {path}"))?;
+                    let e_path = format!("an enumerator of {path}");
+                    let e_name = self.req_text(enumerator, "name", &e_path)?;
+                    check::name(&e_name, true).map_err(|reason| self.invalid(&e_path, reason))?;
                     if !names.insert(e_name.clone()) {
                         return Err(self.invalid(path, format!("the enumerator '{e_name}' is defined twice")));
                     }
@@ -894,17 +946,24 @@ impl<'d> Parser<'d> {
                         .collect();
                     enumerators.push(Enumerator { name: e_name, values });
                 }
-                DataType::Enumerated(EnumeratedData {
+                let data = EnumeratedData {
                     name,
                     representation: self.opt_text(node, "representation", path)?,
                     semantics: self.opt_text(node, "semantics", path)?,
                     enumerators,
-                })
+                };
+                DataType::Enumerated(data)
             }
             DataTypeKind::Array => DataType::Array(ArrayData {
                 name,
                 data_type: self.opt_text(node, "dataType", path)?,
-                cardinality: self.opt_text(node, "cardinality", path)?,
+                cardinality: match self.opt_text(node, "cardinality", path)? {
+                    Some(text) => {
+                        check::cardinality(&text).map_err(|reason| self.invalid(path, reason))?;
+                        Some(text)
+                    }
+                    None => None,
+                },
                 encoding: self.opt_text(node, "encoding", path)?,
                 semantics: self.opt_text(node, "semantics", path)?,
             }),
@@ -913,7 +972,7 @@ impl<'d> Parser<'d> {
                 let mut names = BTreeSet::new();
                 for field in self.elements(node, "field") {
                     let f_path = format!("a field of {path}");
-                    let f_name = self.req_text(field, "name", &f_path)?;
+                    let f_name = self.identifier(field, "name", &f_path)?;
                     if !names.insert(f_name.clone()) {
                         return Err(self.invalid(path, format!("the field '{f_name}' is defined twice")));
                     }
@@ -932,33 +991,26 @@ impl<'d> Parser<'d> {
             }
             DataTypeKind::VariantRecord => {
                 let mut alternatives: Vec<Alternative> = Vec::new();
-                let mut selectors = BTreeSet::new();
                 for alternative in self.elements(node, "alternative") {
                     let a_path = format!("an alternative of {path}");
-                    let enumerator = self.opt_text(alternative, "enumerator", &a_path)?;
-                    if let Some(selector) = &enumerator
-                        && !selectors.insert(selector.clone())
-                    {
-                        return Err(self.invalid(
-                            path,
-                            format!("two alternatives are selected by the enumerator '{selector}'"),
-                        ));
-                    }
                     alternatives.push(Alternative {
-                        enumerator,
-                        name: self.opt_text(alternative, "name", &a_path)?,
+                        enumerator: self.opt_text(alternative, "enumerator", &a_path)?,
+                        // "NA" marks an alternative without data.
+                        name: self.opt_identifier(alternative, "name", &a_path, true)?,
                         data_type: self.opt_text(alternative, "dataType", &a_path)?,
                         semantics: self.opt_text(alternative, "semantics", &a_path)?,
                     });
                 }
-                DataType::VariantRecord(VariantRecordData {
+                let data = VariantRecordData {
                     name,
-                    discriminant: self.opt_text(node, "discriminant", path)?,
+                    discriminant: self.opt_identifier(node, "discriminant", path, false)?,
                     data_type: self.opt_text(node, "dataType", path)?,
                     alternatives,
                     encoding: self.opt_text(node, "encoding", path)?,
                     semantics: self.opt_text(node, "semantics", path)?,
-                })
+                };
+                check::variant_selectors(&data).map_err(|reason| self.invalid(path, reason))?;
+                DataType::VariantRecord(data)
             }
         })
     }

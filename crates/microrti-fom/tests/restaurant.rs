@@ -129,7 +129,8 @@ fn restaurant_fom_merges_on_the_mim() {
     assert!(switches.interaction_relevance_advisory);
     assert!(!switches.attribute_scope_advisory);
     assert!(!switches.convey_region_designator_sets);
-    assert_eq!(switches.automatic_resign_action, ResignAction::NoAction);
+    // Not specified by the Restaurant FOM: the default of 4.13.3.
+    assert_eq!(switches.automatic_resign_action, ResignAction::CancelThenDeleteThenDivest);
     assert!(fdd.is_switch_specified(Switch::AutoProvide));
     assert!(!fdd.is_switch_specified(Switch::ServiceReporting));
     assert!(fdd.switches_final());

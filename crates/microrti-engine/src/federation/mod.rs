@@ -491,7 +491,11 @@ mod tests {
         let switches = &federation.federate(a).unwrap().switches;
         assert!(switches.attribute_relevance_advisory && switches.object_class_relevance_advisory);
         assert!(switches.interaction_relevance_advisory && !switches.attribute_scope_advisory);
-        assert_eq!(switches.automatic_resign_directive, microrti_fom::ResignAction::NoAction);
+        // The Restaurant FOM leaves the directive unspecified: the default of IEEE 1516.2-2025 4.13.3.
+        assert_eq!(
+            switches.automatic_resign_directive,
+            microrti_fom::ResignAction::CancelThenDeleteThenDivest
+        );
     }
 
     #[test]

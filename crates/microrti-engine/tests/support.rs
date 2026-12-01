@@ -655,13 +655,14 @@ fn switches_start_with_the_values_of_the_fdd() {
     let rti = TestRti::new();
     // The Restaurant FOM enables the three relevance advisories and auto-provide.
     let [a] = rti.restaurant("F");
-    let no_action = proto::ResignAction::NoAction as i32;
-    assert_eq!(federate_switches(&a), [1, 1, 0, 1, 0, no_action, 0, 0, 0]);
+    // Neither FOM specifies the automatic resign directive: CancelThenDeleteThenDivest (1516.2 4.13.3).
+    let default_directive = proto::ResignAction::CancelThenDeleteThenDivest as i32;
+    assert_eq!(federate_switches(&a), [1, 1, 0, 1, 0, default_directive, 0, 0, 0]);
     assert_eq!(federation_switches(&a), [true, false, false, false, false]);
     // The vehicle FOM has no switches table: everything is disabled.
     rti.create_federation("V", [file_module("V.xml", VEHICLE_FOM)]);
     let v = rti.join("V", "A");
-    assert_eq!(federate_switches(&v), [0, 0, 0, 0, 0, no_action, 0, 0, 0]);
+    assert_eq!(federate_switches(&v), [0, 0, 0, 0, 0, default_directive, 0, 0, 0]);
     assert_eq!(federation_switches(&v), [false; 5]);
 }
 
@@ -715,7 +716,10 @@ fn automatic_resign_directive() {
     ] {
         a.call_ok(proto::SetAutomaticResignDirectiveRequest { value: action as i32 });
         assert_eq!(a.call_ok(proto::GetAutomaticResignDirectiveRequest {}).result, action as i32);
-        assert_eq!(b.call_ok(proto::GetAutomaticResignDirectiveRequest {}).result, NoAction as i32);
+        assert_eq!(
+            b.call_ok(proto::GetAutomaticResignDirectiveRequest {}).result,
+            CancelThenDeleteThenDivest as i32
+        );
     }
     // A value that is no resign action is refused (10.45.5) and changes nothing. The API does not have
     // the exception in the list of the service, so it is checked here without `expect_exception`.
