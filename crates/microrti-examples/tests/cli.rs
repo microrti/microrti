@@ -5,8 +5,10 @@
 mod common;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
-use common::{CLI, Process, RESTAURANT, RESTAURANT_FOM_FILE, TestRti, json, run};
+use common::{CLI, Process, RESTAURANT, RESTAURANT_FOM_FILE, TestRti, WAIT, json, run};
 use microrti::TransportKind;
 use microrti_examples::restaurant::{
     BY_CASH, COFFEE, CUSTOMER_LEAVES, CUSTOMER_SEATED, CUSTOMER_TRANSACTIONS, DRINK, MAIN_COURSE_SERVED,
@@ -632,4 +634,32 @@ fn without_fom_modules_the_tools_read_the_current_fdd_from_the_rti() {
     waiter.terminate();
     waiter.finish().success();
     run(CLI, &["destroy", "Brasserie", "--rti", &tcp]).success();
+}
+
+/// `tool 2>&1 | head -1`: nobody reads either output any more. The tools end with exit status 1, the
+/// failure to write; not with a panic (exit status 101).
+#[test]
+fn a_tool_whose_output_nobody_reads_ends_without_a_panic() {
+    let unreachable = ["list", "--rti", "tcp://127.0.0.1:1", "--setting", "FED_TIMEOUT_CONNECT=2"];
+    for (program, arguments) in [(RESTAURANT, &["demo", "--seconds", "0.2"][..]), (CLI, &unreachable[..])] {
+        let mut child = Command::new(program)
+            .args(arguments)
+            .env_remove("MICRORTI_PASSWORD")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start the tool");
+        drop(child.stdout.take());
+        drop(child.stderr.take());
+        let deadline = Instant::now() + WAIT;
+        let status = loop {
+            if let Some(status) = child.try_wait().expect("wait for the tool") {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "{arguments:?} did not end");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(status.code(), Some(1), "{arguments:?}");
+    }
 }

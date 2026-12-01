@@ -14,7 +14,8 @@ use microrti_encoding::{HLAunicodeString, decode_from_slice_strict};
 use microrti_examples::model::{FomModel, split_assignment};
 use microrti_examples::observer::Observer;
 use microrti_examples::session::{
-    ANSWER_TIMEOUT, ConnectOptions, LEAVE_GRACE, Session, counted, finish, print_line, shutdown_flag,
+    ANSWER_TIMEOUT, ConnectOptions, LEAVE_GRACE, Session, counted, finish, print_error, print_line,
+    shutdown_flag,
 };
 use serde_json::json;
 
@@ -201,7 +202,7 @@ fn list(cli: &Cli) -> Result<()> {
         }
     }
     if report.is_empty() && !cli.json {
-        eprintln!("microrti-cli: the RTI at {} has no federation executions", cli.connect.rti);
+        print_error(format!("microrti-cli: the RTI at {} has no federation executions", cli.connect.rti));
     }
     Ok(())
 }
@@ -238,7 +239,7 @@ fn members(cli: &Cli, federation: &str) -> Result<()> {
         }
     }
     if report.is_empty() && !cli.json {
-        eprintln!("microrti-cli: federation execution {federation} has no joined federates");
+        print_error(format!("microrti-cli: federation execution {federation} has no joined federates"));
     }
     Ok(())
 }
@@ -418,9 +419,9 @@ fn monitor(cli: &Cli, arguments: &MonitorArgs) -> Result<()> {
             match observer.subscribe_interaction_class(rti, class) {
                 Ok(()) => subscribed.1 += 1,
                 Err(error) if !strict && error.kind == ExceptionKind::NameNotFound => {
-                    eprintln!(
+                    print_error(format!(
                         "microrti-cli: the federation execution has no interaction class {class}: skipped"
-                    );
+                    ));
                 }
                 Err(error) => return Err(anyhow!(error).context(format!("cannot subscribe to {class}"))),
             }
@@ -429,7 +430,9 @@ fn monitor(cli: &Cli, arguments: &MonitorArgs) -> Result<()> {
             match observer.subscribe_object_class(rti, class) {
                 Ok(_) => subscribed.0 += 1,
                 Err(error) if !strict && error.kind == ExceptionKind::NameNotFound => {
-                    eprintln!("microrti-cli: the federation execution has no object class {class}: skipped");
+                    print_error(format!(
+                        "microrti-cli: the federation execution has no object class {class}: skipped"
+                    ));
                 }
                 Err(error) => return Err(anyhow!(error).context(format!("cannot subscribe to {class}"))),
             }

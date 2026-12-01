@@ -254,7 +254,7 @@ pub fn shutdown_flag(program: &'static str, grace: Option<Duration>) -> Result<A
 
 /// Ends the process from the signal handler: the main thread may be waiting for the RTI.
 fn quit(program: &str, why: &str) -> ! {
-    eprintln!("{program}: {why}: quitting without waiting for the RTI");
+    print_error(format!("{program}: {why}: quitting without waiting for the RTI"));
     std::process::exit(1)
 }
 
@@ -265,13 +265,20 @@ pub fn print_line(line: impl Display) -> Result<()> {
     writeln!(out, "{line}").and_then(|()| out.flush()).context("cannot write to the standard output")
 }
 
+/// Writes one line to the standard error. Unlike `eprintln!` it does not panic when nobody reads the
+/// standard error any more (`tool 2>&1 | head -1`): the line is lost, which is all that can be done.
+pub fn print_error(line: impl Display) {
+    let mut err = std::io::stderr().lock();
+    let _ = writeln!(err, "{line}").and_then(|()| err.flush());
+}
+
 /// Ends a tool: exit status 0, or the error chain on the standard error and exit status 1. (Exit status 2
 /// is a wrong command line, reported by the argument parser.)
 pub fn finish(program: &str, outcome: Result<()>) -> ExitCode {
     match outcome {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("{program}: {error:#}");
+            print_error(format!("{program}: {error:#}"));
             ExitCode::FAILURE
         }
     }
