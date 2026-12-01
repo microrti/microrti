@@ -231,10 +231,12 @@ impl Decode for HLAASCIIstring {
 }
 
 /// `HLAunicodeString`: an `HLAvariableArray` of `HLAunicodeChar`, that is UTF-16 code units in big-endian
-/// order. The count is the number of code units; characters outside the BMP take a surrogate pair.
+/// order (IEEE 1516.2 4.14.4, 4.14.6). The count is the number of code units; characters outside the BMP
+/// take a surrogate pair.
 ///
 /// `String` and `str` have the same encoding, so plain Rust strings can be used wherever the datatype is
-/// `HLAunicodeString`. Decoding rejects unpaired surrogates.
+/// `HLAunicodeString`. A byte order mark is an ordinary character (U+FEFF). The standard does not say
+/// what a receiver does with an unpaired surrogate; decoding rejects it.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct HLAunicodeString(pub String);
 

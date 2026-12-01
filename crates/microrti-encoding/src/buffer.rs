@@ -179,12 +179,14 @@ impl<'a> ByteReader<'a> {
         Ok(octet)
     }
 
-    /// Reads the element count of a variable array (`HLAinteger32BE`, no alignment is performed).
+    /// Reads the element count of a variable array (`HLAinteger32BE`, IEEE 1516.2 4.14.10.5; no alignment
+    /// is performed).
     ///
     /// Negative counts are rejected, and so are counts larger than the number of octets left: an element
-    /// of any real datatype takes at least one octet, and refusing early keeps hostile counts from
-    /// driving allocations. The price is that an array of zero-length elements (an array of empty fixed
-    /// arrays, say) only decodes while its count does not exceed the octets that follow it.
+    /// of almost every datatype takes at least one octet, and refusing early keeps hostile counts from
+    /// driving allocations. The price is a limit of this implementation, not of the standard: an array of
+    /// zero-length elements (`HLAtoken`, empty fixed arrays) only decodes while its count does not exceed
+    /// the octets that follow it.
     pub fn read_count(&mut self) -> Result<usize, DecoderError> {
         let raw = i32::from_be_bytes(self.take_array()?);
         let count = usize::try_from(raw).map_err(|_| DecoderError::InvalidCount { count: raw })?;

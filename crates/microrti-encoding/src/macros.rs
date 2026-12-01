@@ -33,7 +33,8 @@ macro_rules! __hla_pat {
     };
 }
 
-/// Declares an enumerated datatype: a fieldless enum carried by a basic representation.
+/// Declares an enumerated datatype (IEEE 1516.2 4.14.5): a fieldless enum carried by a basic
+/// representation.
 ///
 /// The generated enum derives `Debug`, `Clone`, `Copy`, `PartialEq`, `Eq` and `Hash`, implements
 /// [`Encode`](crate::Encode), [`Decode`](crate::Decode) and [`Enumerated`](crate::Enumerated), and offers
@@ -153,7 +154,8 @@ macro_rules! hla_enumerated {
 /// HLAinteger32BE`). The struct derives `Debug`, `Clone` and `PartialEq`; further attributes can be added.
 ///
 /// Fields are encoded in declaration order, each at the octet boundary of its datatype; nothing follows
-/// the last field. The octet boundary of the record is the largest boundary of its fields.
+/// the last field (IEEE 1516.2 4.14.10.1). The octet boundary of the record is the largest boundary of
+/// its fields.
 ///
 /// ```
 /// use microrti_encoding::{
@@ -257,9 +259,11 @@ macro_rules! hla_fixed_record {
 /// carry one alternative, written like a record field (`Type` or `RustType as Marker`). Enumerators that
 /// share an alternative datatype get one variant each.
 ///
-/// Encoding: the discriminant, padding to the largest octet boundary of all alternatives, then the
-/// alternative. A variant without data is the discriminant alone. Decoding a discriminant that selects
-/// no variant fails with [`DecoderError::UnknownDiscriminant`](crate::DecoderError::UnknownDiscriminant).
+/// Encoding (IEEE 1516.2 4.14.10.2): the discriminant, padding to the largest octet boundary of all
+/// alternatives, then the alternative. A variant without data is the discriminant alone, which is how
+/// the clause encodes an enumerator that no alternative applies to: declare one such variant for each
+/// enumerator that can occur. Decoding a discriminant that selects no variant fails with
+/// [`DecoderError::UnknownDiscriminant`](crate::DecoderError::UnknownDiscriminant).
 ///
 /// ```
 /// use microrti_encoding::{

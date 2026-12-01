@@ -1,7 +1,8 @@
-//! Basic data representations and the simple datatypes of the standard MIM (11.6).
+//! Basic data representations (IEEE 1516.2 4.14.3, table 29) and the simple datatypes (4.14.4, table 31)
+//! of the standard MIM (11.6).
 //!
 //! Each representation is a transparent wrapper around the Rust type it carries. The octet boundary of a
-//! basic representation is its size in octets.
+//! basic representation is its size in octets (4.14.10, table 43).
 
 use std::fmt;
 

@@ -163,8 +163,8 @@ fn decode_fixed<V, const N: usize>(
     })
 }
 
-/// `HLAvariableArray`: element count as `HLAinteger32BE`, then the elements, each at its own boundary.
-/// An empty array is the count alone.
+/// `HLAvariableArray` (IEEE 1516.2 4.14.10.5): element count as `HLAinteger32BE`, then the elements, each
+/// at its own boundary. An empty array is the count alone.
 impl<T: Encode> Encode for [T] {
     const OCTET_BOUNDARY: usize = max_boundary(&[COUNT_BOUNDARY, T::OCTET_BOUNDARY]);
 
@@ -188,7 +188,7 @@ impl<T: Decode> Decode for Vec<T> {
     }
 }
 
-/// `HLAfixedArray` of `N` elements of `T`: the elements without a count.
+/// `HLAfixedArray` (IEEE 1516.2 4.14.10.4) of `N` elements of `T`: the elements without a count.
 impl<T: Encode, const N: usize> Encode for [T; N] {
     const OCTET_BOUNDARY: usize = T::OCTET_BOUNDARY;
 

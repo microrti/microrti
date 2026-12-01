@@ -34,8 +34,9 @@ element_equality!(
     HLAextendableVariantRecord
 );
 
-/// `HLAfixedRecord`: fields of any datatypes, encoded in order, each at its own octet boundary. Nothing
-/// follows the last field. The octet boundary of the record is the largest boundary of its fields.
+/// `HLAfixedRecord` (IEEE 1516.2 4.14.10.1): fields of any datatypes, encoded in order, each at its own
+/// octet boundary. Nothing follows the last field. The octet boundary of the record is the largest
+/// boundary of its fields.
 #[derive(Debug, Clone, Default)]
 pub struct HLAfixedRecord {
     fields: Vec<Box<DynElement>>,
@@ -207,8 +208,8 @@ macro_rules! array_accessors {
     };
 }
 
-/// `HLAfixedArray`: a fixed number of elements of one datatype, encoded in order without a count.
-/// The octet boundary is the boundary of the element datatype.
+/// `HLAfixedArray` (IEEE 1516.2 4.14.10.4): a fixed number of elements of one datatype, encoded in order
+/// without a count. The octet boundary is the boundary of the element datatype.
 #[derive(Debug, Clone)]
 pub struct HLAfixedArray {
     prototype: Box<DynElement>,
@@ -266,9 +267,9 @@ impl DataElement for HLAfixedArray {
     }
 }
 
-/// `HLAvariableArray`: the element count as `HLAinteger32BE`, then the elements of one datatype, each at
-/// its own octet boundary. An empty array is the count alone. The octet boundary is the larger of 4 and
-/// the boundary of the element datatype.
+/// `HLAvariableArray` (IEEE 1516.2 4.14.10.5): the element count as `HLAinteger32BE`, then the elements
+/// of one datatype, each at its own octet boundary. An empty array is the count alone. The octet boundary
+/// is the larger of 4 and the boundary of the element datatype.
 #[derive(Debug, Clone)]
 pub struct HLAvariableArray {
     prototype: Box<DynElement>,
@@ -507,11 +508,15 @@ macro_rules! variant_record_api {
     };
 }
 
-/// `HLAvariantRecord`: the discriminant, padding to the largest octet boundary of all alternatives, then
-/// the alternative selected by the discriminant. A discriminant without alternative data is encoded
-/// alone. The octet boundary is the largest boundary of the discriminant and of all alternatives.
+/// `HLAvariantRecord` (IEEE 1516.2 4.14.10.2): the discriminant, padding to the largest octet boundary of
+/// all alternatives, then the alternative selected by the discriminant. A discriminant without alternative
+/// data is encoded alone. The octet boundary is the largest boundary of the discriminant and of all
+/// alternatives.
 ///
-/// The layout depends on every alternative, so sender and receiver must register the same ones.
+/// The layout depends on every alternative, so sender and receiver must register the same ones. The
+/// datatype is what is registered: an enumerator that has no alternative must be registered with
+/// [`Self::set_empty_variant`], otherwise encoding fails, as the standard APIs require, and so does
+/// decoding ([`DecoderError::UnknownDiscriminant`]).
 #[derive(Debug, Clone)]
 pub struct HLAvariantRecord {
     table: VariantTable,
@@ -620,14 +625,16 @@ impl DataElement for HLAvariantRecord {
     }
 }
 
-/// `HLAextendableVariantRecord`: a variant record whose encoding states the length of the alternative,
-/// so that a receiver skips alternatives it does not know and other FOM modules can add alternatives.
+/// `HLAextendableVariantRecord` (IEEE 1516.2 4.14.10.3): a variant record whose encoding states the length
+/// of the alternative, so that a receiver skips alternatives it does not know and other FOM modules can
+/// add alternatives (4.14.8, annex C).
 ///
 /// Decoding a discriminant without association is therefore not an error: the discriminant becomes the
 /// active one, the octets of its alternative are kept in [`Self::unknown_alternative`], and
-/// [`Self::value`] fails as the standard APIs prescribe.
+/// [`Self::value`] fails as the standard APIs prescribe. The same holds for data received for a
+/// discriminant registered without data; encoding passes those octets on.
 ///
-/// The exact layout is described, with its caveat, in the [`extendable`] module.
+/// The layout is described in the [`extendable`] module.
 #[derive(Debug, Clone)]
 pub struct HLAextendableVariantRecord {
     table: VariantTable,
