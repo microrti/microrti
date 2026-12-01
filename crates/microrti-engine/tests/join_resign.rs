@@ -163,6 +163,24 @@ fn join_with_name() {
 }
 
 #[test]
+fn the_host_reads_the_name_of_the_federate_joined_on_a_connection() {
+    let rti = TestRti::new();
+    rti.create_federation("F", [restaurant_module()]);
+    let name_on = |conn: &TestConn| rti.with_rti(|rti| rti.federate_name(conn.id()).map(str::to_owned));
+    let a = rti.connect();
+    assert_eq!(name_on(&a), None, "connected, not joined");
+    let handle = federate_of(&a.call_ok(join("F")).result.unwrap().federate_handle);
+    // The name the RTI chose, as Get Federate Name (10.3) gives it.
+    let chosen = federate_name(&a, handle);
+    assert_eq!(name_on(&a), Some(chosen));
+    let b = rti.join("F", "beta");
+    assert_eq!(name_on(&b), Some("beta".to_owned()));
+    a.call_ok(resign(ResignAction::NoAction));
+    assert_eq!(name_on(&a), None, "resigned");
+    assert_eq!(rti.with_rti(|rti| rti.federate_name(u64::MAX).map(str::to_owned)), None, "unknown");
+}
+
+#[test]
 fn federate_name_already_in_use() {
     let rti = TestRti::new();
     rti.create_federation("F", [restaurant_module()]);

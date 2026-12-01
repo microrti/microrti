@@ -54,6 +54,19 @@ const SERVER_KEYS: [&str; 12] = [
 /// The keys of the `[authorization]` table that the server resolves before the engine sees the table.
 const PASSWORD_SOURCE_KEYS: [&str; 2] = ["password_env", "password_file"];
 
+/// The keys of the server, in whichever table, that take a string; those of the engine are found in its
+/// settings.
+const SERVER_STRING_KEYS: [&str; 8] = [
+    "transport",
+    "address",
+    "tls_certificate_chain",
+    "tls_private_key",
+    "service_report_directory",
+    "log_level",
+    "password_env",
+    "password_file",
+];
+
 /// A RID that cannot be used.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum SettingsError {
@@ -65,7 +78,8 @@ pub enum SettingsError {
         /// What the system reported.
         reason: String,
     },
-    /// The RID is not valid TOML, or a value has the wrong type; the message says where.
+    /// The RID is not valid TOML, or a value has the wrong type; the message says where, and what to write
+    /// when a string was written without quotes.
     #[error("{origin}: {message}")]
     Syntax {
         /// The file name, or a description of where the text came from.
@@ -94,7 +108,7 @@ pub enum LogLevel {
     Error,
     /// Failures and anomalies.
     Warn,
-    /// Listeners, sessions, federation executions, joins and resigns (the default).
+    /// Listeners, sessions, federation executions, joins and resigns, failed TLS handshakes (the default).
     #[default]
     Info,
     /// Every service call that fails, protocol details.
@@ -410,9 +424,13 @@ impl Rid {
     }
 
     fn parse(text: &str, origin: &str) -> Result<Rid, SettingsError> {
-        let syntax = |error: toml::de::Error| SettingsError::Syntax {
-            origin: origin.to_owned(),
-            message: error.to_string().trim_end().to_owned(),
+        let syntax = |error: toml::de::Error| {
+            let mut message = error.to_string().trim_end().to_owned();
+            if let Some(hint) = unquoted_string_hint(text, &error) {
+                message.push('\n');
+                message.push_str(&hint);
+            }
+            SettingsError::Syntax { origin: origin.to_owned(), message }
         };
         let table: toml::Table = toml::from_str(text).map_err(syntax)?;
         check_keys(&table)?;
@@ -550,6 +568,41 @@ impl Rid {
         };
         settings.validate()?;
         Ok(settings)
+    }
+}
+
+/// A hint for a string value written without quotes, which TOML reads as something else or not at all:
+/// `log_level = info` is "an invalid float". `None` unless the line of the error gives an unquoted value
+/// to a key that takes a string.
+fn unquoted_string_hint(text: &str, error: &toml::de::Error) -> Option<String> {
+    let at = error.span()?.start;
+    let start = text.get(..at)?.rfind('\n').map_or(0, |end| end + 1);
+    let end = text.get(at..)?.find('\n').map_or(text.len(), |end| at + end);
+    let (key, value) = text.get(start..end)?.split_once('=')?;
+    let key = key.trim().rsplit('.').next()?.trim().trim_matches(['"', '\'']);
+    let value = value.split('#').next()?.trim();
+    if value.is_empty() || value.contains(['"', '\'']) || value.starts_with('{') {
+        return None;
+    }
+    let mut string_keys: BTreeSet<String> = SERVER_STRING_KEYS.into_iter().map(str::to_owned).collect();
+    if let Ok(engine) = toml::Table::try_from(RtiConfig::default()) {
+        collect_string_keys(&engine, &mut string_keys);
+    }
+    string_keys
+        .contains(key)
+        .then(|| format!("hint: `{key}` takes a string, written in quotes: {key} = \"{value}\""))
+}
+
+/// The keys of `table` and of the tables in it whose value is a string.
+fn collect_string_keys(table: &toml::Table, keys: &mut BTreeSet<String>) {
+    for (key, value) in table {
+        match value {
+            toml::Value::String(_) => {
+                keys.insert(key.clone());
+            }
+            toml::Value::Table(inner) => collect_string_keys(inner, keys),
+            _ => {}
+        }
     }
 }
 
@@ -1083,6 +1136,51 @@ mod tests {
                 SettingsError::Syntax { origin, message } => {
                     assert_eq!(origin, "RID");
                     assert!(message.contains("line "), "{text}: {message}");
+                }
+                other => panic!("{text}: unexpected {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_string_written_without_quotes_gets_a_hint() {
+        for (text, hint) in [
+            // TOML reads these as a float, a boolean or nothing at all.
+            ("log_level = info", "log_level = \"info\""),
+            ("log_level = trace", "log_level = \"trace\""),
+            ("log_level = debug  # verbose", "log_level = \"debug\""),
+            ("log_level = inf", "log_level = \"inf\""),
+            ("[[listener]]\ntransport = tcp\naddress = \"0.0.0.0\"", "transport = \"tcp\""),
+            ("[[listener]]\ntransport = \"tcp\"\naddress = 0.0.0.0", "address = \"0.0.0.0\""),
+            ("tls_private_key = key.pem", "tls_private_key = \"key.pem\""),
+            // The keys of the engine too.
+            ("[authorization]\nauthorizer = HLAauthorizer", "authorizer = \"HLAauthorizer\""),
+            ("[authorization]\npassword = 1234", "password = \"1234\""),
+            ("authorization.password_env = SECRET", "password_env = \"SECRET\""),
+        ] {
+            match error_of(text) {
+                SettingsError::Syntax { message, .. } => {
+                    assert!(message.contains("line "), "{text}: {message}");
+                    assert!(
+                        message.contains(&format!("takes a string, written in quotes: {hint}")),
+                        "{message}"
+                    );
+                }
+                other => panic!("{text}: unexpected {other:?}"),
+            }
+        }
+        // No hint where quotes would not help.
+        for text in [
+            "tick_period_ms = fast",
+            "tick_period_ms = \"fast\"",
+            "rti_timeout_heart = true",
+            "[[listener]\ntransport = \"tcp\"",
+            "[authorization]\nenabled = yes",
+            "log_level = [\"info\"]",
+        ] {
+            match error_of(text) {
+                SettingsError::Syntax { message, .. } => {
+                    assert!(!message.contains("hint"), "{text}: {message}")
                 }
                 other => panic!("{text}: unexpected {other:?}"),
             }

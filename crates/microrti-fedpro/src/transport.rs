@@ -483,10 +483,23 @@ impl Incoming {
         self.peer_addr
     }
 
+    /// The transport of the listener that accepted the connection.
+    pub(crate) fn kind(&self) -> TransportKind {
+        self.kind
+    }
+
     /// Performs the TLS and WebSocket handshakes the transport requires.
     ///
     /// The call is not bounded in time; wrap it in a timeout.
     pub async fn handshake(self, max_message_size: usize) -> Result<MessageStream, FedProError> {
+        self.accept_transport(max_message_size).await.map_err(HandshakeError::into_error)
+    }
+
+    /// [`Incoming::handshake`], telling a failed TLS handshake from the others.
+    pub(crate) async fn accept_transport(
+        self,
+        max_message_size: usize,
+    ) -> Result<MessageStream, HandshakeError> {
         let Incoming { tcp, peer_addr, kind, tls } = self;
         let (reader, writer) = match (kind, tls) {
             (TransportKind::Tcp, _) => split_bytes(tcp),
@@ -496,18 +509,53 @@ impl Incoming {
                 ws_accept(tls_accept(&acceptor, tcp).await?, max_message_size).await?
             }
             (TransportKind::Tls | TransportKind::WebSocketSecure, None) => {
-                return Err(FedProError::Config("secure listener without TLS material".to_owned()));
+                return Err(FedProError::Config("secure listener without TLS material".to_owned()).into());
             }
         };
         Ok(MessageStream::assemble(reader, writer, kind, Some(peer_addr), max_message_size))
     }
 }
 
+/// Why the transport handshakes of an incoming connection failed.
+#[derive(Debug)]
+pub(crate) enum HandshakeError {
+    /// The peer sent something that is not an acceptable TLS handshake, or refused the certificate of the
+    /// RTI with an alert: worth telling the operator.
+    Tls(FedProError),
+    /// Anything else, among which a peer that closed or reset the connection in the middle of the TLS
+    /// handshake, as port scans do.
+    Other(FedProError),
+}
+
+impl HandshakeError {
+    pub(crate) fn into_error(self) -> FedProError {
+        match self {
+            HandshakeError::Tls(error) | HandshakeError::Other(error) => error,
+        }
+    }
+}
+
+impl From<FedProError> for HandshakeError {
+    fn from(error: FedProError) -> Self {
+        HandshakeError::Other(error)
+    }
+}
+
 async fn tls_accept(
     acceptor: &TlsAcceptor,
     tcp: TcpStream,
-) -> Result<tokio_rustls::server::TlsStream<TcpStream>, FedProError> {
-    acceptor.accept(tcp).await.map_err(|error| FedProError::transport("TLS handshake", error))
+) -> Result<tokio_rustls::server::TlsStream<TcpStream>, HandshakeError> {
+    acceptor.accept(tcp).await.map_err(|error| {
+        let peer_left = matches!(
+            error.kind(),
+            std::io::ErrorKind::UnexpectedEof
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::ConnectionAborted
+                | std::io::ErrorKind::BrokenPipe
+        );
+        let error = FedProError::transport("TLS handshake", error);
+        if peer_left { HandshakeError::Other(error) } else { HandshakeError::Tls(error) }
+    })
 }
 
 async fn ws_accept<S>(io: S, max_message_size: usize) -> Result<(ReadHalf, WriteHalf), FedProError>
@@ -518,4 +566,72 @@ where
         .await
         .map_err(|error| FedProError::transport("WebSocket handshake", error))?;
     Ok(split_websocket(websocket))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    const MAX: usize = 1 << 20;
+
+    /// A self-signed certificate for 127.0.0.1, as PEM certificate and key.
+    fn self_signed() -> (String, String) {
+        let generated = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned()]).unwrap();
+        (generated.cert.pem(), generated.signing_key.serialize_pem())
+    }
+
+    /// What the handshakes of the next connection to `listener` give while `peer` plays the other side.
+    async fn accepted(listener: &Listener, peer: impl Future<Output = ()>) -> Option<HandshakeError> {
+        let server = async { listener.accept().await.unwrap().accept_transport(MAX).await.err() };
+        let both = async { tokio::join!(server, peer).0 };
+        tokio::time::timeout(Duration::from_secs(20), both).await.expect("the handshakes end")
+    }
+
+    #[tokio::test]
+    async fn a_failed_tls_handshake_is_told_from_a_peer_that_left() {
+        let (certificate, key) = self_signed();
+        let tls = ServerTls::from_pem(certificate.clone(), key);
+        let listener = Listener::bind(&ListenerConfig::tls(([127, 0, 0, 1], 0).into(), tls)).await.unwrap();
+        let addr = listener.local_addr();
+        let endpoint = |anchor: String| {
+            Endpoint::tls(
+                "127.0.0.1",
+                addr.port(),
+                TlsMode::ServerAuth(TrustAnchors::Pem(anchor.into_bytes())),
+            )
+        };
+
+        // A port scan opens the connection and closes it: nothing to report.
+        let scan = accepted(&listener, async { drop(TcpStream::connect(addr).await.unwrap()) }).await;
+        assert!(matches!(scan, Some(HandshakeError::Other(_))), "{scan:?}");
+
+        // A federate that speaks the Federate Protocol without TLS.
+        let plain = accepted(&listener, async {
+            let mut tcp = TcpStream::connect(addr).await.unwrap();
+            tcp.write_all(&[0; 24]).await.unwrap();
+            let _ = tcp.read(&mut [0; 64]).await;
+        })
+        .await;
+        assert!(matches!(plain, Some(HandshakeError::Tls(_))), "{plain:?}");
+
+        // A federate that does not trust the certificate of the RTI tells it so with an alert.
+        let (stranger, _) = self_signed();
+        let distrust = accepted(&listener, async {
+            assert!(MessageStream::connect(&endpoint(stranger), MAX).await.is_err());
+        })
+        .await;
+        assert!(
+            matches!(&distrust, Some(HandshakeError::Tls(error)) if error.to_string().contains("alert")),
+            "{distrust:?}"
+        );
+
+        // A federate that trusts it gets through.
+        let trusted = accepted(&listener, async {
+            let _stream = MessageStream::connect(&endpoint(certificate), MAX).await.unwrap();
+        })
+        .await;
+        assert!(trusted.is_none(), "{trusted:?}");
+    }
 }

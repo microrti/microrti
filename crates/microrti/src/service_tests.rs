@@ -60,8 +60,12 @@ fn callback(alternative: Callback) -> CallbackRequest {
     CallbackRequest { callback_request: Some(alternative) }
 }
 
-fn joined(federate: &str) -> Event {
-    Event::Joined { federation: "Lunch".to_owned(), federate: federate.to_owned() }
+fn member(federate: &str) -> Membership {
+    Membership {
+        federation: "Lunch".to_owned(),
+        federate: federate.to_owned(),
+        federate_type: "Cook".to_owned(),
+    }
 }
 
 #[test]
@@ -106,15 +110,14 @@ fn the_books_follow_what_passes_through() {
     registry.apply(session, disconnect(), &mut events);
     assert_eq!(entry(&registry), (false, None));
 
-    let lunch = || "Lunch".to_owned();
     let expected = [
         Event::Connected,
-        joined("Chef"),
-        Event::Resigned { federation: lunch(), federate: "Chef".to_owned(), by_rti: false },
-        joined("Waiter"),
-        Event::Resigned { federation: lunch(), federate: "Waiter".to_owned(), by_rti: true },
-        joined("Guest"),
-        Event::FederateLost { federation: lunch(), federate: "Guest".to_owned() },
+        Event::Joined(member("Chef")),
+        Event::Resigned { member: member("Chef"), by_rti: false },
+        Event::Joined(member("Waiter")),
+        Event::Resigned { member: member("Waiter"), by_rti: true },
+        Event::Joined(member("Guest")),
+        Event::FederateLost(member("Guest")),
         Event::ConnectionLost,
         Event::Connected,
         Event::Disconnected,
@@ -170,14 +173,19 @@ fn unknown_sessions_and_other_services_leave_the_books_alone() {
 }
 
 #[test]
-fn a_federate_without_name_is_known_by_its_type() {
+fn a_join_is_observed_with_the_name_and_the_type_it_gives() {
+    // Without a name the RTI chooses one (4.11): `EngineService::call` asks the engine for it.
     let unnamed = Request::JoinFederationExecutionRequest(JoinFederationExecutionRequest {
         federate_type: "Cook".to_owned(),
         federation_name: "Lunch".to_owned(),
     });
     assert!(matches!(
         observe(&unnamed),
-        Observed::Join { federation, federate } if federation == "Lunch" && federate == "Cook"
+        Observed::Join { federation, federate, federate_type }
+            if federation == "Lunch" && federate.is_empty() && federate_type == "Cook"
     ));
-    assert!(matches!(join("Chef", "Lunch"), Observed::Join { federate, .. } if federate == "Chef"));
+    assert!(matches!(
+        join("Chef", "Lunch"),
+        Observed::Join { federate, federate_type, .. } if federate == "Chef" && federate_type == "Cook"
+    ));
 }

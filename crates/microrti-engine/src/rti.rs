@@ -225,6 +225,15 @@ impl Rti {
         self.connections.get(&conn).is_some_and(Connection::awaits_answer)
     }
 
+    /// The federate name of the federate joined on this connection: the one it gave, or the one the RTI
+    /// chose when it gave none (4.11). `None` for a connection that is unknown or not joined. For hosts
+    /// that report on their federates; the engine itself does not need it.
+    pub fn federate_name(&self, conn: ConnId) -> Option<&str> {
+        let membership = self.connections.get(&conn)?.membership()?;
+        let federation = self.federations.get(&membership.federation)?;
+        federation.federate(membership.federate).map(|federate| federate.name())
+    }
+
     /// Executes one federate-initiated service. Never panics on bad input: errors become `ExceptionData`
     /// (`RTIinternalError` for a request without service alternative or an unknown connection).
     pub fn call(&mut self, conn: ConnId, request: CallRequest) -> CallResponse {
