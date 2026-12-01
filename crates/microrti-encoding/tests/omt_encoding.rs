@@ -1245,6 +1245,20 @@ hla_extendable_variant_record! {
 }
 
 hla_fixed_record! {
+    struct WideThenOctet {
+        wide: Wide,
+        octet: HLAoctet,
+    }
+}
+
+hla_fixed_record! {
+    struct WideThenInteger {
+        wide: Wide,
+        integer: HLAinteger32BE,
+    }
+}
+
+hla_fixed_record! {
     struct Framed3 {
         head: HLAoctet,
         body: Example3,
@@ -1308,8 +1322,24 @@ fn extendable_padding_after_the_length_field() {
         decode_from_slice_strict::<Wide>(&empty),
         Ok(Wide::Unknown { discriminant: HLAinteger64BE(9), data: vec![] })
     );
-    // Without that padding the record is incomplete.
-    assert!(decode_from_slice_strict::<Wide>(&with(3, &[0, 0, 0, 0])).is_err());
+    // The form without that padding (MicroRTI 0.1.2) is still read where it cannot be the padded form:
+    // at the end of the input, or followed by fewer octets than the padding.
+    assert_eq!(decode_from_slice_strict::<Wide>(&with(3, &[0, 0, 0, 0])), Ok(Wide::Nothing));
+    let old_framed = with(3, &[0, 0, 0, 0, 0xbb]);
+    let framed = WideThenOctet { wide: Wide::Nothing, octet: HLAoctet(0xbb) };
+    assert_eq!(decode_from_slice_strict::<WideThenOctet>(&old_framed), Ok(framed.clone()));
+    check(framed, &with(3, &[0, 0, 0, 0, 0, 0, 0, 0, 0xbb]));
+    // Followed by four octets or more, they are read as the padding of the current form: here the
+    // 0.1.2 octets of an integer that follows, which then lacks its own octets.
+    let old_then_integer = with(3, &[0, 0, 0, 0, 0, 0, 0, 7]);
+    assert!(matches!(
+        decode_from_slice_strict::<WideThenInteger>(&old_then_integer),
+        Err(DecoderError::Truncated { .. })
+    ));
+    let mut dynamic = HLAextendableVariantRecord::new(HLAinteger64BE(0));
+    dynamic.set_empty_variant(HLAinteger64BE(3)).unwrap();
+    dynamic.decode_slice_strict(&with(3, &[0, 0, 0, 0])).unwrap();
+    assert_eq!(dynamic.to_bytes(), Ok(with(3, &[0, 0, 0, 0, 0, 0, 0, 0])));
 
     check(Narrow::Float(HLAfloat64BE(1.0)), &[0, 1, 0, 0, 0, 0, 0, 8, 0x3f, 0xf0, 0, 0, 0, 0, 0, 0]);
 
@@ -1439,7 +1469,10 @@ fn extendable_variant_records_in_the_fom_codec() {
     wide.truncate(16);
     wide[7] = 3;
     wide[11] = 0;
-    both_ways(&codec, "WideExample", &Value::variant(Enumerator::new("N", 3), None), &wide);
+    let none = Value::variant(Enumerator::new("N", 3), None);
+    both_ways(&codec, "WideExample", &none, &wide);
+    // The 0.1.2 form, without the padding, at the end of the input.
+    assert_eq!(codec.decode("WideExample", &wide[..12]), Ok(none));
 
     let error = codec.decode("Example", &[1, 0, 0, 0, 0xff, 0xff, 0xff, 0xfc, 0, 0, 0x20, 0xc0]).unwrap_err();
     assert!(matches!(error.reason(), Some(Reason::Decoder(DecoderError::InvalidValue { .. }))), "{error}");

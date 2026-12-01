@@ -16,15 +16,21 @@
 //! | padding | to a multiple of [`ALTERNATIVE_BOUNDARY`] (8), equation (4) |
 //! | alternative | its own encoding, exactly encoded_length octets; nothing after it |
 //!
-//! Equation (4) has no condition, so the padding before the alternative is written even when the length
-//! is 0. The clause does not say whether that padding is there when no alternative applies; a receiver
-//! that does not know the alternative cannot tell an empty alternative from none, so the only layout it
-//! can always skip is the unconditional one. The padding only exists for discriminants of more than four
-//! octets: after a smaller one the length field ends at offset 8.
+//! The padding before the alternative is written whatever the length, also when no alternative applies:
+//! equation (4) computes it from the sizes of the discriminant and of the length field only, not from
+//! the presence of an alternative. The words "if required" around it allow another reading, padding
+//! only when an alternative follows (a receiver could apply that rule too, from the length); the two
+//! differ only for a discriminant of more than four octets (64 bits) and a length of 0, since after a
+//! smaller discriminant the length field ends at offset 8. MicroRTI 0.1.2 followed that other reading.
+//!
+//! When decoding, a length of 0 followed by fewer octets than that padding takes the 0.1.2 form: the
+//! padded form cannot be complete there. When more octets follow, they are read as padding: they could
+//! also be the next component of a 0.1.2 value, and nothing tells the two apart, padding content being
+//! ignored.
 //!
 //! Alternatives whose octet boundary exceeds 8 cannot use this encoding (4.14.10.3).
 
-use crate::buffer::{ByteReader, ByteWriter};
+use crate::buffer::{ByteReader, ByteWriter, padding_for};
 use crate::error::{DecoderError, EncoderError};
 
 /// Octet boundary of every `HLAextendableVariantRecord`, independent of its alternatives (4.14.10.3).
@@ -64,6 +70,9 @@ pub fn begin_decode(reader: &mut ByteReader<'_>) -> Result<(), DecoderError> {
 
 /// Reads the encoded_length field after the discriminant, skips the padding that follows it and delimits
 /// the alternative. A negative length is [`DecoderError::InvalidValue`].
+///
+/// A length of 0 followed by fewer octets than the padding is read without padding (the form MicroRTI
+/// 0.1.2 wrote); see the module documentation.
 pub fn read_alternative<'a>(reader: &mut ByteReader<'a>) -> Result<Alternative<'a>, DecoderError> {
     reader.align(LENGTH_BOUNDARY)?;
     let raw = i32::from_be_bytes(reader.take_array()?);
@@ -71,7 +80,10 @@ pub fn read_alternative<'a>(reader: &mut ByteReader<'a>) -> Result<Alternative<'
         type_name: "HLAextendableVariantRecord",
         detail: format!("negative encoded_length {raw}"),
     })?;
-    reader.align(ALTERNATIVE_BOUNDARY)?;
+    let unpadded = length == 0 && reader.remaining() < padding_for(reader.position(), ALTERNATIVE_BOUNDARY);
+    if !unpadded {
+        reader.align(ALTERNATIVE_BOUNDARY)?;
+    }
     Ok(Alternative { reader: reader.window(length)?, length })
 }
 
