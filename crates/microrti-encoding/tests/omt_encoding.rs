@@ -437,3 +437,68 @@ fn octet_boundary_formula() {
         assert_eq!(codec.octet_boundary(&format!("B{bits}")), Some(expected), "{bits} bits");
     }
 }
+
+// ---------------------------------------------------------------------------------------------------
+// 4.14.4: simple data types
+// ---------------------------------------------------------------------------------------------------
+
+/// 3.22: the five predefined simple data types of table 31 are their representations.
+#[test]
+fn table_31_in_the_typed_layer() {
+    check(HLAASCIIchar(b'a'), &[0x61]);
+    check(HLAunicodeChar(0x00e9), &[0x00, 0xe9]);
+    check(HLAunicodeChar(0x20ac), &[0x20, 0xac]);
+    check(HLAbyte(0xff), &[0xff]);
+    let time: HLAinteger64Time = HLAinteger64BE(-2);
+    check(time, &[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe]);
+    let time: HLAfloat64Time = HLAfloat64BE(-2.5);
+    check(time, &[0xc0, 0x04, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(HLAASCIIchar::OCTET_BOUNDARY, 1);
+    assert_eq!(HLAunicodeChar::OCTET_BOUNDARY, 2);
+    assert_eq!(HLAbyte::OCTET_BOUNDARY, 1);
+}
+
+/// 3.22: the same through the FOM codec, and a user-defined simple data type (table 32) is encoded as
+/// its representation, with its octet boundary.
+#[cfg(feature = "fom")]
+#[test]
+fn table_31_and_32_in_the_fom_codec() {
+    let codec = Tables::default()
+        .basic("UnsignedShort", 16, "Integer in the range [0, 2^16 - 1]", "Big")
+        .simple("DollarRate", "HLAfloat32BE")
+        .simple("DrinkCount", "UnsignedShort")
+        .simple("Years", "HLAinteger32BE")
+        .codec();
+    both_ways(&codec, "HLAASCIIchar", &Value::Char('a'), &[0x61]);
+    both_ways(&codec, "HLAunicodeChar", &Value::Char('\u{e9}'), &[0x00, 0xe9]);
+    both_ways(&codec, "HLAunicodeChar", &Value::Char('\u{20ac}'), &[0x20, 0xac]);
+    both_ways(&codec, "HLAbyte", &Value::Octet(0xff), &[0xff]);
+    both_ways(
+        &codec,
+        "HLAinteger64Time",
+        &Value::from(-2),
+        &[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe],
+    );
+    both_ways(&codec, "HLAfloat64Time", &Value::from(-2.5), &[0xc0, 0x04, 0, 0, 0, 0, 0, 0]);
+    both_ways(&codec, "DollarRate", &Value::from(2.5), &[0x40, 0x20, 0, 0]);
+    both_ways(&codec, "DrinkCount", &Value::from(3), &[0x00, 0x03]);
+    both_ways(&codec, "Years", &Value::from(-1), &[0xff, 0xff, 0xff, 0xff]);
+    for (name, boundary) in [("DollarRate", 4), ("DrinkCount", 2), ("Years", 4), ("HLAunicodeChar", 2)] {
+        assert_eq!(codec.octet_boundary(name), Some(boundary), "{name}");
+    }
+
+    // ASCII is seven bits; one HLAunicodeChar is one UTF-16 code unit, so no surrogate and nothing
+    // outside the basic multilingual plane.
+    for (name, character) in [("HLAASCIIchar", '\u{e9}'), ("HLAunicodeChar", '\u{1f600}')] {
+        let error = codec.encode(name, &Value::Char(character)).unwrap_err();
+        assert!(matches!(error.reason(), Some(Reason::OutOfRange { .. })), "{error}");
+    }
+    assert!(matches!(
+        codec.decode("HLAASCIIchar", &[0x80]).unwrap_err().reason(),
+        Some(Reason::InvalidValue { .. })
+    ));
+    assert!(matches!(
+        codec.decode("HLAunicodeChar", &[0xd8, 0x3d]).unwrap_err().reason(),
+        Some(Reason::InvalidValue { .. })
+    ));
+}
