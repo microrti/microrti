@@ -11,7 +11,9 @@ use std::time::{Duration, Instant};
 
 use microrti_proto::{CallRequest, CallResponse, CallbackRequest, CallbackResponse};
 
-use crate::link::{LinkCallback, LinkError, LinkFactory, LinkState, RtiLink};
+use microrti_core::settings::{Setting, entries};
+
+use crate::link::{ConfigurationUsage, LinkCallback, LinkError, LinkFactory, LinkState, RtiLink};
 use crate::types::RtiConfiguration;
 
 /// A synchronous RTI in the same process.
@@ -83,10 +85,14 @@ impl<R: LocalRti + 'static> LocalRtiHub<R> {
 
     /// Opens a connection on the RTI and returns the link for it.
     pub fn link(&self) -> Arc<dyn RtiLink> {
+        self.open_link(ConfigurationUsage::default())
+    }
+
+    fn open_link(&self, usage: ConfigurationUsage) -> Arc<dyn RtiLink> {
         let mut hub = self.inner.lock();
         let connection = hub.rti.open_connection();
         hub.sessions.insert(connection, Session { queue: VecDeque::new(), next_id: 1 });
-        Arc::new(LocalLink { inner: Arc::clone(&self.inner), connection })
+        Arc::new(LocalLink { inner: Arc::clone(&self.inner), connection, usage })
     }
 
     /// Runs `action` on the RTI (for example its periodic tick) and wakes the links, since the action may
@@ -100,14 +106,22 @@ impl<R: LocalRti + 'static> LocalRtiHub<R> {
 }
 
 impl<R: LocalRti + 'static> LinkFactory for LocalRtiHub<R> {
-    fn open(&self, _: &RtiConfiguration) -> Result<Arc<dyn RtiLink>, LinkError> {
-        Ok(self.link())
+    /// Opens a link whatever the RTI address. Without a network session, the settings of the federate side
+    /// (`FED_*`, `TLS_*`) have no effect: the link reports them as such in its
+    /// [`RtiLink::configuration_usage`].
+    fn open(&self, configuration: &RtiConfiguration) -> Result<Arc<dyn RtiLink>, LinkError> {
+        let ignored_settings = entries(configuration.additional_settings())
+            .filter(Setting::is_federate_side)
+            .filter_map(|setting| setting.key.map(str::to_ascii_uppercase))
+            .collect();
+        Ok(self.open_link(ConfigurationUsage { ignored_settings, ..ConfigurationUsage::default() }))
     }
 }
 
 struct LocalLink<R: LocalRti> {
     inner: Arc<Inner<R>>,
     connection: u64,
+    usage: ConfigurationUsage,
 }
 
 impl<R: LocalRti> RtiLink for LocalLink<R> {
@@ -188,6 +202,10 @@ impl<R: LocalRti> RtiLink for LocalLink<R> {
             hub.rti.close_connection(self.connection);
             self.inner.wake.notify_all();
         }
+    }
+
+    fn configuration_usage(&self) -> ConfigurationUsage {
+        self.usage.clone()
     }
 }
 

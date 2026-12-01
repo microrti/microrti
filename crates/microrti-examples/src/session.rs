@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, ValueEnum};
+use microrti_client::fedpro::FedProOptions;
 use microrti_client::{
     Callback, CallbackFn, CallbackModel, Credentials, ExceptionKind, FomModule, RtiAmbassador,
     RtiConfiguration,
@@ -23,6 +24,11 @@ pub const DEFAULT_RTI: &str = "tcp://localhost:15164";
 
 /// Help text of `--rti`.
 const RTI_HELP: &str = "Address of the RTI: tcp://HOST[:PORT], tls://HOST[:PORT], ws://HOST[:PORT][/PATH] or wss://HOST[:PORT][/PATH]";
+
+/// Added to an `Unauthorized` Connect when a password was sent.
+pub const PASSWORD_HINT: &str = "hint: the password comes from --password or from the environment variable \
+     MICRORTI_PASSWORD; an RTI that does not require authorization refuses every password (IEEE \
+     1516.1-2025, 12.5), so leave both out for such an RTI";
 
 /// How long a tool waits for an answer of the RTI that comes as a callback.
 pub const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
@@ -52,7 +58,8 @@ pub struct ConnectOptions {
     #[arg(long, global = true, value_name = "URL", default_value = DEFAULT_RTI, help = RTI_HELP)]
     pub rti: String,
 
-    /// Password of the RTI, sent as HLAplainTextPassword credentials (use tls:// or wss://)
+    /// Password of the RTI, sent as HLAplainTextPassword credentials (use tls:// or wss://); an RTI that
+    /// does not require authorization refuses any password
     #[arg(long, global = true, value_name = "PASSWORD", env = "MICRORTI_PASSWORD", hide_env_values = true)]
     pub password: Option<String>,
 
@@ -106,6 +113,11 @@ impl ConnectOptions {
             Ok(())
         });
         let configuration = self.configuration();
+        // The RTI connects in spite of a setting it cannot parse (4.2) and says so in its result; a tool
+        // rather refuses a typing error of its command line, before it connects.
+        FedProOptions::new()
+            .apply_settings(configuration.additional_settings())
+            .map_err(|error| anyhow!("unusable --setting: {error}"))?;
         let connected = match &self.password {
             Some(password) => rti.connect_with_configuration_and_credentials(
                 federate,
@@ -115,8 +127,15 @@ impl ConnectOptions {
             ),
             None => rti.connect_with_configuration(federate, model, &configuration),
         };
-        connected.with_context(|| format!("cannot connect to the RTI at {}", self.rti))?;
-        Ok(Session { rti, callbacks, model })
+        match connected {
+            Ok(_) => Ok(Session { rti, callbacks, model }),
+            // An RTI without authorization refuses credentials (IEEE 1516.1-2025, 12.5): a password left
+            // in the environment is the usual reason, and the error alone does not say where it came from.
+            Err(error) if error.kind == ExceptionKind::Unauthorized && self.password.is_some() => {
+                Err(anyhow!("cannot connect to the RTI at {}: {error}\n{PASSWORD_HINT}", self.rti))
+            }
+            Err(error) => Err(anyhow!(error).context(format!("cannot connect to the RTI at {}", self.rti))),
+        }
     }
 }
 

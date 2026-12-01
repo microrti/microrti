@@ -6,6 +6,11 @@
 //!
 //! A [`LinkFactory`] opens a link for the RTI address of an [`RtiConfiguration`]; [`Connectors`] selects the
 //! factory by address scheme.
+//!
+//! Seen from the federate, a link is part of the RTI: what it does itself with the configuration of
+//! Connect (reach the RTI at its address, apply settings of the federate side) is reported by
+//! [`RtiLink::configuration_usage`], and the RTI ambassador combines it with the [`ConfigurationResult`]
+//! the RTI answers (4.2).
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -13,7 +18,7 @@ use std::time::Duration;
 
 use microrti_proto::{CallRequest, CallResponse, CallbackRequest, CallbackResponse};
 
-use crate::types::RtiConfiguration;
+use crate::types::{AdditionalSettingsResultCode, ConfigurationResult, RtiConfiguration};
 
 /// Failure of an [`RtiLink`] or of a [`LinkFactory`].
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -82,6 +87,76 @@ pub trait RtiLink: Send + Sync {
 
     /// Releases the link. Idempotent; wakes every blocked [`RtiLink::next_callback`].
     fn close(&self);
+
+    /// What the link did itself with the configuration of the Connect that opened it, before the RTI
+    /// received the request. The default: nothing, which leaves the RTI's [`ConfigurationResult`] as it is.
+    fn configuration_usage(&self) -> ConfigurationUsage {
+        ConfigurationUsage::default()
+    }
+}
+
+/// What a link did itself with the [`RtiConfiguration`] of Connect (4.2), before the RTI received it.
+///
+/// The RTI ambassador completes the [`ConfigurationResult`] of the RTI with it:
+///
+/// * `address_used` is true when the link or the RTI used the RTI address (also when the address chose
+///   the connector by its scheme, see [`Connectors`]);
+/// * the result code is `SettingsFailedToParse` when the link or the RTI could not parse a setting, else
+///   `SettingsApplied` when either applied one, else the code of the RTI;
+/// * the message starts with what the link did, followed by the message of the RTI.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ConfigurationUsage {
+    /// The link reached the RTI at the RTI address of the configuration (not at a default address).
+    pub address_used: bool,
+    /// Keys of the additional settings the link applied, in the order of the text.
+    pub applied_settings: Vec<String>,
+    /// Additional settings meant for the link that it could not parse, one description each (line and
+    /// reason). The connection is made all the same (4.2).
+    pub unparsed_settings: Vec<String>,
+    /// Keys of additional settings meant for the federate side that this link has no use for.
+    pub ignored_settings: Vec<String>,
+}
+
+impl ConfigurationUsage {
+    /// Completes the result of the RTI; `address_chose_connector` tells that the scheme of the RTI address
+    /// selected the connector of the link.
+    pub(crate) fn complete(
+        &self,
+        rti: ConfigurationResult,
+        address_chose_connector: bool,
+    ) -> ConfigurationResult {
+        use AdditionalSettingsResultCode::{SettingsApplied, SettingsFailedToParse};
+        let code = if !self.unparsed_settings.is_empty()
+            || rti.additional_settings_result_code == SettingsFailedToParse
+        {
+            SettingsFailedToParse
+        } else if !self.applied_settings.is_empty() || rti.additional_settings_result_code == SettingsApplied
+        {
+            SettingsApplied
+        } else {
+            rti.additional_settings_result_code
+        };
+        let mut notes = Vec::new();
+        if !self.applied_settings.is_empty() {
+            notes.push(format!("applied on the federate side: {}", self.applied_settings.join(", ")));
+        }
+        for unparsed in &self.unparsed_settings {
+            notes.push(format!("not usable on the federate side: {unparsed}"));
+        }
+        if !self.ignored_settings.is_empty() {
+            notes.push(format!("without effect on the federate side: {}", self.ignored_settings.join(", ")));
+        }
+        if !rti.message.is_empty() {
+            notes.push(rti.message);
+        }
+        ConfigurationResult {
+            configuration_used: rti.configuration_used,
+            address_used: rti.address_used || self.address_used || address_chose_connector,
+            additional_settings_result_code: code,
+            message: notes.join("; "),
+        }
+    }
 }
 
 /// Opens links: the connector abstraction used by the Connect service (4.2).
@@ -135,24 +210,37 @@ impl Connectors {
 
     /// Selects the connector for an RTI address.
     pub fn resolve(&self, rti_address: &str) -> Option<Arc<dyn LinkFactory>> {
+        self.select(rti_address).map(|(factory, _)| factory)
+    }
+
+    /// The connector for an RTI address, and whether its scheme chose it (rather than the default).
+    fn select(&self, rti_address: &str) -> Option<(Arc<dyn LinkFactory>, bool)> {
         if let Some((scheme, rest)) = rti_address.split_once(':')
             && is_scheme(scheme)
         {
             if let Some(factory) = self.by_scheme.get(&scheme.to_ascii_lowercase()) {
-                return Some(Arc::clone(factory));
+                return Some((Arc::clone(factory), true));
             }
             if rest.starts_with("//") {
                 return None;
             }
         }
-        self.fallback.clone()
+        self.fallback.clone().map(|factory| (factory, false))
     }
 
     /// Opens a link with the connector selected by the RTI address of `configuration`.
     pub fn open(&self, configuration: &RtiConfiguration) -> Result<Arc<dyn RtiLink>, LinkError> {
+        self.open_selected(configuration).map(|(link, _)| link)
+    }
+
+    /// [`Connectors::open`], and whether the scheme of the RTI address chose the connector.
+    pub(crate) fn open_selected(
+        &self,
+        configuration: &RtiConfiguration,
+    ) -> Result<(Arc<dyn RtiLink>, bool), LinkError> {
         let address = configuration.rti_address();
-        match self.resolve(address) {
-            Some(factory) => factory.open(configuration),
+        match self.select(address) {
+            Some((factory, by_scheme)) => factory.open(configuration).map(|link| (link, by_scheme)),
             None => {
                 Err(LinkError::Unreachable(format!("no connector registered for RTI address {address:?}")))
             }

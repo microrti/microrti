@@ -53,12 +53,21 @@
 //! | `TLS_SERVER_NAME` | name the RTI certificate must match, when it is not the host of the address | host |
 //!
 //! Lines whose key does not start with `FED_` or `TLS_` are left to the RTI, which receives the additional
-//! settings unchanged in the Connect request. An unknown `FED_`/`TLS_` key or an unusable value makes
-//! Connect fail with `ConnectionFailed`.
+//! settings unchanged in the Connect request (see `microrti_core::settings`).
+//!
+//! The [`ConfigurationResult`](crate::ConfigurationResult) of Connect tells what happened to them: the
+//! link reports the RTI address it reached and the keys it applied, and the RTI ambassador completes the
+//! answer of the RTI with that (`address_used`, `SettingsApplied`, the keys in the message). An unknown
+//! `FED_`/`TLS_` key or an unusable value does not stop the connection (4.2): that line is skipped, the
+//! others are applied, and the result is `SettingsFailedToParse` with the line and the reason in the
+//! message. One exception: an unusable `TLS_TRUST_ANCHORS` for a `tls://` or `wss://` address, when no
+//! trust anchors are set in code, fails with `ConnectionFailed`, since connecting would silently drop the
+//! validation of the RTI certificate the federate asked for.
 //!
 //! # Faults
 //!
-//! * The RTI cannot be reached, or refuses the session, at Connect: `ConnectionFailed`.
+//! * The RTI cannot be reached, or refuses the session, at Connect: `ConnectionFailed`. So do an address
+//!   that cannot be parsed and unusable trust anchors (see above).
 //! * A broken connection is repaired by the session layer (12.13.4.4): calls wait, nothing is lost, the
 //!   federate does not notice.
 //! * The session cannot be resumed within `FED_TIMEOUT_RECONNECT`, or the RTI has purged it: services
@@ -74,13 +83,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use microrti_core::settings::{Setting, entries};
 use microrti_fedpro::blocking::ClientSession;
 use microrti_fedpro::frame::DEFAULT_MAX_MESSAGE_SIZE;
-use microrti_fedpro::{CallbackResponder, ClientConfig, Endpoint, FedProError, SessionState};
+use microrti_fedpro::{CallbackResponder, ClientConfig, Endpoint, FedProError, SessionState, TransportKind};
 pub use microrti_fedpro::{TlsMode, TrustAnchors};
 use microrti_proto::{CallRequest, CallResponse, CallbackResponse};
 
-use crate::link::{Connectors, LinkCallback, LinkError, LinkFactory, LinkState, RtiLink};
+use crate::link::{ConfigurationUsage, Connectors, LinkCallback, LinkError, LinkFactory, LinkState, RtiLink};
 use crate::types::RtiConfiguration;
 
 /// The RTI address used when the federate gives none: TCP to the local host on the default port 15164.
@@ -101,6 +111,16 @@ pub struct SettingsError {
     pub line: usize,
     /// What is wrong with it.
     pub message: String,
+}
+
+/// What [`FedProOptions::apply_usable_settings`] did with an additional settings text.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SettingsOutcome {
+    /// Keys of the settings applied, in upper case, in the order of the text.
+    pub applied: Vec<String>,
+    /// The lines of the federate side that could not be used; they changed nothing.
+    pub errors: Vec<SettingsError>,
 }
 
 /// The settings of the federate side of a Federate Protocol session.
@@ -172,24 +192,38 @@ impl FedProOptions {
     }
 
     /// Applies the `KEY=VALUE` lines of an additional settings text (see the [module documentation](self)
-    /// for the keys). Returns how many settings were applied; lines meant for the RTI are skipped.
+    /// for the keys). Returns how many settings were applied; lines meant for the RTI are skipped. Stops
+    /// at the first line that cannot be used.
     pub fn apply_settings(&mut self, additional_settings: &str) -> Result<usize, SettingsError> {
         let mut applied = 0;
-        for (index, raw) in additional_settings.lines().enumerate() {
-            let line = raw.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            let Some((key, value)) = line.split_once('=') else { continue };
-            let key = key.trim().to_ascii_uppercase();
-            if !(key.starts_with("FED_") || key.starts_with("TLS_")) {
-                continue;
-            }
-            self.apply(&key, value.trim())
-                .map_err(|message| SettingsError { line: index + 1, message: format!("{key}: {message}") })?;
+        for setting in entries(additional_settings).filter(Setting::is_federate_side) {
+            self.apply_setting(&setting)?;
             applied += 1;
         }
         Ok(applied)
+    }
+
+    /// Applies every usable `KEY=VALUE` line of the federate side of an additional settings text and
+    /// reports the others instead of stopping at them, as Connect does (4.2). Lines meant for the RTI are
+    /// skipped.
+    pub fn apply_usable_settings(&mut self, additional_settings: &str) -> SettingsOutcome {
+        let mut outcome = SettingsOutcome::default();
+        for setting in entries(additional_settings).filter(Setting::is_federate_side) {
+            match self.apply_setting(&setting) {
+                Ok(key) => outcome.applied.push(key),
+                Err(error) => outcome.errors.push(error),
+            }
+        }
+        outcome
+    }
+
+    /// Applies one setting of the federate side; returns its key in upper case.
+    fn apply_setting(&mut self, setting: &Setting<'_>) -> Result<String, SettingsError> {
+        let key = setting.key.unwrap_or_default().to_ascii_uppercase();
+        match self.apply(&key, setting.value) {
+            Ok(()) => Ok(key),
+            Err(message) => Err(SettingsError { line: setting.line, message: format!("{key}: {message}") }),
+        }
     }
 
     fn apply(&mut self, key: &str, value: &str) -> Result<(), String> {
@@ -305,18 +339,49 @@ impl FedProConnector {
 }
 
 impl LinkFactory for FedProConnector {
+    /// Opens a session with the RTI at the RTI address of `configuration` (the default address when it is
+    /// empty), with the options of this connector and the usable settings of the configuration on top.
+    /// The link reports both in its [`RtiLink::configuration_usage`].
     fn open(&self, configuration: &RtiConfiguration) -> Result<Arc<dyn RtiLink>, LinkError> {
-        let address = match configuration.rti_address().trim() {
-            "" => DEFAULT_RTI_ADDRESS,
-            address => address,
-        };
+        let given = configuration.rti_address().trim();
+        let address = if given.is_empty() { DEFAULT_RTI_ADDRESS } else { given };
         let endpoint: Endpoint =
             address.parse().map_err(|error: FedProError| LinkError::Unreachable(error.to_string()))?;
+        let settings = configuration.additional_settings();
         let mut options = self.options.clone();
-        options
-            .apply_settings(configuration.additional_settings())
-            .map_err(|error| LinkError::Unreachable(error.to_string()))?;
-        let link = FedProLink::connect(options.client_config(endpoint))?;
+        let outcome = options.apply_usable_settings(settings);
+        // Trust anchors asked for and not usable: connecting would validate nothing (12.13.5.1).
+        let encrypted = matches!(endpoint.kind, TransportKind::Tls | TransportKind::WebSocketSecure);
+        let anchors_asked = entries(settings)
+            .any(|setting| setting.key.is_some_and(|key| key.eq_ignore_ascii_case("TLS_TRUST_ANCHORS")));
+        if encrypted && anchors_asked && options.tls == TlsMode::EncryptionOnly {
+            let reasons: Vec<String> = outcome
+                .errors
+                .iter()
+                .filter(|error| error.message.starts_with("TLS_TRUST_ANCHORS:"))
+                .map(ToString::to_string)
+                .collect();
+            return Err(LinkError::Unreachable(format!(
+                "{}: the RTI certificate cannot be validated as asked, no connection is made",
+                reasons.join("; ")
+            )));
+        }
+        let mut link = FedProLink::connect(options.client_config(endpoint))?;
+        link.usage = ConfigurationUsage {
+            address_used: !given.is_empty(),
+            applied_settings: outcome.applied,
+            unparsed_settings: outcome
+                .errors
+                .iter()
+                .map(|error| format!("line {}: {}", error.line, error.message))
+                .collect(),
+            ..ConfigurationUsage::default()
+        };
+        if !link.usage.unparsed_settings.is_empty() {
+            let endpoint = &link.endpoint;
+            let unparsed = link.usage.unparsed_settings.join("; ");
+            tracing::warn!(%endpoint, %unparsed, "additional settings not usable, connected without them");
+        }
         Ok(Arc::new(link))
     }
 }
@@ -325,6 +390,9 @@ impl LinkFactory for FedProConnector {
 pub struct FedProLink {
     session: ClientSession,
     endpoint: String,
+    /// What [`FedProConnector`] did with the configuration of Connect; nothing for a link made by
+    /// [`FedProLink::connect`].
+    usage: ConfigurationUsage,
     /// The means to answer the callback requests handed out and not answered yet, by link token.
     responders: Mutex<BTreeMap<u64, CallbackResponder>>,
     next_token: AtomicU64,
@@ -353,6 +421,7 @@ impl FedProLink {
                 Ok(FedProLink {
                     session,
                     endpoint,
+                    usage: ConfigurationUsage::default(),
                     responders: Mutex::new(BTreeMap::new()),
                     next_token: AtomicU64::new(1),
                     closed: AtomicBool::new(false),
@@ -453,6 +522,10 @@ impl RtiLink for FedProLink {
         // The callbacks still unanswered belong to a session that is over.
         let unanswered = std::mem::take(&mut *self.responders.lock().unwrap_or_else(PoisonError::into_inner));
         drop(unanswered);
+    }
+
+    fn configuration_usage(&self) -> ConfigurationUsage {
+        self.usage.clone()
     }
 }
 
@@ -555,7 +628,65 @@ mod tests {
         let bad_port = open("tcp://rti.example:port", "");
         assert!(matches!(&bad_port, LinkError::Unreachable(text) if text.contains("port")), "{bad_port:?}");
         assert!(matches!(open("tcp://", ""), LinkError::Unreachable(_)));
-        let error = open("tcp://127.0.0.1:1", "FED_INT_HEART=never");
-        assert!(matches!(&error, LinkError::Unreachable(text) if text.contains("line 1")), "{error:?}");
+        // Unusable trust anchors on an encrypted transport: refused before any attempt to connect.
+        for address in ["tls://127.0.0.1:1", "wss://127.0.0.1:1/fedpro"] {
+            let error = open(address, "FED_INT_HEART=5\nTLS_TRUST_ANCHORS=\n");
+            let LinkError::Unreachable(text) = &error else { panic!("{address}: {error:?}") };
+            assert!(
+                text.starts_with("additional settings, line 2: TLS_TRUST_ANCHORS: "),
+                "{address}: {text}"
+            );
+            assert!(text.contains("cannot be validated"), "{address}: {text}");
+        }
+    }
+
+    #[test]
+    fn unusable_settings_do_not_stop_the_others() {
+        let mut options = FedProOptions::new();
+        let text =
+            "FED_INT_HEART=5\nFED_TIMEOUT_HEART=never\nvendorOption=x\nfed_timeout_connect=2\nFED_NOPE=1\n";
+        let outcome = options.apply_usable_settings(text);
+        assert_eq!(outcome.applied, ["FED_INT_HEART", "FED_TIMEOUT_CONNECT"]);
+        let lines: Vec<usize> = outcome.errors.iter().map(|error| error.line).collect();
+        assert_eq!(lines, [2, 5]);
+        assert!(outcome.errors[0].message.starts_with("FED_TIMEOUT_HEART: "), "{:?}", outcome.errors);
+        assert!(outcome.errors[1].message.contains("unknown setting"), "{:?}", outcome.errors);
+        // The unusable lines changed nothing, the others took effect.
+        assert_eq!(options.fed_int_heart, Duration::from_secs(5));
+        assert_eq!(options.fed_timeout_heart, FedProOptions::new().fed_timeout_heart);
+        assert_eq!(options.fed_timeout_connect, Duration::from_secs(2));
+        assert_eq!(
+            FedProOptions::new().apply_usable_settings("color=blue\n# FED_X=1"),
+            SettingsOutcome::default()
+        );
+        // The strict variant stops at the first unusable line.
+        let mut strict = FedProOptions::new();
+        assert_eq!(strict.apply_settings(text).map_err(|error| error.line), Err(2));
+        assert_eq!(strict.fed_int_heart, Duration::from_secs(5));
+        assert_eq!(strict.fed_timeout_connect, FedProOptions::new().fed_timeout_connect);
+    }
+
+    #[test]
+    fn unusable_trust_anchors_are_refused_only_where_they_would_matter() {
+        // Plain transports do not use them, and anchors set in code keep the validation on: the connector
+        // goes on and only fails because nobody listens on port 1.
+        for (options, address) in [
+            (FedProOptions::new(), "tcp://127.0.0.1:1"),
+            (FedProOptions::new(), "ws://127.0.0.1:1"),
+            (FedProOptions::new().with_trust_anchors_pem("PEM"), "tls://127.0.0.1:1"),
+        ] {
+            let mut options = options;
+            options.fed_timeout_connect = Duration::from_secs(2);
+            let configuration = RtiConfiguration::new()
+                .with_rti_address(address)
+                .with_additional_settings("TLS_TRUST_ANCHORS=");
+            let error = match FedProConnector::new(options).open(&configuration) {
+                Ok(_) => panic!("{address} opened a link"),
+                Err(error) => error,
+            };
+            let LinkError::Unreachable(text) = &error else { panic!("{address}: {error:?}") };
+            assert!(!text.contains("cannot be validated"), "{address}: {text}");
+            assert!(text.contains("127.0.0.1:1"), "{address}: {text}");
+        }
     }
 }

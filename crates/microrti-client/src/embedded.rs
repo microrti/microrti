@@ -169,8 +169,10 @@ impl EmbeddedRti {
 }
 
 impl LinkFactory for EmbeddedRti {
-    fn open(&self, _: &RtiConfiguration) -> Result<Arc<dyn RtiLink>, LinkError> {
-        Ok(self.link())
+    /// Opens a link to this RTI whatever the RTI address; the settings of the federate side have no effect
+    /// without a network session (see [`LocalRtiHub`]).
+    fn open(&self, configuration: &RtiConfiguration) -> Result<Arc<dyn RtiLink>, LinkError> {
+        self.inner.hub.open(configuration)
     }
 }
 
@@ -217,6 +219,43 @@ mod tests {
         let credentials = Credentials::plain_text_password("open sesame");
         rti.connect_with_credentials(NullFederateAmbassador, CallbackModel::Evoked, &credentials).unwrap();
         assert!(rti.is_connected());
+    }
+
+    #[test]
+    fn the_configuration_result_tells_what_the_embedded_rti_did_with_the_configuration() {
+        use crate::{AdditionalSettingsResultCode, ConfigurationResult, RtiAmbassador, RtiConfiguration};
+
+        let embedded = EmbeddedRti::new(RtiConfig::default());
+        let configuration = RtiConfiguration::new()
+            .with_rti_address("tcp://rti.example")
+            .with_additional_settings("FED_INT_HEART=5\ncolor=blue\ntls_server_name=rti\n");
+        // No network session: the settings of the federate side have no effect, the RTI address reaches
+        // nothing, and the engine ignores the setting meant for it.
+        let rti = embedded.ambassador();
+        let result =
+            rti.connect_with_configuration(NullFederateAmbassador, CallbackModel::Evoked, &configuration);
+        let expected = ConfigurationResult {
+            configuration_used: false,
+            address_used: false,
+            additional_settings_result_code: AdditionalSettingsResultCode::SettingsIgnored,
+            message: "without effect on the federate side: FED_INT_HEART, TLS_SERVER_NAME; \
+                      additional settings ignored by the RTI: color"
+                .to_owned(),
+        };
+        assert_eq!(result.unwrap(), expected);
+        rti.disconnect().unwrap();
+        let result = rti.connect(NullFederateAmbassador, CallbackModel::Evoked).unwrap();
+        assert_eq!((result.address_used, result.message.as_str()), (false, ""));
+        rti.disconnect().unwrap();
+
+        // Registered for a scheme, the RTI is chosen by the RTI address: the address was used.
+        embedded.register("embedded-configuration-test");
+        let rti = RtiAmbassador::new();
+        let configuration = RtiConfiguration::new().with_rti_address("embedded-configuration-test:");
+        let result =
+            rti.connect_with_configuration(NullFederateAmbassador, CallbackModel::Evoked, &configuration);
+        assert!(result.unwrap().address_used);
+        rti.disconnect().unwrap();
     }
 
     #[test]
