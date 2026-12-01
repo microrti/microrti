@@ -887,3 +887,140 @@ fn reference_types_in_the_fom_codec() {
     let shift = Value::record([("Hours", Value::Octet(8)), ("Who", Value::from("Al"))]);
     both_ways(&codec, "Shift", &shift, &[8, 0, 0, 0, 0, 0, 0, 2, 0, b'A', 0, b'l']);
 }
+
+// ---------------------------------------------------------------------------------------------------
+// 4.14.10: rules common to the constructed data types
+// ---------------------------------------------------------------------------------------------------
+
+hla_fixed_record! {
+    /// The example of 4.14.10: an HLAboolean, an HLAoctet and an HLAfloat64BE.
+    struct BooleanOctetFloat {
+        flag: HLAboolean,
+        octet: HLAoctet,
+        value: HLAfloat64BE,
+    }
+}
+
+hla_fixed_record! {
+    /// A record that contains the previous one.
+    struct Container {
+        first: HLAoctet,
+        inner: BooleanOctetFloat,
+    }
+}
+
+hla_fixed_record! {
+    struct OctetThenInteger {
+        octet: HLAoctet,
+        integer: HLAinteger32BE,
+    }
+}
+
+hla_variant_record! {
+    enum OctetOrFloat: HLAoctet {
+        Octet(HLAoctet) = HLAoctet(1),
+        Float(HLAfloat64BE) = HLAoctet(2),
+    }
+}
+
+/// 3.28: the octet boundary of a constructed data type is the largest octet boundary of its components:
+/// 8 for the example of 4.14.10, and at least 8 for anything that contains it.
+#[test]
+fn octet_boundary_of_constructed_types() {
+    assert_eq!(BooleanOctetFloat::OCTET_BOUNDARY, 8);
+    assert_eq!(Container::OCTET_BOUNDARY, 8);
+    assert_eq!(<[BooleanOctetFloat; 2]>::OCTET_BOUNDARY, 8);
+    assert_eq!(<Vec<BooleanOctetFloat>>::OCTET_BOUNDARY, 8);
+    // A variable array is at least 4 (its count), a fixed array the boundary of its elements.
+    assert_eq!(<Vec<HLAoctet>>::OCTET_BOUNDARY, 4);
+    assert_eq!(<[HLAoctet; 3]>::OCTET_BOUNDARY, 1);
+    // A variant record: the discriminant and every alternative.
+    assert_eq!(OctetOrFloat::OCTET_BOUNDARY, 8);
+
+    // The same in the dynamic containers.
+    let record = HLAfixedRecord::new().with(HLAboolean(false)).with(HLAoctet(0)).with(HLAfloat64BE(0.0));
+    assert_eq!(record.octet_boundary(), 8);
+    assert_eq!(HLAfixedRecord::new().with(HLAoctet(0)).with(record.clone()).octet_boundary(), 8);
+    assert_eq!(HLAvariableArray::new(HLAoctet(0)).octet_boundary(), 4);
+    assert_eq!(HLAfixedArray::new(HLAinteger16BE(0), 3).octet_boundary(), 2);
+    let mut variant = HLAvariantRecord::new(HLAoctet(0));
+    variant.set_variant(HLAoctet(1), HLAoctet(0)).unwrap();
+    variant.set_variant(HLAoctet(2), HLAfloat64BE(0.0)).unwrap();
+    assert_eq!(variant.octet_boundary(), 8);
+
+    // The containing record puts 7 octets of padding after its first field.
+    let container = Container {
+        first: HLAoctet(0xaa),
+        inner: BooleanOctetFloat { flag: HLAboolean(true), octet: HLAoctet(0xbb), value: HLAfloat64BE(1.0) },
+    };
+    let mut expected = vec![0xaa, 0, 0, 0, 0, 0, 0, 0]; // first, padding to 8
+    expected.extend([0, 0, 0, 1, 0xbb, 0, 0, 0]); // flag, octet, padding to 8
+    expected.extend([0x3f, 0xf0, 0, 0, 0, 0, 0, 0]); // value
+    check(container, &expected);
+}
+
+/// 3.28: padding octets are zero; the standard says nothing of a receiver that finds other octets there,
+/// and all three layers refuse them, naming the first offending octet.
+#[test]
+fn non_zero_padding_is_refused() {
+    let good = [1, 0, 0, 0, 0, 0, 0, 2];
+    assert_eq!(
+        decode_from_slice_strict::<OctetThenInteger>(&good),
+        Ok(OctetThenInteger { octet: HLAoctet(1), integer: HLAinteger32BE(2) })
+    );
+    let bad = [1, 0, 9, 0, 0, 0, 0, 2];
+    assert_eq!(decode_from_slice::<OctetThenInteger>(&bad), Err(DecoderError::NonZeroPadding { offset: 2 }));
+    // After the count of a variable array of 64-bit elements.
+    let floats = [0, 0, 0, 1, 0, 0, 0, 1, 0x3f, 0xf0, 0, 0, 0, 0, 0, 0];
+    assert_eq!(
+        decode_from_slice::<Vec<HLAfloat64BE>>(&floats),
+        Err(DecoderError::NonZeroPadding { offset: 7 })
+    );
+    // Between the elements of a fixed array.
+    let pairs = [1, 0, 0, 0, 0, 0, 0, 2, 3, 0, 0, 1, 0, 0, 0, 4];
+    assert_eq!(
+        decode_from_slice::<[OctetThenInteger; 2]>(&pairs),
+        Err(DecoderError::NonZeroPadding { offset: 11 })
+    );
+    // After the discriminant of a variant record.
+    let variant = [2, 0, 0, 0, 0, 0, 0, 0x80, 0x3f, 0xf0, 0, 0, 0, 0, 0, 0];
+    assert_eq!(decode_from_slice::<OctetOrFloat>(&variant), Err(DecoderError::NonZeroPadding { offset: 7 }));
+
+    let mut dynamic = HLAfixedRecord::new().with(HLAoctet(0)).with(HLAinteger32BE(0));
+    assert_eq!(dynamic.decode_slice(&bad), Err(DecoderError::NonZeroPadding { offset: 2 }));
+    dynamic.decode_slice_strict(&good).unwrap();
+    assert_eq!(dynamic.get_as::<HLAinteger32BE>(1), Some(&HLAinteger32BE(2)));
+}
+
+/// 3.28: the same rules through the FOM codec.
+#[cfg(feature = "fom")]
+#[test]
+fn constructed_types_in_the_fom_codec_follow_4_14_10() {
+    let codec = Tables::default()
+        .record(
+            "BooleanOctetFloat",
+            &[("Flag", "HLAboolean"), ("Octet", "HLAoctet"), ("Value", "HLAfloat64BE")],
+        )
+        .record("Container", &[("First", "HLAoctet"), ("Inner", "BooleanOctetFloat")])
+        .record("OctetThenInteger", &[("Octet", "HLAoctet"), ("Integer", "HLAinteger32BE")])
+        .codec();
+    assert_eq!(codec.octet_boundary("BooleanOctetFloat"), Some(8));
+    assert_eq!(codec.octet_boundary("Container"), Some(8));
+    let inner = Value::record([
+        ("Flag", Value::Bool(true)),
+        ("Octet", Value::Octet(0xbb)),
+        ("Value", Value::from(1.0)),
+    ]);
+    let container = Value::record([("First", Value::Octet(0xaa)), ("Inner", inner)]);
+    let mut expected = vec![0xaa, 0, 0, 0, 0, 0, 0, 0];
+    expected.extend([0, 0, 0, 1, 0xbb, 0, 0, 0]);
+    expected.extend([0x3f, 0xf0, 0, 0, 0, 0, 0, 0]);
+    both_ways(&codec, "Container", &container, &expected);
+
+    let error = codec.decode("OctetThenInteger", &[1, 0, 9, 0, 0, 0, 0, 2]).unwrap_err();
+    assert_eq!(error.reason(), Some(&Reason::Decoder(DecoderError::NonZeroPadding { offset: 2 })));
+    let error =
+        codec.decode("Container", &[0xaa, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0xbb, 0, 1, 0]).unwrap_err();
+    assert_eq!(error.reason(), Some(&Reason::Decoder(DecoderError::NonZeroPadding { offset: 14 })));
+    assert_eq!(error.path(), Some("Container.Inner.Value"));
+}

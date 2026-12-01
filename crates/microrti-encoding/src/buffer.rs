@@ -138,9 +138,21 @@ impl<'a> ByteReader<'a> {
         self.remaining() == 0
     }
 
-    /// Skips padding octets until the position is a multiple of `boundary`. Padding content is ignored.
+    /// Skips padding octets until the position is a multiple of `boundary`.
+    ///
+    /// Padding is always zero (IEEE 1516.2 4.14.10). The clause says nothing of a receiver that finds
+    /// other octets there; this reader refuses them with [`DecoderError::NonZeroPadding`], which names
+    /// the first offending octet, and leaves the position unchanged.
     pub fn align(&mut self, boundary: usize) -> Result<(), DecoderError> {
-        self.take(padding_for(self.position, boundary)).map(|_| ())
+        let start = self.position;
+        let padding = self.take(padding_for(start, boundary))?;
+        match padding.iter().position(|&octet| octet != 0) {
+            None => Ok(()),
+            Some(index) => {
+                self.position = start;
+                Err(DecoderError::NonZeroPadding { offset: start + index })
+            }
+        }
     }
 
     /// Consumes `len` octets.
