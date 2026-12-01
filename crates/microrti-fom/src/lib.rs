@@ -54,17 +54,21 @@
 //!   `HLAother` (6.2.20). Ranges of user-defined basic representations are not known to the reader.
 //! * **Data type kinds** (6.2.15 to 6.2.20, 4.8.2, 4.14.9): a simple or enumerated data type is based on
 //!   a scalar: a basic data representation, or (as the official Restaurant FOM bases `Preparation` on
-//!   `HLAboolean`) a simple or enumerated type; a discriminant is an enumerated type whose enumerators,
-//!   ranges (the enumerators defined between the bounds, bounds included) and `HLAother` select one
-//!   alternative each (4.14.8); `HLAother` and `HLAextendableVariantRecord` exclude each other once
-//!   merged (C.3); a reference data type names
+//!   `HLAboolean`) a simple or enumerated type, without a cycle of representations, and an enumerated
+//!   type rests on discrete values; a discriminant is an enumerated type whose enumerators, ranges (the
+//!   enumerators defined between the bounds, bounds included, the first bound named first like a
+//!   cardinality `[lower..upper]`: *inferred*, 4.14.8 does not order them, and the codec selects nothing
+//!   with a reversed range) and `HLAother` select one alternative each, whatever the names of the
+//!   alternatives (4.14.8); `HLAother` and `HLAextendableVariantRecord` exclude each other once merged
+//!   (C.3); a reference data type names
 //!   `HLAobjectInstanceName`, `HLAobjectInstanceHandle` (4.14.9, although 6.2.17(4) asks for an attribute)
 //!   or an available attribute of its class whose data type is the representation (6.2.17), and is not
 //!   represented by a reference type; logical time types are not reference types (6.2.8). A basic data
 //!   representation used directly as the data type of an attribute, parameter, array element, field or
 //!   alternative is tolerated (*inferred*: 4.5.2 and 4.14.3 exclude it, 6.2.5(3) does not, and it is common
 //!   practice). A defect among the types of one module makes it invalid; one that needs other modules or
-//!   the current FDD makes the call inconsistent.
+//!   the current FDD makes the call inconsistent and is blamed on the last module of the call that
+//!   defines the data type. Ranges are compared as intervals, never expanded.
 //! * **Repeated definitions**: only the columns named in 4.1.4.1 are compared. Other differences (sharing,
 //!   data type of an attribute or parameter, update type, ownership, prose) are accepted and the first
 //!   definition stays (*inferred*: 4.1.4.1 says that only the FDD is considered).
