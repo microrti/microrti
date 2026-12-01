@@ -174,6 +174,33 @@ fn a_save_barrier_at_galt_does_not_keep_the_message_back() {
     assert!(events.contains(&"2 grant @8".to_owned()), "{events:?}");
 }
 
+/// 4.19: a message that the departure of its sender makes due has not been received while the event
+/// that delivers it has not been taken. The federation evaluates the save in the same service as the
+/// departure, before its commit hands the message over: the receiver is not ready for a save at the
+/// timestamp of the message until then. Without the Non-Regulated Grant switch its grant cannot reach
+/// the save (8.1.6), so `save_ready` is only looked at with the switch.
+#[test]
+fn a_message_on_its_way_has_not_been_received() {
+    for non_regulated_grant in [false, true] {
+        for how in LEAVES {
+            let case = format!("{how:?}, non-regulated grant {non_regulated_grant}");
+            let mut tm = driver_at_four(non_regulated_grant);
+            tm.set_save_barrier(Some(t(5)));
+            tso(&mut tm, 1, &[2], 1, 5);
+            tm.time_advance_request(f(2), t(10)).unwrap();
+            quiet(&mut tm);
+            assert!(!tm.has_received_through(f(2), t(5)), "{case}: federate 1 can still send at 5");
+            leave(&mut tm, how);
+            assert!(!tm.has_received_through(f(2), t(5)), "{case}: on its way");
+            assert!(tm.has_received_through(f(2), t(4)), "{case}: nothing up to 4");
+            assert!(!tm.save_ready(f(2)), "{case}: on its way");
+            assert_eq!(ev(&mut tm), ["2 msg 1 @5 TSO>TSO"], "{case}");
+            assert!(tm.has_received_through(f(2), t(5)), "{case}: received");
+            assert_eq!(tm.save_ready(f(2)), non_regulated_grant, "{case}");
+        }
+    }
+}
+
 /// 4.19 to 4.32: a message that waits is part of the saved state; the restored time manager delivers
 /// it at the same point.
 #[test]

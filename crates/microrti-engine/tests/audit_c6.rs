@@ -620,6 +620,100 @@ fn an_update_still_queued_when_its_sender_resigns_and_deletes_the_instance_is_dr
     b.expect_exception(known(instance), ObjectInstanceNotKnown);
 }
 
+/// What a federate is told, in delivery order, for the save tests below.
+#[track_caller]
+fn save_story(federate: &TestFederate) -> Vec<String> {
+    let at = |time: &Option<proto::LogicalTime>| match time_of(TimeKind::Integer64, time.as_ref()) {
+        LogicalTime::Integer64(value) => value.to_string(),
+        other => other.to_string(),
+    };
+    let text = |tag: &Bytes| String::from_utf8_lossy(tag).into_owned();
+    federate
+        .callbacks()
+        .into_iter()
+        .map(|callback| match callback {
+            Callback::ReflectAttributeValuesWithTime(m) => {
+                format!("reflect {} @{}", text(&m.user_supplied_tag), at(&m.time))
+            }
+            Callback::RemoveObjectInstance(_) => "remove".to_owned(),
+            Callback::InitiateFederateSaveWithTime(m) => format!("initiate {} @{}", m.label, at(&m.time)),
+            Callback::FederationSaved(_) => "saved".to_owned(),
+            Callback::TimeAdvanceGrant(m) => format!("grant @{}", at(&m.time)),
+            Callback::RequestFederationRestoreSucceeded(_) => "restore accepted".to_owned(),
+            Callback::FederationRestoreBegun(_) => "restore begun".to_owned(),
+            Callback::InitiateFederateRestore(_) => "initiate restore".to_owned(),
+            Callback::FederationRestored(_) => "restored".to_owned(),
+            other => format!("{other:?}"),
+        })
+        .collect()
+}
+
+/// 4.19 with 4.12 and 8.8: a save at 5 is requested while `B` waits in a Time Advance Request to 10
+/// and the update `A` sent at 5 is still queued for it, because `A`, at 4 with lookahead 1, could still
+/// send at 5. When `A` leaves, the update is due; `B` is instructed to save only once it has received
+/// it, so the reflection comes before Initiate Federate Save †, not after Federation Saved †, and it is
+/// not delivered again after a restore. With `C`, time-regulating ahead of the others, GALT stays
+/// defined and `B` is granted its advance after the save; without it, the Non-Regulated Grant switch is
+/// disabled and the grant is held back (8.1.6).
+#[test]
+fn the_update_due_when_its_sender_leaves_is_received_before_the_save_is_initiated() {
+    use proto::ResignAction::{DeleteObjectsThenDivest, NoAction, UnconditionallyDivestAttributes};
+    let departures = [
+        Departure::Resign(DeleteObjectsThenDivest),
+        Departure::Resign(UnconditionallyDivestAttributes),
+        Departure::Lost(DeleteObjectsThenDivest),
+        Departure::Lost(NoAction),
+    ];
+    for (departure, ahead) in departures.into_iter().flat_map(|d| [(d, false), (d, true)]) {
+        let case = format!("{departure:?}, C ahead: {ahead}");
+        let rti = TestRti::new();
+        let Tracks { a, b, instance, position, .. } = tracks(&rti);
+        let c = ahead.then(|| {
+            let c = rti.join("T", "C");
+            c.call_ok(proto::EnableTimeRegulationRequest { lookahead: Some(interval_i64(1)) });
+            let _: proto::TimeRegulationEnabled = one(&c);
+            advance(&c, 10);
+            c
+        });
+        advance(&a, 4);
+        a.call_ok(update_at(instance, position, "due", 5));
+        b.call_ok(proto::TimeAdvanceRequestRequest { time: Some(time_i64(10)) });
+        a.call_ok(proto::RequestFederationSaveWithTimeRequest { label: "S".into(), time: Some(time_i64(5)) });
+        nothing(&b);
+        match departure {
+            Departure::DisableTimeRegulation => unreachable!(),
+            Departure::Resign(action) => a.resign(action),
+            Departure::Lost(directive) => {
+                a.call_ok(proto::SetAutomaticResignDirectiveRequest { value: directive as i32 });
+                a.lose("the connection broke");
+            }
+        }
+        let removal = if departure.deletes() { vec!["remove"] } else { vec![] };
+        let expected: Vec<&str> =
+            ["reflect due @5"].into_iter().chain(removal).chain(["initiate S @5"]).collect();
+        assert_eq!(save_story(&b), expected, "{case}");
+        let savers: Vec<&TestFederate> = [&b].into_iter().chain(c.as_ref()).collect();
+        if let Some(c) = &c {
+            assert_eq!(save_story(c), ["initiate S @5"], "{case}");
+        }
+        for federate in &savers {
+            federate.call_ok(proto::FederateSaveBegunRequest {});
+            federate.call_ok(proto::FederateSaveCompleteRequest {});
+        }
+        let granted: &[&str] = if ahead { &["saved", "grant @10"] } else { &["saved"] };
+        assert_eq!(save_story(&b), granted, "{case}");
+
+        // The saved state is the one after the reflection: a restore does not deliver it again.
+        b.call_ok(proto::RequestFederationRestoreRequest { label: "S".to_owned() });
+        for federate in &savers {
+            federate.call_ok(proto::FederateRestoreCompleteRequest {});
+        }
+        let restored: &[&str] = &["restore accepted", "restore begun", "initiate restore", "restored"];
+        let granted: Vec<&str> = restored.iter().copied().chain(ahead.then_some("grant @10")).collect();
+        assert_eq!(save_story(&b), granted, "{case}");
+    }
+}
+
 /// 6.12, 6.13, 8.1.4: an interaction is not about the object instance, so it is received whatever its
 /// place among the messages with the timestamp of the removal.
 #[test]

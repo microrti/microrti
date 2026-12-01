@@ -109,6 +109,22 @@ fn a_pending_request_for_time_regulation() {
     assert!(!tm.status(f(1)).unwrap().regulation_pending);
 }
 
+/// 8.2: the request is honoured as soon as the time-constrained federate that held it back stops being
+/// one, at the logical time of the federate, the smallest time allowed then; the same when it leaves.
+#[test]
+fn a_pending_request_for_time_regulation_follows_the_constrained_federates() {
+    for resign in [false, true] {
+        let mut tm = pending_regulation();
+        if resign {
+            tm.remove_federate(f(2)).unwrap();
+        } else {
+            tm.disable_time_constrained(f(2)).unwrap();
+        }
+        assert_eq!(ev(&mut tm), ["1 regulating @0"], "resign: {resign}");
+        assert!(!tm.status(f(1)).unwrap().regulation_pending, "resign: {resign}");
+    }
+}
+
 #[test]
 fn both_enable_requests_can_be_pending_together() {
     // Figure 17: Becoming Constrained, then Enable Time Regulation.

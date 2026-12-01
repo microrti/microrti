@@ -87,8 +87,10 @@
 //! * Late arrivals: time regulation is enabled at the smallest time from which the new regulator cannot
 //!   send below what any constrained federate was promised (its logical time, one step later after Time
 //!   Advance Request or Next Message Request, and every timestamp it already received in order); for a
-//!   constrained federate that is an implicit Time Advance Request Available (8.2). Time constrained is
-//!   enabled, at the unchanged logical time, once that time does not exceed GALT (8.6, E.8.6).
+//!   constrained federate that is an implicit Time Advance Request Available (8.2). That time is the one
+//!   of the moment the request is honoured: a pending request is looked at again when a constrained
+//!   federate stops being one or leaves, and may then be honoured at an earlier time. Time constrained
+//!   is enabled, at the unchanged logical time, once that time does not exceed GALT (8.6, E.8.6).
 //! * Resign or loss: the federate stops constraining the others, which are re-evaluated; the messages
 //!   it sent stay queued at their receivers and are delivered under the normal rules, so every logical
 //!   time is a valid last known time position (4.1.6) and its logical time is reported.
@@ -119,9 +121,19 @@
 //!   Advance Request (Available) still delivers the messages up to the requested time, and Next Message
 //!   Request (Available) the next message, as 8.8 to 8.11 and Table 1 require before a grant. This is
 //!   also what happens when the last other time-regulating federate leaves while a request waits. The
-//!   implicit advance of 8.2 delivers no timestamp-order message in that state, unlike an explicit Time
-//!   Advance Request Available to the same time: 8.2 lets the federate receive messages during it and
-//!   does not require them. It matters only when a federate that has left regulation left messages
+//!   implicit advance of 8.2 is the exception, in that state as in every other: see the next point.
+//! * The implicit Time Advance Request Available of Enable Time Regulation at a constrained federate
+//!   (8.2, footnote 17 of 8.1.2) delivers receive-order messages while it waits and its timestamp-order
+//!   messages together with Time Regulation Enabled †, its implicit grant, never before. Its time is not
+//!   the federate's: the RTI takes the smallest time allowed when it honours the request (8.2), and while
+//!   the request waits that time follows the floors of the other constrained federates, down as well as
+//!   up. Table 1 (8.1.2) lets a Time Advance Request Available deliver messages up to its time only, and
+//!   8.1.2 grants it at that time: a message delivered while the request waits could lie beyond the time
+//!   finally given. With an undefined GALT and the Non-Regulated Grant switch disabled, an implicit
+//!   advance beyond the current logical time therefore delivers no timestamp-order message, where an
+//!   explicit Time Advance Request Available, whose time is fixed, delivers them and waits for its grant
+//!   (`the_implicit_advance_of_enable_time_regulation_delivers_timestamp_order_messages_with_its_grant`
+//!   in `tests/audit_c8.rs`). It matters only when a federate that has left regulation left messages
 //!   behind.
 //! * Messages that are final are delivered while Time Advance Request (Available) still waits for its
 //!   grant. A message stamped GALT is not final: the federate GALT comes from can still send with that
@@ -226,7 +238,10 @@
 //! * Save with timestamp (4.19): `set_save_barrier(Some(t))` while federates are left to instruct. A
 //!   constrained federate is instructed in the Time Advancing state, when it has received everything up
 //!   to `t` and its grant is at `t` (Time Advance Request, Next Message Request) or beyond it;
-//!   `set_save_barrier(None)` when everybody is instructed.
+//!   `set_save_barrier(None)` when everybody is instructed. A message that a `Deliver` event not taken
+//!   yet hands to the federate has not been received: the save state machine also runs inside a
+//!   service (a federate that resigns releases messages and is removed from the save in the same
+//!   service), and the federate is instructed at the commit, behind the message.
 //! * A federate that saves or restores is not suspended here: the engine keeps its callbacks, the
 //!   grants and messages of this component included, in its hold layer (`federation/hold.rs`), in the
 //!   order of delivery. `set_suspended` does the same inside this component, for a host without such a

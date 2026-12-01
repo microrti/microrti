@@ -301,6 +301,11 @@ impl<M> TimeManager<M> {
             self.summary_dirty = true;
         }
         self.dirty.insert(federate);
+        // Its floor no longer bounds where a new time-regulating federate starts (8.2): a pending
+        // request to enable time regulation may be honoured now, or at an earlier time.
+        let enabling = self.federates.iter().filter(|(_, other)| other.regulation_pending.is_some());
+        let enabling: Vec<FederateHandle> = enabling.map(|(handle, _)| *handle).collect();
+        self.dirty.extend(enabling);
         Ok(())
     }
 
@@ -762,11 +767,25 @@ impl<M> TimeManager<M> {
 
     /// Has the federate received every timestamp-order message with a timestamp up to and including
     /// `time` that it will ever receive in timestamp order? True when its GALT is beyond `time` or
-    /// undefined and no such message is queued for it.
+    /// undefined and no such message is queued for it or on its way to it ([`Self::on_its_way`]).
     pub(crate) fn has_received_through(&self, federate: FederateHandle, time: LogicalTime) -> bool {
         let Some(fed) = self.federates.get(&federate) else { return false };
         self.galt_horizon(federate).is_none_or(|galt| galt > Horizon::At(time))
             && fed.first_timestamp().is_none_or(|first| first > time)
+            && !self.on_its_way(federate, time)
+    }
+
+    /// Is a timestamp-order message with a timestamp up to and including `time` delivered to the
+    /// federate by an event that has not been taken yet? Such a message has left the queue but has not
+    /// reached the federate: the operation that released it (the departure of the federate GALT came
+    /// from, for example) is still running, and the commit that takes the events hands it over (4.19).
+    fn on_its_way(&self, federate: FederateHandle, time: LogicalTime) -> bool {
+        self.events.iter().any(|event| {
+            matches!(event, TimeEvent::Deliver(delivery)
+                if delivery.receiver == federate
+                    && delivery.received_order == Order::Timestamp
+                    && delivery.timestamp.is_some_and(|timestamp| timestamp <= time))
+        })
     }
 
     /// Is the federate held back by [`Self::set_suspended`]?
@@ -868,7 +887,10 @@ impl<M> TimeManager<M> {
         }
         let Some(advance) = fed.advance else { return false };
         let ceiling = self.ceiling(federate, fed);
-        if !ceiling.allows_strict(barrier) || fed.first_timestamp().is_some_and(|first| first <= barrier) {
+        if !ceiling.allows_strict(barrier)
+            || fed.first_timestamp().is_some_and(|first| first <= barrier)
+            || self.on_its_way(federate, barrier)
+        {
             return false;
         }
         let next_grant = match advance.kind {
