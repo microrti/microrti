@@ -145,6 +145,12 @@ impl FederationPort for FederationHost<'_> {
         if restored.time_kind != current.time_kind {
             return Err(format!("the saved state uses the logical time {}", restored.time_kind));
         }
+        // The snapshot names the FDD it was taken with (checked before the restore was confirmed), but
+        // a damaged file may still decode into a state with another one (*inferred*: 4.28 restores into
+        // the FDD of the save; nothing would make sense of handles of another FDD).
+        if fingerprint(&restored) != fingerprint(current) {
+            return Err("the saved state holds another FDD than the federation execution".to_owned());
+        }
         let saved: BTreeSet<FederateHandle> = restored.federates.keys().copied().collect();
         let planned: BTreeSet<FederateHandle> = assignments.iter().map(|a| a.post_restore).collect();
         if saved != planned || planned.len() != assignments.len() {

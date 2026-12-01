@@ -837,4 +837,58 @@ mod tests {
         assert!(!has_explicit_curve(&[0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07]));
         assert!(!has_explicit_curve(&[]));
     }
+
+    /// Walks every element of `der` that `der_element` finds, descending into constructed ones; returns
+    /// how many it read. Each element lies inside its input.
+    fn walk(der: &[u8], depth: usize) -> usize {
+        let mut rest = der;
+        let mut count = 0;
+        while let Some((tag, content, after)) = der_element(rest) {
+            assert!(content.len() + after.len() < rest.len(), "an element takes at least two octets");
+            assert_eq!(&rest[rest.len() - after.len()..], after);
+            count += 1;
+            if tag & 0x20 != 0 && depth < 64 {
+                count += walk(content, depth + 1);
+            }
+            rest = after;
+        }
+        count
+    }
+
+    #[test]
+    fn hostile_der_is_read_without_panicking() {
+        // Seeds: real certificates and keys, as DER.
+        let key = rcgen::KeyPair::generate().unwrap();
+        let params = rcgen::CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
+        let certificate = params.self_signed(&key).unwrap();
+        let seeds = [certificate.der().to_vec(), key.serialize_der()];
+        assert!(seeds.iter().all(|seed| walk(seed, 0) > 5 && !is_x509_v1(seed)));
+        // xorshift64, a fixed seed: the same inputs every time.
+        let mut state = 0x1516_2025_0005_0001u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for round in 0..20_000 {
+            let mut der = seeds[round % 2].clone();
+            for _ in 0..next() % 4 + 1 {
+                let at = (next() as usize) % der.len().max(1);
+                match next() % 5 {
+                    0 if !der.is_empty() => der[at] = next() as u8,
+                    1 if !der.is_empty() => der[at] = [0x80, 0x81, 0x84, 0x85, 0xff, 0x00][at % 6],
+                    2 => der.truncate(at),
+                    3 => der.insert(at.min(der.len()), next() as u8),
+                    _ => der.extend_from_slice(&EXPLICIT_CURVE_FIELDS[at % 2]),
+                }
+            }
+            walk(&der, 0);
+            let _ = (is_x509_v1(&der), has_explicit_curve(&der));
+            // Pure noise of the same length.
+            let noise: Vec<u8> = (0..der.len() % 64).map(|_| next() as u8).collect();
+            walk(&noise, 0);
+            let _ = (is_x509_v1(&noise), has_explicit_curve(&noise));
+        }
+    }
 }

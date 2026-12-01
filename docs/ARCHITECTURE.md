@@ -387,6 +387,40 @@ failed step fails the job and is named in an annotation, and the output of the h
 are kept as an artifact of the run. `interop/ci.sh <java|cpp> <transport> <single|pair>` makes one of
 these runs on a workstation, the same way. Actions are pinned by commit SHA in every workflow.
 
+### Hostile input
+
+No input that comes from the network or from a federate may make MicroRTI panic or wait without end. The
+three ways in are attacked with inputs generated in mass, by campaigns that are part of the normal suite
+(a few seconds in all) and need nothing but stable Rust: a seeded generator (splitmix64) and mutations
+written in the tests, in `tests/fuzz/mod.rs` of each crate concerned.
+
+| Way in | Campaigns |
+| --- | --- |
+| Federate Protocol (12.13.4, 12.13.5) | `microrti-fedpro/tests/hostile.rs`: byte streams decoded whole and in pieces (same result, decoder failed for good after a bad message, no reservation on the word of a header), protobuf payloads, TLS material on `ServerTls::check`, addresses, a federate against a hostile RTI, an RTI against hostile WebSocket peers; `microrti/tests/hostile_wire.rs`: a real server against hostile TCP peers (noise, sessions with wrong numbers, types, identifiers, payloads, oversized messages, resumes), then damaged save files under a live federation |
+| Service requests | `microrti-engine/tests/hostile_calls.rs`: requests generated from the protobuf schema of Annex D (`protox`), handles learned from the responses, against a populated federation; damaged saves restored and used |
+| FOM modules | `microrti-fom/tests/hostile.rs`: mutations of the modules of `fom/` and of the examples (elements removed, repeated, moved, nested thousands deep, hostile values, cycles of types, DTDs and entities), documents of the OMT grammar, large tables in linear time |
+| Encoded values | `microrti-encoding/tests/hostile_fom.rs`: every data type of the MIM and of the modules, codecs of damaged data type tables; `microrti-encoding/tests/allocation.rs`: what decoding allocates, counted with `stats_alloc`, stays within 64 KiB plus 128 octets per octet of input whatever the counts announce |
+
+A panic of any thread (tokio tasks and the blocking threads of the server included) is counted by a panic
+hook in the network campaigns. Three variables steer every campaign:
+
+```
+MICRORTI_FUZZ_ITERATIONS=<n>   # cases per campaign instead of the default, for a long campaign
+MICRORTI_FUZZ_SEED=<n>         # another seed (the default seed is fixed per campaign)
+MICRORTI_FUZZ_CASE=<n>         # plays one case alone
+```
+
+A case that fails prints its seed and number, `replay it alone with MICRORTI_FUZZ_SEED=... MICRORTI_FUZZ_CASE=...`,
+and plays the same input again. A case of a network campaign is played against a server that the cases
+before it have not touched, and threads are scheduled by the system: the same input may then behave
+differently.
+A long campaign, one crate at a time:
+
+```
+MICRORTI_FUZZ_ITERATIONS=3000 MICRORTI_FUZZ_SEED=1 cargo test -p microrti-engine --test hostile_calls -- --nocapture
+MICRORTI_FUZZ_ITERATIONS=2000000 cargo test -p microrti-encoding --all-features --test allocation -- --nocapture
+```
+
 ## 10. Reproducibility
 
 The engine is a deterministic state machine (section 4): the same sequence of service calls gives the

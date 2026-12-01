@@ -29,6 +29,8 @@ thiserror.workspace = true
 [dev-dependencies]
 postcard.workspace = true
 serde_json.workspace = true
+# `tests/allocation.rs`: what a decoder allocates on the word of a length.
+stats_alloc.workspace = true
 
 [lints]
 workspace = true
