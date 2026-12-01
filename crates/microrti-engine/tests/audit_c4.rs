@@ -538,10 +538,12 @@ where
     if R::TIME {
         let request = R::build("G", vec![vehicle()], our_mim(), NO_TIME);
         raise(&mut raised, &conn, request, CouldNotCreateLogicalTimeFactory);
+        // A name in another letter case is not an implementation of the RTI either. (The empty name is
+        // not an error: it is how the C++ API of the standard says "not provided", see `create.rs`.)
         raise(
             &mut raised,
             &conn,
-            R::build("G", vec![vehicle()], our_mim(), ""),
+            R::build("G", vec![vehicle()], our_mim(), "hlafloat64time"),
             CouldNotCreateLogicalTimeFactory,
         );
     }

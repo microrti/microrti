@@ -250,7 +250,10 @@ fn create(
     }
     let parsed = fom::load_fom_modules(&modules)?;
     fdd.merge(&parsed)?;
-    let time_kind = match time {
+    // 4.5.1 d): without a logical time implementation the federation execution uses HLAfloat64Time.
+    // The C++ API of the standard has no "not provided": its default argument is the empty string, and
+    // a federate library sends it as it is. An empty name therefore means that none was provided.
+    let time_kind = match time.filter(|implementation| !implementation.is_empty()) {
         None => TimeKind::Float64,
         Some(implementation) => TimeKind::from_name(implementation).ok_or_else(|| {
             RtiError::new(

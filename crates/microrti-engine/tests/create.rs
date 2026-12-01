@@ -138,11 +138,30 @@ fn create_with_logical_time_implementation() {
     assert_eq!(response.result.unwrap().logical_time_implementation_name, "HLAinteger64Time");
 }
 
+/// The C++ API of the standard gives the logical time implementation name the default value `L""`
+/// (12.12.5.1), which a federate library sends as it is: an empty name is "not provided" (4.5.1 d).
+#[test]
+fn an_empty_logical_time_implementation_name_is_the_default() {
+    let rti = TestRti::new();
+    let conn = rti.connect();
+    conn.call_ok(proto::CreateFederationExecutionWithTimeRequest {
+        federation_name: "One".into(),
+        fom_module: Some(vehicle_module()),
+        logical_time_implementation_name: String::new(),
+    });
+    conn.call_ok(proto::CreateFederationExecutionWithModulesAndTimeRequest {
+        federation_name: "Two".into(),
+        fom_modules: Some(module_set([vehicle_module()])),
+        logical_time_implementation_name: String::new(),
+    });
+    assert_eq!(executions(&conn), [pair("One", "HLAfloat64Time"), pair("Two", "HLAfloat64Time")]);
+}
+
 #[test]
 fn unknown_logical_time_implementation() {
     let rti = TestRti::new();
     let conn = rti.connect();
-    for name in ["HLAfloat32Time", "hlafloat64time", ""] {
+    for name in ["HLAfloat32Time", "hlafloat64time", " "] {
         let e = conn.expect_exception(
             proto::CreateFederationExecutionWithTimeRequest {
                 federation_name: "F".into(),
