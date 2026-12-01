@@ -1024,3 +1024,86 @@ fn constructed_types_in_the_fom_codec_follow_4_14_10() {
     assert_eq!(error.reason(), Some(&Reason::Decoder(DecoderError::NonZeroPadding { offset: 14 })));
     assert_eq!(error.path(), Some("Container.Inner.Value"));
 }
+
+// ---------------------------------------------------------------------------------------------------
+// 4.14.10.1: HLAfixedRecord
+// ---------------------------------------------------------------------------------------------------
+
+hla_fixed_record! {
+    /// The example of 4.14.10.1.
+    struct OctetBooleanFloat {
+        octet: HLAoctet,
+        flag: HLAboolean,
+        value: HLAfloat64BE,
+    }
+}
+
+hla_fixed_record! {
+    /// The same components in the reverse order.
+    struct FloatBooleanOctet {
+        value: HLAfloat64BE,
+        flag: HLAboolean,
+        octet: HLAoctet,
+    }
+}
+
+/// Equation (1): P1 = 3 since (0 + 1 + P1) mod 4 = 0, P2 = 0 since (4 + 4 + P2) mod 8 = 0; 16 octets.
+fn octet_boolean_float_octets() -> Vec<u8> {
+    let mut octets = vec![0xab, 0, 0, 0]; // HLAoctet, 3 octets of padding
+    octets.extend([0, 0, 0, 1]); // HLAboolean
+    octets.extend([0xc0, 0x04, 0, 0, 0, 0, 0, 0]); // HLAfloat64BE -2.5
+    octets
+}
+
+/// In the reverse order no component needs padding: 13 octets, nothing after the last one.
+fn float_boolean_octet_octets() -> Vec<u8> {
+    let mut octets = vec![0xc0, 0x04, 0, 0, 0, 0, 0, 0];
+    octets.extend([0, 0, 0, 1]);
+    octets.push(0xab);
+    octets
+}
+
+/// 3.29: the example of 4.14.10.1 in the typed layer and the dynamic container.
+#[test]
+fn fixed_record_example_of_4_14_10_1() {
+    let forward =
+        OctetBooleanFloat { octet: HLAoctet(0xab), flag: HLAboolean(true), value: HLAfloat64BE(-2.5) };
+    check(forward, &octet_boolean_float_octets());
+    let reverse =
+        FloatBooleanOctet { value: HLAfloat64BE(-2.5), flag: HLAboolean(true), octet: HLAoctet(0xab) };
+    check(reverse, &float_boolean_octet_octets());
+
+    let dynamic = HLAfixedRecord::new().with(HLAoctet(0xab)).with(HLAboolean(true)).with(HLAfloat64BE(-2.5));
+    let blank = HLAfixedRecord::new().with(HLAoctet(0)).with(HLAboolean(false)).with(HLAfloat64BE(0.0));
+    check_dynamic(&dynamic, blank, &octet_boolean_float_octets());
+    let dynamic = HLAfixedRecord::new().with(HLAfloat64BE(-2.5)).with(HLAboolean(true)).with(HLAoctet(0xab));
+    let blank = HLAfixedRecord::new().with(HLAfloat64BE(0.0)).with(HLAboolean(false)).with(HLAoctet(0));
+    check_dynamic(&dynamic, blank, &float_boolean_octet_octets());
+
+    // The padding of equation (1) is part of the encoding: without it the boolean is read from the wrong
+    // octets, and the record is three octets short.
+    assert!(matches!(
+        decode_from_slice::<OctetBooleanFloat>(&[0xab, 0, 0, 0, 1, 0xc0, 0x04, 0, 0, 0, 0, 0, 0]),
+        Err(DecoderError::InvalidValue { type_name: "HLAboolean", .. })
+    ));
+    assert!(matches!(
+        decode_from_slice::<OctetBooleanFloat>(&octet_boolean_float_octets()[..13]),
+        Err(DecoderError::Truncated { offset: 8, needed: 8, remaining: 5 })
+    ));
+}
+
+/// 3.29: the example of 4.14.10.1 through the FOM codec.
+#[cfg(feature = "fom")]
+#[test]
+fn fixed_record_example_of_4_14_10_1_in_the_fom_codec() {
+    let codec = Tables::default()
+        .record("Forward", &[("A", "HLAoctet"), ("B", "HLAboolean"), ("C", "HLAfloat64BE")])
+        .record("Reverse", &[("C", "HLAfloat64BE"), ("B", "HLAboolean"), ("A", "HLAoctet")])
+        .codec();
+    let forward =
+        Value::record([("A", Value::Octet(0xab)), ("B", Value::Bool(true)), ("C", Value::from(-2.5))]);
+    both_ways(&codec, "Forward", &forward, &octet_boolean_float_octets());
+    let reverse =
+        Value::record([("C", Value::from(-2.5)), ("B", Value::Bool(true)), ("A", Value::Octet(0xab))]);
+    both_ways(&codec, "Reverse", &reverse, &float_boolean_octet_octets());
+}
