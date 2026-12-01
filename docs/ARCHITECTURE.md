@@ -178,10 +178,15 @@ Each service group keeps its state in its own structs (in its own files) embedde
 ## 5. FOM (`microrti-fom`)
 
 Parses OMT DIF XML modules (2025 namespace; the 2010 namespace is accepted too), validates them, merges
-them per IEEE 1516.2-2025 module merging as summarized in 1516.1-2025 4.1.4.1, and exposes the merged FDD:
-classes with inheritance, attributes, parameters, directed interactions, dimensions, transportation types,
-update rates, switches, plus data types (needed by MOM and tooling). The standard MIM is embedded in the
-crate. It can write the current FDD back as XML (MOM `HLAcurrentFDD`).
+them per 1516.1-2025 4.1.4.1 and the merging rules of IEEE 1516.2-2025 (clause 7, Table 56, Annex C) for
+the tables the FDD keeps, and exposes the merged FDD: classes with inheritance, attributes, parameters,
+directed interactions, dimensions, transportation types, update rates, switches, plus the time
+representation and data types (needed by MOM and tooling). A repeated definition must agree with the
+current FDD on the columns named by 4.1.4.1 and on every other non-prose column 1516.2 wants identical;
+a column it leaves out is completed, prose is never compared. Enumerated types and extendable variant
+records are united. Synchronization points, user-supplied tags, notes and the service usage table are
+outside the FDD (1516.1 4.1.4) and are not combined. The standard MIM is embedded in the crate. It can
+write the current FDD back as XML (MOM `HLAcurrentFDD`), with a "Composed From" reference per module.
 
 ## 6. Federate Protocol (`microrti-fedpro`)
 

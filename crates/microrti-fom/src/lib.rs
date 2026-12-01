@@ -15,7 +15,10 @@
 //!
 //! IEEE 1516.2-2025 was not available when this crate was written. The rules come from 1516.1-2025
 //! (4.1.4, 4.5, 4.11, clause 3, 5.1, 9.1.2, 10.1), the schema files, the official sample modules and the
-//! 2010 merging rules. Everything marked *inferred* is a decision of this crate.
+//! 2010 merging rules. Everything marked *inferred* is a decision of this crate. The merging bullets
+//! (repeated definitions, extended merging, data types, dimensions, references, inheritance, merge
+//! result, user MIM) were then checked against 1516.2-2025 clause 7, Table 56 and Annex C: there
+//! *inferred* marks a point on which the standard is silent.
 //!
 //! * **Full definition** (*inferred*): an object class with `sharing`; an interaction class with
 //!   `transportation` and `order`. Any other class element is scaffolding or an extension. A class
@@ -23,31 +26,54 @@
 //! * **Mandatory content** (*inferred* from the OMT/FDD schemas): attributes need `transportation` and
 //!   `order`; an interaction class may not have only one of the two; transportation types need `reliable`,
 //!   update rates need `rate`. Mandatory prose elements are not enforced, unknown elements are ignored.
-//! * **Repeated definitions**: only the columns named in 4.1.4.1 are compared. Other differences (sharing,
-//!   data type of an attribute or parameter, update type, ownership, prose) are accepted and the first
-//!   definition stays (*inferred*: 4.1.4.1 says that only the FDD is considered).
-//! * **Extended merging**: attributes, parameters, class dimensions and directed interactions of all
-//!   definitions of a class are united. A name may not be declared twice along one inheritance path
-//!   (*inferred*).
-//! * **Data types** (*inferred*): one name space for all tables; the same name must have the same
-//!   structural columns (prose is not compared). Enumerated types unite their enumerators (a known
-//!   enumerator keeps its values). Variant records unite their alternatives only with the encoding
-//!   `HLAextendableVariantRecord`; with any other encoding all definitions must list the same
-//!   alternatives. An extension of a type that no module defines is rejected.
-//! * **Dimensions**: upper bound and value when unspecified must be equal, a missing value differs from a
-//!   given one. `n` and `[n)` both denote `[n, n+1)` (*inferred*).
+//! * **Repeated definitions** (1516.2 Table 56, Annex C.2 to C.7; 1516.1 4.1.4.1): the columns named by
+//!   the rejection list of 4.1.4.1 are compared strictly; a missing upper bound (a dimension defined by
+//!   the RTI, 1516.2 4.7.2) differs from a given one. 1516.2 wants more columns identical, and 4.1.4
+//!   puts some of them in the FDD: every such column that is not prose is compared too (sharing of
+//!   object classes, interaction classes and directed interactions; data type, update type, value
+//!   required, ownership and sharing of attributes; data type of parameters; input data types of
+//!   dimensions; the rows of the time representation table). A column that a repeated definition leaves
+//!   out is unspecified, not different, and the FDD takes it from the definition that gives it
+//!   (*inferred*: 1516.2 is silent, Annex D allows incomplete documents, and the official extension
+//!   sample leaves the header of extended data types out). Prose (semantics, descriptions, update
+//!   condition, normalization, units, resolution, accuracy, interpretation) is never compared and the
+//!   first text stays: 1516.1 4.1.4.1 excludes descriptions from the reasons to reject, while 1516.2
+//!   asks for identical semantics. Scaffolding is not a definition (1516.2 Table 56).
+//! * **Extended merging** (1516.2 Table 56, C.2): attributes, parameters, class dimensions and directed
+//!   interactions of all definitions of a class are united. A name may not be declared twice along one
+//!   inheritance path (1516.2 4.5.2, 4.6.2).
+//! * **Data types** (1516.2 4.14.1, Table 56, C.3): one name space for all tables; the same name must
+//!   have the same structural columns. Enumerated types unite their enumerators and the values of each
+//!   enumerator; a value (compared as an integer) may name one enumerator only. Variant records unite
+//!   their alternatives by name, each with the union of its discriminant enumerators, but only with the
+//!   encoding `HLAextendableVariantRecord`; such a record may not use `HLAother`, and each enumerator,
+//!   alone or in a range, selects one alternative. With any other encoding all definitions must list the
+//!   same alternatives (enumerator sets are compared as sets). An extension of a type that no module
+//!   defines is rejected (*inferred*: 1516.2 does not say what an extension of an unknown type means; the
+//!   result would have no representation or encoding).
+//! * **Dimensions** (1516.2 4.7.2, Table 56, C.4): upper bound and value when unspecified must be equal,
+//!   a missing value differs from a given one; the input data types are compared as a set. `n` and
+//!   `[n..n+1)` denote the same range (4.7.2); `[n)` is read as `n` (*inferred*: 4.7.2 does not define
+//!   that spelling).
 //! * **Switches**: modules of one call must agree. Unspecified switches default to disabled and
 //!   `NoAction` (*inferred* from the schema defaults; the defaults table of 1516.2-2025 was not
 //!   available). After the first [`Fdd::merge`] the table is final and a module may only repeat it.
-//! * **References**: transportation types, dimensions, data types, directed interaction targets and the
-//!   class of a reference data type must resolve after the call; `NA` stands for "none". The referenced
-//!   attribute of a reference data type is not checked, because the standard MIM names handle kinds there.
-//! * **Inheritance**: available dimensions and available directed interactions include the inherited
-//!   ones (clause 3, 5.1), for object classes and interaction classes alike.
+//! * **References** (1516.2 4.4.2, 4.5.2, 4.6.2, 4.7.2, 4.8, 4.14): transportation types, dimensions,
+//!   data types, directed interaction targets, the class of a reference data type and the enumerators of
+//!   an extendable variant record must resolve once all modules of the call are merged; `NA` stands for
+//!   "none". The referenced attribute of a reference data type is not checked, because the standard MIM
+//!   names handle kinds there.
+//! * **Inheritance** (1516.2 4.4.2, 4.6.2; 1516.1 clause 3, 5.1): available dimensions and available
+//!   directed interactions include the inherited ones, for object classes and interaction classes alike.
+//! * **Merge result** (1516.2 Table 56, C.1, 4.1.2): [`Fdd::to_xml`] references every loaded module,
+//!   MIM first, as "Composed From" with its designator and leaves the rest of the identification table
+//!   blank. Synchronization points, user-supplied tags, notes and the service usage table are not part of
+//!   the FDD (1516.1 4.1.4) and are not combined (4.1.4.1 considers only the FDD); the MOM gives each
+//!   module verbatim (4.1.4.2).
 //! * **Exceptions** (*inferred*): unreadable or not well-formed content is `ErrorReading...`, a document
 //!   that is not a compliant module on its own is `Invalid...`, anything that depends on other modules is
 //!   `InconsistentFOM`. A user MIM is valid when merging the standard MIM on top adds nothing and
-//!   conflicts with nothing.
+//!   conflicts with nothing (1516.2 clause 7 allows a MIM extended by the user, 1516.1 4.5).
 //! * **2010 documents**: dimensions listed per attribute become dimensions of the declaring class,
 //!   `timeStamp` / `lookahead` become the logical time types, `conveyProducingFederate` is dropped.
 //! * **Not kept**: user-supplied tags, synchronization points, notes, service utilization and most of
