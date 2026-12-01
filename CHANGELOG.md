@@ -7,6 +7,14 @@ for what counts as a breaking change.
 
 ## [Unreleased]
 
+### Added
+
+- A GitHub workflow `Interoperability` (`.github/workflows/interop.yml`), run every week and by hand,
+  never on a pull request: the third-party Java client of `interop/pitch-fedpro` in `single` and `pair`
+  mode over TCP, WebSocket, TLS and secure WebSocket, and its C++ variant (`interop/pitch-fedpro-cpp`)
+  in both modes over TCP, each run against a fresh server built from the commit, with every option group
+  of its harness. `interop/ci.sh` makes one of these runs on a workstation, the same way.
+
 ## [0.3.0] - 2026-12-01
 
 Corrections found while writing the documentation of the site: every finding was reproduced first, then

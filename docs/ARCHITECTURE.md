@@ -376,6 +376,17 @@ cargo test --workspace --all-features --no-fail-fast
 Every service has tests for its normal behaviour and for each exception it can raise. End-to-end tests run
 real federates against a real server over each transport.
 
+Two GitHub workflows run these checks. `CI` (`.github/workflows/ci.yml`) runs the three gates and a
+compile check with the minimum supported Rust version on every push to `main` and every pull request.
+`Interoperability` (`.github/workflows/interop.yml`) runs every week and by hand, never on a pull request,
+because it downloads third-party code: it builds the server once, then drives it with the two third-party
+clients of `interop/`, the Java one (`interop/pitch-fedpro`) in `single` and `pair` mode over TCP,
+WebSocket, TLS and secure WebSocket, the C++ one (`interop/pitch-fedpro-cpp`) in both modes over TCP, its
+only transport. Each run uses every option group of its harness and stops at the first failed step; a
+failed step fails the job and is named in an annotation, and the output of the harness and the server log
+are kept as an artifact of the run. `interop/ci.sh <java|cpp> <transport> <single|pair>` makes one of
+these runs on a workstation, the same way. Actions are pinned by commit SHA in every workflow.
+
 ## 10. Reproducibility
 
 The engine is a deterministic state machine (section 4): the same sequence of service calls gives the

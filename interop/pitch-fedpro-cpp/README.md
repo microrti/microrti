@@ -39,6 +39,15 @@ steps passed; no step failed or was skipped in these runs.
 Also seen: a session resumed after a connection reset, heartbeats answered, and the chat sample shipped
 with the client talking to the `chat` example of this repository (`NOTES.md`, section 6).
 
+Checked again on 2026-12-01 against the server built from `2b22509` (release 0.3.0), through
+`interop/ci.sh`, which makes the runs of the weekly workflow (see "Weekly run"), on the same machine:
+37 and 72 steps for the two `HLA_EVOKED` lines above that end in `--mom`, once with an empty cache
+directory (protobuf and the client library built first) and once with the cache in place.
+
+The scenario does not look at transportation type handles, which this client does not check either
+(`NOTES.md`, section 3): with the RTI changed on purpose to number the transportation types from 2, or
+from 0, instead of 1, `pair` still passed; the Java harness fails on the first of these changes.
+
 What does **not** work, and why:
 
 - **TLS, WebSocket and secure WebSocket cannot be tested**: this version of the C++ client implements
@@ -47,8 +56,9 @@ What does **not** work, and why:
 
 Not covered: data distribution management, save and restore, the rest of the management object model,
 name reservation outside the chat mode, timestamped updates and deletions, retraction, more than two
-federates of this client, a resume that has to resend messages, authorization. **Linux was not tried**: the
-script and the CMake file use nothing specific to macOS, but no run backs that.
+federates of this client, a resume that has to resend messages, authorization. **Linux was not tried by
+hand**: the script and the CMake file use nothing specific to macOS, and the weekly workflow builds and runs
+the harness on Ubuntu 24.04 with GCC (see "Weekly run"), but this README records no run on Linux.
 
 `NOTES.md` lists what an RTI and a federate author have to know about this client.
 
@@ -65,7 +75,8 @@ Needs `git`, `curl`, `tar`, CMake 3.19 or later with `make`, a C++14 compiler, a
 first run. Nothing is installed system-wide and nothing is written into the repository.
 
 - macOS: the command line tools of Xcode and `brew install cmake`.
-- Linux (not tried): `apt install git curl cmake make g++`, or the same packages of another distribution.
+- Linux: `apt install git curl cmake make g++`, or the same packages of another distribution (the weekly
+  workflow installs `cmake g++ make` this way on Ubuntu 24.04).
 
 On the first run the script
 
@@ -104,6 +115,23 @@ port chosen by the system (`cargo build -p microrti` first), runs the harness an
 | `--step-timeout S` | limit for one step, then the run is abandoned (default 30) |
 | `--connect-timeout S` | FedProClient `connect.timeout` (default 10) |
 | `--trace` | log of the client library at level `trace`, on standard error |
+
+### Weekly run
+
+The workflow `Interoperability` (`.github/workflows/interop.yml`, described in
+[`../pitch-fedpro/README.md`](../pitch-fedpro/README.md), "Weekly run") runs this harness every Monday and
+when started by hand, in a job of its own: on Ubuntu 24.04, with CMake, `make` and GCC installed by `apt`,
+against a fresh server built from the commit, over TCP:
+
+```
+single --strict --time --sync --mom
+pair --strict --time --sync --ownership --mom
+```
+
+`interop/ci.sh cpp tcp single` and `interop/ci.sh cpp tcp pair` make the same runs on a workstation
+(`cargo build -p microrti` first). The output and the server log of a failed job are kept as the artifact
+`interop-logs-cpp-tcp`. A run that starts without the cache also builds protobuf and the client library
+before the first step.
 
 ## Scenario
 
