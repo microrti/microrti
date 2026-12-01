@@ -215,6 +215,58 @@ fn a_call_larger_than_max_message_size_is_refused_alone() {
 }
 
 #[test]
+fn over_websocket_a_call_far_larger_than_max_message_size_ends_the_session() {
+    // The WebSocket layer holds a whole message in memory and refuses, before reading it, one larger than
+    // `max_message_size` plus 1 MiB: the RTI cannot read past it to refuse the call alone, as it does
+    // below that size (see `a_call_larger_than_max_message_size_is_refused_alone`). It deletes the
+    // session at once, so the federate cannot resume it: the federate is lost (4.1.6), gets Connection
+    // Lost (4.4), and its later calls fail with NotConnected.
+    const MAX: usize = 64 * 1024;
+    let rti = TestRti::with(|settings| settings.max_message_size = MAX);
+    let fom = FomModule::file(concat!(env!("CARGO_MANIFEST_DIR"), "/../../fom/RestaurantFOMmodule-2025.xml"));
+    let restaurant = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../fom/RestaurantFOMmodule-2025.xml"
+    ))
+    .expect("the Restaurant FOM module");
+    let huge = format!("{restaurant}<!-- {} -->", "x".repeat(MAX + 1024 * 1024));
+    for transport in [TransportKind::WebSocket, TransportKind::WebSocketSecure] {
+        let federate =
+            Connect::to(&rti.address(transport)).setting("FED_INT_RECONNECT", 0.02).connect().unwrap();
+        federate.rti.create_federation_execution("Kept", &fom).expect("create");
+        federate.rti.join_federation_execution_with_name("Caller", "Caller", "Kept").expect("join");
+        let before = rti.snapshot();
+        assert_eq!((before.sessions, before.federates), (1, 1), "{transport}");
+
+        let error = federate
+            .rti
+            .create_federation_execution("Oversized", &FomModule::content("Huge.xml", huge.clone()))
+            .unwrap_err();
+        assert_eq!(error.kind, ExceptionKind::NotConnected, "{transport}: {error}");
+        let lost = federate.wait_for("Connection Lost", connection_lost);
+        let Callback::ConnectionLost { fault_description } = lost else { unreachable!() };
+        assert!(fault_description.contains("could not be resumed"), "{transport}: {fault_description}");
+        assert!(!federate.rti.is_connected(), "{transport}");
+        let refused = federate.rti.get_object_class_handle("HLAobjectRoot").unwrap_err();
+        assert_eq!(refused.kind, ExceptionKind::NotConnected, "{transport}: {refused}");
+
+        // The RTI ended the session at once and resigned the federate; the call never reached the engine.
+        let after = rti.wait_until("the session is gone", |status| status.sessions == 0);
+        assert_eq!(after.sessions_lost, before.sessions_lost + 1, "{transport}");
+        assert_eq!(after.sessions_opened, before.sessions_opened, "{transport}: no new session");
+        assert_eq!((after.connected, after.federates), (0, 0), "{transport}");
+        assert_eq!(after.calls, before.calls, "{transport}");
+        assert_eq!(after.federations, vec!["Kept".to_owned()], "{transport}");
+
+        let cleaner = Federate::connect(&rti.address(TransportKind::Tcp));
+        cleaner.rti.destroy_federation_execution("Kept").expect("destroy: nobody is joined any more");
+        cleaner.disconnect();
+        rti.wait_until("the cleaner is gone", |status| status.sessions == 0);
+    }
+    rti.shutdown();
+}
+
+#[test]
 fn a_response_larger_than_the_federate_accepts_fails_the_call_alone() {
     // A federate that accepts messages of 4 KiB: an exception that repeats an 8 KB class name does not
     // fit. The call fails with RTIinternalError, the federate stays connected and joined.

@@ -150,7 +150,8 @@ pub struct FedProOptions {
     pub tls_server_name: Option<String>,
     /// Largest message accepted from the RTI, in bytes, header included. Default 64 MiB. A larger call
     /// response makes its call fail with `RTIinternalError` and the session goes on; a larger callback
-    /// ends the session (the Connection Lost callback names it), since it would be lost unnoticed.
+    /// ends the session (the Connection Lost callback names it), since it would be lost unnoticed. Over
+    /// WebSocket, any message more than 1 MiB above the limit ends the session.
     pub max_message_size: usize,
 }
 

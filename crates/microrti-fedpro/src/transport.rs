@@ -272,7 +272,8 @@ where
 
 fn websocket_config(max_message_size: usize) -> WebSocketConfig {
     // One WebSocket message may hold several protocol messages: leave some room above one message. The
-    // WebSocket layer holds a whole message in memory, so a larger one still breaks the connection; up to
+    // WebSocket layer holds a whole message in memory and refuses a larger one before reading it, so the
+    // stream cannot be followed past it: `recv` reports a bad message, which ends the session. Up to
     // this limit an oversized protocol message is dropped by the decoder like over TCP.
     let limit = max_message_size.saturating_add(1024 * 1024);
     WebSocketConfig::default().max_message_size(Some(limit)).max_frame_size(Some(limit))
