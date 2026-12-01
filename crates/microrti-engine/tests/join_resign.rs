@@ -541,22 +541,18 @@ fn an_instance_nobody_knows_or_owns_disappears() {
 fn lost_federate_is_resigned_with_the_directive_of_the_fdd() {
     let rti = TestRti::new();
     let ([a, b, _c], instance) = owner_and_subscriber(&rti);
-    // The Restaurant FOM does not specify the Automatic Resign Directive: the default is No Action.
+    // The Restaurant FOM does not specify the Automatic Resign Directive: the default is
+    // CancelThenDeleteThenDivest (IEEE 1516.2-2025 4.13.3).
     let directive = a.call_ok(proto::GetAutomaticResignDirectiveRequest {}).result;
-    assert_eq!(directive, ResignAction::NoAction as i32);
+    assert_eq!(directive, ResignAction::CancelThenDeleteThenDivest as i32);
     a.lose("heartbeat timeout");
     let lost: proto::ConnectionLost = a.expect();
     assert_eq!(lost.fault_description, "heartbeat timeout");
-    assert_eq!(members(&b, "F"), ["B", "C"]);
-    // Nothing was deleted; what the lost federate owned is unowned now.
+    // The instance of the lost federate was deleted.
+    let removal: proto::RemoveObjectInstance = b.expect();
+    assert_eq!(instance_of(&removal.object_instance), instance);
     b.expect_no_callbacks();
-    b.expect_exception(
-        proto::DeleteObjectInstanceRequest {
-            object_instance: Some(instance.to_proto()),
-            user_supplied_tag: bytes(""),
-        },
-        ExceptionKind::DeletePrivilegeNotHeld,
-    );
+    assert_eq!(members(&b, "F"), ["B", "C"]);
     // The lost federate can connect and join again; it gets a new handle and knows nothing.
     a.call_ok(proto::ConnectRequest {});
     let again = a.call_ok(join_named("F", "A")).result.unwrap();
@@ -568,12 +564,34 @@ fn lost_federate_is_resigned_with_the_directive_of_the_fdd() {
 }
 
 #[test]
+fn lost_federate_with_no_action_leaves_its_instances_unowned() {
+    let rti = TestRti::new();
+    let ([a, b, _c], instance) = owner_and_subscriber(&rti);
+    a.call_ok(proto::SetAutomaticResignDirectiveRequest { value: ResignAction::NoAction as i32 });
+    a.lose("heartbeat timeout");
+    let _: proto::ConnectionLost = a.expect();
+    assert_eq!(members(&b, "F"), ["B", "C"]);
+    // Nothing was deleted; what the lost federate owned is unowned now.
+    b.expect_no_callbacks();
+    b.expect_exception(
+        proto::DeleteObjectInstanceRequest {
+            object_instance: Some(instance.to_proto()),
+            user_supplied_tag: bytes(""),
+        },
+        ExceptionKind::DeletePrivilegeNotHeld,
+    );
+}
+
+#[test]
 fn lost_federate_is_resigned_with_its_own_directive() {
     let rti = TestRti::new();
     let ([a, b, c], instance) = owner_and_subscriber(&rti);
     a.call_ok(proto::SetAutomaticResignDirectiveRequest { value: ResignAction::DeleteObjects as i32 });
     // The directive is per federate: c keeps the default.
-    assert_eq!(c.call_ok(proto::GetAutomaticResignDirectiveRequest {}).result, ResignAction::NoAction as i32);
+    assert_eq!(
+        c.call_ok(proto::GetAutomaticResignDirectiveRequest {}).result,
+        ResignAction::CancelThenDeleteThenDivest as i32
+    );
     a.lose("cable cut");
     let removal: proto::RemoveObjectInstance = b.expect();
     assert_eq!(instance_of(&removal.object_instance), instance);

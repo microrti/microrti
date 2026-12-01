@@ -212,8 +212,10 @@ impl fmt::Display for SwitchValue {
 
 /// The complete switches table of a federation execution (initial values, see 10.1.2).
 ///
-/// `Switches::default()` gives the defaults this crate applies to switches no module specifies: every
-/// on/off switch disabled and the automatic resign action `NoAction` (the defaults of the OMT schema).
+/// `Switches::default()` gives the values of switches that no module specifies (IEEE 1516.2-2025 4.13.3,
+/// applied by IEEE 1516.1-2025 4.1.4.1): every on/off switch disabled and the automatic resign action
+/// `CancelThenDeleteThenDivest`. (An `automaticResignAction` element that is present without its
+/// `resignAction` attribute is a different case: the schema default `NoAction` applies to it.)
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Switches {
     /// Auto-Provide Switch.
@@ -259,7 +261,7 @@ impl Default for Switches {
             exception_reporting: false,
             delay_subscription_evaluation: false,
             non_regulated_grant: false,
-            automatic_resign_action: ResignAction::NoAction,
+            automatic_resign_action: ResignAction::CancelThenDeleteThenDivest,
             allow_relaxed_ddm: false,
             advisories_use_known_class: false,
             send_service_reports_to_file: false,

@@ -889,7 +889,8 @@ fn every_attribute_of_the_federate_object_is_supplied_on_request_with_its_real_v
         ("HLAattributeScopeAdvisory", int(0)),
         ("HLAinteractionRelevanceAdvisory", int(1)),
         ("HLAconveyRegionDesignatorSets", int(0)),
-        ("HLAautomaticResignAction", int(5)),
+        // Unspecified by the Restaurant FOM: CancelThenDeleteThenDivest (1516.2 4.13.3), enumerator 4.
+        ("HLAautomaticResignAction", int(4)),
         ("HLAserviceReporting", int(0)),
         ("HLAexceptionReporting", int(0)),
         ("HLAsendServiceReportsToFile", int(0)),

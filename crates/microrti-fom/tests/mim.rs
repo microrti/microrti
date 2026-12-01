@@ -303,9 +303,11 @@ fn transportations_switch_defaults_and_data_types() {
         assert!(!fdd.is_switch_specified(switch));
     }
     assert_eq!(Switch::ALL.len(), 14);
+    // IEEE 1516.2-2025 4.13.3: an unspecified Automatic Resign Action defaults to
+    // CancelThenDeleteThenDivest, every other switch to disabled.
     assert_eq!(
         fdd.switches().get(Switch::AutomaticResignAction),
-        SwitchValue::ResignAction(ResignAction::NoAction)
+        SwitchValue::ResignAction(ResignAction::CancelThenDeleteThenDivest)
     );
 
     assert!(matches!(fdd.data_type("HLAboolean"), Some(DataType::Enumerated(_))));
