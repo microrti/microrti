@@ -424,6 +424,43 @@ macro_rules! hla_variant_record {
 /// assert_eq!(encode_to_vec(&skipped), cream);
 /// # Ok::<(), DecoderError>(())
 /// ```
+///
+/// An alternative whose octet boundary exceeds 8 is refused at compile time (IEEE 1516.2 4.14.10.3):
+///
+/// ```compile_fail,E0080
+/// use microrti_encoding::{
+///     encode_to_vec, hla_extendable_variant_record, ByteReader, ByteWriter, Decode, DecoderError, Encode,
+///     HLAoctet,
+/// };
+///
+/// /// A datatype aligned on 16 octets, which no predefined representation is.
+/// #[derive(Debug, Clone, PartialEq)]
+/// struct Aligned16(u8);
+///
+/// impl Encode for Aligned16 {
+///     const OCTET_BOUNDARY: usize = 16;
+///
+///     fn encode(&self, writer: &mut ByteWriter<'_>) {
+///         writer.align(16);
+///         writer.put_u8(self.0);
+///     }
+/// }
+///
+/// impl Decode for Aligned16 {
+///     fn decode(reader: &mut ByteReader<'_>) -> Result<Self, DecoderError> {
+///         reader.align(16)?;
+///         reader.read_u8().map(Self)
+///     }
+/// }
+///
+/// hla_extendable_variant_record! {
+///     enum TooWide: HLAoctet {
+///         Wide(Aligned16) = HLAoctet(1),
+///     }
+/// }
+///
+/// let _ = encode_to_vec(&TooWide::Wide(Aligned16(1)));
+/// ```
 #[macro_export]
 macro_rules! hla_extendable_variant_record {
     (
