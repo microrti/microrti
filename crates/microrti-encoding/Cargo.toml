@@ -16,6 +16,10 @@ default = []
 # and serde, which the default build does not have.
 fom = ["dep:microrti-fom", "dep:serde"]
 
+# docs.rs builds the default features only: document the module `fom` as well.
+[package.metadata.docs.rs]
+features = ["fom"]
+
 [dependencies]
 microrti-core.workspace = true
 microrti-fom = { workspace = true, optional = true }
