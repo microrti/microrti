@@ -25,10 +25,33 @@ pub const DEFAULT_RTI: &str = "tcp://localhost:15164";
 /// Help text of `--rti`.
 const RTI_HELP: &str = "Address of the RTI: tcp://HOST[:PORT], tls://HOST[:PORT], ws://HOST[:PORT][/PATH] or wss://HOST[:PORT][/PATH]";
 
-/// Added to an `Unauthorized` Connect when a password was sent.
-pub const PASSWORD_HINT: &str = "hint: the password comes from --password or from the environment variable \
-     MICRORTI_PASSWORD; an RTI that does not require authorization refuses every password (IEEE \
-     1516.1-2025, 12.5), so leave both out for such an RTI";
+/// Where the password of a tool comes from: the start of every password hint.
+const PASSWORD_SOURCE: &str =
+    "hint: the password comes from --password or from the environment variable MICRORTI_PASSWORD";
+
+/// The words of a MicroRTI RTI that refuses credentials because it does not require authorization
+/// (IEEE 1516.1-2025, 12.5).
+const NO_AUTHORIZATION: &str = "not configured for authorization";
+
+/// The words of a MicroRTI RTI that requires authorization and was given another password.
+const WRONG_PASSWORD: &str = "wrong password";
+
+/// The hint added to an `Unauthorized` Connect when a password was sent, chosen by the details of the
+/// exception: an RTI without authorization refuses every password (IEEE 1516.1-2025, 12.5), one with
+/// authorization refuses a wrong one. The details are free text: the words of MicroRTI are recognized,
+/// and for another RTI the hint names both cases.
+pub fn password_hint(details: &str) -> String {
+    let advice = if details.contains(NO_AUTHORIZATION) {
+        "this RTI does not require authorization and refuses every password (IEEE 1516.1-2025, 12.5), so \
+         leave both out"
+    } else if details.contains(WRONG_PASSWORD) {
+        "this RTI requires authorization and does not accept that password"
+    } else {
+        "check it, or leave both out if the RTI does not require authorization: such an RTI refuses every \
+         password (IEEE 1516.1-2025, 12.5)"
+    };
+    format!("{PASSWORD_SOURCE}; {advice}")
+}
 
 /// How long a tool waits for an answer of the RTI that comes as a callback.
 pub const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
@@ -138,7 +161,8 @@ impl ConnectOptions {
             // An RTI without authorization refuses credentials (IEEE 1516.1-2025, 12.5): a password left
             // in the environment is the usual reason, and the error alone does not say where it came from.
             Err(error) if error.kind == ExceptionKind::Unauthorized && self.password.is_some() => {
-                Err(anyhow!("cannot connect to the RTI at {}: {error}\n{PASSWORD_HINT}", self.rti))
+                let hint = password_hint(&error.message);
+                Err(anyhow!("cannot connect to the RTI at {}: {error}\n{hint}", self.rti))
             }
             Err(error) => Err(anyhow!(error).context(format!("cannot connect to the RTI at {}", self.rti))),
         }
@@ -391,5 +415,33 @@ mod tests {
         assert_eq!(counted(1u32, "object class", "object classes"), "1 object class");
         assert_eq!(counted(2u64, "reflect", "reflects"), "2 reflects");
         assert_eq!(counted(1u64, "parameter", "parameters"), "1 parameter");
+    }
+
+    #[test]
+    fn the_password_hint_fits_what_the_rti_said() {
+        let without =
+            password_hint("this RTI is not configured for authorization but credentials were supplied");
+        let wrong = password_hint("wrong password");
+        let other = password_hint("access denied");
+        for hint in [&without, &wrong, &other] {
+            assert!(
+                hint.starts_with(
+                    "hint: the password comes from --password or from the environment variable \
+                 MICRORTI_PASSWORD; "
+                ),
+                "{hint}"
+            );
+        }
+        assert!(
+            without.ends_with(
+                "does not require authorization and refuses every password (IEEE \
+             1516.1-2025, 12.5), so leave both out"
+            ),
+            "{without}"
+        );
+        assert!(wrong.ends_with("requires authorization and does not accept that password"), "{wrong}");
+        assert!(!wrong.contains("12.5") && !wrong.contains("leave both out"), "{wrong}");
+        // Another RTI: both cases.
+        assert!(other.contains("check it") && other.contains("12.5"), "{other}");
     }
 }
