@@ -197,6 +197,23 @@ fn allowance(len: usize) -> usize {
     64 * 1024 + 128 * len
 }
 
+/// Random octets whose 32-bit words are small numbers half of the time.
+fn random_input(rng: &mut Rng) -> Vec<u8> {
+    let len = rng.size(512);
+    let mut input = rng.bytes(len);
+    for at in (0..input.len()).step_by(4) {
+        if rng.one_in(2) {
+            input[at] = 0;
+            if at + 3 < input.len() {
+                input[at + 1] = 0;
+                input[at + 2] = 0;
+                input[at + 3] = rng.below(5) as u8;
+            }
+        }
+    }
+    input
+}
+
 #[test]
 fn decoding_allocates_in_proportion_to_the_input_not_to_its_counts() {
     let mut decoders = typed_decoders();
@@ -220,28 +237,18 @@ fn decoding_allocates_in_proportion_to_the_input_not_to_its_counts() {
     }
     eprintln!("encoding-allocation: hostile counts cost at most {most} octets");
 
-    // Random and mutated octets: counts are small often enough for decoding to get far.
-    let mut seeds: Vec<Vec<u8>> = Vec::new();
+    // Random and mutated octets: counts are small often enough for decoding to get far. The inputs to
+    // mutate are drawn before the campaign, so that every case depends on its number alone.
+    let mut drawer = Rng::new(0x0a11_0ca7_e5ee_d500);
+    let seeds: Vec<Vec<u8>> = (0..256).map(|_| random_input(&mut drawer)).collect();
     let mut worst = (0usize, 0usize, "");
     let report = Campaign::new("encoding-allocation", 20000).run(|rng: &mut Rng, _| {
-        let mut input = if !seeds.is_empty() && rng.one_in(2) {
+        let mut input = if rng.one_in(2) {
             let mut input = rng.pick(&seeds).clone();
             mutate(rng, &mut input);
             input
         } else {
-            let len = rng.size(512);
-            let mut input = rng.bytes(len);
-            for at in (0..input.len()).step_by(4) {
-                if rng.one_in(2) {
-                    input[at] = 0;
-                    if at + 3 < input.len() {
-                        input[at + 1] = 0;
-                        input[at + 2] = 0;
-                        input[at + 3] = rng.below(5) as u8;
-                    }
-                }
-            }
-            input
+            random_input(rng)
         };
         if rng.one_in(8) && input.len() >= 4 {
             let at = rng.below(input.len() - 3);
@@ -252,9 +259,6 @@ fn decoding_allocates_in_proportion_to_the_input_not_to_its_counts() {
         assert!(used <= allowance(input.len()), "{name}: {used} octets for {} octets of input", input.len());
         if used > worst.0 {
             worst = (used, input.len(), name);
-        }
-        if seeds.len() < 256 && rng.one_in(4) {
-            seeds.push(input);
         }
     });
     eprintln!(

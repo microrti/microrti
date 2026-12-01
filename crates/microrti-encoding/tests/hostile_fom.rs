@@ -103,7 +103,20 @@ fn every_data_type_of_the_repository_decodes_hostile_octets_without_panicking() 
             (*name, fdd, codec, types)
         })
         .collect();
+    // Inputs that decode, found before the campaign with a generator of their own, so that every case
+    // depends on its number alone.
+    let mut finder = Rng::new(0x0f0d_ec0d_e5ee_d500);
     let mut seeds: Vec<Vec<u8>> = Vec::new();
+    for _ in 0..50_000 {
+        let (_, _, codec, types) = &codecs[finder.below(codecs.len())];
+        let bytes = octets(&mut finder);
+        if codec.decode_prefix(finder.pick(types), &bytes).is_ok() {
+            seeds.push(bytes);
+            if seeds.len() == 512 {
+                break;
+            }
+        }
+    }
     let mut decoded = 0usize;
     let report = Campaign::new("encoding-fom-types", 30_000).run(|rng, _| {
         let (_, fdd, codec, types) = &codecs[rng.below(codecs.len())];
@@ -122,9 +135,6 @@ fn every_data_type_of_the_repository_decodes_hostile_octets_without_panicking() 
         let data_type = rng.pick(types);
         if decode_one(codec, data_type, &bytes) {
             decoded += 1;
-            if seeds.len() < 512 {
-                seeds.push(bytes.clone());
-            }
         }
         // The values of a class at once, with handles that exist and some that do not.
         if rng.one_in(4) {

@@ -7,6 +7,25 @@ for what counts as a breaking change.
 
 ## [Unreleased]
 
+### Added
+
+- Hostile input campaigns in the normal test suite, for the Federate Protocol (streams, payloads, TLS
+  material, both roles, a real server over TCP and WebSocket), the service requests (generated from the
+  protobuf schema), the FOM modules, the encoded values (with a count of what decoding allocates) and the
+  save files. `MICRORTI_FUZZ_ITERATIONS`, `MICRORTI_FUZZ_SEED` and `MICRORTI_FUZZ_CASE` lengthen a campaign,
+  change its seed and replay one case (`docs/ARCHITECTURE.md`, section 9).
+
+### Fixed
+
+- A FOM module or MIM given by a URL or a path that names a named pipe or a device (`/dev/stdin`, a FIFO)
+  made the RTI wait without end, every federate with it: opening a pipe waits for a writer. Only a regular
+  file is read now; anything else is `ErrorReadingFOM` / `ErrorReadingMIM` (*not a regular file*), as a
+  directory already was.
+- A damaged save file whose federation state still decoded could be restored with an FDD other than the
+  one of the federation execution (the identification of the FDD beside the state was checked, not the FDD
+  inside it). Such a save is not restored now: Federation Not Restored (`RTI_UNABLE_TO_RESTORE`), as for a
+  state that cannot be read.
+
 ## [0.3.0] - 2026-12-01
 
 Corrections found while writing the documentation of the site: every finding was reproduced first, then
