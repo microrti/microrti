@@ -860,44 +860,63 @@ fn time_regulation_enabled_is_an_implicit_grant_for_a_constrained_federate() {
 /// when they stop being time-constrained, and Table 1 lets a Time Advance Request Available deliver only
 /// messages up to its time: the timestamp-order messages come with Time Regulation Enabled †, the
 /// receive-order ones at once. With an undefined GALT and the Non-Regulated Grant switch disabled
-/// (8.1.6), an explicit Time Advance Request Available, whose time is fixed, delivers the message and
-/// holds back the grant; the implicit one holds back both.
+/// (8.1.6), an explicit Time Advance Request Available, whose time is fixed, delivers the messages and
+/// holds back the grant; the implicit one holds back both. Two endings: the other constrained federates
+/// stop being so and the time goes down to 0, which takes m0 and not m7; or a time-regulating federate
+/// arrives, GALT is defined again, and the advance is granted at 10 with m0 and m7.
 #[test]
 fn the_implicit_advance_of_enable_time_regulation_delivers_timestamp_order_messages_with_its_grant() {
-    let [r, c, f, g] = integer();
-    let fire = interaction("Fire", &[&r, &c], &[&f, &g]);
-    r.regulate(1);
-    c.constrain();
-    f.constrain();
-    g.constrain();
-    assert!(r.send_at(fire, "m7", 7).is_some());
-    r.tar(20);
-    c.tar(10);
-    assert_eq!(c.events(), ["constrained @0", "grant @10"]);
-    // The only time-regulating federate leaves: GALT is undefined everywhere.
-    r.call_ok(proto::DisableTimeRegulationRequest {});
-    assert_eq!(r.events(), ["regulating @0", "grant @20"]);
-    g.tara(10);
-    assert_eq!(g.events(), ["constrained @0", "receive m7 @7 TSO>TSO"], "the message, no grant");
+    for regulator_arrives in [false, true] {
+        let case = format!("a time-regulating federate arrives: {regulator_arrives}");
+        let [r, c, f, g, x] = integer();
+        let fire = interaction("Fire", &[&r, &c], &[&f, &g]);
+        r.regulate(0);
+        c.constrain();
+        f.constrain();
+        g.constrain();
+        assert!(r.send_at(fire, "m0", 0).is_some(), "zero lookahead, first enabled (8.2)");
+        assert!(r.send_at(fire, "m7", 7).is_some());
+        r.tar(20);
+        c.tar(10);
+        assert_eq!(c.events(), ["constrained @0", "grant @10"]);
+        // The only time-regulating federate leaves: GALT is undefined everywhere.
+        r.call_ok(proto::DisableTimeRegulationRequest {});
+        assert_eq!(r.events(), ["regulating @0", "grant @20"]);
+        g.tara(10);
+        let both = ["receive m0 @0 TSO>TSO", "receive m7 @7 TSO>TSO"];
+        let explicit: Vec<&str> = ["constrained @0"].into_iter().chain(both).collect();
+        assert_eq!(g.events(), explicit, "{case}: the messages, no grant");
 
-    // c was promised nothing up to 10: with lookahead 1, f has to start at 10 and cannot be granted
-    // beyond its logical time. A receive-order message reaches it while it waits, m7 does not.
-    f.regulate(1);
-    assert!(c.send_at(fire, "ro", 3).is_none(), "c is not time-regulating: receive order");
-    assert_eq!(f.events(), ["constrained @0", "receive ro @3 RO>RO"]);
-    assert_eq!(g.events(), ["receive ro @3 RO>RO"]);
-    // The time of the implicit advance goes down: 6 without c (g received 7), 0 without g. f is granted
-    // at 0, below the timestamp of m7, which it therefore had not to receive.
-    c.call_ok(proto::DisableTimeConstrainedRequest {});
-    let pending = proto::EnableTimeRegulationRequest { lookahead: Some(interval_i64(1)) };
-    f.expect_exception(pending.clone(), RequestForTimeRegulationPending);
-    g.call_ok(proto::DisableTimeConstrainedRequest {});
-    assert_eq!(g.events(), ["grant @10"]);
-    assert_eq!(f.events(), ["regulating @0"]);
-    f.expect_exception(pending, TimeRegulationAlreadyEnabled);
-    // Its own request delivers m7; the grant waits for a time-regulating federate (8.1.6).
-    f.tar(7);
-    assert_eq!(f.events(), ["receive m7 @7 TSO>TSO"]);
+        // c was promised nothing up to 10: with lookahead 1, f has to start at 10 and cannot be
+        // granted beyond its logical time. A receive-order message reaches it while it waits, the
+        // timestamp-order ones do not.
+        f.regulate(1);
+        assert!(c.send_at(fire, "ro", 3).is_none(), "c is not time-regulating: receive order");
+        assert_eq!(f.events(), ["constrained @0", "receive ro @3 RO>RO"], "{case}");
+        assert_eq!(g.events(), ["receive ro @3 RO>RO"], "{case}");
+        let pending = proto::EnableTimeRegulationRequest { lookahead: Some(interval_i64(1)) };
+        if regulator_arrives {
+            // x starts where it cannot send below what c was promised, 10; GALT of f is 11: the
+            // implicit advance is granted at 10, behind the messages up to 10.
+            x.regulate(1);
+            assert_eq!(x.events(), ["regulating @10"], "{case}");
+            let granted: Vec<&str> = both.into_iter().chain(["regulating @10"]).collect();
+            assert_eq!(f.events(), granted, "{case}");
+            f.expect_exception(pending, TimeRegulationAlreadyEnabled);
+            continue;
+        }
+        // The time of the implicit advance goes down: 6 without c (g received 7), 0 without g. f is
+        // granted at 0 with m0 and without m7, which lies beyond.
+        c.call_ok(proto::DisableTimeConstrainedRequest {});
+        f.expect_exception(pending.clone(), RequestForTimeRegulationPending);
+        g.call_ok(proto::DisableTimeConstrainedRequest {});
+        assert_eq!(g.events(), ["grant @10"]);
+        assert_eq!(f.events(), ["receive m0 @0 TSO>TSO", "regulating @0"]);
+        f.expect_exception(pending, TimeRegulationAlreadyEnabled);
+        // Its own request delivers m7; the grant waits for a time-regulating federate (8.1.6).
+        f.tar(7);
+        assert_eq!(f.events(), ["receive m7 @7 TSO>TSO"]);
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------
