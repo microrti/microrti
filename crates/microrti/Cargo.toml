@@ -22,6 +22,7 @@ microrti-engine.workspace = true
 microrti-fedpro.workspace = true
 microrti-proto.workspace = true
 rcgen.workspace = true
+ring.workspace = true
 rustls-pemfile.workspace = true
 serde.workspace = true
 thiserror.workspace = true

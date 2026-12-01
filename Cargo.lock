@@ -733,6 +733,7 @@ dependencies = [
  "microrti-fedpro",
  "microrti-proto",
  "rcgen",
+ "ring",
  "rustls-pemfile",
  "serde",
  "thiserror",

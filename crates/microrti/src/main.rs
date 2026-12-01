@@ -32,6 +32,7 @@ Examples:
   microrti -l tcp://0.0.0.0:15164 -l tls://0.0.0.0:15165 --tls-cert chain.pem --tls-key key.pem
   microrti -l wss://[::]:8443 --tls-self-signed
   microrti --authorization true --password-env RTI_PASSWORD
+  microrti --save-directory saves            federation saves kept in files, across restarts
   microrti check-config microrti.toml        validate a RID and print the effective settings
 
 A federate reaches the RTI with the RTI address tcp://HOST:15164 (or tls://, ws://, wss://).";
@@ -99,6 +100,12 @@ struct Options {
     #[arg(long, global = true, value_name = "MILLISECONDS")]
     tick_period_ms: Option<u64>,
 
+    /// Write federation saves to files in this directory, created if missing, and restore them from
+    /// there, also after a restart of the RTI; without it they are kept in memory and lost when the RTI
+    /// stops
+    #[arg(long, global = true, value_name = "DIRECTORY")]
+    save_directory: Option<PathBuf>,
+
     /// Require authorization (the HLAauthorizer with a global password) or switch it off
     #[arg(long, global = true, value_name = "true|false")]
     authorization: Option<bool>,
@@ -132,6 +139,7 @@ impl Options {
             rti_timeout_purge: self.rti_timeout_purge,
             max_message_size: self.max_message_size,
             tick_period_ms: self.tick_period_ms,
+            save_directory: self.save_directory,
             log_level: self.log_level,
             authorization: RidAuthorization {
                 enabled: self.authorization,

@@ -33,6 +33,7 @@ prost = "0.14"
 prost-build = "0.14"
 protox = "0.10"
 rcgen = "0.14"
+ring = { version = "0.17", default-features = false }
 roxmltree = "0.21"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 rustls-pemfile = "2"

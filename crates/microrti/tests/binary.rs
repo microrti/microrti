@@ -37,6 +37,7 @@ fn check_config_accepts_the_example_rid() {
     assert!(shown.contains("the settings are valid"), "{shown}");
     assert!(shown.contains("transport = \"tcp\"\naddress = \"0.0.0.0:15164\""), "{shown}");
     assert!(shown.contains("rti_timeout_heart = 180\nrti_timeout_purge = 600"), "{shown}");
+    assert!(shown.contains("# no save_directory: federation saves are kept in memory"), "{shown}");
     // What is printed is itself a RID with the same meaning: the example spells out the defaults.
     assert_eq!(ServerSettings::from_toml(&shown), Ok(ServerSettings::default()));
 }
@@ -68,6 +69,7 @@ fn the_example_rid_documents_every_setting_with_its_default() {
         "password_env",
         "password_file",
         "password = ",
+        "save_directory",
         "RTI_TIMEOUT_HEART",
         "RTI_TIMEOUT_PURGE",
         "\"tls\"",
@@ -94,11 +96,14 @@ fn check_config_applies_the_command_line_over_the_file() {
         "20",
         "--log-level",
         "debug",
+        "--save-directory",
+        "/var/lib/microrti/saves",
     ]);
     assert!(output.status.success(), "{}", stderr(&output));
     let shown = stdout(&output);
     for expected in [
         "log_level = \"debug\"",
+        "save_directory = \"/var/lib/microrti/saves\"",
         "tick_period_ms = 20",
         "rti_timeout_heart = 2.5",
         "rti_timeout_purge = 600",
@@ -131,6 +136,9 @@ fn check_config_explains_what_is_wrong() {
     let broken = rid("[[listener]\ntransport = \"tcp\"\n");
     let no_password = rid("[authorization]\nenabled = true\n");
     let unquoted = rid("log_level = info\n");
+    let not_a_directory = rid("");
+    let not_a_directory = not_a_directory.path.to_str().unwrap();
+    let below_a_file = format!("{not_a_directory}/saves");
     let cases: Vec<(Vec<&str>, &str)> = vec![
         (vec!["check-config", "/nonexistent/microrti.toml"], "cannot read /nonexistent/microrti.toml"),
         (vec!["check-config", zero_tick.path.to_str().unwrap()], "invalid setting `tick_period_ms`"),
@@ -150,6 +158,9 @@ fn check_config_explains_what_is_wrong() {
         // The same checks guard the start of the RTI.
         (vec!["--listen", "tls://127.0.0.1:0"], "needs a certificate"),
         (vec!["run", "--max-message-size", "12"], "invalid setting `max_message_size`"),
+        // A save directory that is a file is found by check-config, and before the start.
+        (vec!["check-config", "--save-directory", not_a_directory], "invalid setting `save_directory`: "),
+        (vec!["--listen", "tcp://127.0.0.1:0", "--save-directory", not_a_directory], "is not a directory"),
     ];
     for (arguments, expected) in cases {
         let output = microrti(&arguments);
@@ -159,6 +170,15 @@ fn check_config_explains_what_is_wrong() {
         assert!(message.contains(expected), "{arguments:?}: `{expected}` is missing in: {message}");
         assert!(stdout(&output).is_empty(), "{arguments:?}");
     }
+    // One that cannot be created passes check-config and stops the start, before any listener opens.
+    let arguments = ["--listen", "tcp://127.0.0.1:0", "--save-directory", &below_a_file];
+    assert!(microrti(&[&["check-config"][..], &arguments].concat()).status.success());
+    let output = microrti(&arguments);
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    let expected =
+        format!("microrti: invalid setting `save_directory`: cannot create the directory {below_a_file}: ");
+    assert!(stderr(&output).contains(&expected), "`{expected}` is missing in: {}", stderr(&output));
+    assert!(stdout(&output).is_empty(), "no listener was announced");
 }
 
 /// A PEM file of the TLS test material of `microrti-fedpro` (LibreSSL 3.3.6 output, see its
@@ -256,6 +276,7 @@ fn help_and_version() {
         "RTI_TIMEOUT_HEART",
         "--max-message-size",
         "--tick-period-ms",
+        "--save-directory <DIRECTORY>",
         "--authorization",
         "--password-env",
         "--password-file",
@@ -526,6 +547,117 @@ mod child_process {
         let log = stop_and_read_log(child);
         assert!(log.contains("microrti stopped"), "{log}");
         assert!(!log.contains("log lines were dropped"), "{log}");
+        // Without --save-directory the RTI says once that saves do not survive it.
+        assert_eq!(log.matches("federation saves are kept in memory and lost when the RTI stops").count(), 1);
+        assert!(log.contains("set save_directory to keep them in files"), "{log}");
+    }
+
+    /// The saves of the federation execution `Persist` by two federates of the types `Cook` and
+    /// `Guest`; `None` when the restore is refused, else the names of the saved federates that the two
+    /// take over.
+    fn restore_persist(address: &str, label: &str) -> Option<Vec<String>> {
+        let federates = [("C", "Cook"), ("D", "Guest")].map(|(name, federate_type)| {
+            let federate = Federate::connect(address);
+            let _ = federate.rti.create_federation_execution("Persist", &restaurant());
+            federate.rti.join_federation_execution_with_name(name, federate_type, "Persist").unwrap();
+            federate
+        });
+        federates[1].rti.request_federation_restore(label).unwrap();
+        let confirmation = federates[1].wait_for("the confirmation", |callback| {
+            matches!(
+                callback,
+                Callback::RequestFederationRestoreSucceeded { .. }
+                    | Callback::RequestFederationRestoreFailed { .. }
+            )
+        });
+        let restored =
+            matches!(confirmation, Callback::RequestFederationRestoreSucceeded { .. }).then(|| {
+                let names: Vec<String> = federates
+                    .iter()
+                    .map(|federate| {
+                        let Callback::InitiateFederateRestore { federate_name, .. } = federate
+                            .wait_for("the instruction to restore", |callback| {
+                                matches!(callback, Callback::InitiateFederateRestore { .. })
+                            })
+                        else {
+                            unreachable!()
+                        };
+                        federate.rti.federate_restore_complete().unwrap();
+                        federate_name
+                    })
+                    .collect();
+                for federate in &federates {
+                    federate.wait_for("the end of the restore", |callback| {
+                        matches!(callback, Callback::FederationRestored)
+                    });
+                }
+                names
+            });
+        for federate in federates {
+            federate.rti.resign_federation_execution(ResignAction::NoAction).unwrap();
+            let _ = federate.rti.destroy_federation_execution("Persist");
+            federate.disconnect();
+        }
+        restored
+    }
+
+    fn restaurant() -> FomModule {
+        FomModule::file(concat!(env!("CARGO_MANIFEST_DIR"), "/../../fom/RestaurantFOMmodule-2025.xml"))
+    }
+
+    #[test]
+    fn federation_saves_outlive_the_process_of_the_rti() {
+        let directory = std::env::temp_dir().join(format!("microrti-binary-saves-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        let saves = directory.join("saves");
+        let saves_text = saves.display().to_string();
+
+        // A save, then the RTI stops.
+        let (child, address) = start(&["--save-directory", &saves_text, "--log-level", "info"]);
+        let federates = [("A", "Cook"), ("B", "Guest")].map(|(name, federate_type)| {
+            let federate = Federate::connect(&address);
+            let _ = federate.rti.create_federation_execution("Persist", &restaurant());
+            federate.rti.join_federation_execution_with_name(name, federate_type, "Persist").unwrap();
+            federate
+        });
+        federates[0].rti.request_federation_save("S").unwrap();
+        for federate in &federates {
+            federate.wait_for("the instruction to save", |callback| {
+                matches!(callback, Callback::InitiateFederateSave { .. })
+            });
+            federate.rti.federate_save_begun().unwrap();
+            federate.rti.federate_save_complete().unwrap();
+        }
+        for federate in &federates {
+            federate
+                .wait_for("the end of the save", |callback| matches!(callback, Callback::FederationSaved));
+        }
+        for federate in federates {
+            federate.rti.resign_federation_execution(ResignAction::NoAction).unwrap();
+            let _ = federate.rti.destroy_federation_execution("Persist");
+            federate.disconnect();
+        }
+        let log = stop_and_read_log(child);
+        assert!(log.contains("federation saves are written to files"), "{log}");
+        assert!(!log.contains("kept in memory"), "{log}");
+        let written = log.lines().find(|line| line.contains("federation save written")).unwrap_or_default();
+        assert!(written.contains("federation=Persist") && written.contains("label=S"), "{log}");
+        let files: Vec<_> = std::fs::read_dir(&saves).unwrap().map_while(Result::ok).collect();
+        assert_eq!(files.len(), 1, "{files:?}");
+
+        // Another process with the same directory restores it; one without the option cannot.
+        let (child, address) = start(&["--save-directory", &saves_text, "--log-level", "info"]);
+        assert_eq!(restore_persist(&address, "S"), Some(vec!["A".to_owned(), "B".to_owned()]));
+        assert_eq!(restore_persist(&address, "unknown"), None);
+        let log = stop_and_read_log(child);
+        assert!(
+            log.lines().any(|line| line.contains("federation save read") && line.contains("label=S")),
+            "{log}"
+        );
+        let (child, address) = start(&[]);
+        assert_eq!(restore_persist(&address, "S"), None);
+        drop(child);
+        let _ = std::fs::remove_dir_all(&directory);
     }
 
     #[test]
