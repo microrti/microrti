@@ -16,6 +16,10 @@
 //! * **Fatal error.** A bad message, a refused resume or an expired time limit ends the session: the
 //!   connection is closed, pending calls fail with the reason and the state becomes
 //!   [`SessionState::Lost`].
+//! * **Oversized messages.** An `HLA_CALL_RESPONSE` larger than `max_message_size` is read to its end
+//!   without being kept and its call fails with [`FedProError::MessageTooLarge`]; the session goes on.
+//!   An oversized `HLA_CALLBACK_REQUEST` ends the session with that error, since the callback would be
+//!   lost without the federate knowing.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::pin::Pin;
@@ -35,8 +39,8 @@ use tracing::{debug, warn};
 use crate::config::ClientConfig;
 use crate::error::FedProError;
 use crate::frame::{
-    Frame, Message, NO_SESSION_ID, NewSessionStatus, PROTOCOL_VERSION, ResumeStatus, decode_call_response,
-    decode_callback_request, set_last_received,
+    Frame, Message, MessageType, NO_SESSION_ID, NewSessionStatus, PROTOCOL_VERSION, ResumeStatus,
+    decode_call_response, decode_callback_request, set_last_received,
 };
 use crate::history::HistoryBuffer;
 use crate::link::{Link, LinkEvent};
@@ -853,6 +857,35 @@ impl Actor {
                     ),
                 }
                 Ok(())
+            }
+            // Larger than `max_message_size`: the call fails alone, the session goes on.
+            Message::Oversized { message_type: MessageType::CallResponse, size, max, in_response_to } => {
+                self.accept_hla(sequence_number, "HLA_CALL_RESPONSE")?;
+                let error = FedProError::MessageTooLarge {
+                    message_type: MessageType::CallResponse,
+                    size: u64::from(size),
+                    max,
+                };
+                warn!(session = self.session_id, %error, "call response dropped; the call fails");
+                match in_response_to.and_then(|number| self.pending.remove(&number)) {
+                    Some(reply) => {
+                        let _ = reply.send(Err(error));
+                    }
+                    None => warn!(
+                        session = self.session_id,
+                        in_response_to, "the dropped HLA_CALL_RESPONSE does not answer a pending call"
+                    ),
+                }
+                Ok(())
+            }
+            // A callback that cannot be delivered would be lost without the federate knowing: the session
+            // ends with the reason instead.
+            Message::Oversized { message_type: MessageType::CallbackRequest, size, max, .. } => {
+                Err(FedProError::MessageTooLarge {
+                    message_type: MessageType::CallbackRequest,
+                    size: u64::from(size),
+                    max,
+                })
             }
             Message::CallbackRequest(payload) => {
                 let request = decode_callback_request(&payload)?;

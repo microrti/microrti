@@ -7,10 +7,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::*;
-use microrti_fedpro::frame::{Message, NO_SESSION_ID, NewSessionStatus, ResumeStatus};
+use microrti_fedpro::frame::{
+    HEADER_SIZE, Header, Message, MessageType, NO_SESSION_ID, NewSessionStatus, ResumeStatus,
+};
 use microrti_fedpro::{
-    ClientSession, CloseReason, Endpoint, FedProError, ListenerConfig, LossCause, ServerConfig, SessionState,
-    TlsMode, TransportKind, TrustAnchors, blocking,
+    ClientSession, CloseReason, Endpoint, FedProError, ListenerConfig, LossCause, SequenceNumber,
+    ServerConfig, SessionState, TlsMode, TransportKind, TrustAnchors, blocking,
 };
 use microrti_proto::{CallRequest, callback_response};
 
@@ -501,43 +503,182 @@ async fn server_shutdown_ends_the_sessions() {
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_oversized_message_is_fatal_and_recovery_fails() {
-    bounded(async {
-        let large = "x".repeat(200 * 1024);
+/// Size of the `HLA_CALL_REQUEST` carrying `request`, header included.
+fn call_request_size(request: &CallRequest) -> usize {
+    HEADER_SIZE + Message::call_request(request).payload_len()
+}
 
-        // RTI side (12.13.4.6 a) 8): the RTI closes the socket and aborts the session; the federate tries
-        // to resume and is refused.
-        let mut config = tcp_server_config();
+/// A server whose only listener speaks `kind`, accepting messages of at most `max_message_size` bytes.
+async fn server_with_limit(kind: TransportKind, max_message_size: usize) -> (TestServer, Endpoint) {
+    let listener = match kind {
+        TransportKind::WebSocket => ListenerConfig::ws(loopback()),
+        _ => ListenerConfig::tcp(loopback()),
+    };
+    let mut config = ServerConfig::new(vec![listener]);
+    config.handshake_timeout = Duration::from_secs(3);
+    config.max_message_size = max_message_size;
+    let server = TestServer::start(config).await;
+    let endpoint = Endpoint::new(kind, "127.0.0.1", server.addr().port());
+    (server, endpoint)
+}
+
+// The standard sets no message size limit (12.13.4.5) and does not count a large message as a bad one
+// (12.13.4.7), while every call request gets a response (12.13.4.6 b) 3): the RTI refuses the oversized
+// call alone. Over WebSocket this holds up to 1 MiB above the limit (the WebSocket layer holds a whole
+// frame in memory).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_oversized_call_is_refused_alone_and_the_session_goes_on() {
+    bounded(async {
+        let large = echo_request(&"x".repeat(200 * 1024));
+        let size = call_request_size(&large);
+        for kind in [TransportKind::Tcp, TransportKind::WebSocket] {
+            let (server, endpoint) = server_with_limit(kind, 64 * 1024).await;
+            let (session, _callbacks) =
+                ClientSession::connect(client_config(endpoint)).await.expect("connect");
+            // Pipelined around the oversized call: the messages after it are read in step.
+            let before = session.start_call(&echo_request("before"));
+            let refused = session.start_call(&large);
+            let after = session.start_call(&echo_request("after"));
+            assert_eq!(before.wait().await, Ok(echo_response("before")), "{kind}");
+            let response = refused.wait().await.expect("a response, the session goes on");
+            let exception = exception_of(&response).expect("an exception");
+            assert_eq!(exception.exception_name, "RTIinternalError", "{kind}");
+            for expected in [format!("{size} bytes"), "65536 bytes".to_owned(), "max_message_size".to_owned()]
+            {
+                assert!(exception.details.contains(&expected), "{kind}: {}", exception.details);
+            }
+            assert_eq!(after.wait().await, Ok(echo_response("after")), "{kind}");
+            assert_eq!(session.state(), SessionState::Connected, "{kind}");
+            // The service never saw the refused call, and the session was not closed.
+            assert_eq!(server.service.calls(), vec!["before".to_owned(), "after".to_owned()], "{kind}");
+            assert_eq!(server.service.closed(), Vec::new(), "{kind}");
+            assert_eq!(session.terminate().await, Ok(()), "{kind}");
+            wait_until("the termination", || server.service.closed().len() == 1).await;
+            assert_eq!(server.service.close_reasons(), vec![CloseReason::Terminated], "{kind}");
+            server.stop().await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_oversized_callback_response_counts_as_a_failure_and_the_session_goes_on() {
+    bounded(async {
+        let (server, endpoint) = server_with_limit(TransportKind::Tcp, 64 * 1024).await;
+        let (session, mut callbacks) =
+            ClientSession::connect(client_config(endpoint)).await.expect("connect");
+        assert_eq!(session.call(reserve_request("big")).await.map(|_| ()), Ok(()));
+        let callback = callbacks.next().await.expect("a callback");
+        assert_eq!(callback_name(&callback.request), "big");
+        callback.fail("FederateInternalError", "y".repeat(200 * 1024));
+        wait_until("the answer to reach the service", || server.service.callback_response_count() == 1).await;
+        // A later callback is answered and read normally: the stream is still in step.
+        assert_eq!(session.call(reserve_request("small")).await.map(|_| ()), Ok(()));
+        let callback = callbacks.next().await.expect("a callback");
+        assert_eq!(callback_name(&callback.request), "small");
+        callback.succeed();
+        wait_until("the second answer", || server.service.callback_response_count() == 2).await;
+        let responses = server.service.recorded().callback_responses.clone();
+        let Some(callback_response::CallbackResponse::CallbackFailed(failure)) =
+            &responses[0].1.callback_response
+        else {
+            panic!("expected a failure, got {:?}", responses[0].1);
+        };
+        assert_eq!(failure.exception_name, "RTIinternalError");
+        assert!(
+            failure.details.contains("HLA_CALLBACK_RESPONSE") && failure.details.contains("65536"),
+            "{failure:?}"
+        );
+        assert!(callback_succeeded(&responses[1].1));
+        assert_eq!(server.service.recorded().callback_positions, vec![0, 1]);
+        assert_eq!(session.state(), SessionState::Connected);
+        assert_eq!(server.service.closed(), Vec::new());
+        assert_eq!(session.terminate().await, Ok(()));
+        server.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_response_larger_than_the_federate_accepts_fails_the_call_alone() {
+    bounded(async {
+        let name = "x".repeat(200 * 1024);
+        let server = TestServer::start(tcp_server_config()).await;
+        let mut config = client_config(server.endpoint());
         config.max_message_size = 64 * 1024;
-        let server = TestServer::start(config).await;
-        let (session, _callbacks) =
-            ClientSession::connect(client_config(server.endpoint())).await.expect("connect");
-        assert_eq!(session.call(echo_request("small")).await, Ok(echo_response("small")));
-        let refused = FedProError::ResumeFailed(ResumeStatus::InvalidSession);
-        assert_eq!(session.call(echo_request(&large)).await.err(), Some(refused.clone()));
-        assert_eq!(session.state(), SessionState::Lost(refused));
+        let (session, _callbacks) = ClientSession::connect(config).await.expect("connect");
+        let size =
+            HEADER_SIZE + Message::call_response(SequenceNumber::ZERO, &echo_response(&name)).payload_len();
+        let expected = FedProError::MessageTooLarge {
+            message_type: MessageType::CallResponse,
+            size: size as u64,
+            max: 64 * 1024,
+        };
+        assert_eq!(session.call(echo_request(&name)).await, Err(expected));
+        assert_eq!(session.state(), SessionState::Connected);
+        assert_eq!(session.call(echo_request("after")).await, Ok(echo_response("after")));
+        assert_eq!(server.service.calls(), vec![name, "after".to_owned()], "the call itself was executed");
+        assert_eq!(session.terminate().await, Ok(()));
+        server.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_callback_larger_than_the_federate_accepts_ends_the_session() {
+    bounded(async {
+        let name = "x".repeat(200 * 1024);
+        let server = TestServer::start(tcp_server_config()).await;
+        let mut config = client_config(server.endpoint());
+        config.max_message_size = 64 * 1024;
+        let (session, mut callbacks) = ClientSession::connect(config).await.expect("connect");
+        // The response comes first and is small; the callback that follows cannot be delivered.
+        assert_eq!(session.call(reserve_request(&name)).await.map(|_| ()), Ok(()));
+        let size = HEADER_SIZE + Message::callback_request(&named_callback(&name)).payload_len();
+        let expected = FedProError::MessageTooLarge {
+            message_type: MessageType::CallbackRequest,
+            size: size as u64,
+            max: 64 * 1024,
+        };
+        assert_eq!(session.closed().await, SessionState::Lost(expected.clone()));
+        assert!(callbacks.next().await.is_none());
+        assert_eq!(session.call(echo_request("after")).await, Err(expected));
+        server.stop().await;
+    })
+    .await;
+}
+
+// An oversized control message is a bad message (12.13.4.7): fatal, and recovery fails (12.13.4.4).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_oversized_control_message_is_fatal_and_recovery_fails() {
+    bounded(async {
+        let (server, _endpoint) = server_with_limit(TransportKind::Tcp, 1024).await;
+        let (mut stream, session_id) = raw_session(server.addr()).await;
+        let header = Header {
+            packet_size: 2048,
+            sequence_number: SequenceNumber::new(1),
+            session_id,
+            last_received: None,
+            message_type: MessageType::Heartbeat,
+        };
+        let mut message = header.encode().to_vec();
+        message.resize(2048, 0);
+        stream.send(message.into()).await.expect("send");
+        expect_closed(&mut stream).await;
         wait_until("the session to be closed", || server.service.closed().len() == 1).await;
         let reason = server.service.close_reasons().remove(0);
         assert!(
             matches!(&reason, CloseReason::Lost(LossCause::BadMessage(detail)) if detail.contains("exceeds")),
             "{reason:?}"
         );
-        assert_eq!(server.service.calls(), vec!["small".to_owned()]);
-        server.stop().await;
-
-        // Federate side: a response larger than the federate accepts is a bad message, fatal at once.
-        let server = TestServer::start(tcp_server_config()).await;
-        let mut config = client_config(server.endpoint());
-        config.max_message_size = 64 * 1024;
-        let (session, _callbacks) = ClientSession::connect(config).await.expect("connect");
-        let failure = session.call(echo_request(&large)).await.err();
-        assert!(
-            matches!(&failure, Some(FedProError::Protocol(detail)) if detail.contains("exceeds")),
-            "{failure:?}"
+        let mut stream = raw_connect(server.addr()).await;
+        let request = Message::ResumeRequest { last_received_rti: None, oldest_available_federate: None };
+        stream.send(encode(2, session_id, None, request)).await.expect("send");
+        let status = recv_frame(&mut stream).await;
+        assert_eq!(
+            status.message,
+            Message::ResumeStatus { status: ResumeStatus::InvalidSession, last_received_federate: None }
         );
-        assert!(matches!(session.state(), SessionState::Lost(FedProError::Protocol(_))));
-        assert_eq!(server.service.calls().len(), 1, "the call itself was executed");
         server.stop().await;
     })
     .await;

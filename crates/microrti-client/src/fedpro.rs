@@ -124,7 +124,9 @@ pub struct FedProOptions {
     pub tls: TlsMode,
     /// Name the RTI certificate must match (also sent as SNI); the host of the address when `None`.
     pub tls_server_name: Option<String>,
-    /// Largest message accepted from the RTI, in bytes, header included. Default 64 MiB.
+    /// Largest message accepted from the RTI, in bytes, header included. Default 64 MiB. A larger call
+    /// response makes its call fail with `RTIinternalError` and the session goes on; a larger callback
+    /// ends the session (the Connection Lost callback names it), since it would be lost unnoticed.
     pub max_message_size: usize,
 }
 
@@ -381,9 +383,13 @@ impl FedProLink {
         self.closed.load(Ordering::SeqCst)
     }
 
-    fn failure(error: FedProError) -> LinkError {
+    fn failure(&self, error: FedProError) -> LinkError {
         match error {
             FedProError::Closed => LinkError::Closed,
+            // A response larger than `max_message_size` fails its call alone while the session goes on.
+            error @ FedProError::MessageTooLarge { .. } if self.session.state().is_active() => {
+                LinkError::Failed(error.to_string())
+            }
             other => LinkError::Lost(other.to_string()),
         }
     }
@@ -394,7 +400,7 @@ impl RtiLink for FedProLink {
         if self.is_closed() {
             return Err(LinkError::Closed);
         }
-        self.session.call(request).map_err(FedProLink::failure)
+        self.session.call(request).map_err(|error| self.failure(error))
     }
 
     fn next_callback(&self, timeout: Option<Duration>) -> Result<Option<LinkCallback>, LinkError> {
@@ -412,7 +418,7 @@ impl RtiLink for FedProLink {
                 Ok(None) if timeout.is_some() => return Ok(None),
                 Ok(None) => {}
                 Err(_) if self.is_closed() => return Err(LinkError::Closed),
-                Err(error) => return Err(FedProLink::failure(error)),
+                Err(error) => return Err(self.failure(error)),
             }
         }
     }

@@ -242,6 +242,11 @@ offers `call(CallRequest) -> CallResponse` plus a stream of `CallbackRequest`.
   by reconnecting and resuming for up to `FED_TIMEOUT_RECONNECT`; pending calls wait and are neither lost
   nor executed twice. `Endpoint` parses `tcp://`, `tls://`, `ws://`, `wss://` and bare `host[:port]`;
   `TlsMode` selects encryption only or validation against trust anchors (12.13.5.1).
+* Message size: the standard sets no limit (12.13.4.5); each side has a `max_message_size`. A larger HLA
+  service message is read to its end without being kept (`frame::Message::Oversized`), so the stream stays
+  in step: the RTI answers an oversized call with `RTIinternalError`, the federate fails the call whose
+  response is oversized; the session goes on. An oversized callback request ends the session on the
+  federate side (it would be lost unnoticed), an oversized control message is a bad message (12.13.4.7).
 
 ## 7. Client (`microrti-client`)
 

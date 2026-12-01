@@ -647,7 +647,8 @@ pub struct ServerSettings {
     /// `RTI_TIMEOUT_PURGE` (Table 31): a session inactive for this long is purged and its federate lost
     /// (4.1.6). Default 600 s.
     pub rti_timeout_purge: Duration,
-    /// Largest message accepted from a federate, in bytes, header included. Default 64 MiB.
+    /// Largest message accepted from a federate, in bytes, header included. Default 64 MiB. A larger call
+    /// is read to its end without being kept and refused with `RTIinternalError`; the session goes on.
     pub max_message_size: usize,
     /// Period of the engine tick. Default 100 ms.
     pub tick_period: Duration,

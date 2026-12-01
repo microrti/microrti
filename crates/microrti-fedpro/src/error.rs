@@ -1,6 +1,6 @@
 //! The error type of the Federate Protocol crate.
 
-use crate::frame::{FrameError, NewSessionStatus, ResumeStatus};
+use crate::frame::{FrameError, MessageType, NewSessionStatus, ResumeStatus};
 use crate::history::HistoryError;
 
 /// Everything that can go wrong in a Federate Protocol session or transport.
@@ -40,6 +40,18 @@ pub enum FedProError {
     /// The session was terminated or its handle was dropped; nothing can be sent any more.
     #[error("the session is closed")]
     Closed,
+    /// A message of the peer was larger than this side accepts (`max_message_size`) and was dropped
+    /// unread. A call fails with it when its `HLA_CALL_RESPONSE` was dropped: the session goes on. As the
+    /// reason a session was lost, it names an `HLA_CALLBACK_REQUEST` the federate could not deliver.
+    #[error("the {message_type} of {size} bytes exceeds the maximum message size of {max} bytes")]
+    MessageTooLarge {
+        /// The type of the dropped message.
+        message_type: MessageType,
+        /// Its size, header included.
+        size: u64,
+        /// The maximum message size of the receiving side.
+        max: usize,
+    },
 }
 
 impl FedProError {

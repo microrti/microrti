@@ -58,7 +58,9 @@ impl MessageReader {
     ///
     /// `Ok(None)` means the peer closed the connection between two messages. A malformed message gives
     /// [`FedProError::Protocol`], a broken connection [`FedProError::Transport`]; in both cases the reader
-    /// must not be used any more.
+    /// must not be used any more. An HLA service message larger than the maximum message size is read
+    /// to its end without being kept and returned as
+    /// [`Message::Oversized`](crate::frame::Message::Oversized).
     pub async fn recv(&mut self) -> Result<Option<Frame>, FedProError> {
         loop {
             if let Some(frame) = self.decoder.decode()? {
@@ -96,7 +98,7 @@ impl MessageReader {
     }
 
     fn end_of_stream(&self) -> Result<Option<Frame>, FedProError> {
-        if self.decoder.buffered() == 0 {
+        if self.decoder.is_between_messages() {
             Ok(None)
         } else {
             Err(FedProError::Transport("connection closed in the middle of a message".to_owned()))
@@ -269,7 +271,9 @@ where
 }
 
 fn websocket_config(max_message_size: usize) -> WebSocketConfig {
-    // One WebSocket message may hold several protocol messages: leave some room above one message.
+    // One WebSocket message may hold several protocol messages: leave some room above one message. The
+    // WebSocket layer holds a whole message in memory, so a larger one still breaks the connection; up to
+    // this limit an oversized protocol message is dropped by the decoder like over TCP.
     let limit = max_message_size.saturating_add(1024 * 1024);
     WebSocketConfig::default().max_message_size(Some(limit)).max_frame_size(Some(limit))
 }

@@ -26,6 +26,10 @@
 //!   messages are sent again.
 //! * A session inactive for `RTI_TIMEOUT_PURGE` is purged; a bad message, a failed resume or the shutdown
 //!   of the server end it at once. The service is told with [`RtiService::session_closed`].
+//! * An `HLA_CALL_REQUEST` larger than `max_message_size` is read to its end without being kept and
+//!   answered, in its turn, with `RTIinternalError`; the service never sees it and the session goes on.
+//!   An oversized `HLA_CALLBACK_RESPONSE` is handed to the service as a failure (`RTIinternalError`).
+//!   An oversized control message is a bad message.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
@@ -43,8 +47,8 @@ use tracing::{debug, info, warn};
 use crate::config::ServerConfig;
 use crate::error::FedProError;
 use crate::frame::{
-    Frame, Message, NO_SESSION_ID, NewSessionStatus, PROTOCOL_VERSION, ResumeStatus, decode_call_request,
-    decode_callback_response, set_last_received,
+    Frame, Message, MessageType, NO_SESSION_ID, NewSessionStatus, PROTOCOL_VERSION, ResumeStatus,
+    decode_call_request, decode_callback_response, set_last_received,
 };
 use crate::history::{HistoryBuffer, HistoryError};
 use crate::link::{Link, LinkEvent};
@@ -462,6 +466,11 @@ enum ServiceEvent {
         sequence_number: SequenceNumber,
         request: CallRequest,
     },
+    /// A call refused without the service: its response is ready, it is sent in its turn.
+    Refused {
+        sequence_number: SequenceNumber,
+        response: CallResponse,
+    },
     /// The position of the callback request among those of the session, and its answer.
     CallbackResponse(u64, CallbackResponse),
     Closed(CloseReason),
@@ -629,13 +638,15 @@ impl Session {
             }
         }
         let event = match self.service_queue.front() {
-            Some(ServiceEvent::Call { .. }) => self.service_queue.pop_front(),
+            Some(ServiceEvent::Call { .. } | ServiceEvent::Refused { .. }) => self.service_queue.pop_front(),
             // The first and the last event of a session are never preceded by callback responses.
             Some(_) if answers.is_empty() => self.service_queue.pop_front(),
             _ => None,
         };
         let kind = match &event {
-            Some(ServiceEvent::Call { sequence_number, .. }) => InFlight::Call(*sequence_number),
+            Some(
+                ServiceEvent::Call { sequence_number, .. } | ServiceEvent::Refused { sequence_number, .. },
+            ) => InFlight::Call(*sequence_number),
             Some(ServiceEvent::Closed(_)) => InFlight::Closed,
             Some(ServiceEvent::Opened(_) | ServiceEvent::CallbackResponse(..)) => InFlight::Notification,
             None if answers.is_empty() => return,
@@ -661,6 +672,7 @@ impl Session {
                 Some(ServiceEvent::Call { request, .. }) => {
                     ServiceOutput::CallResponse(service.call(id, request))
                 }
+                Some(ServiceEvent::Refused { response, .. }) => ServiceOutput::CallResponse(response),
                 Some(ServiceEvent::CallbackResponse(callback, response)) => {
                     service.callback_response(id, callback, response);
                     ServiceOutput::Done
@@ -784,6 +796,37 @@ impl Session {
                         session = %self.id,
                         in_response_to, "HLA_CALLBACK_RESPONSE answers no pending callback request; ignored"
                     );
+                }
+            }
+            // The standard sets no size limit (12.13.4.5) and an oversized message is not a bad message
+            // (12.13.4.7): the call is refused alone, since every call request gets a response
+            // (12.13.4.6 b) 3), and the session goes on.
+            Message::Oversized { message_type: MessageType::CallRequest, size, max, .. } => {
+                self.accept_hla(sequence_number, message_type.name())?;
+                warn!(
+                    session = %self.id,
+                    size, max, "HLA_CALL_REQUEST larger than max_message_size dropped; the call is refused"
+                );
+                let response = internal_error(&format!(
+                    "the HLA_CALL_REQUEST of {size} bytes exceeds the maximum message size of the RTI \
+                     ({max} bytes, RID setting max_message_size); the call was not executed"
+                ));
+                self.service_queue.push_back(ServiceEvent::Refused { sequence_number, response });
+            }
+            // The answer of the federate is lost: the callback counts as failed.
+            Message::Oversized { message_type: MessageType::CallbackResponse, size, max, in_response_to } => {
+                self.accept_hla(sequence_number, message_type.name())?;
+                warn!(
+                    session = %self.id,
+                    size, max, "HLA_CALLBACK_RESPONSE larger than max_message_size dropped; counted as a failure"
+                );
+                if let Some(callback) = in_response_to.and_then(|number| self.settle_callback(number)) {
+                    let details = format!(
+                        "the HLA_CALLBACK_RESPONSE of {size} bytes exceeds the maximum message size of the \
+                         RTI ({max} bytes, RID setting max_message_size) and was not read"
+                    );
+                    let response = callback_failure("RTIinternalError", &details);
+                    self.service_queue.push_back(ServiceEvent::CallbackResponse(callback, response));
                 }
             }
             // 12.13.4.6 a) 5: every heartbeat gets its response.
@@ -935,6 +978,12 @@ impl Session {
         let link = self.link.take();
         self.end(CloseReason::Lost(LossCause::ResumeFailed(status)), link);
     }
+}
+
+fn callback_failure(exception_name: &str, details: &str) -> CallbackResponse {
+    use microrti_proto::callback_response::CallbackResponse as Alternative;
+    let exception = ExceptionData { exception_name: exception_name.to_owned(), details: details.to_owned() };
+    CallbackResponse { callback_response: Some(Alternative::CallbackFailed(exception)) }
 }
 
 fn internal_error(details: &str) -> CallResponse {

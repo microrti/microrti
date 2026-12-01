@@ -292,7 +292,9 @@ pub struct ClientConfig {
     pub terminate_timeout: Duration,
     /// Bound of the message history buffer, in messages (default 2000).
     pub history_limit: usize,
-    /// Largest message accepted from the RTI, header included (default 64 MiB).
+    /// Largest message accepted from the RTI, header included (default 64 MiB). A larger
+    /// `HLA_CALL_RESPONSE` fails its call with [`FedProError::MessageTooLarge`] and the session goes on;
+    /// a larger `HLA_CALLBACK_REQUEST` ends the session with that error.
     pub max_message_size: usize,
 }
 
@@ -429,7 +431,9 @@ pub struct ServerConfig {
     pub max_sessions: usize,
     /// Bound of the message history buffer of each session, in messages (default 2000).
     pub history_limit: usize,
-    /// Largest message accepted from a federate, header included (default 64 MiB).
+    /// Largest message accepted from a federate, header included (default 64 MiB). A larger
+    /// `HLA_CALL_REQUEST` is answered with `RTIinternalError` without reaching the service, and the
+    /// session goes on.
     pub max_message_size: usize,
     /// How long a connection that is being closed in an orderly way may take to deliver its last
     /// messages (default 2 s).
