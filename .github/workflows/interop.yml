@@ -1,0 +1,159 @@
+name: Interoperability
+
+# The two interoperability harnesses, interop/pitch-fedpro (Java) and interop/pitch-fedpro-cpp (C++): a
+# third-party Federate Protocol client against a fresh microrti server built from this commit. Every
+# week and by hand, never on pull requests: the harnesses download and run third-party code. Each run
+# is one call of interop/ci.sh, which does the same on a workstation.
+on:
+  schedule:
+    - cron: "17 4 * * 1" # Mondays, 04:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: interop-${{ github.ref }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  server:
+    name: build the server
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install the stable toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: interop-server-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: interop-server-${{ runner.os }}-
+      - name: Build
+        run: cargo build --locked -p microrti --bin microrti
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: microrti-server
+          path: target/debug/microrti
+          if-no-files-found: error
+          retention-days: 7
+
+  # The third-party sources and their build live in ~/.cache/microrti-interop; run.sh checks them itself
+  # (commit, SHA-256, build markers), so an older cache is harmless: one is restored when the key has
+  # changed. They are saved even when a run fails, to make a run again by hand cheap. GitHub drops a cache
+  # unused for 7 days: a weekly run alone often starts cold (a few minutes more, mostly the protobuf build
+  # of the C++ job).
+  java:
+    name: Java client, ${{ matrix.transport }}
+    needs: server
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        transport: [tcp, ws, tls, wss]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: microrti-server
+          path: target/debug
+      - name: Prepare the server and the log directory
+        run: |
+          chmod +x target/debug/microrti
+          echo "MICRORTI_INTEROP_LOGS=$RUNNER_TEMP/interop-logs" >> "$GITHUB_ENV"
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "11"
+      - name: Restore the third-party client
+        id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/microrti-interop
+          key: interop-java-${{ runner.os }}-${{ hashFiles('interop/pitch-fedpro/run.sh', 'interop/pitch-fedpro/checksums.sha256') }}
+          restore-keys: interop-java-${{ runner.os }}-
+      - name: single
+        id: single
+        run: interop/ci.sh java ${{ matrix.transport }} single
+      - name: pair
+        if: ${{ !cancelled() && steps.single.outcome != 'skipped' }}
+        run: interop/ci.sh java ${{ matrix.transport }} pair
+      - name: Save the third-party client
+        if: ${{ !cancelled() && matrix.transport == 'tcp' && steps.single.outcome != 'skipped' && steps.cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/microrti-interop
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+      - name: Keep the logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: interop-logs-java-${{ matrix.transport }}
+          path: ${{ runner.temp }}/interop-logs
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # The C++ client implements plain TCP only.
+  cpp:
+    name: C++ client, tcp
+    needs: server
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: microrti-server
+          path: target/debug
+      - name: Prepare the server and the log directory
+        run: |
+          chmod +x target/debug/microrti
+          echo "MICRORTI_INTEROP_LOGS=$RUNNER_TEMP/interop-logs" >> "$GITHUB_ENV"
+      - name: Install the build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends cmake g++ make
+          cmake --version | head -n 1
+          c++ --version | head -n 1
+      - name: Restore the third-party client
+        id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/microrti-interop
+          key: interop-cpp-${{ runner.os }}-${{ hashFiles('interop/pitch-fedpro-cpp/run.sh', 'interop/pitch-fedpro-cpp/CMakeLists.txt', 'interop/pitch-fedpro-cpp/checksums.sha256') }}
+          restore-keys: interop-cpp-${{ runner.os }}-
+      - name: single
+        id: single
+        run: interop/ci.sh cpp tcp single
+      - name: pair
+        if: ${{ !cancelled() && steps.single.outcome != 'skipped' }}
+        run: interop/ci.sh cpp tcp pair
+      - name: Save the third-party client
+        if: ${{ !cancelled() && steps.single.outcome != 'skipped' && steps.cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/microrti-interop
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+      - name: Keep the logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: interop-logs-cpp-tcp
+          path: ${{ runner.temp }}/interop-logs
+          if-no-files-found: ignore
+          retention-days: 14

@@ -53,6 +53,11 @@ with `--immediate`, and the pair one also with `--logical-time HLAinteger64Time`
 there is no known failure. Through `tools/flaky_proxy.py` (plain TCP), `pair --burst` passed with the
 connections of both federates reset in the middle of the stream.
 
+Checked again on 2026-12-01 against the server built from `2b22509` (release 0.3.0), through
+`interop/ci.sh`, which makes the runs of the weekly workflow (see "Weekly run"), on macOS with JDK 11:
+the two last lines of the table, 99 and 247 steps, on each of the four transports, once with an empty
+cache directory and once with the cache in place.
+
 One point of the standard had to be settled by the harness: `HLAFOMmoduleIndicator` (clause 11, Table 20)
 is an "order number" whose base the standard does not give. `microrti` counts from 0, and
 the harness sends 0 (the only FOM module of the scenario); an index past the list gives no report but an
@@ -122,6 +127,37 @@ The cache takes 71 MB (clone 51 MB, classes 19 MB).
 
 For TLS with a certificate the JDK does not trust, add `--settings FedPro.tls.mode=ENCRYPTED`
 (encryption without validation, 12.13.5.1 a), or give a key store (`FedPro.keystore.path`, ...).
+
+### Weekly run
+
+The workflow `Interoperability` (`.github/workflows/interop.yml`) runs this harness every Monday and when
+started by hand (`gh workflow run interop.yml`, or the Actions tab), never on a pull request. It builds
+the server from the commit, then, on Ubuntu 24.04 with the Temurin JDK 11, runs in one job per transport
+(`tcp`, `ws`, `tls`, `wss`), each time on a fresh server:
+
+```
+single --strict --time --sync --mom --mom-ext --save
+pair --strict --time --sync --mom --mom-ext --objects --ownership --ddm --save --burst 100
+```
+
+The C++ harness runs in a job of its own (see [`../pitch-fedpro-cpp`](../pitch-fedpro-cpp)). A failed
+step fails the job, the first `STEP ... FAIL` line becomes an error annotation, every `RESULT` line goes
+to the summary of the run, and the output and the server log of a failed job are kept as the artifact
+`interop-logs-java-<transport>`.
+
+`interop/ci.sh` makes one of these runs on a workstation, the same way, after `cargo build -p microrti`:
+
+```sh
+interop/ci.sh java tls pair
+interop/ci.sh java tcp single --immediate     # more options go to the harness
+```
+
+It keeps the output of the harness and the server log in `$MICRORTI_INTEROP_LOGS` (default
+`microrti-interop-logs` in the temporary directory). The workflow keeps the cache directory between runs
+while GitHub keeps it, which is seven days after its last use, so a weekly run often starts without it:
+on a workstation that costs 12 s more for the Java client and 45 s for the C++ one, which builds protobuf
+and the client library. GitHub turns a scheduled workflow off after 60 days without activity in a public
+repository; it is turned on again in the Actions tab.
 
 ## Scenario
 

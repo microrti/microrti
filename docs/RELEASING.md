@@ -32,7 +32,8 @@ happen in a minor release, to a Rust version that is at least six months old, an
    `Unreleased` section above it.
 3. Run the three gates (`cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets
    --all-features -- -D warnings`, `cargo test --workspace --all-features`) and the interoperability
-   harness of `interop/pitch-fedpro`.
+   harness of `interop/pitch-fedpro` (`interop/ci.sh java <transport> <single|pair>` makes the runs of
+   the weekly `Interoperability` workflow).
 4. Commit, then tag the commit `vX.Y.Z` and push the tag.
 
 The `Release` workflow then checks that the tag matches the workspace version, builds static Linux
