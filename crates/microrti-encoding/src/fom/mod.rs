@@ -31,6 +31,7 @@
 //! | --- | --- |
 //! | integer basic representations (`HLAinteger16BE`...`HLAunsignedInteger64LE`, `HLAoctetPairBE/LE`) | `Integer` |
 //! | `HLAfloat32BE/LE`, `HLAfloat64BE/LE` | `Float` |
+//! | basic representations of more than 64 bits | `Bytes` |
 //! | `HLAoctet`, and so `HLAbyte` | `Octet` |
 //! | `HLAASCIIchar`, `HLAunicodeChar` | `Char` |
 //! | simple and reference data types | the value of their representation |
@@ -43,8 +44,12 @@
 //! | `HLAvariantRecord`, `HLAextendableVariantRecord` | `Variant` |
 //! | user-defined encodings, unsupported or missing definitions | `Raw` |
 //!
-//! Basic representations that are not predefined are classified by their size (8, 16, 32 or 64 bits),
-//! their endianness (big when absent) and the words of their interpretation. The layout rules, padding
+//! Basic representations that are not predefined are classified by their size, their endianness (big
+//! when absent) and the words of their interpretation: an integer up to 64 bits (a float for 32 and 64
+//! bits), the octets as they travel (`Bytes`) above. A size that is no multiple of 8 bits takes the next
+//! multiple of 8 and its octet boundary is the smallest power of two that holds it (IEEE 1516.2
+//! 4.14.10); the clause does not say where the padding bits go, here they are the most significant bits
+//! of the field, and they must be zero. Sizes above 1024 bits are raw. The layout rules, padding
 //! included, are those of the typed layer of this crate; `HLAextendableVariantRecord` uses the layout of
 //! the [`extendable`](crate::extendable) module.
 //!

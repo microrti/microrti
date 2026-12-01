@@ -330,3 +330,110 @@ fn table_29_in_the_fom_codec() {
     let error = codec.encode("HLAfloat32BE", &Value::from(1e39)).unwrap_err();
     assert!(matches!(error.reason(), Some(Reason::OutOfRange { .. })), "{error}");
 }
+
+// ---------------------------------------------------------------------------------------------------
+// 4.14.3 and 4.14.10: basic data representations of any size
+// ---------------------------------------------------------------------------------------------------
+
+/// 3.21: a size that is no multiple of 8 bits is padded with zero bits up to the next multiple of 8, and
+/// the octet boundary is the smallest power of two `b` with `8 * b` at least the size in bits.
+#[cfg(feature = "fom")]
+#[test]
+fn basic_representations_of_any_size() {
+    let codec = Tables::default()
+        .basic("U24", 24, "Integer in the range [0, 2^24 - 1]", "Big")
+        .basic("S24", 24, "Two's complement integer", "Little")
+        .basic("U12", 12, "Integer in the range [0, 2^12 - 1]", "Big")
+        .basic("S12", 12, "Two's complement integer", "Big")
+        .basic("U4", 4, "Integer in the range [0, 15]", "Little")
+        .basic("U40", 40, "Integer in the range [0, 2^40 - 1]", "Little")
+        .basic("Opaque128", 128, "128-bit value", "Big")
+        .basic("Opaque100", 100, "100-bit value", "Big")
+        .basic("Opaque100LE", 100, "100-bit value", "Little")
+        .basic("Huge", 2048, "2048-bit value", "Big")
+        .record("OctetThenU24", &[("A", "HLAoctet"), ("B", "U24")])
+        .record("OctetThenU40", &[("A", "HLAoctet"), ("B", "U40")])
+        .codec();
+
+    // Sizes in octets and octet boundaries.
+    for (name, boundary) in [("U24", 4), ("S24", 4), ("U12", 2), ("S12", 2), ("U4", 1), ("U40", 8)] {
+        assert_eq!(codec.octet_boundary(name), Some(boundary), "{name}");
+    }
+    assert_eq!(codec.octet_boundary("Opaque128"), Some(16));
+    assert_eq!(codec.octet_boundary("Opaque100"), Some(16));
+
+    // 24 bits: three octets; the boundary 4 puts three octets of padding after an octet.
+    both_ways(&codec, "U24", &Value::from(0x01_0203), &[0x01, 0x02, 0x03]);
+    both_ways(&codec, "S24", &Value::from(-2), &[0xfe, 0xff, 0xff]);
+    both_ways(&codec, "S24", &Value::from(-(1 << 23)), &[0x00, 0x00, 0x80]);
+    let record = Value::record([("A", Value::Octet(9)), ("B", Value::from(0x01_0203))]);
+    both_ways(&codec, "OctetThenU24", &record, &[9, 0, 0, 0, 0x01, 0x02, 0x03]);
+    // 40 bits: five octets at the boundary 8.
+    both_ways(&codec, "U40", &Value::from(0x01_0203_0405i64), &[0x05, 0x04, 0x03, 0x02, 0x01]);
+    let record = Value::record([("A", Value::Octet(9)), ("B", Value::from(0x01_0203_0405i64))]);
+    both_ways(&codec, "OctetThenU40", &record, &[9, 0, 0, 0, 0, 0, 0, 0, 0x05, 0x04, 0x03, 0x02, 0x01]);
+
+    // 12 bits: two octets whose four most significant bits are padding, zero, also for a negative value.
+    both_ways(&codec, "U12", &Value::from(0xabc), &[0x0a, 0xbc]);
+    both_ways(&codec, "S12", &Value::from(-1), &[0x0f, 0xff]);
+    both_ways(&codec, "S12", &Value::from(-2048), &[0x08, 0x00]);
+    both_ways(&codec, "S12", &Value::from(2047), &[0x07, 0xff]);
+    both_ways(&codec, "U4", &Value::from(15), &[0x0f]);
+    for (name, value) in [("U12", 1 << 12), ("S12", 2048), ("S12", -2049), ("U4", 16), ("U24", 1 << 24)] {
+        let error = codec.encode(name, &Value::from(value)).unwrap_err();
+        assert!(matches!(error.reason(), Some(Reason::OutOfRange { .. })), "{name}: {error}");
+    }
+    // A padding bit that is set: refused, whatever the value would be without it.
+    for (name, octets) in [("U12", &[0x1a, 0xbc][..]), ("S12", &[0xff, 0xff]), ("U4", &[0x1f])] {
+        let error = codec.decode(name, octets).unwrap_err();
+        assert_eq!(
+            error.reason(),
+            Some(&Reason::Decoder(DecoderError::NonZeroPadding { offset: 0 })),
+            "{name}"
+        );
+    }
+
+    // More than 64 bits: the octets as they travel.
+    let wide: Vec<u8> = (0x10..0x20).collect();
+    both_ways(&codec, "Opaque128", &Value::bytes(wide.clone()), &wide);
+    let error = codec.encode("Opaque128", &Value::bytes([1u8, 2])).unwrap_err();
+    assert!(matches!(error.reason(), Some(Reason::OutOfRange { .. })), "{error}");
+    // 100 bits: 13 octets; the four padding bits are the high bits of the most significant octet.
+    let mut hundred = vec![0x0f];
+    hundred.extend([0xff; 12]);
+    both_ways(&codec, "Opaque100", &Value::bytes(hundred.clone()), &hundred);
+    hundred[0] = 0x1f;
+    assert!(codec.encode("Opaque100", &Value::bytes(hundred.clone())).is_err());
+    assert_eq!(
+        codec.decode("Opaque100", &hundred).unwrap_err().reason(),
+        Some(&Reason::Decoder(DecoderError::NonZeroPadding { offset: 0 }))
+    );
+    let mut little = vec![0xff; 12];
+    little.push(0x0f);
+    both_ways(&codec, "Opaque100LE", &Value::bytes(little.clone()), &little);
+    little[12] = 0x10;
+    assert!(codec.decode("Opaque100LE", &little).is_err());
+
+    // A size beyond what the codec resolves stays raw.
+    assert!(codec.raw_reason("Huge").is_some_and(|reason| reason.contains("2048 bits")));
+}
+
+/// 3.21: the octet boundary formula of 4.14.10 for sizes around each power of two.
+#[cfg(feature = "fom")]
+#[test]
+fn octet_boundary_formula() {
+    let sizes = [1, 7, 8, 9, 15, 16, 17, 24, 31, 32, 33, 48, 63, 64, 65, 127, 128, 129, 255, 256, 257, 1024];
+    let mut tables = Tables::default();
+    for bits in sizes {
+        tables = tables.basic(&format!("B{bits}"), bits, "Integer in the range [0, 2^n - 1]", "Big");
+    }
+    let codec = tables.codec();
+    for bits in sizes {
+        // Smallest 2^n with 8 * 2^n >= bits.
+        let mut expected = 1;
+        while 8 * expected < bits as usize {
+            expected *= 2;
+        }
+        assert_eq!(codec.octet_boundary(&format!("B{bits}")), Some(expected), "{bits} bits");
+    }
+}

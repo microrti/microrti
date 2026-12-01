@@ -1593,11 +1593,17 @@ fn basic_representations_by_size_endian_and_interpretation() {
         let error = codec.encode(name, &Value::from(value)).unwrap_err();
         assert!(matches!(error.reason(), Some(Reason::OutOfRange { .. })), "{error}");
     }
-    // A size the codec has no rule for: the value stays raw, and so does an array of such values.
-    assert_eq!(codec.raw_reason("Wide128"), Some("a basic representation of 128 bits is not supported"));
-    assert_eq!(codec.decode("Wide128", &[1, 2, 3]), Ok(Value::raw([1u8, 2, 3])));
-    assert!(codec.raw_reason("Wides").is_some_and(|reason| reason.contains("Wide128")));
-    assert_eq!(codec.octet_boundary("Wide128"), Some(1));
+    // More than 64 bits: 16 octets at the octet boundary 16 (IEEE 1516.2 4.14.10), kept as octets, and an
+    // array of such values resolves too: its count is followed by 12 octets of padding.
+    assert_eq!(codec.raw_reason("Wide128"), None);
+    assert_eq!(codec.octet_boundary("Wide128"), Some(16));
+    let wide: Vec<u8> = (1..=16).collect();
+    assert_eq!(codec.decode("Wide128", &wide), Ok(Value::bytes(wide.clone())));
+    assert!(codec.decode("Wide128", &[1, 2, 3]).is_err());
+    assert_eq!(codec.raw_reason("Wides"), None);
+    let mut wides = vec![0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    wides.extend(&wide);
+    assert_eq!(codec.encode("Wides", &Value::array([Value::bytes(wide)])), Ok(wides));
 }
 
 #[test]

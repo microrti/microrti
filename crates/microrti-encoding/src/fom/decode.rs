@@ -29,26 +29,44 @@ fn invalid(at: usize, detail: String) -> Fail {
     Fail::new(at, Reason::InvalidValue { detail })
 }
 
-/// Reads the octets of a scalar; returns where they start and their value, zero extended.
+/// Reads the octets of a scalar of at most 64 bits; returns where they start and their value, zero
+/// extended. Padding bits, the most significant ones of a size that is no multiple of 8, must be zero.
 fn take_bits(scalar: Scalar, reader: &mut ByteReader<'_>) -> Result<(usize, u64), Fail> {
-    align(reader, scalar.size)?;
+    align(reader, scalar.boundary)?;
     let at = reader.position();
     let size = scalar.size.min(8);
     let octets = take(reader, size)?;
     let mut wide = [0u8; 8];
-    if scalar.little {
+    let value = if scalar.little {
         wide[..size].copy_from_slice(octets);
-        Ok((at, u64::from_le_bytes(wide)))
+        u64::from_le_bytes(wide)
     } else {
         wide[8 - size..].copy_from_slice(octets);
-        Ok((at, u64::from_be_bytes(wide)))
+        u64::from_be_bytes(wide)
+    };
+    if scalar.bits < 64 && value >> scalar.bits != 0 {
+        return Err(Fail::decoder(at, DecoderError::NonZeroPadding { offset: at }));
     }
+    Ok((at, value))
 }
 
-/// The integer a scalar carries.
+/// Reads the octets of a scalar of more than 64 bits as they are; the padding bits must be zero.
+fn take_opaque(scalar: Scalar, reader: &mut ByteReader<'_>) -> Result<Vec<u8>, Fail> {
+    align(reader, scalar.boundary)?;
+    let at = reader.position();
+    let octets = take(reader, scalar.size)?;
+    let most_significant = if scalar.little { octets.last() } else { octets.first() };
+    let padding = scalar.padding_bits();
+    if padding > 0 && most_significant.is_some_and(|octet| octet >> (8 - padding) != 0) {
+        return Err(Fail::decoder(at, DecoderError::NonZeroPadding { offset: at }));
+    }
+    Ok(octets.to_vec())
+}
+
+/// The integer a scalar carries: the sign bit of a signed representation is its most significant bit.
 fn integer_of(scalar: Scalar, bits: u64) -> i128 {
     if scalar.kind == ScalarKind::Signed {
-        let shift = 64 - 8 * scalar.size.min(8);
+        let shift = 64 - scalar.bits.min(64);
         i128::from(((bits << shift) as i64) >> shift)
     } else {
         i128::from(bits)
@@ -56,7 +74,10 @@ fn integer_of(scalar: Scalar, bits: u64) -> i128 {
 }
 
 fn decode_scalar(scalar: Scalar, reader: &mut ByteReader<'_>) -> Result<Value, Fail> {
-    let (at, bits) = take_bits(scalar, reader)?;
+    let (at, bits) = match scalar.kind {
+        ScalarKind::Opaque => return take_opaque(scalar, reader).map(Value::Bytes),
+        _ => take_bits(scalar, reader)?,
+    };
     match scalar.kind {
         ScalarKind::Signed | ScalarKind::Unsigned => Ok(Value::Integer(integer_of(scalar, bits))),
         ScalarKind::Octet => Ok(Value::Octet(bits as u8)),
@@ -70,6 +91,8 @@ fn decode_scalar(scalar: Scalar, reader: &mut ByteReader<'_>) -> Result<Value, F
             Some(character) => Ok(Value::Char(character)),
             None => Err(invalid(at, format!("the code unit {bits:#06x} is a surrogate, not a character"))),
         },
+        // Returned above.
+        ScalarKind::Opaque => Ok(Value::Bytes(Vec::new())),
     }
 }
 

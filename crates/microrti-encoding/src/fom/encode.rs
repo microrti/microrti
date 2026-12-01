@@ -20,7 +20,8 @@ fn alternative_error(writer: &ByteWriter<'_>, detail: String) -> Fail {
     fail(writer, Reason::Alternative { detail })
 }
 
-/// The octets of an integer in two's complement, after a range check.
+/// The bits of an integer in two's complement, after a range check. The bits above the size of the
+/// representation, padding when the size is no multiple of 8 (4.14.10), are zero.
 fn integer_bits(node: &Node, scalar: Scalar, number: i128) -> Result<u64, Reason> {
     let (low, high) = scalar.integer_range();
     if number < low || number > high {
@@ -28,11 +29,13 @@ fn integer_bits(node: &Node, scalar: Scalar, number: i128) -> Result<u64, Reason
         return Err(Reason::OutOfRange { detail });
     }
     // Truncation keeps the low 64 bits, which is the two's complement form of a negative number.
-    Ok(number as u64)
+    let bits = number as u64;
+    Ok(if scalar.bits < 64 { bits & ((1u64 << scalar.bits) - 1) } else { bits })
 }
 
+/// Writes a scalar of at most 64 bits, in its byte order, at its octet boundary.
 fn put_bits(scalar: Scalar, bits: u64, writer: &mut ByteWriter<'_>) {
-    writer.align(scalar.size);
+    writer.align(scalar.boundary);
     let size = scalar.size.min(8);
     if scalar.little {
         writer.put_slice(&bits.to_le_bytes()[..size]);
@@ -48,6 +51,7 @@ fn encode_scalar(
     writer: &mut ByteWriter<'_>,
 ) -> Result<(), Fail> {
     let bits = match scalar.kind {
+        ScalarKind::Opaque => return encode_opaque(node, scalar, value, writer),
         ScalarKind::Signed | ScalarKind::Unsigned | ScalarKind::Octet => {
             let number = match value {
                 Value::Integer(number) => *number,
@@ -96,6 +100,31 @@ fn encode_scalar(
         }
     };
     put_bits(scalar, bits, writer);
+    Ok(())
+}
+
+/// A scalar of more than 64 bits: exactly its size in octets, as they travel, with zero padding bits.
+fn encode_opaque(
+    node: &Node,
+    scalar: Scalar,
+    value: &Value,
+    writer: &mut ByteWriter<'_>,
+) -> Result<(), Fail> {
+    let (Value::Bytes(octets) | Value::Raw(octets)) = value else {
+        return Err(mismatch(node, value, writer));
+    };
+    if octets.len() != scalar.size {
+        let detail = format!("{} has {} octets, not {}", node.name, scalar.size, octets.len());
+        return Err(fail(writer, Reason::OutOfRange { detail }));
+    }
+    let most_significant = if scalar.little { octets.last() } else { octets.first() };
+    let padding = scalar.padding_bits();
+    if padding > 0 && most_significant.is_some_and(|octet| octet >> (8 - padding) != 0) {
+        let detail = format!("the {padding} padding bit(s) of {} must be zero", node.name);
+        return Err(fail(writer, Reason::OutOfRange { detail }));
+    }
+    writer.align(scalar.boundary);
+    writer.put_slice(octets);
     Ok(())
 }
 
