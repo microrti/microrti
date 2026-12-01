@@ -14,7 +14,7 @@ use microrti_encoding::{HLAunicodeString, decode_from_slice_strict};
 use microrti_examples::model::{FomModel, split_assignment};
 use microrti_examples::observer::Observer;
 use microrti_examples::session::{
-    ANSWER_TIMEOUT, ConnectOptions, Session, finish, print_line, shutdown_flag,
+    ANSWER_TIMEOUT, ConnectOptions, LEAVE_GRACE, Session, finish, print_line, shutdown_flag,
 };
 use serde_json::json;
 
@@ -31,6 +31,9 @@ Operator tool for an HLA 4 (IEEE 1516.1-2025) RTI, speaking the standard Federat
   ping      connect and disconnect; the exit status tells whether the RTI answers
 
 Exit status: 0 success, 1 failure (the reason is on the standard error), 2 wrong command line.
+
+`monitor` runs until Ctrl-C, SIGTERM or SIGHUP, then resigns and disconnects. When the RTI does not answer
+any more it quits two seconds after the signal without resigning, or at once on a second signal.
 
 FOM MODULES. The RTI moves attribute and parameter values as opaque octets. To show them decoded, and
 to encode what `send` is given, `monitor` and `send` need the data types of the federation execution.
@@ -391,7 +394,7 @@ fn monitor(cli: &Cli, arguments: &MonitorArgs) -> Result<()> {
         let classes = selection(&model, arguments)?;
         Some((model, classes))
     };
-    let stop = shutdown_flag()?;
+    let stop = shutdown_flag("microrti-cli", Some(LEAVE_GRACE))?;
     let session = cli.connect.connect(CallbackModel::Evoked)?;
     join(&session, &arguments.federation, arguments.name.as_deref())?;
 

@@ -3,9 +3,9 @@
 
 mod common;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use common::{Process, RESTAURANT, TestRti, run};
+use common::{Process, RESTAURANT, RtiProcess, TestRti, WAIT, run};
 use microrti::TransportKind;
 use microrti_examples::restaurant::{FlavorType, round_state};
 
@@ -186,6 +186,29 @@ fn the_objects_of_a_killed_waiter_are_removed_for_the_guest() {
     assert!(summary.starts_with("[Guest] left: 4 object instances discovered, 4 removed, "), "{summary}");
     let end = rti.wait_until("the guest destroyed the federation execution", |status| status.sessions == 0);
     assert_eq!((end.federates, end.federations.len()), (0, 0), "{end:?}");
+}
+
+#[test]
+fn a_second_signal_ends_a_demo_whose_rti_is_gone() {
+    // The demo has no time limit for leaving: after a first signal it waits for an RTI that has vanished
+    // (its sessions wait to be resumed, FED_TIMEOUT_RECONNECT). A second signal ends it.
+    let mut rti = RtiProcess::start(&["--listen", "tcp://127.0.0.1:0", "--log-level", "warn"]);
+    let tcp = rti.address("tcp");
+    let arguments =
+        ["demo", "--external", "--rti", &tcp, "--seconds", "600", "--period-ms", "20", "--verbose"];
+    let mut demo = Process::spawn(RESTAURANT, &arguments);
+    demo.expect_line("the guest receiving", |line| line.starts_with("[Guest] reflect "));
+    rti.process.kill();
+    // Two signals sent close together may arrive as one: they are sent until the demo ends.
+    let deadline = Instant::now() + WAIT;
+    while !demo.exits_within(Duration::from_millis(200)) {
+        assert!(Instant::now() < deadline, "the demo did not end on repeated signals");
+        demo.terminate();
+    }
+    let demo = demo.finish();
+    assert_eq!(demo.code(), Some(1), "{}", demo.stderr);
+    assert_eq!(demo.stderr, "restaurant: second signal: quitting without waiting for the RTI\n");
+    assert!(!demo.has_line(|line| line.starts_with("demo: PASS")), "{:#?}", demo.stdout);
 }
 
 #[test]

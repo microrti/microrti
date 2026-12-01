@@ -7,6 +7,7 @@ use std::time::Instant;
 
 use common::{CHAT, CLI, Process, RtiProcess, TestCertificate, TestRti, WAIT, run};
 use microrti::{RtiConfig, TransportKind};
+use microrti_examples::session::LEAVE_GRACE;
 
 /// Starts a chat participant and waits until it is in the room and listening.
 fn enter(arguments: &[&str], name: &str, room: &str) -> Process {
@@ -169,6 +170,33 @@ fn a_chat_federate_killed_with_sigkill_is_removed_for_the_others() {
 }
 
 #[test]
+fn chat_quits_on_a_signal_when_the_rti_is_gone() {
+    // The RTI vanishes without a word: the sessions of the participants wait to be resumed, and every
+    // service they invoke, Delete Object Instance and Resign first, waits with them (FED_TIMEOUT_RECONNECT,
+    // ten minutes). A signal must end the participant all the same, without the RTI.
+    let mut rti = RtiProcess::start(&["--listen", "tcp://127.0.0.1:0", "--log-level", "warn"]);
+    let tcp = rti.address("tcp");
+    let immediate = enter(&["--rti", &tcp], "alice", "Gone");
+    let evoked = enter(&["--rti", &tcp, "--callback-model", "evoked"], "bob", "Gone");
+    rti.process.kill();
+    for participant in [immediate, evoked] {
+        let signalled = Instant::now();
+        participant.terminate();
+        // `finish` fails the test when the process is still there after WAIT.
+        let gone = participant.finish();
+        let took = signalled.elapsed();
+        println!("a participant quit {took:?} after the signal");
+        assert_eq!(gone.code(), Some(1), "{}", gone.stderr);
+        assert_eq!(
+            gone.stderr,
+            "chat: still not done 2 s after the signal: quitting without waiting for the RTI\n"
+        );
+        assert!(took >= LEAVE_GRACE, "{took:?}: the grace is given to leaving in order first");
+        assert!(!gone.has_line(|line| line.starts_with("* left")), "{:?}", gone.stdout);
+    }
+}
+
+#[test]
 fn wrong_use_of_chat_is_explained_without_a_panic() {
     // Nothing listens on port 1.
     let unreachable = run(CHAT, &["--rti", "tcp://127.0.0.1:1", "--setting", "FED_TIMEOUT_CONNECT=2"]);
@@ -205,6 +233,7 @@ fn wrong_use_of_chat_is_explained_without_a_panic() {
         "evoked",
         "immediate",
         "--tls-trust-anchors <FILE>",
+        "on a second Ctrl-C",
         "Examples:",
     ] {
         assert!(text.contains(expected), "`{expected}` is missing in the help:\n{text}");

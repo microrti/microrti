@@ -13,7 +13,7 @@ use microrti_examples::restaurant::{
     DEFAULT_FEDERATION, Guest, GuestOptions, WaiterOptions, WallClock, check_demo, run_waiter,
 };
 use microrti_examples::session::{
-    ANSWER_TIMEOUT, ConnectOptions, Model, Session, finish, print_line, shutdown_flag,
+    ANSWER_TIMEOUT, ConnectOptions, LEAVE_GRACE, Model, Session, finish, print_line, shutdown_flag,
 };
 
 const ABOUT: &str = "The Restaurant sample FOM of HLA 4 as a running federation";
@@ -32,6 +32,10 @@ and the coffee as Drink, and receives every interaction but the main course as C
 an RTI delivers at the class a federate subscribed to.
 
 `demo` runs both in one process and fails when the guest did not see exactly what the waiter sent.
+
+The waiter and the guest leave on Ctrl-C, SIGTERM or SIGHUP. When the RTI does not answer any more they
+quit two seconds after the signal without resigning, or at once on a second signal; so does `demo` on a
+second signal.
 
 The FOM module is built into the program; the first federate creates the federation execution.";
 
@@ -134,7 +138,7 @@ fn run(cli: &Cli) -> Result<()> {
     let model = cli.callback_model.into();
     match &cli.command {
         Command::Waiter { name, period_ms, rounds, keep_federation, verbose } => {
-            let stop = shutdown_flag()?;
+            let stop = shutdown_flag("restaurant", Some(LEAVE_GRACE))?;
             let session = cli.connect.connect(model)?;
             let options = WaiterOptions {
                 federation: cli.federation.clone(),
@@ -149,7 +153,7 @@ fn run(cli: &Cli) -> Result<()> {
         }
         Command::Guest { name, seconds: limit, verbose } => {
             let limit = limit.map(seconds).transpose()?;
-            let stop = shutdown_flag()?;
+            let stop = shutdown_flag("restaurant", Some(LEAVE_GRACE))?;
             let session = cli.connect.connect(model)?;
             let options =
                 GuestOptions { federation: cli.federation.clone(), name: name.clone(), verbose: *verbose };
@@ -168,7 +172,9 @@ fn run(cli: &Cli) -> Result<()> {
 }
 
 fn demo(cli: &Cli, duration: Duration, period: Duration, external: bool, verbose: bool) -> Result<()> {
-    let stop = shutdown_flag()?;
+    // The demo stops itself and may still be waiting for the last values when a signal comes: only a
+    // second signal ends it without leaving.
+    let stop = shutdown_flag("restaurant", None)?;
     let model = cli.callback_model.into();
     let embedded = (!external).then(|| EmbeddedRti::new(RtiConfig::default()));
     let connect = || -> Result<Session> {
