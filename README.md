@@ -15,13 +15,13 @@ that speaks the protocol.
 | --- | --- |
 | `microrti-proto` | the protobuf messages of the Federate Protocol (Annex D), generated with prost |
 | `microrti-core` | exceptions, logical time, constants shared by everything |
-| `microrti-encoding` | HLA data encoding: basic types, strings, arrays, records, variant records, and a FOM-driven codec |
+| `microrti-encoding` | HLA data encoding: basic types, strings, arrays, records, variant records, and with the feature `fom` a FOM-driven codec |
 | `microrti-fom` | FOM module parser (OMT DIF XML), module merging, the merged FDD |
 | `microrti-fedpro` | the Federate Protocol: framing, sessions with resume, the four transports |
 | `microrti-engine` | the RTI itself: a synchronous, deterministic state machine without I/O |
 | `microrti` | the binary `microrti`: the engine behind Federate Protocol listeners |
-| `microrti-client` | the federate side: `RtiAmbassador` and `FederateAmbassador` in Rust |
-| `microrti-examples` | example federates (`chat`, `restaurant`) and the operator tool `microrti-cli` |
+| `microrti-client` | the federate side: `RtiAmbassador` and `FederateAmbassador` in Rust; the feature `embedded` adds an RTI inside the federate's process |
+| `microrti-examples` | example federates (`chat`, `restaurant`), the operator tool `microrti-cli` and the interoperability scenario |
 
 `docs/ARCHITECTURE.md` describes how they fit together, `docs/CONTRIBUTING.md` the rules of the
 repository.
@@ -151,7 +151,7 @@ fn main() -> RtiResult<()> {
 }
 ```
 
-Every service of the standard is one blocking method of `RtiAmbassador`, named after its Federate
+Every service a federate invokes is one blocking method of `RtiAmbassador`, named after its Federate
 Protocol message; callbacks arrive through the `FederateAmbassador` trait or, as here, as values of the
 `Callback` enum. `chat` (`crates/microrti-examples/src/bin/chat.rs`) is the same federate grown up:
 object instances for the participants, both callback models, a clean exit on Ctrl-C.
@@ -169,27 +169,41 @@ the tests that name it; it is a text search over the tree, not a certificate.
 
 What has been checked, and how:
 
-* The test suite (about 1 700 tests) drives the engine through its public API and the server over TCP
-  and WebSocket. Each clause was audited against the text of the standard, and the audit tests were
+* The test suite (about 1 700 tests) drives the engine through its public API and the server over the
+  four transports. Each clause was audited against the text of the standard, and the audit tests were
   then checked by breaking the engine on purpose.
-* A third-party client, Pitch FedProClient (Java), passes the scripted scenarios of
-  `interop/pitch-fedpro` on TCP, TLS, WebSocket and secure WebSocket, including time management and a
-  small MOM scenario. That is about 25 services, two federates, one object and one interaction class.
+* A third-party open-source client of the Federate Protocol, written in Java, passes the scripted
+  scenarios of `interop/pitch-fedpro` on TCP, TLS, WebSocket and secure WebSocket, with both callback
+  models. Besides the base scenario (about 25 services, one object and one interaction class), its
+  optional groups cover time management, synchronization points, save and restore, ownership, data
+  distribution management, much of the MOM, and more of declaration and object management. Over TCP, its
+  sessions resumed after the connections of both federates were reset in the middle of a run.
+* The C++ variant of that client passes the scenarios of `interop/pitch-fedpro-cpp` over TCP, the only
+  transport it implements: time management, synchronization points, ownership, part of the MOM, and a
+  chat between its federates and those of this repository.
+* The Rust client of this repository passes the 24 steps of `interop/other-rti` (connect to destroy,
+  with ownership, time management, a synchronization point, save and restore and data distribution
+  management) against MicroRTI, and the same scenario ran successfully against one other RTI that serves
+  the Federate Protocol.
 
 What is not established:
 
-* No formal conformance test has been run, and nothing has been checked against another RTI. MicroRTI is
-  not certified: the "HLA Conforming" label needs results certified by a recognized authority (IEEE
-  1516.1 13.2).
-* MOM is verified against a third-party client only for the `HLAfederate` object and one request. The
-  points the standard leaves open and the choices made are listed in `crates/microrti-engine/README.md`
-  (section "MOM: what the standard leaves open, and what is not verified").
-* Logical time: the two implementations every RTI provides (`HLAinteger64Time` and `HLAfloat64Time`,
-  IEEE 1516.1 4.1.5); a federation cannot supply its own.
-* The 14 switch getters of clause 10 raise `SaveInProgress`, as the official Java and C++ APIs declare,
-  although the clause text names only the restore case.
-* The engine runs behind one lock; the 20-federate load test reaches about 6 500 interactions per second
-  in a release build on a laptop.
+* No formal conformance test has been run. MicroRTI is not certified: the "HLA Conforming" label needs
+  publicly available results certified by a recognized authority (IEEE 1516.1 clause 13).
+* The third-party client scenarios use two federates at most and leave out, among others, a save at a
+  logical time, retraction, Next Message Request, Flush Queue Request, update rate reduction and
+  authorization (the list is in `interop/pitch-fedpro/README.md`). Against the other RTI, session resume,
+  TLS, WebSocket, more than two federates and authorization were not tried.
+* The points of the MOM that the standard leaves open, and the choices made, are listed in
+  `crates/microrti-engine/README.md` (section "MOM: what the standard leaves open, and what is not
+  verified").
+* Logical time: the two standard time types of IEEE 1516.1 12.4, `HLAinteger64Time` and `HLAfloat64Time`.
+  A federation cannot supply a logical time implementation of its own, which 4.1.5 allows.
+* The 14 read services of the switches of clause 10 answer during a save, as their clauses say (10.34.3
+  and 10.34.5, and the same subclauses of the other thirteen), whereas the official Java and C++ APIs
+  declare `SaveInProgress` for them.
+* The engine runs behind one lock; the 20-federate load test (`crates/microrti-examples/tests/load.rs`)
+  reaches about 6 500 interactions sent per second in a release build on a laptop.
 
 ## Licence
 
