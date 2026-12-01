@@ -357,14 +357,19 @@ listeners and serves on its own threads; `RunningServer` gives `local_addrs()`, 
   decoded. A service refused by the authorization service (`Unauthorized`, `InvalidCredentials`, 4.1.7)
   is a warning with the address of the peer; the other exceptions are logged at `debug`.
   `microrti-fedpro` logs a failed TLS handshake at `info` with the address of the peer, except when the
-  peer closed or reset the connection during it (port scans), which stays at `debug`.
+  peer closed or reset the connection during it (port scans), which stays at `debug`, and except the
+  same failure from the same address again within a minute (the repeated connection attempts of a client
+  at session start-up), which is a `debug` line with `repeated=true`.
 * Binary: `microrti [--config FILE] [--listen [TRANSPORT://]IP[:PORT]]... [options]`,
   `microrti check-config [FILE]` (validates, prints the effective settings in RID syntax, exit status 2
   on an unusable RID, a save directory that cannot be created or written included, which it finds
   without creating it), `microrti --version`. One `listening on <address>` line per listener on the
   standard output, the log on the standard error. A thread of its own writes the log and holds at most
   4096 lines: when nobody reads the standard error, lines are dropped rather than the federates kept
-  waiting, and their number is logged at shutdown. SIGINT / SIGTERM shut down in an orderly way.
+  waiting, and their number is logged at shutdown. The records of crates that log with `log` join the
+  log, those of rustls one level lower (`debug`, its own `debug` records at `trace`): the failed
+  handshakes are logged by `microrti-fedpro`, and some of its warnings are harmless, such as the
+  `user_canceled` alert some clients send before closing. SIGINT / SIGTERM shut down in an orderly way.
 * End-to-end tests: `crates/microrti/tests/`, helpers in `tests/common/mod.rs` (`TestRti`,
   `Connect`, `Federate`, `TcpProxy`, `basic_scenario`).
 

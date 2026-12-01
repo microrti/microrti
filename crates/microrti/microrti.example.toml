@@ -11,8 +11,10 @@
 # Verbosity of the log (standard error): "error", "warn", "info", "debug" or "trace".
 # "info" reports listeners, sessions opened / closed / lost, federation executions created / destroyed,
 # federates joined / resigned (federate name and type), failed TLS handshakes (with the address of the
-# peer); "warn" includes services refused by the authorization service (with the address of the peer);
-# "debug" adds every service call that raises an exception.
+# peer; the same failure from the same address once a minute); "warn" includes services refused by the
+# authorization service (with the address of the peer) and federation restores that failed (with the
+# reason); "debug" adds every service call that raises an exception, the repeated TLS handshake
+# failures and the messages of the TLS library.
 # log_level = "info"
 
 # Period, in milliseconds, of the RTI's wall-clock driven work (1 to 60000).

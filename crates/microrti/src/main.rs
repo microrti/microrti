@@ -6,8 +6,10 @@ use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
 use microrti::{LogLevel, Rid, RidAuthorization, RidListener, RtiServer, ServerError, ServerSettings};
-use tracing::{info, warn};
+use tracing::level_filters::LevelFilter;
+use tracing::{debug, info, trace, warn};
 use tracing_appender::non_blocking::{ErrorCounter, NonBlockingBuilder, WorkerGuard};
+use tracing_log::{AsLog, LogTracer};
 use tracing_subscriber::EnvFilter;
 
 const ABOUT: &str = "MicroRTI: an HLA 4 Run-Time Infrastructure (IEEE Std 1516.1-2025)";
@@ -217,11 +219,16 @@ impl Log {
             .finish(std::io::stderr());
         let lost = writer.error_counter();
         let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(level.as_str()));
-        tracing_subscriber::fmt()
+        let subscriber = tracing_subscriber::fmt()
             .with_env_filter(filter)
             .with_writer(writer)
             .with_ansi(std::io::stderr().is_terminal())
-            .init();
+            .finish();
+        // Once per process, before anything logs: neither can be set already.
+        let _ = tracing::subscriber::set_global_default(subscriber);
+        if log::set_boxed_logger(Box::new(LogBridge(LogTracer::new()))).is_ok() {
+            log::set_max_level(LevelFilter::current().as_log());
+        }
         Log { lost, writer: guard }
     }
 
@@ -238,6 +245,37 @@ impl Log {
             std::mem::forget(self.writer);
         }
     }
+}
+
+/// Hands the records of the crates that log with `log` to `tracing`, as [`LogTracer`] does, except those of
+/// rustls, which go one level lower than `info`: at `debug`, and its own `debug` and `trace` records at
+/// `trace`. Its warnings are about TLS peers, whose failed handshakes `microrti-fedpro` reports itself
+/// with the address of the peer, or harmless, such as the `user_canceled` alert some clients send before
+/// they close a connection.
+struct LogBridge(LogTracer);
+
+impl log::Log for LogBridge {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        self.0.enabled(metadata)
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        let source = record.target();
+        if source == "rustls" || source.starts_with("rustls::") {
+            match record.level() {
+                log::Level::Error | log::Level::Warn | log::Level::Info => {
+                    debug!(target: "rustls", %source, "{}", record.args());
+                }
+                log::Level::Debug | log::Level::Trace => {
+                    trace!(target: "rustls", %source, "{}", record.args())
+                }
+            }
+        } else {
+            self.0.log(record);
+        }
+    }
+
+    fn flush(&self) {}
 }
 
 fn serve(settings: ServerSettings) -> Result<(), ServerError> {

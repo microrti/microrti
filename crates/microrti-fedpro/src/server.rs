@@ -33,7 +33,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -190,6 +190,40 @@ struct Shared {
     sessions: Mutex<BTreeMap<u64, mpsc::UnboundedSender<SessionCommand>>>,
     shutdown: watch::Sender<bool>,
     random: &'static dyn rustls::crypto::SecureRandom,
+    handshake_failures: Mutex<HandshakeFailures>,
+}
+
+/// How long the same failed TLS handshake from the same address is not reported again at `info`.
+const HANDSHAKE_FAILURE_QUIET: Duration = Duration::from_secs(60);
+
+/// How many failed TLS handshakes [`HandshakeFailures`] remembers.
+const HANDSHAKE_FAILURES_KEPT: usize = 64;
+
+/// The failed TLS handshakes reported at `info` in the last [`HANDSHAKE_FAILURE_QUIET`], by address of the
+/// peer and error. A client repeats its connection attempts at session start-up (Figure 27, INIT-1): the
+/// operator is told once, the repetitions are `debug` lines. Bounded, the oldest first forgotten.
+#[derive(Default)]
+struct HandshakeFailures {
+    reported: BTreeMap<(IpAddr, String), Instant>,
+}
+
+impl HandshakeFailures {
+    /// Is this failure the first of its kind from this address in the quiet period? It is then remembered.
+    fn first(&mut self, peer: IpAddr, error: String, now: Instant) -> bool {
+        self.reported
+            .retain(|_, reported| now.saturating_duration_since(*reported) < HANDSHAKE_FAILURE_QUIET);
+        if self.reported.contains_key(&(peer, error.clone())) {
+            return false;
+        }
+        if self.reported.len() >= HANDSHAKE_FAILURES_KEPT
+            && let Some(oldest) =
+                self.reported.iter().min_by_key(|(_, reported)| **reported).map(|(key, _)| key.clone())
+        {
+            self.reported.remove(&oldest);
+        }
+        self.reported.insert((peer, error), now);
+        true
+    }
 }
 
 impl Shared {
@@ -276,6 +310,7 @@ impl Server {
             sessions: Mutex::new(BTreeMap::new()),
             shutdown,
             random: rustls::crypto::ring::default_provider().secure_random,
+            handshake_failures: Mutex::default(),
         };
         Ok(Server {
             config: Arc::new(config),
@@ -398,8 +433,19 @@ async fn handle_connection(incoming: Incoming, context: ServerContext) {
         }
         Ok(Err(HandshakeError::Tls(error))) => {
             // A federate that does not trust the certificate, or that does not speak TLS. A peer that
-            // only opens and closes the connection (a port scan) is not reported here.
-            info!(%peer, %transport, %error, "TLS handshake failed; connection dropped");
+            // only opens and closes the connection (a port scan) is not reported here, and the attempts
+            // that repeat a failure are reported once.
+            let first = context
+                .shared
+                .handshake_failures
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .first(peer.ip(), error.to_string(), Instant::now());
+            if first {
+                info!(%peer, %transport, %error, "TLS handshake failed; connection dropped");
+            } else {
+                debug!(%peer, %transport, %error, repeated = true, "TLS handshake failed; connection dropped");
+            }
             return;
         }
         Ok(Err(HandshakeError::Other(error))) => {
@@ -1016,4 +1062,39 @@ fn internal_error(details: &str) -> CallResponse {
     let exception =
         ExceptionData { exception_name: "RTIinternalError".to_owned(), details: details.to_owned() };
     CallResponse { call_response: Some(Alternative::ExceptionData(exception)) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_tls_handshake_is_reported_once_per_address_and_error_in_the_quiet_period() {
+        let mut failures = HandshakeFailures::default();
+        let start = Instant::now();
+        let at = |seconds: u64| start + Duration::from_secs(seconds);
+        let (here, there) = (IpAddr::from([127, 0, 0, 1]), IpAddr::from([10, 0, 0, 2]));
+        let plain = || "TLS handshake: received corrupt message".to_owned();
+
+        assert!(failures.first(here, plain(), at(0)));
+        // The repeated attempts of the same client.
+        assert!(!failures.first(here, plain(), at(0)));
+        assert!(!failures.first(here, plain(), at(59)));
+        // Another failure, another address.
+        assert!(failures.first(here, "TLS handshake: received fatal alert".to_owned(), at(1)));
+        assert!(failures.first(there, plain(), at(1)));
+        // Once the quiet period is over, the operator is told again.
+        assert!(failures.first(here, plain(), at(60)));
+        assert!(!failures.first(here, plain(), at(61)));
+
+        // Bounded: the oldest failure is forgotten first.
+        let mut failures = HandshakeFailures::default();
+        for number in 0..HANDSHAKE_FAILURES_KEPT as u64 + 10 {
+            assert!(failures.first(here, format!("error {number}"), at(number / 10)));
+            assert!(failures.reported.len() <= HANDSHAKE_FAILURES_KEPT);
+        }
+        assert!(failures.first(here, "error 0".to_owned(), at(8)), "forgotten");
+        let last = format!("error {}", HANDSHAKE_FAILURES_KEPT + 9);
+        assert!(!failures.first(here, last, at(8)), "remembered");
+    }
 }

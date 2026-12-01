@@ -768,6 +768,10 @@ mod child_process {
         assert!(!has_line(&["federate=Monitor"]), "the type is not a name:\n{log}");
     }
 
+    /// A TLS record that holds the alert `user_canceled` at the level `warning`, in plain text as an alert
+    /// before the handshake is.
+    const USER_CANCELED_ALERT: [u8; 7] = [21, 3, 3, 0, 2, 1, 90];
+
     #[test]
     fn refused_credentials_and_failed_tls_handshakes_are_logged_with_the_peer() {
         let password = TempFile::new("password", "secret\n");
@@ -814,6 +818,20 @@ mod child_process {
         let failed = log.line_with(&["TLS handshake failed", &plain_peer]);
         assert!(failed.contains(" INFO ") && failed.contains("transport=tls"), "{failed}");
         drop(plain);
+        // Its next attempts, and those of a Federate Protocol client that retries the start of its
+        // session over plain TCP (Figure 27, INIT-1), are told once: debug lines.
+        let mut again = TcpStream::connect(tls_addr).unwrap();
+        let again_peer = format!("peer={} ", again.local_addr().unwrap());
+        again.write_all(&[0; 24]).unwrap();
+        let repeated = log.line_with(&["TLS handshake failed", &again_peer]);
+        assert!(repeated.contains("DEBUG ") && repeated.contains("repeated=true"), "{repeated}");
+        drop(again);
+        let plain_client =
+            Connect::to(&format!("tcp://{tls_addr}")).setting("FED_TIMEOUT_CONNECT", 5).connect();
+        assert_eq!(
+            plain_client.err().expect("no session over plain TCP").kind,
+            ExceptionKind::ConnectionFailed
+        );
 
         // A federate that does not trust the certificate of the RTI.
         let stranger = TestCertificate::generate().trust_anchor_file();
@@ -827,11 +845,29 @@ mod child_process {
         let alert = log.line_with(&["TLS handshake failed", "alert"]);
         assert!(alert.contains(" INFO ") && alert.contains("peer=127.0.0.1:"), "{alert}");
 
+        // A client that sends the warning alert `user_canceled` (as some do before they close): rustls
+        // reports it, in builds with debug assertions only, and the RTI logs that at debug.
+        let mut canceling = TcpStream::connect(tls_addr).unwrap();
+        canceling.write_all(&USER_CANCELED_ALERT).unwrap();
+        if cfg!(debug_assertions) {
+            let canceled = log.line_with(&["UserCanceled"]);
+            assert!(
+                canceled.contains("DEBUG rustls: ") && canceled.contains("source=rustls::"),
+                "{canceled}"
+            );
+        }
+        drop(canceling);
+
         let pid = child.0.id().to_string();
         assert!(Command::new("kill").args(["-TERM", &pid]).status().expect("send SIGTERM").success());
         assert!(child.wait().success());
         let text = log.text();
         assert_eq!(text.matches("authorization refused").count(), 2, "{text}");
+        assert!(!text.lines().any(|line| line.contains("rustls") && !line.contains("DEBUG ")), "{text}");
+        // One line at info for the plain connections, one for the federate that distrusts the RTI.
+        let failures = text.lines().filter(|line| line.contains("TLS handshake failed"));
+        assert_eq!(failures.clone().filter(|line| line.contains(" INFO ")).count(), 2, "{text}");
+        assert!(failures.filter(|line| line.contains("repeated=true")).count() >= 2, "{text}");
         assert!(!text.lines().any(|line| line.contains(&scan_peer) && !line.contains("DEBUG ")), "{text}");
     }
 
