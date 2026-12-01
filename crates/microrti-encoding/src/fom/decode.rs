@@ -260,16 +260,24 @@ impl TypeTable {
             let (name, value) = match alternative {
                 Some(alternative) => {
                     let value = match alternative.node {
-                        Some(alternative_node) => Some(
-                            self.decode(alternative_node, window.reader())
-                                .map_err(|fail| fail.inside(alternative.segment()))?,
-                        ),
-                        None => None,
+                        Some(alternative_node) => {
+                            let value = self
+                                .decode(alternative_node, window.reader())
+                                .map_err(|fail| fail.inside(alternative.segment()))?;
+                            let end = window.reader().position();
+                            window
+                                .finish()
+                                .map_err(|error| Fail::decoder(end, error).inside(alternative.segment()))?;
+                            Some(value)
+                        }
+                        // No data here, but octets arrive: another FOM module gives this enumerator an
+                        // alternative (annex C merges them). They are kept as they are, as by the typed
+                        // layer and the dynamic container.
+                        None => {
+                            let octets = window.into_bytes();
+                            (!octets.is_empty()).then_some(Value::Raw(octets))
+                        }
                     };
-                    let end = window.reader().position();
-                    window
-                        .finish()
-                        .map_err(|error| Fail::decoder(end, error).inside(alternative.segment()))?;
                     (alternative.name.clone(), value)
                 }
                 // An alternative this FDD does not define: its octets are kept as they are.

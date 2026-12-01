@@ -1400,6 +1400,42 @@ fn extendable_alternatives_added_by_other_modules() {
     assert_eq!(dynamic.to_bytes(), Ok(vec![3, 0, 0, 0, 0, 0, 0, 0]));
 }
 
+/// The same in the FOM codec, for an enumerator that a row without data names and for one that no row
+/// names: the octets are kept as raw data and passed on, as in the typed layer and the dynamic container.
+#[cfg(feature = "fom")]
+#[test]
+fn extendable_alternatives_added_by_other_modules_in_the_fom_codec() {
+    let codec = Tables::default()
+        .enumerated("Choice", "HLAoctet", &[("F", &[1]), ("P", &[2]), ("N", &[3]), ("Q", &[4])])
+        .variant(
+            "Open",
+            "HLAextendableVariantRecord",
+            "Choice",
+            &[("F", "Float", "HLAfloat32LE"), ("N", "", "")],
+        )
+        .codec();
+    let extended = [3, 0, 0, 0, 0, 0, 0, 2, 7, 8];
+    let passed = Value::variant(Enumerator::new("N", 3), Some(Value::raw([7u8, 8])));
+    both_ways(&codec, "Open", &passed, &extended);
+    let plain = Value::variant(Enumerator::new("N", 3), None);
+    both_ways(&codec, "Open", &plain, &[3, 0, 0, 0, 0, 0, 0, 0]);
+    let unnamed = Value::variant(Enumerator::new("Q", 4), Some(Value::raw([7u8, 8])));
+    both_ways(&codec, "Open", &unnamed, &[4, 0, 0, 0, 0, 0, 0, 2, 7, 8]);
+    // Only raw octets can be passed on.
+    let typed = Value::variant(Enumerator::new("N", 3), Some(Value::from(1)));
+    assert!(matches!(codec.encode("Open", &typed).unwrap_err().reason(), Some(Reason::Alternative { .. })));
+
+    // The three layers agree on these octets.
+    assert_eq!(
+        decode_from_slice_strict::<Example3>(&extended),
+        Ok(Example3::Unknown { discriminant: HLAoctet(3), data: vec![7, 8] })
+    );
+    let mut dynamic = HLAextendableVariantRecord::new(HLAoctet(0));
+    dynamic.set_empty_variant(HLAoctet(3)).unwrap();
+    dynamic.decode_slice_strict(&extended).unwrap();
+    assert_eq!(dynamic.unknown_alternative(), Some(&[7u8, 8][..]));
+}
+
 /// A data element of octet boundary 16, which no predefined representation has.
 #[derive(Debug, Clone, PartialEq, Default)]
 struct Aligned16(u8);

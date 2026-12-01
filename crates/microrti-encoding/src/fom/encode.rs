@@ -408,6 +408,24 @@ impl TypeTable {
             return put_extendable(enumeration.repr, bits, octets, writer);
         };
 
+        if info.extendable && alternative.node.is_none() {
+            // An alternative without data here; octets that another module's alternative brought along
+            // when the value was decoded are passed on.
+            let octets: &[u8] = match &variant.value {
+                None => &[],
+                Some(Value::Raw(octets) | Value::Bytes(octets)) => octets,
+                Some(other) => {
+                    let detail = format!(
+                        "the discriminant {given} of {} carries no value here: only raw bytes can be passed \
+                         on, not {}",
+                        node.name,
+                        other.kind()
+                    );
+                    return Err(alternative_error(writer, detail));
+                }
+            };
+            return put_extendable(enumeration.repr, bits, octets, writer);
+        }
         let content = match (alternative.node, &variant.value) {
             (Some(alternative_node), Some(content)) => Some((alternative_node, content)),
             (None, None) => None,
