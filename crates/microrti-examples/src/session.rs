@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, ValueEnum};
+use microrti_client::fedpro::FedProOptions;
 use microrti_client::{
     Callback, CallbackFn, CallbackModel, Credentials, ExceptionKind, FomModule, RtiAmbassador,
     RtiConfiguration,
@@ -106,6 +107,11 @@ impl ConnectOptions {
             Ok(())
         });
         let configuration = self.configuration();
+        // The RTI connects in spite of a setting it cannot parse (4.2) and says so in its result; a tool
+        // rather refuses a typing error of its command line, before it connects.
+        FedProOptions::new()
+            .apply_settings(configuration.additional_settings())
+            .map_err(|error| anyhow!("unusable --setting: {error}"))?;
         let connected = match &self.password {
             Some(password) => rti.connect_with_configuration_and_credentials(
                 federate,

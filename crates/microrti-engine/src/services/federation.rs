@@ -99,9 +99,14 @@ fn connect_service(
     Ok(configuration_result(configuration))
 }
 
-/// Reports which parts of the `RtiConfiguration` argument were used: none. The engine has a single
-/// configuration (the one it was created with), it is already reached when the request arrives, and it
-/// has no additional settings.
+/// Reports which parts of the `RtiConfiguration` argument the RTI used: none. The engine has a single
+/// configuration (the one it was created with) and no additional settings.
+///
+/// The RTI address is how the federate side reaches the RTI (4.2: it locates the other parts of the
+/// RTI); the engine has nothing to locate with it, and whether the federate side used it is for the
+/// federate side to tell: `microrti-client` completes this result. No note about it, then. For the same
+/// reason the settings of the federate side (keys `FED_` and `TLS_`, see `microrti_core::settings`) are
+/// not reported as ignored: only the other keys are named, never their values.
 fn configuration_result(configuration: Option<&RtiConfiguration>) -> ConfigurationResult {
     let mut notes = Vec::new();
     if let Some(configuration) = configuration {
@@ -111,13 +116,15 @@ fn configuration_result(configuration: Option<&RtiConfiguration>) -> Configurati
                 configuration.configuration_name
             ));
         }
-        if !configuration.rti_address.is_empty() {
-            notes.push(
-                "the RTI address is not used: the federate is already connected to this RTI".to_owned(),
-            );
-        }
-        if !configuration.additional_settings.is_empty() {
-            notes.push("additional settings are not supported and were ignored".to_owned());
+        let ignored: Vec<String> = microrti_core::settings::entries(&configuration.additional_settings)
+            .filter(|setting| !setting.is_federate_side())
+            .map(|setting| match setting.key {
+                Some(key) if !key.is_empty() => key.to_owned(),
+                _ => format!("line {}", setting.line),
+            })
+            .collect();
+        if !ignored.is_empty() {
+            notes.push(format!("additional settings ignored by the RTI: {}", ignored.join(", ")));
         }
     }
     ConfigurationResult {

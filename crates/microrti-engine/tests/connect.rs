@@ -55,9 +55,18 @@ fn connect_with_configuration_reports_what_was_used() {
     assert!(!result.configuration_used, "there is no configuration named Lab");
     assert!(!result.address_used);
     assert_eq!(result.additional_settings_result_code, SettingsIgnored as i32);
-    for part in ["'Lab'", "default configuration", "RTI address", "additional settings"] {
-        assert!(result.message.contains(part), "{part} missing in: {}", result.message);
-    }
+    assert_eq!(
+        result.message,
+        "no configuration named 'Lab': the default configuration is used; \
+         additional settings ignored by the RTI: crcHost"
+    );
+    // The value of a setting is never repeated, and the RTI address is the federate side's business: it
+    // reached the RTI with it (4.2), and the client library tells whether it did.
+    assert!(
+        !result.message.contains("10.0.0.1") && !result.message.contains("address"),
+        "{}",
+        result.message
+    );
     assert_connected(&conn);
 
     // An empty configuration is the default configuration: nothing to report.
@@ -72,7 +81,29 @@ fn connect_with_configuration_reports_what_was_used() {
     let request =
         proto::ConnectWithConfigurationRequest { rti_configuration: Some(configuration("", "", "x=1")) };
     let result = conn.call_ok(request).configuration_result.expect("configuration result");
-    assert_eq!(result.message, "additional settings are not supported and were ignored");
+    assert_eq!(result.message, "additional settings ignored by the RTI: x");
+
+    // The settings of the federate side (Table 32, and TLS) are not the RTI's to report: an address and
+    // only such settings leave nothing to say. Lines without key are named by their number.
+    for (settings, message) in [
+        ("FED_INT_HEART=5\n# comment\n\ntls_server_name = rti\n", ""),
+        ("FED_INT_HEART=5\r\ncolor=blue\nplain words\n=3\nFed_Timeout_Heart=9\n", "color, line 3, line 4"),
+    ] {
+        let conn = rti.open();
+        let request = proto::ConnectWithConfigurationRequest {
+            rti_configuration: Some(configuration("", "tcp://rti.example", settings)),
+        };
+        let result = conn.call_ok(request).configuration_result.expect("configuration result");
+        let expected = if message.is_empty() {
+            String::new()
+        } else {
+            format!("additional settings ignored by the RTI: {message}")
+        };
+        assert_eq!(result.message, expected, "{settings:?}");
+        assert!(!result.configuration_used && !result.address_used);
+        assert_eq!(result.additional_settings_result_code, SettingsIgnored as i32, "nothing is applied");
+        assert_connected(&conn);
+    }
 
     // A request without the configuration field connects with the default configuration.
     let conn = rti.open();

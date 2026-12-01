@@ -263,6 +263,15 @@ With `fedpro`, `RtiAmbassador::new()` reaches an RTI for the addresses `tcp://ho
 `fedpro::FedProOptions`, set in code on a `FedProConnector` or as `KEY=VALUE` lines in the additional
 settings of the `RtiConfiguration`: `FED_INT_HEART`, `FED_TIMEOUT_HEART`, `FED_TIMEOUT_RECONNECT`,
 `FED_INT_RECONNECT`, `FED_TIMEOUT_CONNECT` (seconds), `TLS_TRUST_ANCHORS` (PEM file), `TLS_SERVER_NAME`.
+The other lines are for the RTI, which receives the settings unchanged (`microrti_core::settings`).
+
+Seen from the federate, the link is part of the RTI. The `ConfigurationResult` of Connect (4.2) is the
+answer of the RTI completed by the ambassador with `RtiLink::configuration_usage`: the RTI address the
+link reached (or the scheme that chose its connector), the keys it applied, those it could not parse. A
+setting that cannot be parsed does not stop the connection (4.2): `SettingsFailedToParse`, except unusable
+trust anchors on `tls://` and `wss://`, which would silently drop the validation of the RTI certificate
+(`ConnectionFailed`). The engine answers for itself only: no named configurations, the address unused,
+the keys other than `FED_*` and `TLS_*` named as ignored.
 
 Faults: an RTI that cannot be reached at Connect is `ConnectionFailed`; a resumed session is invisible;
 a session lost for good gives `NotConnected` and the Connection Lost callback (4.4). Disconnect

@@ -113,8 +113,8 @@ pub use handles::{
     ObjectClassHandle, ObjectInstanceHandle, ParameterHandle, RegionHandle, TransportationTypeHandle,
 };
 pub use link::{
-    Connectors, LinkCallback, LinkError, LinkFactory, LinkState, RtiLink, global_connectors,
-    register_connector, register_default_connector,
+    ConfigurationUsage, Connectors, LinkCallback, LinkError, LinkFactory, LinkState, RtiLink,
+    global_connectors, register_connector, register_default_connector,
 };
 pub use microrti_core::{
     ExceptionKind, HLA_VERSION, LogicalTime, LogicalTimeInterval, RtiError, RtiResult, TimeKind,

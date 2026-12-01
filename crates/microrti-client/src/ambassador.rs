@@ -88,17 +88,20 @@ enum LinkSource {
 }
 
 impl LinkSource {
-    fn open(&self, configuration: &RtiConfiguration) -> Result<Arc<dyn RtiLink>, LinkError> {
+    /// Opens the link for `configuration`; the flag tells that the scheme of the RTI address chose the
+    /// connector.
+    fn open(&self, configuration: &RtiConfiguration) -> Result<(Arc<dyn RtiLink>, bool), LinkError> {
         match self {
-            LinkSource::Global => global_connectors().open(configuration),
-            LinkSource::Connectors(connectors) => connectors.open(configuration),
-            LinkSource::Factory(factory) => factory.open(configuration),
+            LinkSource::Global => global_connectors().open_selected(configuration),
+            LinkSource::Connectors(connectors) => connectors.open_selected(configuration),
+            LinkSource::Factory(factory) => factory.open(configuration).map(|link| (link, false)),
             LinkSource::Link(slot) => {
-                slot.lock().unwrap_or_else(PoisonError::into_inner).take().ok_or_else(|| {
+                let link = slot.lock().unwrap_or_else(PoisonError::into_inner).take().ok_or_else(|| {
                     LinkError::Unreachable(
                         "the link given to RtiAmbassador::with_link was already used".to_owned(),
                     )
-                })
+                })?;
+                Ok((link, false))
             }
         }
     }
@@ -696,7 +699,10 @@ impl RtiAmbassador {
 
     /// Connect service (4.2) with a configuration; wire message `ConnectWithConfigurationRequest`.
     ///
-    /// The RTI address of the configuration selects the connector that opens the link.
+    /// The RTI address of the configuration selects the connector that opens the link. The result is the
+    /// answer of the RTI completed with what the link did itself with the configuration (see
+    /// [`ConfigurationUsage`](crate::ConfigurationUsage)): with the Federate Protocol link, the RTI address
+    /// it reached and the settings `FED_*` and `TLS_*` it applied or could not parse.
     pub fn connect_with_configuration(
         &self,
         federate_ambassador: impl FederateAmbassador + Send + 'static,
@@ -810,7 +816,7 @@ impl RtiAmbassador {
         let connection_failed =
             |error: LinkError| RtiError::new(ExceptionKind::ConnectionFailed, error.to_string());
         let default_configuration = RtiConfiguration::default();
-        let link = self
+        let (link, address_chose_connector) = self
             .shared()
             .source
             .open(configuration.unwrap_or(&default_configuration))
@@ -832,8 +838,12 @@ impl RtiAmbassador {
             },
             Err(error) => Err(connection_failed(error)),
         };
+        // Seen from the federate, the link is part of the RTI (4.2): it completes the RTI's answer.
         match outcome.and_then(|result| ConfigurationResult::from_wire(result, &cx)) {
-            Ok(result) => Ok((link, result)),
+            Ok(result) => {
+                let result = link.configuration_usage().complete(result, address_chose_connector);
+                Ok((link, result))
+            }
             Err(error) => {
                 link.close();
                 Err(error)

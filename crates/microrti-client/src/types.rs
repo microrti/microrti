@@ -91,11 +91,11 @@ wire_enums! {
 
     /// Outcome of the additional settings passed to Connect (4.2).
     AdditionalSettingsResultCode {
-        /// The RTI did not look at the settings.
+        /// The RTI used none of the settings.
         SettingsIgnored,
-        /// The RTI could not parse the settings; the connection was made anyway.
+        /// The RTI could not parse a setting; the connection was made anyway.
         SettingsFailedToParse,
-        /// The RTI applied the settings.
+        /// The RTI applied settings; the message names any it ignored.
         SettingsApplied,
     }
 
@@ -306,13 +306,17 @@ impl RtiConfiguration {
 }
 
 /// What the RTI did with the [`RtiConfiguration`] passed to Connect (4.2).
+///
+/// The RTI includes the federate side of it: the RTI ambassador completes the answer of the RTI with what
+/// its link did (see [`ConfigurationUsage`](crate::ConfigurationUsage)).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ConfigurationResult {
     /// The named configuration was found and used.
     pub configuration_used: bool,
-    /// The RTI address was used.
+    /// The RTI address was used (rather than the default address).
     pub address_used: bool,
-    /// What happened to the additional settings.
+    /// What happened to the additional settings: `SettingsFailedToParse` when one could not be parsed,
+    /// else `SettingsApplied` when one was applied, else `SettingsIgnored`. The message names them.
     pub additional_settings_result_code: AdditionalSettingsResultCode,
     /// Human readable details, possibly empty.
     pub message: String,

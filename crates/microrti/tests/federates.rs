@@ -745,8 +745,7 @@ fn an_rti_that_cannot_be_reached_is_a_failed_connection() {
         Connect::to(&format!("ws://127.0.0.1:{silent_port}/fedpro")).setting("FED_TIMEOUT_CONNECT", 0.2),
         Connect::to("carrier-pigeon://rti.example"),
         Connect::to("tcp://127.0.0.1:notaport"),
-        Connect::to(&good).setting("FED_TIMEOUT_HEART", "never"),
-        Connect::to(&good).setting("FED_NO_SUCH_SETTING", 1),
+        // Settings that cannot be parsed do not stop the connection (4.2): see `connect.rs`.
         // A listener of another transport: the session cannot be established.
         Connect::to(&rti.address(TransportKind::Tls).replace("tls://", "tcp://"))
             .setting("FED_TIMEOUT_CONNECT", 0.5),
