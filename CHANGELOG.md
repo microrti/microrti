@@ -7,6 +7,19 @@ for what counts as a breaking change.
 
 ## [Unreleased]
 
+### Changed
+
+- The automatic resign directive of a federation execution whose FOM modules leave it unspecified is now
+  CancelThenDeleteThenDivest, as IEEE 1516.2-2025 4.13.3 requires (it was No Action): a lost federate's
+  object instances are deleted unless a module or the federate chooses another directive.
+- FOM modules are checked against more rules of IEEE 1516.2-2025 and rejected with InvalidFOM (a defect of
+  the module itself) or InconsistentFOM (a defect with the other modules or the current FDD): naming rules
+  of 3.3.1 for every defined name, the value when unspecified of a dimension within its upper bound, update
+  rates greater than zero, enumerator values that are integers within the representation and map to one
+  enumerator, array cardinalities, discriminant sets of variant records, the kinds of the data types a
+  data type refers to, the referenced attribute of reference data types, and an interaction class with a
+  publish/subscribe indicator but without transportation and order.
+
 ## [0.1.2] - 2026-12-01
 
 ### Fixed
