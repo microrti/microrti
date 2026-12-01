@@ -381,8 +381,15 @@ impl TypeTable {
 
         let Some(alternative) = alternative else {
             if !info.extendable {
-                let detail = format!("the discriminant {given} selects no alternative of {}", node.name);
-                return Err(alternative_error(writer, detail));
+                // An enumerator that no alternative names: the discriminant alone, without padding
+                // (4.14.10.2). Numbers that are no enumerator were refused above.
+                if variant.value.is_some() {
+                    let detail = format!("the discriminant {given} of {} carries no value", node.name);
+                    return Err(alternative_error(writer, detail));
+                }
+                writer.align(node.boundary);
+                put_bits(enumeration.repr, bits, writer);
+                return Ok(());
             }
             // An alternative this FDD does not define: its octets are passed on as they are.
             let octets: &[u8] = match &variant.value {

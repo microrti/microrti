@@ -53,9 +53,14 @@
 //! included, are those of the typed layer of this crate; `HLAextendableVariantRecord` uses the layout of
 //! the [`extendable`](crate::extendable) module.
 //!
-//! Decoding is lenient where the octets are well formed but the value is outside the FOM: a number that
-//! is no enumerator becomes an `Enum` without name, an element count outside the cardinality range of a
-//! variable array is accepted. Encoding rejects both. Encoding accepts the obvious substitutes: an
+//! IEEE 1516.2 says how values are laid out, not what a receiver does with octets that break the rules.
+//! Decoding refuses what breaks the layout (padding that is not zero, a negative count or length, an
+//! alternative that does not fill its announced length, a discriminant of an `HLAvariantRecord` that
+//! is no enumerator and has no `HLAother`), and is lenient where the octets are well formed but the
+//! value is outside the FOM: a number that is no enumerator becomes an `Enum` without name, an element
+//! count outside the cardinality range of a variable array is accepted. Encoding rejects both. An
+//! enumerator that no alternative of an `HLAvariantRecord` names is the discriminant alone (4.14.10.2):
+//! a `Variant` without alternative and without value. Encoding accepts the obvious substitutes: an
 //! enumerator given as a name (`String`) or a number (`Integer`), an integer where a float or an octet
 //! is needed, a one-character string for a character, record fields in any order.
 //!

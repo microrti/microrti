@@ -285,6 +285,16 @@ impl TypeTable {
         }
 
         let Some(alternative) = alternative else {
+            // An enumerator that no alternative names is the discriminant alone (4.14.10.2). A number
+            // that is no enumerator is no value of the discriminant type (4.14.5); the clauses say
+            // nothing of a receiver that finds one, and it is refused.
+            if entry.is_some() {
+                return Ok(Value::Variant(Box::new(VariantValue {
+                    discriminant,
+                    alternative: None,
+                    value: None,
+                })));
+            }
             let detail = format!("the discriminant {discriminant} selects no alternative of {}", node.name);
             return Err(Fail::new(at, Reason::Alternative { detail }));
         };

@@ -1107,3 +1107,93 @@ fn fixed_record_example_of_4_14_10_1_in_the_fom_codec() {
         Value::record([("C", Value::from(-2.5)), ("B", Value::Bool(true)), ("A", Value::Octet(0xab))]);
     both_ways(&codec, "Reverse", &reverse, &float_boolean_octet_octets());
 }
+
+// ---------------------------------------------------------------------------------------------------
+// 4.14.10.2: HLAvariantRecord
+// ---------------------------------------------------------------------------------------------------
+
+hla_fixed_record! {
+    #[derive(Default)]
+    struct TwoOctets {
+        first: HLAoctet,
+        second: HLAoctet,
+    }
+}
+
+hla_variant_record! {
+    /// The example of 4.14.10.2, with a third enumerator that has no alternative.
+    enum Example2: HLAoctet {
+        Integer(HLAinteger32BE) = HLAoctet(1),
+        Pair(TwoOctets) = HLAoctet(2),
+        Nothing = HLAoctet(3),
+    }
+}
+
+/// Equation (2): V is the largest octet boundary of the alternatives, 4, so P = 3 whichever alternative is
+/// active; nothing after the discriminant when no alternative applies, nothing after the alternative.
+#[test]
+fn variant_record_example_of_4_14_10_2() {
+    check(Example2::Integer(HLAinteger32BE(0x0102_0304)), &[1, 0, 0, 0, 1, 2, 3, 4]);
+    check(Example2::Pair(TwoOctets { first: HLAoctet(5), second: HLAoctet(6) }), &[2, 0, 0, 0, 5, 6]);
+    check(Example2::Nothing, &[3]);
+    assert_eq!(Example2::OCTET_BOUNDARY, 4);
+    assert!(matches!(
+        decode_from_slice::<Example2>(&[2, 0, 0, 1, 5, 6]),
+        Err(DecoderError::NonZeroPadding { .. })
+    ));
+
+    let mut dynamic = HLAvariantRecord::new(HLAoctet(0));
+    dynamic.set_variant(HLAoctet(1), HLAinteger32BE(0x0102_0304)).unwrap();
+    dynamic.set_variant(HLAoctet(2), HLAfixedRecord::new().with(HLAoctet(5)).with(HLAoctet(6))).unwrap();
+    dynamic.set_empty_variant(HLAoctet(3)).unwrap();
+    let blank = || {
+        let mut blank = HLAvariantRecord::new(HLAoctet(0));
+        blank.set_variant(HLAoctet(1), HLAinteger32BE(0)).unwrap();
+        blank.set_variant(HLAoctet(2), HLAfixedRecord::new().with(HLAoctet(0)).with(HLAoctet(0))).unwrap();
+        blank.set_empty_variant(HLAoctet(3)).unwrap();
+        blank
+    };
+    check_dynamic(&dynamic, blank(), &[3]);
+    dynamic.set_discriminant(HLAoctet(2)).unwrap();
+    check_dynamic(&dynamic, blank(), &[2, 0, 0, 0, 5, 6]);
+    dynamic.set_discriminant(HLAoctet(1)).unwrap();
+    check_dynamic(&dynamic, blank(), &[1, 0, 0, 0, 1, 2, 3, 4]);
+}
+
+/// 3.30: the same through the FOM codec. An enumerator that no alternative names, without HLAother, is
+/// encoded as the discriminant alone; inside a record, the next field follows it directly.
+#[cfg(feature = "fom")]
+#[test]
+fn variant_record_example_of_4_14_10_2_in_the_fom_codec() {
+    let codec = Tables::default()
+        .enumerated("Choice", "HLAoctet", &[("I", &[1]), ("P", &[2]), ("N", &[3])])
+        .record("TwoOctets", &[("First", "HLAoctet"), ("Second", "HLAoctet")])
+        .variant(
+            "Example",
+            "HLAvariantRecord",
+            "Choice",
+            &[("I", "Integer", "HLAinteger32BE"), ("P", "Pair", "TwoOctets")],
+        )
+        .record("Framed", &[("Variant", "Example"), ("Tail", "HLAoctet")])
+        .codec();
+    assert_eq!(codec.octet_boundary("Example"), Some(4));
+    let integer = Value::variant_named(Enumerator::new("I", 1), "Integer", 0x0102_0304);
+    both_ways(&codec, "Example", &integer, &[1, 0, 0, 0, 1, 2, 3, 4]);
+    let pair = Value::record([("First", Value::Octet(5)), ("Second", Value::Octet(6))]);
+    let pair = Value::variant_named(Enumerator::new("P", 2), "Pair", pair);
+    both_ways(&codec, "Example", &pair, &[2, 0, 0, 0, 5, 6]);
+    let nothing = Value::variant(Enumerator::new("N", 3), None);
+    both_ways(&codec, "Example", &nothing, &[3]);
+    assert_eq!(codec.encode("Example", &Value::variant("N", None)), Ok(vec![3]));
+
+    let framed = |variant: Value| Value::record([("Variant", variant), ("Tail", Value::Octet(9))]);
+    both_ways(&codec, "Framed", &framed(nothing.clone()), &[3, 9]);
+    both_ways(&codec, "Framed", &framed(pair), &[2, 0, 0, 0, 5, 6, 9]);
+
+    // An enumerator without alternative carries no value, and a number that is no enumerator is refused.
+    let error = codec.encode("Example", &Value::variant("N", Some(Value::Octet(1)))).unwrap_err();
+    assert!(matches!(error.reason(), Some(Reason::Alternative { .. })), "{error}");
+    assert!(codec.encode("Example", &Value::variant(Enumerator::numbered(4), None)).is_err());
+    let error = codec.decode("Example", &[4]).unwrap_err();
+    assert!(matches!(error.reason(), Some(Reason::Alternative { .. })), "{error}");
+}
