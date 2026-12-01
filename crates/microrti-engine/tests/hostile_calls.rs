@@ -22,7 +22,7 @@ use common::*;
 use fuzz::{Campaign, Rng, mutate};
 use protox::prost::Message as _;
 use protox::prost_reflect::{
-    DescriptorPool, DynamicMessage, FieldDescriptor, Kind, MessageDescriptor, Value,
+    DescriptorPool, DynamicMessage, FieldDescriptor, Kind, MessageDescriptor, ReflectMessage, Value,
 };
 
 const PACKAGE: &str = "rti1516_2025.fedpro";
@@ -146,8 +146,49 @@ fn string(rng: &mut Rng, field: &str) -> String {
     rng.pick(pool).to_string()
 }
 
-/// The wire form of a handle: mostly a small number of the right width.
-fn handle(rng: &mut Rng, message: &str) -> Vec<u8> {
+/// Handles seen in responses and callbacks, by message name (`ObjectInstanceHandle`...), the latest last.
+type Pool = std::collections::BTreeMap<String, Vec<Vec<u8>>>;
+
+/// Adds the handles inside `message` to the pool.
+fn harvest(pool: &mut Pool, message: &DynamicMessage) {
+    for (_, value) in message.fields() {
+        harvest_value(pool, value);
+    }
+}
+
+fn harvest_value(pool: &mut Pool, value: &Value) {
+    match value {
+        Value::Message(message) => {
+            let name = message.descriptor().name().to_owned();
+            if name.ends_with("Handle") {
+                if let Some(data) = message.get_field_by_name("data")
+                    && let Value::Bytes(bytes) = data.as_ref()
+                {
+                    let seen = pool.entry(name).or_default();
+                    if !seen.iter().any(|known| known.as_slice() == bytes.as_ref()) {
+                        seen.push(bytes.to_vec());
+                        if seen.len() > 64 {
+                            seen.remove(0);
+                        }
+                    }
+                }
+            } else {
+                harvest(pool, message);
+            }
+        }
+        Value::List(items) => items.iter().for_each(|item| harvest_value(pool, item)),
+        _ => {}
+    }
+}
+
+/// The wire form of a handle: one the RTI has handed out, or a small number of the right width.
+fn handle(rng: &mut Rng, pool: &Pool, message: &str) -> Vec<u8> {
+    if let Some(seen) = pool.get(message)
+        && !seen.is_empty()
+        && rng.one_in(2)
+    {
+        return rng.pick(seen).clone();
+    }
     let width = match message {
         "ObjectInstanceHandle" | "RegionHandle" | "MessageRetractionHandle" => 8,
         _ => 4,
@@ -199,6 +240,7 @@ fn bytes_field(rng: &mut Rng, field: &str) -> Vec<u8> {
 
 struct Generator {
     rng: Rng,
+    pool: Pool,
 }
 
 impl Generator {
@@ -206,8 +248,11 @@ impl Generator {
         let mut message = DynamicMessage::new(descriptor.clone());
         let name = descriptor.name();
         if name.ends_with("Handle") || name == "LogicalTime" || name == "LogicalTimeInterval" {
-            let data =
-                if name.ends_with("Handle") { handle(&mut self.rng, name) } else { time(&mut self.rng) };
+            let data = if name.ends_with("Handle") {
+                handle(&mut self.rng, &self.pool, name)
+            } else {
+                time(&mut self.rng)
+            };
             if !self.rng.one_in(40) {
                 message.set_field_by_name("data", Value::Bytes(data.into()));
             }
@@ -316,13 +361,18 @@ fn hostile_service_requests_never_panic_and_the_rti_goes_on() {
     let pool = schema();
     let call_request =
         pool.get_message_by_name(&format!("{PACKAGE}.CallRequest")).expect("CallRequest in the schema");
+    let call_response =
+        pool.get_message_by_name(&format!("{PACKAGE}.CallResponse")).expect("CallResponse in the schema");
+    let callback_request = pool
+        .get_message_by_name(&format!("{PACKAGE}.CallbackRequest"))
+        .expect("CallbackRequest in the schema");
     let alternatives = call_request.oneofs().next().expect("the oneof of CallRequest").fields().count();
     assert!(alternatives > 150, "{alternatives} services in the schema");
     let mut answered = 0usize;
     let mut exceptions = 0usize;
     let mut slowest = Duration::ZERO;
     let report = Campaign::new("engine-calls", 60).run(|rng, _| {
-        let mut generator = Generator { rng: Rng::new(rng.next_u64()) };
+        let mut generator = Generator { rng: Rng::new(rng.next_u64()), pool: Pool::new() };
         let mut rti = Rti::new(RtiConfig::default());
         rti.set_snapshot_store(Box::new(microrti_engine::MemorySnapshotStore::new()));
         // Three joined federates, a connected one and one that is not connected.
@@ -370,6 +420,11 @@ fn hostile_service_requests_never_panic_and_the_rti_goes_on() {
                     let started = Instant::now();
                     let response = rti.call(conn, request);
                     slowest = slowest.max(started.elapsed());
+                    if let Ok(dynamic) =
+                        DynamicMessage::decode(call_response.clone(), response.encode_to_vec().as_slice())
+                    {
+                        harvest(&mut generator.pool, &dynamic);
+                    }
                     let response = response.call_response.expect("a response with content");
                     answered += 1;
                     exceptions += usize::from(exception_of(&response).is_some());
@@ -377,7 +432,15 @@ fn hostile_service_requests_never_panic_and_the_rti_goes_on() {
             }
             for ready in rti.take_ready() {
                 let index = conns.iter().position(|c| *c == ready).expect("a connection of the case");
-                delivered[index] += rti.take_callbacks(ready).len() as u64;
+                let callbacks = rti.take_callbacks(ready);
+                delivered[index] += callbacks.len() as u64;
+                for callback in callbacks {
+                    let encoded = callback.encode_to_vec();
+                    if let Ok(dynamic) = DynamicMessage::decode(callback_request.clone(), encoded.as_slice())
+                    {
+                        harvest(&mut generator.pool, &dynamic);
+                    }
+                }
             }
         }
         assert!(slowest < SLOW, "a service took {slowest:?}");
