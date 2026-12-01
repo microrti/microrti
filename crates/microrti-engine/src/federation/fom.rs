@@ -12,8 +12,9 @@
 //! I/O. Any other scheme is answered with `CouldNotOpenFOM` / `CouldNotOpenMIM`.
 //!
 //! Exceptions: no designator at all, an unsupported URL and a file that cannot be opened are
-//! `CouldNotOpen...`; a file that cannot be read, an archive that is not a Zip archive or holds no file,
-//! and content beyond [`MAX_MODULE_SIZE`] are `ErrorReading...`. Everything about the document itself
+//! `CouldNotOpen...`; a file that cannot be read, a path that names something else than a regular file
+//! (a directory, a named pipe, a device: never opened), an archive that is not a Zip archive or holds no
+//! file, and content beyond [`MAX_MODULE_SIZE`] are `ErrorReading...`. Everything about the document itself
 //! is decided by `microrti-fom`.
 
 use std::io::{Cursor, Read};
@@ -95,9 +96,24 @@ fn too_large() -> String {
 }
 
 /// Reads a module named by a `file:` URL or a plain path on the RTI host.
+///
+/// Only a regular file is read (*inferred*: 4.5.5 and 4.11.5 name the exceptions, not what a designator
+/// may name). A named pipe or a device is refused before it is opened, since opening a pipe waits for a
+/// writer and reading a device need not end, while every federate of the RTI waits for the engine. A
+/// directory was opened and failed to read before; it is refused the same way now, with the same
+/// exception.
 fn read_url(url: &str, role: ModuleRole) -> Result<ModuleSource, FomError> {
     let path = local_path(url).map_err(|reason| could_not_open(role, url, reason))?;
+    let not_regular = || error_reading(role, url, "not a regular file");
+    let metadata = std::fs::metadata(&path).map_err(|e| could_not_open(role, url, e.to_string()))?;
+    if !metadata.is_file() {
+        return Err(not_regular());
+    }
     let file = std::fs::File::open(&path).map_err(|e| could_not_open(role, url, e.to_string()))?;
+    // The path may have changed since it was examined: what was opened is examined again.
+    if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
+        return Err(not_regular());
+    }
     let mut content = Vec::new();
     file.take(MAX_MODULE_SIZE + 1)
         .read_to_end(&mut content)

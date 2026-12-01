@@ -256,6 +256,46 @@ fn module_that_cannot_be_read() {
     conn.expect_exception(create("F", zip_module("broken.xml", "<objectModel")), kind);
 }
 
+/// A URL or path that names a named pipe or a device is refused without being opened: opening a named
+/// pipe waits for a writer and reading a device may never end, and the engine would wait with every
+/// federate of the RTI behind it.
+#[cfg(unix)]
+#[test]
+fn a_module_that_is_not_a_regular_file_is_refused_without_waiting() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let directory = std::env::temp_dir().join(format!("microrti-fifo-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let pipe = directory.join("module.xml");
+    let _ = std::fs::remove_file(&pipe);
+    let made = std::process::Command::new("mkfifo").arg(&pipe).status().expect("run mkfifo");
+    assert!(made.success(), "mkfifo failed");
+    let pipe_text = pipe.display().to_string();
+    let (done, outcome) = mpsc::channel();
+    let urls =
+        [pipe_text.clone(), format!("file://{pipe_text}"), "/dev/null".to_owned(), "/dev/zero".to_owned()];
+    std::thread::spawn(move || {
+        let rti = TestRti::new();
+        let conn = rti.connect();
+        for url in urls {
+            let error = conn.call_err(create("F", url_module(&url)));
+            let _ = done.send((url, error));
+        }
+    });
+    for _ in 0..4 {
+        let Ok((url, error)) = outcome.recv_timeout(Duration::from_secs(10)) else {
+            // Free the thread that waits in the pipe before failing.
+            let _ = std::fs::OpenOptions::new().write(true).open(&pipe);
+            let _ = std::fs::remove_dir_all(&directory);
+            panic!("the RTI waits on a module that is not a regular file");
+        };
+        assert_eq!(error.kind, ExceptionKind::ErrorReadingFOM, "{url}: {}", error.message);
+        assert!(error.message.contains("not a regular file"), "{url}: {}", error.message);
+    }
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
 #[test]
 fn invalid_module() {
     let rti = TestRti::new();
