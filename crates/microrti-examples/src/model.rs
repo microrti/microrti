@@ -1,9 +1,10 @@
 //! The FOM modules of a federation execution, used to decode and encode attribute and parameter values.
 //!
 //! The RTI treats values as opaque octets. A tool that wants to show or build them needs the data types
-//! of the FOM: [`FomModel`] merges FOM module files with the standard MIM and looks the data type of an
-//! attribute or parameter up by class name and attribute or parameter name. Names, not handles: the
-//! handles of the RTI are opaque for a federate, the names are what the RTI and the FOM files share.
+//! of the FOM: [`FomModel`] merges FOM module files with the standard MIM, or reads the current FDD the
+//! RTI gives out (MOM attribute `HLAcurrentFDD`, 4.1.4.2), and looks the data type of an attribute or
+//! parameter up by class name and attribute or parameter name. Names, not handles: the handles of the
+//! RTI are opaque for a federate, the names are what the RTI and the FOM files share.
 //!
 //! # Text syntax of values
 //!
@@ -93,10 +94,40 @@ pub fn split_assignment(argument: &str) -> Result<(&str, &str)> {
     }
 }
 
+/// Where the data types of a [`FomModel`] come from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Origin {
+    /// FOM modules given to the tool (files or texts), merged with the standard MIM.
+    Modules,
+    /// The current FDD of a federation execution, as the RTI gives it out (MOM attribute
+    /// `HLAcurrentFDD`, 4.1.4.2).
+    CurrentFdd,
+}
+
+impl Origin {
+    /// What the model was made from, as the subject of a sentence.
+    pub fn describe(self) -> &'static str {
+        match self {
+            Origin::Modules => "the FOM modules given",
+            Origin::CurrentFdd => "the current FDD of the federation execution",
+        }
+    }
+
+    /// The start of a sentence saying that something is missing from the model: `the FOM modules given
+    /// define no` or `the current FDD of the federation execution defines no`.
+    pub fn defines_no(self) -> String {
+        match self {
+            Origin::Modules => format!("{} define no", self.describe()),
+            Origin::CurrentFdd => format!("{} defines no", self.describe()),
+        }
+    }
+}
+
 /// The merged FOM modules of a federation execution with a codec for their data types.
 pub struct FomModel {
     fdd: Fdd,
     codec: FomCodec,
+    origin: Origin,
 }
 
 impl fmt::Debug for FomModel {
@@ -115,7 +146,7 @@ impl FomModel {
         };
         let codec = FomCodec::new(&fdd)
             .map_err(|error| anyhow!("the data types of the FOM modules cannot be used: {error}"))?;
-        Ok(FomModel { fdd, codec })
+        Ok(FomModel { fdd, codec, origin: Origin::Modules })
     }
 
     /// Reads and merges FOM module files (OMT DIF XML).
@@ -134,6 +165,24 @@ impl FomModel {
         let module = parse_module(designator, content)
             .map_err(|error| anyhow!("cannot read the FOM module {designator}: {error}"))?;
         Self::from_modules(&[module])
+    }
+
+    /// A model of the current FDD of a federation execution: the XML document the RTI gives as the value
+    /// of the MOM attribute `HLAcurrentFDD` (4.1.4.2, Table 8 of 11.6). The document is read as one FOM
+    /// module; it holds the MIM it was built with, so merging it with the standard MIM adds nothing.
+    pub fn from_current_fdd(document: &str) -> Result<Self> {
+        const DESIGNATOR: &str = "HLAcurrentFDD";
+        let module = parse_module(DESIGNATOR, document.as_bytes())
+            .map_err(|error| anyhow!("the current FDD the RTI gave cannot be read: {error}"))?;
+        let mut model = Self::from_modules(&[module])
+            .map_err(|error| anyhow!("the current FDD the RTI gave cannot be used: {error:#}"))?;
+        model.origin = Origin::CurrentFdd;
+        Ok(model)
+    }
+
+    /// Where the data types come from.
+    pub fn origin(&self) -> Origin {
+        self.origin
     }
 
     /// The merged FDD.
@@ -180,7 +229,7 @@ impl FomModel {
 
     fn decode(&self, data_type: Option<&str>, octets: &[u8]) -> Decoded {
         let Some(data_type) = data_type else {
-            let reason = "the FOM modules given do not define its data type".to_owned();
+            let reason = format!("{} data type for it", self.origin.defines_no());
             return Decoded::Undecoded { octets: octets.to_vec(), reason };
         };
         match self.codec.decode(data_type, octets) {
@@ -265,7 +314,8 @@ mod tests {
         assert!(short.to_string().starts_with("0x0102 ("), "{short}");
 
         let unknown = model.decode_parameter("HLAinteractionRoot.Nothing", "X", &[7]);
-        assert!(matches!(&unknown, Decoded::Undecoded { reason, .. } if reason.contains("do not define")));
+        let expected = "the FOM modules given define no data type for it";
+        assert!(matches!(&unknown, Decoded::Undecoded { reason, .. } if reason == expected), "{unknown:?}");
     }
 
     #[test]
@@ -274,6 +324,30 @@ mod tests {
         assert_eq!(split_assignment("Empty=").unwrap(), ("Empty", ""));
         assert!(split_assignment("NoValue").is_err());
         assert!(split_assignment("=x").is_err());
+    }
+
+    #[test]
+    fn the_current_fdd_of_a_federation_execution_is_a_model_of_its_own() {
+        // The document the RTI gives as HLAcurrentFDD is what `Fdd::to_xml` writes.
+        let document = restaurant().fdd().to_xml();
+        let model = FomModel::from_current_fdd(&document).unwrap();
+        assert_eq!(model.origin(), Origin::CurrentFdd);
+        assert_eq!(restaurant().origin(), Origin::Modules);
+        assert_eq!(model.attribute_type("Food.Drink.Soda", "Flavor"), Some("FlavorType"));
+        let served = "CustomerTransactions.FoodServed.MainCourseServed";
+        assert_eq!(model.parameter_type(served, "TemperatureOk"), Some("ServiceStat"));
+        assert_eq!(model.encode_text("FlavorType", "Cola").unwrap(), [0, 0, 0, 101]);
+        // The MIM is part of the document, and merging it again with the standard MIM changes nothing.
+        let (ours, theirs) = (restaurant(), &model);
+        assert_eq!(theirs.fdd().object_classes().len(), ours.fdd().object_classes().len());
+        assert_eq!(theirs.fdd().interaction_classes().len(), ours.fdd().interaction_classes().len());
+        let unknown = model.decode_attribute("Food.Drink", "Flavor", &[0, 0, 0, 101]);
+        let expected = "the current FDD of the federation execution defines no data type for it";
+        assert!(matches!(&unknown, Decoded::Undecoded { reason, .. } if reason == expected), "{unknown:?}");
+
+        let error = FomModel::from_current_fdd("<objectModel").unwrap_err().to_string();
+        assert!(error.starts_with("the current FDD the RTI gave cannot be read: "), "{error}");
+        assert!(FomModel::from_current_fdd("").is_err());
     }
 
     #[test]

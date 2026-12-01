@@ -1,6 +1,6 @@
 //! Scenario: the operator tool `microrti-cli` against a federation execution that a `restaurant waiter`
 //! process populates: list, members, monitor (JSON and text), send, destroy and ping, over all four
-//! transports.
+//! transports, with the FOM module files given or with the current FDD read from the RTI.
 
 mod common;
 
@@ -380,10 +380,11 @@ fn wrong_use_of_the_operator_tool_is_explained_without_a_panic() {
             1,
             "cannot join federation execution Nowhere: FederationExecutionDoesNotExist",
         ),
+        // Without --fom the FDD is read once joined: the federation execution is needed first.
         (
             vec!["monitor", "Nowhere", "--rti", &tcp],
             1,
-            "give the FOM modules of the federation execution with --fom FILE",
+            "cannot join federation execution Nowhere: FederationExecutionDoesNotExist",
         ),
         (
             vec!["monitor", "Nowhere", "--fom", "/nonexistent/fom.xml"],
@@ -397,9 +398,15 @@ fn wrong_use_of_the_operator_tool_is_explained_without_a_panic() {
         ),
         (vec!["monitor", "Nowhere", "--fom", FOM, "--seconds=-3"], 1, "`-3` is not a number of seconds"),
         (
-            vec!["send", "Nowhere", served, "TimelinessOk=true"],
+            vec!["send", "Nowhere", served, "--rti", &tcp, "TimelinessOk=true"],
             1,
-            "give the FOM modules of the federation execution with --fom FILE",
+            "cannot join federation execution Nowhere: FederationExecutionDoesNotExist",
+        ),
+        // The form of the parameters is checked before the RTI is involved, with or without --fom.
+        (
+            [&["send", "Nowhere", served, "TimelinessOk"][..], &unreachable].concat(),
+            1,
+            "`TimelinessOk` is not of the form NAME=VALUE",
         ),
         (
             vec!["send", "Nowhere", served, "--fom", FOM, "Tip=3"],
@@ -466,10 +473,155 @@ fn wrong_use_of_the_operator_tool_is_explained_without_a_panic() {
     ] {
         assert!(help.contains(expected), "`{expected}` is missing in the help:\n{help}");
     }
+    assert!(!help.contains("when the RTI provides the MOM"), "{help}");
     let monitor_help = run(CLI, &["monitor", "--help"]).success().stdout.join("\n");
-    for expected in
-        ["--fom <FILE>", "--class <NAME>", "--json", "--mom", "--seconds <SECONDS>", "--events <COUNT>"]
-    {
+    for expected in [
+        "--fom <FILE>",
+        "[default: the current FDD, read from the RTI]",
+        "--class <NAME>",
+        "--json",
+        "--mom",
+        "--seconds <SECONDS>",
+        "--events <COUNT>",
+    ] {
         assert!(monitor_help.contains(expected), "`{expected}` is missing in the help:\n{monitor_help}");
     }
+    let send_help = run(CLI, &["send", "--help"]).success().stdout.join("\n");
+    assert!(send_help.contains("[default: the current FDD, read from the RTI]"), "{send_help}");
+}
+
+/// Without --fom, `monitor` and `send` take the data types from the current FDD the RTI gives out (MOM
+/// attribute HLAcurrentFDD of HLAmanager.HLAfederation, 4.1.4.2).
+#[test]
+fn without_fom_modules_the_tools_read_the_current_fdd_from_the_rti() {
+    let rti = TestRti::start();
+    let [tcp, ws] = [TransportKind::Tcp, TransportKind::WebSocket].map(|transport| rti.address(transport));
+    let waiter = waiter(&tcp, "Brasserie");
+
+    // The whole FDD: the same classes as with the FOM module file, every value decoded.
+    let mut monitor =
+        Process::spawn(CLI, &["monitor", "Brasserie", "--rti", &ws, "--json", "--name", "Reader"]);
+    let monitoring =
+        json(&monitor.expect_line("the monitor being subscribed", |line| line.contains("\"monitoring\"")));
+    let subscribed = |key: &str| monitoring[key].as_u64().unwrap_or_default();
+    assert_eq!((subscribed("object_classes"), subscribed("interaction_classes")), (40, 16), "{monitoring}");
+    let mut reflected: BTreeSet<String> = BTreeSet::new();
+    let mut received: BTreeSet<String> = BTreeSet::new();
+    let wanted_objects = BTreeSet::from([SODA, WATER, COFFEE, SERVER].map(str::to_owned));
+    let wanted_interactions =
+        BTreeSet::from([CUSTOMER_SEATED, MAIN_COURSE_SERVED, BY_CASH, CUSTOMER_LEAVES].map(str::to_owned));
+    monitor.read_until("every kind of event of the waiter, decoded", |line| {
+        let event = json(line);
+        check_waiter_event(&event);
+        let class = event["class"].as_str().unwrap_or_default().to_owned();
+        match event["event"].as_str() {
+            Some("reflect") => {
+                reflected.insert(class);
+            }
+            Some("interaction") => {
+                received.insert(class);
+            }
+            _ => {}
+        }
+        reflected == wanted_objects && received == wanted_interactions
+    });
+
+    // send encodes with the FDD too; the monitor decodes what was sent.
+    let served = "CustomerTransactions.FoodServed.MainCourseServed";
+    let sent = run(
+        CLI,
+        &[
+            "send",
+            "Brasserie",
+            served,
+            "--rti",
+            &tcp,
+            "--tag",
+            "encoded with the FDD",
+            "TimelinessOk=false",
+            r#"TemperatureOk={"EntreeOk":true,"Veggy1Ok":false,"Veggy2Ok":true}"#,
+            r#"AccuracyOk={"EntreeOk":false,"Veggy1Ok":false,"Veggy2Ok":true}"#,
+        ],
+    )
+    .success();
+    assert_eq!(sent.stdout, [format!("sent {MAIN_COURSE_SERVED} with 3 parameters")]);
+    let seen =
+        monitor.read_until("the interaction of the operator", |line| line.contains("encoded with the FDD"));
+    let event = json(seen.last().expect("a line"));
+    let expected = json!({
+        "TimelinessOk": false,
+        "TemperatureOk": { "EntreeOk": true, "Veggy1Ok": false, "Veggy2Ok": true },
+        "AccuracyOk": { "EntreeOk": false, "Veggy1Ok": false, "Veggy2Ok": true },
+    });
+    assert_eq!((&event["class"], &event["parameters"]), (&json!(MAIN_COURSE_SERVED), &expected), "{event}");
+
+    // What the FDD does not have is refused after joining, and the tool resigns all the same.
+    for (arguments, expected) in [
+        (
+            vec!["send", "Brasserie", served, "--rti", &tcp, "Tip=3"],
+            format!(
+                "the current FDD of the federation execution defines no parameter Tip for interaction \
+                 class {served}"
+            ),
+        ),
+        (
+            vec!["send", "Brasserie", served, "--rti", &tcp, "TimelinessOk=maybe"],
+            "parameter TimelinessOk: `maybe` is not a value of data type HLAboolean".to_owned(),
+        ),
+        (
+            vec!["send", "Brasserie", "Pizza.Delivered", "--rti", &tcp, "Slices=8"],
+            "the current FDD of the federation execution defines no interaction class named Pizza.Delivered"
+                .to_owned(),
+        ),
+        (
+            vec!["monitor", "Brasserie", "--rti", &tcp, "--class", "Pizza"],
+            "the current FDD of the federation execution defines no object class and no interaction class \
+             named Pizza"
+                .to_owned(),
+        ),
+    ] {
+        let refused = run(CLI, &arguments);
+        assert_eq!(refused.code(), Some(1), "{arguments:?}: {}", refused.stderr);
+        let message = refused.stderr.strip_suffix('\n').unwrap_or_default();
+        assert!(message.starts_with(&format!("microrti-cli: {expected}")), "{arguments:?}: {message}");
+        assert!(!message.contains('\n'), "one line only: {message}");
+        assert!(refused.stdout.is_empty(), "{arguments:?}: {:?}", refused.stdout);
+    }
+    let members = run(CLI, &["members", "Brasserie", "--rti", &tcp]).success();
+    assert_eq!(members.stdout, ["Reader\tmicrorti-cli", "Waiter\twaiter"]);
+
+    // Reading the FDD leaves no trace: asked for, the HLAfederation object is discovered like any other.
+    let federation = "HLAobjectRoot.HLAmanager.HLAfederation";
+    let mom = run(
+        CLI,
+        &[
+            "monitor",
+            "Brasserie",
+            "--rti",
+            &tcp,
+            "--json",
+            "--mom",
+            "--class",
+            "HLAmanager.HLAfederation",
+            "--events",
+            "1",
+            "--seconds",
+            "20",
+        ],
+    )
+    .success();
+    let events = mom.json();
+    assert_eq!(events.len(), 2, "{:?}", mom.stdout);
+    assert_eq!(
+        (&events[1]["event"], &events[1]["class"]),
+        (&json!("discover"), &json!(federation)),
+        "{:?}",
+        events
+    );
+
+    monitor.terminate();
+    assert_eq!(monitor.finish().success().stderr, "");
+    waiter.terminate();
+    waiter.finish().success();
+    run(CLI, &["destroy", "Brasserie", "--rti", &tcp]).success();
 }
