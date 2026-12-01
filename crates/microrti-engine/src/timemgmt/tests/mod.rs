@@ -1,6 +1,8 @@
 //! Unit tests of the time management component: a small harness, then one file for the services, one
-//! for the classic scenarios and one randomized run that checks the guarantees of clause 8.
+//! for the classic scenarios, one for the messages that wait for their timestamp to be final and one
+//! randomized run that checks the guarantees of clause 8.
 
+mod held;
 mod scenarios;
 mod services;
 mod soak;

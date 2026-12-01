@@ -441,11 +441,11 @@ fn the_final_time() {
     assert_eq!(ev(&mut tm), ["2 grant @9223372036854775807"]);
     tm.time_advance_request(f(2), last).unwrap();
     quiet(&mut tm);
-    // The message waits as long as federate 1 can send another one with the final time.
+    // GALT never passes the final time, so a message with the final time does not wait for it.
     assert!(post(&mut tm, 1, &[2], 1, Some(last), Order::Timestamp).is_some());
-    quiet(&mut tm);
+    assert_eq!(ev(&mut tm), ["2 msg 1 @9223372036854775807 TSO>TSO"]);
     tm.disable_time_regulation(f(1)).unwrap();
-    assert_eq!(ev(&mut tm), ["2 msg 1 @9223372036854775807 TSO>TSO", "2 grant @9223372036854775807"]);
+    assert_eq!(ev(&mut tm), ["2 grant @9223372036854775807"]);
 
     // Federate 2 was promised that nothing follows. A new regulating federate at the final time may
     // send there; federate 2 receives it in receive order (E.8.1.1).

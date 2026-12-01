@@ -1114,19 +1114,27 @@ impl<M> TimeManager<M> {
                     ceiling.allows_available(advance.time)
                         && barrier.is_none_or(|barrier| advance.time <= barrier)
                 };
+                // What is due before the grant: the messages up to the requested time (8.8, 8.9), as far
+                // as a pending save lets them through. An undefined GALT with the Non-Regulated Grant
+                // switch disabled holds the grant back, not these messages (8.1.6): no regulating
+                // federate is left to send below them.
                 let mut limit = advance.time;
-                for cap in [ceiling.cap(), barrier].into_iter().flatten() {
-                    limit = limit.min(cap);
+                if let Some(barrier) = barrier {
+                    limit = limit.min(barrier);
                 }
                 // Ahead of the grant, the messages stamped GALT wait: the federate GALT comes from can
                 // still send with that timestamp. Delivered together once no more can come (or with the
                 // grant of a request that takes them, 8.9), the messages of one timestamp reach the
                 // federate in an order, and with the removal behind them, that does not depend on the
-                // moment it asked to advance.
-                let open = match ceiling {
-                    Ceiling::Galt(galt) if !allowed => Some(galt),
-                    _ => None,
-                };
+                // moment it asked to advance. GALT never passes the final time (8.1.1): there the
+                // messages do not wait.
+                let mut open = None;
+                if let Ceiling::Galt(galt) = ceiling {
+                    limit = limit.min(galt);
+                    if !allowed && galt < self.kind.final_time() {
+                        open = Some(galt);
+                    }
+                }
                 self.deliver_timestamp_order(handle, fed, Some(limit), open, true, hooks);
                 if allowed {
                     self.grant(handle, fed, advance.kind, (advance.time, advance.time), hooks);
@@ -1137,7 +1145,21 @@ impl<M> TimeManager<M> {
                     let time = next_message_time(fed, advance);
                     let allowed =
                         if strict { ceiling.allows_strict(time) } else { ceiling.allows_available(time) };
-                    if !allowed || barrier.is_some_and(|barrier| time > barrier) {
+                    if barrier.is_some_and(|barrier| time > barrier) {
+                        break;
+                    }
+                    if !allowed {
+                        // Undefined GALT, Non-Regulated Grant disabled: the grant is held back (8.1.6),
+                        // the message the request is about is not (8.10, 8.11), since no regulating
+                        // federate is left to send below it.
+                        let due =
+                            matches!(ceiling, Ceiling::Frozen(_)) && fed.first_timestamp() == Some(time);
+                        if due {
+                            self.deliver_timestamp_order(handle, fed, Some(time), None, true, hooks);
+                            if fed.advance.is_some_and(|advance| advance.min_delivered.is_none()) {
+                                continue;
+                            }
+                        }
                         break;
                     }
                     if fed.first_timestamp() == Some(time) {

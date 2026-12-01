@@ -525,6 +525,59 @@ fn the_removal_follows_its_timestamp_whenever_the_receiver_asked_to_advance() {
     assert_eq!(received(true), ["first", "last", "gone"]);
 }
 
+/// How the only time-regulating federate leaves while another one waits for its grant.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Departure {
+    DisableTimeRegulation,
+    Resign(proto::ResignAction),
+    Lost,
+}
+
+/// 8.8 and Table 1 with 8.1.6: `B` asked to advance to 5 while `A`, at 4 with lookahead 1, could still
+/// send at 5, so the update `A` sent at 5 waits. When `A` then stops being time-regulating, nothing can
+/// come below that update any more and `B` is due it: it is reflected, in timestamp order. The
+/// Non-Regulated Grant switch is disabled, so the grant itself is held back (8.1.6). An `A` that leaves
+/// deletes or leaves behind its instance after that reflection.
+#[test]
+fn the_update_due_is_reflected_when_the_only_regulating_federate_leaves() {
+    use proto::ResignAction::DeleteObjectsThenDivest;
+    let departures =
+        [Departure::DisableTimeRegulation, Departure::Resign(DeleteObjectsThenDivest), Departure::Lost];
+    for departure in departures {
+        let rti = TestRti::new();
+        let Tracks { a, b, instance, position, .. } = tracks(&rti);
+        advance(&a, 4);
+        a.call_ok(update_at(instance, position, "final", 5));
+        b.call_ok(proto::TimeAdvanceRequestRequest { time: Some(time_i64(5)) });
+        nothing(&b);
+        match departure {
+            Departure::DisableTimeRegulation => {
+                a.call_ok(proto::DisableTimeRegulationRequest {});
+            }
+            Departure::Resign(action) => a.resign(action),
+            Departure::Lost => a.lose("the connection broke"),
+        }
+        let callbacks = b.callbacks();
+        let reflected: Vec<&Callback> = callbacks
+            .iter()
+            .filter(|callback| matches!(callback, Callback::ReflectAttributeValuesWithTime(_)))
+            .collect();
+        assert_eq!(reflected.len(), 1, "{departure:?}: {callbacks:?}");
+        let Callback::ReflectAttributeValuesWithTime(reflection) = reflected[0] else { unreachable!() };
+        assert_eq!(reflection.user_supplied_tag, bytes("final"), "{departure:?}");
+        assert_eq!(reflection.time, Some(time_i64(5)), "{departure:?}");
+        assert_eq!(reflection.received_order_type, proto::OrderType::Timestamp as i32, "{departure:?}");
+        let grant = callbacks.iter().any(|callback| matches!(callback, Callback::TimeAdvanceGrant(_)));
+        assert!(!grant, "{departure:?}: no grant without a time-regulating federate (8.1.6)");
+        let removal =
+            callbacks.iter().position(|callback| matches!(callback, Callback::RemoveObjectInstance(_)));
+        let reflection = callbacks
+            .iter()
+            .position(|callback| matches!(callback, Callback::ReflectAttributeValuesWithTime(_)));
+        assert!(removal.is_none_or(|removal| reflection < Some(removal)), "{departure:?}: {callbacks:?}");
+    }
+}
+
 /// 6.12, 6.13, 8.1.4: an interaction is not about the object instance, so it is received whatever its
 /// place among the messages with the timestamp of the removal.
 #[test]
