@@ -29,17 +29,17 @@ missing, † marks the RTI-initiated services.
 
 | Clause | Service | Kind | Alternative | Engine | Client | Engine tests | End-to-end | Exceptions |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| 4.2 | Connect | service | `ConnectRequest`<br>`ConnectWithCredentialsRequest`<br>`ConnectWithConfigurationRequest`<br>`ConnectWithConfigurationAndCredentialsRequest` | implemented<br>implemented<br>implemented<br>implemented | method<br>method<br>method<br>method | 9 / 28<br>6 / 13<br>5 / 8<br>4 / 5 | 6 / 17<br>**none**<br>1 / 0<br>1 / 0 | 2/5<br>3/6<br>2/5<br>3/6 |
-| 4.3 | Disconnect | service | `DisconnectRequest` | implemented | method | 7 / 11 | 12 / 33 | 1/2 |
-| 4.4 | Connection Lost | callback † | `ConnectionLost` | emitted | handled | 6 / 6 | 4 / 3 | - |
-| 4.5 | Create Federation Execution | service | `CreateFederationExecutionRequest`<br>`CreateFederationExecutionWithTimeRequest`<br>`CreateFederationExecutionWithModulesRequest`<br>`CreateFederationExecutionWithModulesAndTimeRequest`<br>`CreateFederationExecutionWithMIMRequest`<br>`CreateFederationExecutionWithMIMAndTimeRequest` | implemented<br>implemented<br>implemented<br>implemented<br>implemented<br>implemented | method<br>method<br>method<br>method<br>method<br>method | 3 / 8<br>4 / 6<br>4 / 3<br>7 / 5<br>4 / 4<br>3 / 3 | 8 / 11<br>2 / 2<br>1 / 1<br>1 / 1<br>1 / 1<br>1 / 1 | 6/6<br>7/7<br>6/6<br>7/7<br>10/10<br>11/11 |
-| 4.6 | Destroy Federation Execution | service | `DestroyFederationExecutionRequest` | implemented | method | 6 / 12 | 9 / 15 | 3/3 |
+| 4.2 | Connect | service | `ConnectRequest`<br>`ConnectWithCredentialsRequest`<br>`ConnectWithConfigurationRequest`<br>`ConnectWithConfigurationAndCredentialsRequest` | implemented<br>implemented<br>implemented<br>implemented | method<br>method<br>method<br>method | 9 / 28<br>6 / 13<br>5 / 8<br>4 / 5 | 7 / 18<br>**none**<br>2 / 0<br>1 / 0 | 2/5<br>3/6<br>2/5<br>3/6 |
+| 4.3 | Disconnect | service | `DisconnectRequest` | implemented | method | 7 / 11 | 13 / 34 | 1/2 |
+| 4.4 | Connection Lost | callback † | `ConnectionLost` | emitted | handled | 6 / 6 | 5 / 4 | - |
+| 4.5 | Create Federation Execution | service | `CreateFederationExecutionRequest`<br>`CreateFederationExecutionWithTimeRequest`<br>`CreateFederationExecutionWithModulesRequest`<br>`CreateFederationExecutionWithModulesAndTimeRequest`<br>`CreateFederationExecutionWithMIMRequest`<br>`CreateFederationExecutionWithMIMAndTimeRequest` | implemented<br>implemented<br>implemented<br>implemented<br>implemented<br>implemented | method<br>method<br>method<br>method<br>method<br>method | 3 / 8<br>4 / 6<br>4 / 3<br>7 / 5<br>4 / 4<br>3 / 3 | 8 / 11<br>3 / 3<br>1 / 1<br>1 / 1<br>1 / 1<br>1 / 1 | 6/6<br>7/7<br>6/6<br>7/7<br>10/10<br>11/11 |
+| 4.6 | Destroy Federation Execution | service | `DestroyFederationExecutionRequest` | implemented | method | 6 / 12 | 10 / 16 | 3/3 |
 | 4.7 | List Federation Executions | service | `ListFederationExecutionsRequest` | implemented | method | 4 / 7 | 2 / 3 | - |
 | 4.8 | Report Federation Executions | callback † | `ReportFederationExecutions` | emitted | handled | 5 / 1 | 1 / 2 | - |
 | 4.9 | List Federation Execution Members | service | `ListFederationExecutionMembersRequest` | implemented | method | 3 / 4 | 1 / 1 | - |
 | 4.10 | Report Federation Execution Members | callback † | `ReportFederationExecutionMembers`<br>`ReportFederationExecutionDoesNotExist` | emitted<br>emitted | handled<br>handled | 5 / 2<br>4 / 2 | 1 / 1<br>1 / 1 | -<br>- |
-| 4.11 | Join Federation Execution | service | `JoinFederationExecutionRequest`<br>`JoinFederationExecutionWithModulesRequest`<br>`JoinFederationExecutionWithNameRequest`<br>`JoinFederationExecutionWithNameAndModulesRequest` | implemented<br>implemented<br>implemented<br>implemented | method<br>method<br>method<br>method | 6 / 10<br>4 / 3<br>6 / 6<br>7 / 9 | 2 / 2<br>1 / 1<br>9 / 14<br>1 / 1 | 3/5<br>7/9<br>4/6<br>8/10 |
-| 4.12 | Resign Federation Execution | service | `ResignFederationExecutionRequest` | implemented | method | 9 / 10 | 10 / 16 | 3/4 |
+| 4.11 | Join Federation Execution | service | `JoinFederationExecutionRequest`<br>`JoinFederationExecutionWithModulesRequest`<br>`JoinFederationExecutionWithNameRequest`<br>`JoinFederationExecutionWithNameAndModulesRequest` | implemented<br>implemented<br>implemented<br>implemented | method<br>method<br>method<br>method | 6 / 10<br>4 / 3<br>6 / 6<br>7 / 9 | 2 / 2<br>1 / 1<br>10 / 15<br>1 / 1 | 3/5<br>7/9<br>4/6<br>8/10 |
+| 4.12 | Resign Federation Execution | service | `ResignFederationExecutionRequest` | implemented | method | 9 / 10 | 11 / 17 | 3/4 |
 | 4.13 | Federate Resigned | callback † | `FederateResigned` | emitted | handled | 3 / 3 | 1 / 1 | - |
 | 4.14 | Register Federation Synchronization Point | service | `RegisterFederationSynchronizationPointRequest`<br>`RegisterFederationSynchronizationPointWithSetRequest` | implemented<br>implemented | method<br>method | 6 / 9<br>2 / 1 | 3 / 4<br>1 / 1 | -<br>1/1 |
 | 4.15 | Confirm Synchronization Point Registration | callback † | `SynchronizationPointRegistrationSucceeded`<br>`SynchronizationPointRegistrationFailed` | emitted<br>emitted | handled<br>handled | 9 / 6<br>6 / 3 | 1 / 1<br>1 / 1 | -<br>- |
@@ -68,15 +68,15 @@ missing, † marks the RTI-initiated services.
 
 | Clause | Service | Kind | Alternative | Engine | Client | Engine tests | End-to-end | Exceptions |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| 5.2 | Publish Object Class Attributes | service | `PublishObjectClassAttributesRequest` | implemented | method | 5 / 7 | 5 / 6 | 2/2 |
+| 5.2 | Publish Object Class Attributes | service | `PublishObjectClassAttributesRequest` | implemented | method | 5 / 7 | 6 / 7 | 2/2 |
 | 5.3 | Unpublish Object Class Attributes | service | `UnpublishObjectClassRequest`<br>`UnpublishObjectClassAttributesRequest` | implemented<br>implemented | method<br>method | 8 / 12<br>9 / 14 | **none**<br>1 / 1 | 2/2<br>3/3 |
-| 5.4 | Publish Interaction Class | service | `PublishInteractionClassRequest` | implemented | method | 5 / 8 | 6 / 8 | 1/1 |
+| 5.4 | Publish Interaction Class | service | `PublishInteractionClassRequest` | implemented | method | 5 / 8 | 7 / 8 | 1/1 |
 | 5.5 | Unpublish Interaction Class | service | `UnpublishInteractionClassRequest` | implemented | method | 6 / 8 | **none** | 1/1 |
 | 5.6 | Publish Object Class Directed Interactions | service | `PublishObjectClassDirectedInteractionsRequest` | implemented | method | 7 / 9 | **none** | 2/2 |
 | 5.7 | Unpublish Object Class Directed Interactions | service | `UnpublishObjectClassDirectedInteractionsRequest`<br>`UnpublishObjectClassDirectedInteractionsWithSetRequest` | implemented<br>implemented | method<br>method | 3 / 3<br>2 / 4 | **none**<br>**none** | 1/1<br>2/2 |
-| 5.8 | Subscribe Object Class Attributes | service | `SubscribeObjectClassAttributesRequest`<br>`SubscribeObjectClassAttributesWithRateRequest`<br>`SubscribeObjectClassAttributesPassivelyRequest`<br>`SubscribeObjectClassAttributesPassivelyWithRateRequest` | implemented<br>implemented<br>implemented<br>implemented | method<br>method<br>method<br>method | 6 / 7<br>6 / 7<br>5 / 5<br>5 / 5 | 6 / 6<br>**none**<br>**none**<br>**none** | 2/2<br>3/3<br>2/2<br>3/3 |
+| 5.8 | Subscribe Object Class Attributes | service | `SubscribeObjectClassAttributesRequest`<br>`SubscribeObjectClassAttributesWithRateRequest`<br>`SubscribeObjectClassAttributesPassivelyRequest`<br>`SubscribeObjectClassAttributesPassivelyWithRateRequest` | implemented<br>implemented<br>implemented<br>implemented | method<br>method<br>method<br>method | 6 / 7<br>6 / 7<br>5 / 5<br>5 / 5 | 7 / 7<br>**none**<br>**none**<br>**none** | 2/2<br>3/3<br>2/2<br>3/3 |
 | 5.9 | Unsubscribe Object Class Attributes | service | `UnsubscribeObjectClassRequest`<br>`UnsubscribeObjectClassAttributesRequest` | implemented<br>implemented | method<br>method | 10 / 9<br>7 / 7 | **none**<br>1 / 1 | 1/1<br>2/2 |
-| 5.10 | Subscribe Interaction Class | service | `SubscribeInteractionClassRequest`<br>`SubscribeInteractionClassPassivelyRequest` | implemented<br>implemented | method<br>method | 5 / 7<br>5 / 6 | 6 / 7<br>**none** | 2/2<br>2/2 |
+| 5.10 | Subscribe Interaction Class | service | `SubscribeInteractionClassRequest`<br>`SubscribeInteractionClassPassivelyRequest` | implemented<br>implemented | method<br>method | 5 / 7<br>5 / 6 | 7 / 7<br>**none** | 2/2<br>2/2 |
 | 5.11 | Unsubscribe Interaction Class | service | `UnsubscribeInteractionClassRequest` | implemented | method | 8 / 12 | **none** | 1/1 |
 | 5.12 | Subscribe Object Class Directed Interactions | service | `SubscribeObjectClassDirectedInteractionsRequest`<br>`SubscribeObjectClassDirectedInteractionsUniversallyRequest` | implemented<br>implemented | method<br>method | 6 / 6<br>5 / 6 | **none**<br>**none** | 2/2<br>2/2 |
 | 5.13 | Unsubscribe Object Class Directed Interactions | service | `UnsubscribeObjectClassDirectedInteractionsRequest`<br>`UnsubscribeObjectClassDirectedInteractionsWithSetRequest` | implemented<br>implemented | method<br>method | 5 / 5<br>2 / 4 | **none**<br>**none** | 1/1<br>2/2 |
@@ -89,22 +89,22 @@ missing, † marks the RTI-initiated services.
 
 | Clause | Service | Kind | Alternative | Engine | Client | Engine tests | End-to-end | Exceptions |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| 6.2 | Reserve Object Instance Name | service | `ReserveObjectInstanceNameRequest` | implemented | method | 10 / 8 | 2 / 2 | 1/1 |
-| 6.3 | Object Instance Name Reserved | callback † | `ObjectInstanceNameReservationSucceeded`<br>`ObjectInstanceNameReservationFailed` | emitted<br>emitted | handled<br>handled | 11 / 13<br>8 / 7 | 2 / 2<br>1 / 1 | -<br>- |
+| 6.2 | Reserve Object Instance Name | service | `ReserveObjectInstanceNameRequest` | implemented | method | 10 / 8 | 3 / 2 | 1/1 |
+| 6.3 | Object Instance Name Reserved | callback † | `ObjectInstanceNameReservationSucceeded`<br>`ObjectInstanceNameReservationFailed` | emitted<br>emitted | handled<br>handled | 11 / 13<br>8 / 7 | 3 / 2<br>1 / 1 | -<br>- |
 | 6.4 | Release Object Instance Name | service | `ReleaseObjectInstanceNameRequest` | implemented | method | 4 / 3 | 1 / 1 | 1/1 |
 | 6.5 | Reserve Multiple Object Instance Names | service | `ReserveMultipleObjectInstanceNamesRequest` | implemented | method | 3 / 3 | **none** | 2/2 |
 | 6.6 | Multiple Object Instance Names Reserved | callback † | `MultipleObjectInstanceNameReservationSucceeded`<br>`MultipleObjectInstanceNameReservationFailed` | emitted<br>emitted | handled<br>handled | 4 / 8<br>4 / 4 | **none**<br>**none** | -<br>- |
 | 6.7 | Release Multiple Object Instance Names | service | `ReleaseMultipleObjectInstanceNamesRequest` | implemented | method | 2 / 1 | **none** | 1/1 |
-| 6.8 | Register Object Instance | service | `RegisterObjectInstanceRequest`<br>`RegisterObjectInstanceWithNameRequest` | implemented<br>implemented | method<br>method | 8 / 8<br>4 / 3 | 4 / 4<br>1 / 1 | 2/2<br>4/4 |
-| 6.9 | Discover Object Instance | callback † | `DiscoverObjectInstance` | emitted | handled | 35 / 77 | 5 / 4 | - |
-| 6.10 | Update Attribute Values | service | `UpdateAttributeValuesRequest`<br>`UpdateAttributeValuesWithTimeRequest` | implemented<br>implemented | method<br>method | 10 / 14<br>9 / 6 | 2 / 2<br>1 / 1 | 3/3<br>4/4 |
-| 6.11 | Reflect Attribute Values | callback † | `ReflectAttributeValues`<br>`ReflectAttributeValuesWithTime` | emitted<br>emitted | handled<br>handled | 23 / 36<br>12 / 12 | 4 / 4<br>1 / 1 | -<br>- |
-| 6.12 | Send Interaction | service | `SendInteractionRequest`<br>`SendInteractionWithTimeRequest` | implemented<br>implemented | method<br>method | 8 / 17<br>7 / 9 | 6 / 6<br>2 / 3 | 3/3<br>4/4 |
-| 6.13 | Receive Interaction | callback † | `ReceiveInteraction`<br>`ReceiveInteractionWithTime` | emitted<br>emitted | handled<br>handled | 22 / 45<br>10 / 13 | 6 / 4<br>3 / 3 | -<br>- |
+| 6.8 | Register Object Instance | service | `RegisterObjectInstanceRequest`<br>`RegisterObjectInstanceWithNameRequest` | implemented<br>implemented | method<br>method | 8 / 8<br>4 / 3 | 4 / 5<br>2 / 1 | 2/2<br>4/4 |
+| 6.9 | Discover Object Instance | callback † | `DiscoverObjectInstance` | emitted | handled | 35 / 77 | 7 / 5 | - |
+| 6.10 | Update Attribute Values | service | `UpdateAttributeValuesRequest`<br>`UpdateAttributeValuesWithTimeRequest` | implemented<br>implemented | method<br>method | 10 / 14<br>9 / 6 | 2 / 2<br>2 / 2 | 3/3<br>4/4 |
+| 6.11 | Reflect Attribute Values | callback † | `ReflectAttributeValues`<br>`ReflectAttributeValuesWithTime` | emitted<br>emitted | handled<br>handled | 23 / 36<br>12 / 14 | 5 / 4<br>2 / 2 | -<br>- |
+| 6.12 | Send Interaction | service | `SendInteractionRequest`<br>`SendInteractionWithTimeRequest` | implemented<br>implemented | method<br>method | 8 / 17<br>7 / 9 | 6 / 6<br>3 / 3 | 3/3<br>4/4 |
+| 6.13 | Receive Interaction | callback † | `ReceiveInteraction`<br>`ReceiveInteractionWithTime` | emitted<br>emitted | handled<br>handled | 22 / 45<br>10 / 13 | 7 / 4<br>4 / 3 | -<br>- |
 | 6.14 | Send Directed Interaction | service | `SendDirectedInteractionRequest`<br>`SendDirectedInteractionWithTimeRequest` | implemented<br>implemented | method<br>method | 6 / 6<br>3 / 5 | **none**<br>**none** | 4/4<br>5/5 |
 | 6.15 | Receive Directed Interaction | callback † | `ReceiveDirectedInteraction`<br>`ReceiveDirectedInteractionWithTime` | emitted<br>emitted | handled<br>handled | 8 / 8<br>6 / 5 | **none**<br>**none** | -<br>- |
-| 6.16 | Delete Object Instance | service | `DeleteObjectInstanceRequest`<br>`DeleteObjectInstanceWithTimeRequest` | implemented<br>implemented | method<br>method | 6 / 5<br>7 / 3 | 1 / 1<br>**none** | 2/2<br>3/3 |
-| 6.17 | Remove Object Instance | callback † | `RemoveObjectInstance`<br>`RemoveObjectInstanceWithTime` | emitted<br>emitted | handled<br>handled | 22 / 21<br>11 / 12 | 1 / 1<br>**none** | -<br>- |
+| 6.16 | Delete Object Instance | service | `DeleteObjectInstanceRequest`<br>`DeleteObjectInstanceWithTimeRequest` | implemented<br>implemented | method<br>method | 6 / 5<br>7 / 3 | 1 / 1<br>1 / 0 | 2/2<br>3/3 |
+| 6.17 | Remove Object Instance | callback † | `RemoveObjectInstance`<br>`RemoveObjectInstanceWithTime` | emitted<br>emitted | handled<br>handled | 22 / 23<br>11 / 12 | 3 / 2<br>1 / 0 | -<br>- |
 | 6.18 | Local Delete Object Instance | service | `LocalDeleteObjectInstanceRequest` | implemented | method | 6 / 5 | 1 / 1 | 3/3 |
 | 6.19 | Attributes In Scope | callback † | `AttributesInScope` | emitted | handled | 6 / 2 | **none** | - |
 | 6.20 | Attributes Out Of Scope | callback † | `AttributesOutOfScope` | emitted | handled | 6 / 2 | **none** | - |
@@ -149,19 +149,19 @@ missing, † marks the RTI-initiated services.
 
 | Clause | Service | Kind | Alternative | Engine | Client | Engine tests | End-to-end | Exceptions |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| 8.2 | Enable Time Regulation | service | `EnableTimeRegulationRequest` | implemented | method | 11 / 16 | 2 / 4 | 4/4 |
-| 8.3 | Time Regulation Enabled | callback † | `TimeRegulationEnabled` | emitted | handled | 14 / 5 | 3 / 4 | - |
-| 8.4 | Disable Time Regulation | service | `DisableTimeRegulationRequest` | implemented | method | 3 / 9 | 1 / 1 | 1/1 |
-| 8.5 | Enable Time Constrained | service | `EnableTimeConstrainedRequest` | implemented | method | 9 / 16 | 2 / 3 | 3/3 |
-| 8.6 | Time Constrained Enabled | callback † | `TimeConstrainedEnabled` | emitted | handled | 11 / 7 | 2 / 3 | - |
+| 8.2 | Enable Time Regulation | service | `EnableTimeRegulationRequest` | implemented | method | 11 / 16 | 3 / 5 | 4/4 |
+| 8.3 | Time Regulation Enabled | callback † | `TimeRegulationEnabled` | emitted | handled | 14 / 5 | 4 / 5 | - |
+| 8.4 | Disable Time Regulation | service | `DisableTimeRegulationRequest` | implemented | method | 4 / 10 | 1 / 1 | 1/1 |
+| 8.5 | Enable Time Constrained | service | `EnableTimeConstrainedRequest` | implemented | method | 9 / 16 | 3 / 4 | 3/3 |
+| 8.6 | Time Constrained Enabled | callback † | `TimeConstrainedEnabled` | emitted | handled | 11 / 7 | 3 / 4 | - |
 | 8.7 | Disable Time Constrained | service | `DisableTimeConstrainedRequest` | implemented | method | 4 / 8 | 1 / 1 | 1/1 |
-| 8.8 | Time Advance Request | service | `TimeAdvanceRequestRequest` | implemented | method | 8 / 18 | 1 / 2 | 5/5 |
+| 8.8 | Time Advance Request | service | `TimeAdvanceRequestRequest` | implemented | method | 8 / 21 | 3 / 3 | 5/5 |
 | 8.9 | Time Advance Request Available | service | `TimeAdvanceRequestAvailableRequest` | implemented | method | 2 / 2 | 2 / 2 | 5/5 |
 | 8.10 | Next Message Request | service | `NextMessageRequestRequest` | implemented | method | 4 / 7 | 1 / 1 | 5/5 |
 | 8.11 | Next Message Request Available | service | `NextMessageRequestAvailableRequest` | implemented | method | 4 / 4 | 1 / 1 | 5/5 |
 | 8.12 | Flush Queue Request | service | `FlushQueueRequestRequest` | implemented | method | 4 / 6 | 1 / 1 | 5/5 |
 | 8.13 | Flush Queue Grant | callback † | `FlushQueueGrant` | emitted | handled | 8 / 3 | 1 / 1 | - |
-| 8.14 | Time Advance Grant | callback † | `TimeAdvanceGrant` | emitted | handled | 14 / 9 | 2 / 3 | - |
+| 8.14 | Time Advance Grant | callback † | `TimeAdvanceGrant` | emitted | handled | 15 / 12 | 3 / 4 | - |
 | 8.15 | Enable Asynchronous Delivery | service | `EnableAsynchronousDeliveryRequest` | implemented | method | 7 / 11 | 1 / 1 | 1/1 |
 | 8.16 | Disable Asynchronous Delivery | service | `DisableAsynchronousDeliveryRequest` | implemented | method | 4 / 5 | 1 / 1 | 1/1 |
 | 8.17 | Query GALT | service | `QueryGALTRequest` | implemented | method | 4 / 3 | 1 / 1 | - |
@@ -197,19 +197,19 @@ missing, † marks the RTI-initiated services.
 | Clause | Service | Kind | Alternative | Engine | Client | Engine tests | End-to-end | Exceptions |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | 10.2 | Get Federate Handle | service | `GetFederateHandleRequest` | implemented | method | 6 / 9 | 4 / 5 | 1/1 |
-| 10.3 | Get Federate Name | service | `GetFederateNameRequest` | implemented | method | 6 / 7 | 1 / 1 | 2/2 |
-| 10.4 | Get Object Class Handle | service | `GetObjectClassHandleRequest` | implemented | method | 6 / 6 | 8 / 9 | 1/1 |
+| 10.3 | Get Federate Name | service | `GetFederateNameRequest` | implemented | method | 6 / 7 | 2 / 1 | 2/2 |
+| 10.4 | Get Object Class Handle | service | `GetObjectClassHandleRequest` | implemented | method | 6 / 6 | 9 / 10 | 1/1 |
 | 10.5 | Get Object Class Name | service | `GetObjectClassNameRequest` | implemented | method | 2 / 2 | 1 / 1 | 1/1 |
 | 10.6 | Get Known Object Class Handle | service | `GetKnownObjectClassHandleRequest` | implemented | method | 12 / 10 | 1 / 1 | 1/1 |
 | 10.7 | Get Object Instance Handle | service | `GetObjectInstanceHandleRequest` | implemented | method | 6 / 9 | 2 / 2 | 1/1 |
 | 10.8 | Get Object Instance Name | service | `GetObjectInstanceNameRequest` | implemented | method | 10 / 19 | 1 / 2 | 1/1 |
-| 10.9 | Get Attribute Handle | service | `GetAttributeHandleRequest` | implemented | method | 3 / 3 | 7 / 8 | 2/2 |
+| 10.9 | Get Attribute Handle | service | `GetAttributeHandleRequest` | implemented | method | 3 / 3 | 8 / 9 | 2/2 |
 | 10.10 | Get Attribute Name | service | `GetAttributeNameRequest` | implemented | method | 3 / 4 | 1 / 1 | 3/3 |
 | 10.11 | Get Update Rate Value | service | `GetUpdateRateValueRequest` | implemented | method | 3 / 3 | 1 / 1 | 1/1 |
 | 10.12 | Get Update Rate Value For Attribute | service | `GetUpdateRateValueForAttributeRequest` | implemented | method | 6 / 6 | 1 / 2 | 2/2 |
-| 10.13 | Get Interaction Class Handle | service | `GetInteractionClassHandleRequest` | implemented | method | 4 / 3 | 6 / 10 | 1/1 |
+| 10.13 | Get Interaction Class Handle | service | `GetInteractionClassHandleRequest` | implemented | method | 4 / 3 | 7 / 10 | 1/1 |
 | 10.14 | Get Interaction Class Name | service | `GetInteractionClassNameRequest` | implemented | method | 2 / 2 | 1 / 1 | 1/1 |
-| 10.15 | Get Parameter Handle | service | `GetParameterHandleRequest` | implemented | method | 3 / 3 | 5 / 6 | 2/2 |
+| 10.15 | Get Parameter Handle | service | `GetParameterHandleRequest` | implemented | method | 3 / 3 | 6 / 6 | 2/2 |
 | 10.16 | Get Parameter Name | service | `GetParameterNameRequest` | implemented | method | 2 / 3 | 1 / 1 | 3/3 |
 | 10.17 | Get Order Type | service | `GetOrderTypeRequest` | implemented | method | 2 / 2 | 1 / 1 | 1/1 |
 | 10.18 | Get Order Name | service | `GetOrderNameRequest` | implemented | method | 2 / 1 | 1 / 1 | 1/1 |
@@ -239,7 +239,7 @@ missing, † marks the RTI-initiated services.
 | 10.42 | Get Convey Region Designator Sets Switch | service | `GetConveyRegionDesignatorSetsSwitchRequest` | implemented | method | 5 / 4 | 1 / 1 | - |
 | 10.43 | Set Convey Region Designator Sets Switch | service | `SetConveyRegionDesignatorSetsSwitchRequest` | implemented | method | 7 / 8 | 1 / 2 | - |
 | 10.44 | Get Automatic Resign Directive | service | `GetAutomaticResignDirectiveRequest` | implemented | method | 4 / 8 | 1 / 1 | - |
-| 10.45 | Set Automatic Resign Directive | service | `SetAutomaticResignDirectiveRequest` | implemented | method | 4 / 8 | 1 / 1 | - |
+| 10.45 | Set Automatic Resign Directive | service | `SetAutomaticResignDirectiveRequest` | implemented | method | 5 / 9 | 2 / 2 | - |
 | 10.46 | Get Service Reporting Switch | service | `GetServiceReportingSwitchRequest` | implemented | method | 4 / 7 | 1 / 1 | - |
 | 10.47 | Set Service Reporting Switch | service | `SetServiceReportingSwitchRequest` | implemented | method | 9 / 20 | 2 / 3 | 1/1 |
 | 10.48 | Get Exception Reporting Switch | service | `GetExceptionReportingSwitchRequest` | implemented | method | 3 / 3 | 2 / 1 | - |
