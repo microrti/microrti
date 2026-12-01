@@ -7,6 +7,21 @@ for what counts as a breaking change.
 
 ## [Unreleased]
 
+### Fixed
+
+- A time-constrained federate waiting in a Time Advance Request for an update that becomes due when
+  its time-regulating sender resigns, while a federation save with a timestamp at or above that update is
+  requested, was instructed to save first and reflected the update only after Federation Saved. It now
+  receives the update, then Initiate Federate Save (IEEE 1516.1-2025, 4.19). A lost federate was not
+  affected.
+- A pending Enable Time Regulation is honoured as soon as the time-constrained federate that held it
+  back invokes Disable Time Constrained (8.2); it waited for an unrelated change of another federate.
+- The engine documentation gave a wrong reason for the implicit Time Advance Request Available of
+  Enable Time Regulation at a time-constrained federate (8.2) to deliver its timestamp-order messages
+  only with Time Regulation Enabled, also when GALT is undefined and the Non-Regulated Grant switch is
+  disabled: its time is chosen when the request is honoured and can go down while it waits, and Table 1
+  allows no message beyond it. A test shows it.
+
 ## [0.3.0] - 2026-12-01
 
 Corrections found while writing the documentation of the site: every finding was reproduced first, then
