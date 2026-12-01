@@ -1488,3 +1488,92 @@ fn fixed_array_example_of_4_14_10_4_in_the_fom_codec() {
     both_ways(&codec, "Pairs", &Value::array([element(1, 0xa1), element(2, 0xa2)]), &EXAMPLE_4_OCTETS);
     assert_eq!(codec.octet_boundary("Pairs"), Some(4));
 }
+
+// ---------------------------------------------------------------------------------------------------
+// 4.14.10.5: HLAvariableArray
+// ---------------------------------------------------------------------------------------------------
+
+/// A 24-bit big-endian value: three octets, octet boundary 4 (4.14.10), as in the examples of 4.14.10.5.
+#[derive(Debug, Clone, PartialEq, Default)]
+struct U24(u32);
+
+impl Encode for U24 {
+    const OCTET_BOUNDARY: usize = 4;
+
+    fn encode(&self, writer: &mut ByteWriter<'_>) {
+        writer.align(4);
+        writer.put_slice(&self.0.to_be_bytes()[1..]);
+    }
+}
+
+impl Decode for U24 {
+    fn decode(reader: &mut ByteReader<'_>) -> Result<Self, DecoderError> {
+        reader.align(4)?;
+        let [a, b, c] = reader.take_array::<3>()?;
+        Ok(Self(u32::from_be_bytes([0, a, b, c])))
+    }
+}
+
+/// First example: equation (6) with V = max(8, 4) = 8 gives 4 octets of padding after the count.
+const FLOATS_OCTETS: [u8; 16] = [0, 0, 0, 1, 0, 0, 0, 0, 0xc0, 0x04, 0, 0, 0, 0, 0, 0];
+/// Second example: V = 4, no padding after the count, 1 octet after each 24-bit element but the last.
+const VAR_ARRAY_OCTETS: [u8; 11] = [0, 0, 0, 2, 0x01, 0x02, 0x03, 0, 0x04, 0x05, 0x06];
+/// Third example: an array of two such arrays, of one and two elements: 23 octets. The first inner array
+/// takes 7 octets, so 1 octet of padding follows it.
+const NESTED_OCTETS: [u8; 23] = [
+    0, 0, 0, 2, // outer count
+    0, 0, 0, 1, 0x01, 0x02, 0x03, 0, // first inner array, padding
+    0, 0, 0, 2, 0x04, 0x05, 0x06, 0, 0x07, 0x08, 0x09, // second inner array
+];
+
+/// 3.33: the three examples of 4.14.10.5 in the typed layer and the dynamic container.
+#[test]
+fn variable_array_examples_of_4_14_10_5() {
+    check(vec![HLAfloat64BE(-2.5)], &FLOATS_OCTETS);
+    check(vec![U24(0x01_0203), U24(0x04_0506)], &VAR_ARRAY_OCTETS);
+    check(vec![vec![U24(0x01_0203)], vec![U24(0x04_0506), U24(0x07_0809)]], &NESTED_OCTETS);
+    assert_eq!(<Vec<HLAfloat64BE>>::OCTET_BOUNDARY, 8);
+    assert_eq!(<Vec<U24>>::OCTET_BOUNDARY, 4);
+    assert_eq!(<Vec<Vec<U24>>>::OCTET_BOUNDARY, 4);
+    // An empty array is its count alone.
+    check(Vec::<HLAfloat64BE>::new(), &[0, 0, 0, 0]);
+
+    let dynamic = HLAvariableArray::from_elements(HLAfloat64BE(0.0), [HLAfloat64BE(-2.5)]).unwrap();
+    check_dynamic(&dynamic, HLAvariableArray::new(HLAfloat64BE(0.0)), &FLOATS_OCTETS);
+    let inner = |values: &[u32]| {
+        HLAvariableArray::from_elements(U24(0), values.iter().map(|&value| U24(value))).unwrap()
+    };
+    let nested =
+        HLAvariableArray::from_elements(inner(&[]), [inner(&[0x01_0203]), inner(&[0x04_0506, 0x07_0809])])
+            .unwrap();
+    check_dynamic(&nested, HLAvariableArray::new(inner(&[])), &NESTED_OCTETS);
+
+    // The count is an HLAinteger32BE: a negative one is refused.
+    assert_eq!(
+        decode_from_slice::<Vec<HLAoctet>>(&[0xff, 0xff, 0xff, 0xff]),
+        Err(DecoderError::InvalidCount { count: -1 })
+    );
+    let mut blank = HLAvariableArray::new(HLAoctet(0));
+    assert_eq!(blank.decode_slice(&[0x80, 0, 0, 0]), Err(DecoderError::InvalidCount { count: i32::MIN }));
+}
+
+/// 3.33: the same through the FOM codec, with a real 24-bit basic representation.
+#[cfg(feature = "fom")]
+#[test]
+fn variable_array_examples_of_4_14_10_5_in_the_fom_codec() {
+    let codec = Tables::default()
+        .basic("U24", 24, "Integer in the range [0, 2^24 - 1]", "Big")
+        .array("Floats", "HLAfloat64BE", "Dynamic", "HLAvariableArray")
+        .array("VarArray", "U24", "Dynamic", "HLAvariableArray")
+        .array("VarArrays", "VarArray", "Dynamic", "HLAvariableArray")
+        .codec();
+    both_ways(&codec, "Floats", &Value::array([-2.5]), &FLOATS_OCTETS);
+    both_ways(&codec, "VarArray", &Value::array([0x01_0203, 0x04_0506]), &VAR_ARRAY_OCTETS);
+    let nested = Value::array([Value::array([0x01_0203]), Value::array([0x04_0506, 0x07_0809])]);
+    both_ways(&codec, "VarArrays", &nested, &NESTED_OCTETS);
+    assert_eq!(codec.octet_boundary("Floats"), Some(8));
+    assert_eq!(codec.octet_boundary("VarArray"), Some(4));
+    assert_eq!(codec.octet_boundary("VarArrays"), Some(4));
+    let error = codec.decode("VarArray", &[0xff, 0xff, 0xff, 0xfe]).unwrap_err();
+    assert_eq!(error.reason(), Some(&Reason::Decoder(DecoderError::InvalidCount { count: -2 })));
+}
