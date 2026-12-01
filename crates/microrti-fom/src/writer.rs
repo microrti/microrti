@@ -4,6 +4,9 @@ use crate::fdd::*;
 use crate::ids::*;
 use crate::model::*;
 
+/// Reference type of the modules a merged object model was composed from (1516.2 4.1.2).
+pub(crate) const COMPOSED_FROM: &str = "Composed From";
+
 struct Writer {
     out: String,
     depth: usize,
@@ -83,9 +86,10 @@ impl Fdd {
     ///
     /// The document holds the class trees with attributes, parameters, directed interactions and class
     /// dimensions, the dimension, transportation type and update rate tables, the complete switches
-    /// table, the logical time data types and all data types. [`parse_module`](crate::parse_module) reads
-    /// it back; merging it into a fresh FDD reproduces the same tables (ids may differ, because the
-    /// document lists classes in tree order).
+    /// table, the logical time data types and all data types. Its identification table only references
+    /// the loaded modules, MIM first, as "Composed From" (1516.2 C.1).
+    /// [`parse_module`](crate::parse_module) reads it back; merging it into a fresh FDD reproduces the
+    /// same tables (ids may differ, because the document lists classes in tree order).
     pub fn to_xml(&self) -> String {
         let mut writer = Writer { out: String::with_capacity(64 * 1024), depth: 0 };
         writer.out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
@@ -94,11 +98,16 @@ impl Fdd {
         writer.out.push_str("\">\n");
         writer.depth = 1;
 
+        // The identification table of a merge result references every module it was composed from and
+        // leaves everything else to the developer (1516.2 table 56, C.1; reference type of 4.1.2). The
+        // module is named by its designator (1516.1 4.1.4.2).
         writer.open("modelIdentification");
-        writer.leaf("name", "Current FDD");
-        writer.leaf("type", "FOM");
-        let designators: Vec<&str> = self.modules.iter().map(|module| module.designator.as_str()).collect();
-        writer.leaf("description", &format!("Current FDD combined from: {}", designators.join(", ")));
+        for module in &self.modules {
+            writer.open("reference");
+            writer.leaf("type", COMPOSED_FROM);
+            writer.leaf("identification", &module.designator);
+            writer.close("reference");
+        }
         writer.close("modelIdentification");
 
         if !self.object_classes.is_empty() {

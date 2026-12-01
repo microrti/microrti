@@ -1,5 +1,6 @@
-//! Combining modules into the FDD: the rejection rules of 4.1.4.1 and the module merging rules of
-//! IEEE 1516.2 (scaffolding classes, repeated definitions, 2025 extended merging).
+//! Combining modules into the FDD: the rejection rules of 1516.1 4.1.4.1 and the merging rules of
+//! IEEE 1516.2 (clause 7, Table 56, Annex C) for the tables the FDD keeps: scaffolding classes, repeated
+//! definitions, union of classes, enumerators and extendable variant records.
 //!
 //! A merge works on a copy of the FDD and replaces the original only when every module of the call was
 //! accepted, so a failed call leaves no trace (4.1.4.1).
@@ -122,18 +123,30 @@ impl Fdd {
     /// the next ids in the order of the modules and of their documents. Modules of one call may depend on
     /// each other in any order (an extension may precede the module it extends).
     ///
-    /// Rejected with an `Inconsistent` error (4.1.4.1):
-    /// * an attribute whose transportation or order differs from the same attribute of the same class;
-    /// * an interaction class whose transportation or order differs from the same class;
-    /// * a dimension whose upper bound or value when unspecified differs;
+    /// Rejected with an `Inconsistent` error (1516.1 4.1.4.1, 1516.2 Table 56 and Annex C):
+    /// * an attribute whose transportation or order differs from the same attribute of the same class,
+    ///   or whose data type, update type, value required, ownership or sharing differs;
+    /// * an object class or interaction class whose sharing differs, an interaction class whose
+    ///   transportation or order differs, a directed interaction whose sharing differs;
+    /// * a parameter whose data type differs;
+    /// * a dimension whose upper bound, value when unspecified or set of input data types differs;
     /// * a transportation type whose reliability differs;
     /// * an update rate whose rate differs;
     /// * a switch whose value differs from the value another module specified, or, once the switches
     ///   table is final, from the current value;
-    /// * a data type that is not equivalent to the existing data type of that name (enumerated types
-    ///   and extendable variant records may gain enumerators and alternatives);
+    /// * a time representation row that names another data type;
+    /// * a data type whose structural columns differ from the existing data type of that name;
+    ///   enumerated types gain enumerators and values, but a value may name one enumerator only;
+    ///   extendable variant records gain alternatives and enumerators, but an enumerator selects one
+    ///   alternative only and `HLAother` is not allowed; other variant records must repeat the same
+    ///   alternatives;
     /// * a class that ends up without a full definition, and any reference that does not resolve
-    ///   (transportation type, dimension, data type, directed interaction, referenced class).
+    ///   (transportation type, dimension, data type, directed interaction, referenced class,
+    ///   enumerator of an extendable variant record).
+    ///
+    /// A column that a repeated definition leaves out is not a difference: the FDD takes it from the
+    /// definition that gives it. Prose (semantics, descriptions, update condition, normalization) is never
+    /// compared; the first text stays.
     ///
     /// The first successful call (the Create Federation Execution modules) makes the switches table
     /// final: unspecified switches keep their defaults from then on.
@@ -226,8 +239,13 @@ struct Merger<'a> {
     undefined_interactions: BTreeMap<InteractionClassId, usize>,
     /// Data types created by this call from an extension-only definition.
     partial_types: BTreeMap<String, usize>,
-    /// Variant records that received alternatives from more than one definition.
+    /// Variant records whose definitions list different alternatives or enumerator sets.
     extended_variants: BTreeMap<String, usize>,
+    /// Data types defined or repeated by this call, with the last module that did so (the one a conflict
+    /// found in the united definition is blamed on).
+    touched_types: BTreeMap<String, usize>,
+    /// Sharing given for an interaction class that has no full definition yet (1516.2 C.2 2)).
+    pending_sharing: BTreeMap<InteractionClassId, Sharing>,
     data_type_references: Vec<PendingReference>,
     object_class_references: Vec<PendingReference>,
 }
@@ -256,6 +274,8 @@ impl<'a> Merger<'a> {
             undefined_interactions: BTreeMap::new(),
             partial_types: BTreeMap::new(),
             extended_variants: BTreeMap::new(),
+            touched_types: BTreeMap::new(),
+            pending_sharing: BTreeMap::new(),
             data_type_references: Vec::new(),
             object_class_references: Vec::new(),
         }
@@ -341,7 +361,7 @@ impl<'a> Merger<'a> {
             let path = format!("dimension {}", def.name);
             match self.fdd.dimension_index.get(&def.name) {
                 Some(&id) => {
-                    let existing = &self.fdd.dimensions[id.index()];
+                    let existing = &mut self.fdd.dimensions[id.index()];
                     if existing.upper_bound != def.upper_bound {
                         return Err(inconsistent(
                             module,
@@ -353,7 +373,8 @@ impl<'a> Merger<'a> {
                             ),
                         ));
                     }
-                    if existing.value != def.value {
+                    // `n` and `[n..n+1)` are the same range (1516.2 4.7.2): compare the ranges.
+                    if existing.value.map(DimensionDefault::range) != def.value.map(DimensionDefault::range) {
                         return Err(inconsistent(
                             module,
                             &path,
@@ -363,6 +384,36 @@ impl<'a> Merger<'a> {
                                 show(&existing.value)
                             ),
                         ));
+                    }
+                    // The input data types are compared as a set (1516.2 table 56, C.4 4)); a definition
+                    // that lists none leaves them unspecified. The prose columns are not compared.
+                    let mut completed = false;
+                    if !def.input_data_types.is_empty() {
+                        let given: BTreeSet<&String> = def.input_data_types.iter().collect();
+                        let current: BTreeSet<&String> = existing.input_data_types.iter().collect();
+                        if current.is_empty() {
+                            existing.input_data_types = def.input_data_types.clone();
+                            completed = true;
+                        } else if given != current {
+                            return Err(inconsistent(
+                                module,
+                                &path,
+                                format!(
+                                    "the input data types are [{}] but the current FDD defines [{}]",
+                                    def.input_data_types.join(", "),
+                                    existing.input_data_types.join(", ")
+                                ),
+                            ));
+                        }
+                    }
+                    complete_prose(&mut existing.input_data_description, &def.input_data_description);
+                    complete_prose(&mut existing.normalization, &def.normalization);
+                    complete_prose(&mut existing.output_data_semantics, &def.output_data_semantics);
+                    if completed {
+                        self.change(m, ChangeCategory::Dimension, format!("{} (completed)", def.name));
+                        for data_type in &def.input_data_types {
+                            self.data_type_reference(m, &path, Some(data_type));
+                        }
                     }
                 }
                 None => {
@@ -430,25 +481,38 @@ impl<'a> Merger<'a> {
             }
         }
 
+        // The time representation table: rows given by several modules must be identical (1516.2
+        // table 56); a row given by one module only is taken over.
         let time = module.time();
-        if self.fdd.time.logical_time.is_none()
-            && let Some(name) = &time.logical_time
+        for (row, given) in
+            [("logicalTime", &time.logical_time), ("logicalTimeInterval", &time.logical_time_interval)]
         {
-            self.fdd.time.logical_time = Some(name.clone());
-            self.change(m, ChangeCategory::Time, format!("logicalTime {name}"));
-            self.data_type_reference(m, "time/logicalTime", Some(name));
-        }
-        if self.fdd.time.logical_time_interval.is_none()
-            && let Some(name) = &time.logical_time_interval
-        {
-            self.fdd.time.logical_time_interval = Some(name.clone());
-            self.change(m, ChangeCategory::Time, format!("logicalTimeInterval {name}"));
-            self.data_type_reference(m, "time/logicalTimeInterval", Some(name));
+            let Some(name) = given else { continue };
+            let current = match row {
+                "logicalTime" => &mut self.fdd.time.logical_time,
+                _ => &mut self.fdd.time.logical_time_interval,
+            };
+            match current {
+                Some(current) if current != name => {
+                    return Err(inconsistent(
+                        module,
+                        &format!("time/{row}"),
+                        format!("the data type is '{name}' but the current FDD defines '{current}'"),
+                    ));
+                }
+                Some(_) => {}
+                None => {
+                    *current = Some(name.clone());
+                    self.change(m, ChangeCategory::Time, format!("{row} {name}"));
+                    self.data_type_reference(m, &format!("time/{row}"), Some(name));
+                }
+            }
         }
 
         for data_type in module.data_types() {
             let name = data_type.name();
             let path = format!("dataType {name}");
+            self.touched_types.insert(name.to_owned(), m);
             match self.fdd.data_type_index.get(name).copied() {
                 None => {
                     let index = u32::try_from(self.fdd.data_types.len()).unwrap_or(u32::MAX);
@@ -582,6 +646,27 @@ impl<'a> Merger<'a> {
             }
         };
 
+        // Sharing is compared between all definitions that give it (1516.2 table 56, C.2 2)), also before
+        // the class has its full definition.
+        if let Some(sharing) = def.sharing {
+            let class = &self.fdd.interaction_classes[id.index()];
+            let known =
+                if class.defined { Some(class.sharing) } else { self.pending_sharing.get(&id).copied() };
+            match known {
+                Some(current) if current != sharing => {
+                    return Err(inconsistent(
+                        module,
+                        &path,
+                        format!("sharing is '{sharing}' but the current FDD defines '{current}'"),
+                    ));
+                }
+                Some(_) => {}
+                None => {
+                    self.pending_sharing.insert(id, sharing);
+                }
+            }
+        }
+
         if let (Some(transportation), Some(order)) = (&def.transportation, def.order) {
             let transportation_id = self.transportation(module, &path, transportation)?;
             let existing = &self.fdd.interaction_classes[id.index()];
@@ -607,9 +692,10 @@ impl<'a> Merger<'a> {
                     self.fdd.interaction_classes[id.index()].semantics = def.semantics.clone();
                 }
             } else {
+                let sharing = def.sharing.or_else(|| self.pending_sharing.get(&id).copied());
                 let class = &mut self.fdd.interaction_classes[id.index()];
                 class.defined = true;
-                class.sharing = def.sharing.unwrap_or(Sharing::Neither);
+                class.sharing = sharing.unwrap_or(Sharing::Neither);
                 class.transportation = transportation_id;
                 class.order = order;
                 class.semantics = def.semantics.clone();
@@ -630,11 +716,21 @@ impl<'a> Merger<'a> {
         for parameter in &def.parameters {
             let key = (id, parameter.name.clone());
             if let Some(&existing) = self.parameter_index.get(&key) {
-                // The parameter table of the FDD has no column of its own to compare (4.1.4): a repeated
-                // parameter is accepted, the first definition stays.
+                // A repeated parameter must have the same data type (1516.2 table 56, C.2); semantics is
+                // prose and is not compared.
+                let parameter_path = format!("parameter {qualified}.{}", parameter.name);
                 let existing = &mut self.fdd.parameters[existing.index()];
-                if existing.semantics.is_none() && parameter.semantics.is_some() {
-                    existing.semantics = parameter.semantics.clone();
+                let mut completed = false;
+                unify("dataType", &mut existing.data_type, &parameter.data_type, &mut completed)
+                    .map_err(|reason| inconsistent(module, &parameter_path, reason))?;
+                complete_prose(&mut existing.semantics, &parameter.semantics);
+                if completed {
+                    self.data_type_reference(m, &parameter_path, parameter.data_type.as_deref());
+                    self.change(
+                        m,
+                        ChangeCategory::Parameter,
+                        format!("{qualified}.{} (completed)", parameter.name),
+                    );
                 }
                 continue;
             }
@@ -710,10 +806,15 @@ impl<'a> Merger<'a> {
         if let Some(sharing) = def.sharing {
             let class = &mut self.fdd.object_classes[id.index()];
             if class.defined {
-                // Sharing is not among the rejection rules of 4.1.4.1: the first definition stays.
-                if class.semantics.is_none() && def.semantics.is_some() {
-                    class.semantics = def.semantics.clone();
+                // Regular definitions must agree on sharing (1516.2 table 56, C.2 1)); semantics is prose.
+                if class.sharing != sharing {
+                    return Err(inconsistent(
+                        module,
+                        &path,
+                        format!("sharing is '{sharing}' but the current FDD defines '{}'", class.sharing),
+                    ));
                 }
+                complete_prose(&mut class.semantics, &def.semantics);
             } else {
                 class.defined = true;
                 class.sharing = sharing;
@@ -760,8 +861,40 @@ impl<'a> Merger<'a> {
                         ),
                     ));
                 }
-                if existing.semantics.is_none() && attribute.semantics.is_some() {
-                    existing.semantics = attribute.semantics.clone();
+                // The other columns with a closed set of values must agree as well (1516.2 table 56, C.2);
+                // a column a definition leaves out is completed. Prose is not compared.
+                let mut completed = false;
+                let given_type = existing.data_type.is_none() && attribute.data_type.is_some();
+                let result = unify("dataType", &mut existing.data_type, &attribute.data_type, &mut completed)
+                    .and_then(|()| {
+                        unify("updateType", &mut existing.update_type, &attribute.update_type, &mut completed)
+                    })
+                    .and_then(|()| {
+                        unify(
+                            "valueRequired",
+                            &mut existing.value_required,
+                            &attribute.value_required,
+                            &mut completed,
+                        )
+                    })
+                    .and_then(|()| {
+                        unify("ownership", &mut existing.ownership, &attribute.ownership, &mut completed)
+                    })
+                    .and_then(|()| {
+                        unify("sharing", &mut existing.sharing, &attribute.sharing, &mut completed)
+                    });
+                result.map_err(|reason| inconsistent(module, &attribute_path, reason))?;
+                complete_prose(&mut existing.update_condition, &attribute.update_condition);
+                complete_prose(&mut existing.semantics, &attribute.semantics);
+                if given_type {
+                    self.data_type_reference(m, &attribute_path, attribute.data_type.as_deref());
+                }
+                if completed {
+                    self.change(
+                        m,
+                        ChangeCategory::Attribute,
+                        format!("{qualified}.{} (completed)", attribute.name),
+                    );
                 }
                 continue;
             }
@@ -800,7 +933,21 @@ impl<'a> Merger<'a> {
                 ));
             };
             let class = &mut self.fdd.object_classes[id.index()];
-            if !class.declared_directed_interactions.iter().any(|known| known.interaction_class == target) {
+            if let Some(known) =
+                class.declared_directed_interactions.iter().find(|known| known.interaction_class == target)
+            {
+                // A repeated directed interaction must have the same P/S (1516.2 table 56, C.2).
+                if let Some(sharing) = directed.sharing
+                    && sharing != known.sharing
+                {
+                    let target_name = &self.fdd.interaction_classes[target.index()].qualified_name;
+                    return Err(inconsistent(
+                        module,
+                        &format!("directedInteraction {qualified} -> {target_name}"),
+                        format!("sharing is '{sharing}' but the current FDD defines '{}'", known.sharing),
+                    ));
+                }
+            } else {
                 class.declared_directed_interactions.push(DirectedInteraction {
                     interaction_class: target,
                     sharing: directed.sharing.unwrap_or(Sharing::Neither),
@@ -895,6 +1042,20 @@ impl<'a> Merger<'a> {
             }
         }
 
+        // Rules that hold for the united definition of a data type (1516.2 table 56, C.3).
+        for (name, &m) in &self.touched_types {
+            let outcome = match self.fdd.data_type(name) {
+                Some(DataType::Enumerated(enumerated)) => check_enumerated(enumerated),
+                Some(DataType::VariantRecord(variant)) if variant.is_extendable() => {
+                    check_extendable_variant(self.fdd, variant)
+                }
+                _ => Ok(()),
+            };
+            if let Err(reason) = outcome {
+                return Err(inconsistent(self.module(m), &format!("dataType {name}"), reason));
+            }
+        }
+
         match self.fdd.rebuild_derived() {
             Ok(()) => Ok(()),
             Err(NameCollision::Attribute { class, declared, inherited }) => {
@@ -956,23 +1117,17 @@ fn is_extension_only(data_type: &DataType) -> bool {
 struct DataTypeMerge {
     /// The existing definition gained something.
     changed: bool,
-    /// Alternatives were added to an existing variant record.
+    /// The definitions of a variant record list different alternatives or discriminant enumerators.
     extended_variant: bool,
 }
 
-fn same<T: PartialEq + fmt::Display>(field: &str, new: &Option<T>, old: &Option<T>) -> Result<(), String> {
-    if new == old {
-        Ok(())
-    } else {
-        Err(format!("{field} is {} but the current FDD defines {}", show(new), show(old)))
-    }
-}
-
-/// Header fields of extendable types: an extension leaves them out, two definitions must agree.
-fn unify(
+/// A column that a repeated definition may leave out (1516.2 does not say whether an omitted column
+/// differs, and Annex D allows incomplete documents): two given values must be equal, a value given only
+/// by the new definition completes the existing one.
+fn unify<T: PartialEq + Clone + fmt::Display>(
     field: &str,
-    old: &mut Option<String>,
-    new: &Option<String>,
+    old: &mut Option<T>,
+    new: &Option<T>,
     changed: &mut bool,
 ) -> Result<(), String> {
     match (old.as_ref(), new) {
@@ -988,16 +1143,77 @@ fn unify(
     }
 }
 
-/// Merges a repeated data type definition into the existing one. Prose fields are not compared.
+/// Prose is never compared (1516.1 4.1.4.1 excludes descriptions from the reasons to reject); a text the
+/// first definition left out is taken from a later one.
+fn complete_prose(old: &mut Option<String>, new: &Option<String>) {
+    if old.is_none() && new.is_some() {
+        old.clone_from(new);
+    }
+}
+
+/// An enumerator value in a form that does not depend on its spelling (`1`, `+1` and `01` are one value).
+fn canonical_value(value: &str) -> String {
+    let value = value.trim();
+    match value.parse::<i128>() {
+        Ok(number) => number.to_string(),
+        Err(_) => value.to_owned(),
+    }
+}
+
+/// The items of a discriminant enumerator set (1516.2 4.14.8): enumerators and ranges `[first..last]`
+/// separated by commas, without the white space around names, duplicates removed.
+fn enumerator_items(set: Option<&str>) -> Vec<String> {
+    let mut items: Vec<String> = Vec::new();
+    for item in set.unwrap_or("").split(',') {
+        let item = item.trim();
+        if item.is_empty() {
+            continue;
+        }
+        let range = item.strip_prefix('[').and_then(|rest| rest.strip_suffix(']'));
+        let normalized = match range.and_then(|range| range.split_once("..")) {
+            Some((first, last)) => format!("[{}..{}]", first.trim(), last.trim()),
+            None => item.to_owned(),
+        };
+        if !items.contains(&normalized) {
+            items.push(normalized);
+        }
+    }
+    items
+}
+
+/// What identifies an alternative across definitions: its name (1516.2 table 56 unites named
+/// alternatives), or the enumerator set of an alternative without a name.
+fn alternative_key(alternative: &Alternative) -> String {
+    match alternative.name.as_deref() {
+        Some(name) if name != "NA" => name.to_owned(),
+        _ => format!("[{}]", enumerator_items(alternative.enumerator.as_deref()).join(", ")),
+    }
+}
+
+/// A cardinality without white space, so that `[1..10]` and `[1 .. 10]` compare equal.
+fn canonical_cardinality(cardinality: &Option<String>) -> Option<String> {
+    cardinality.as_ref().map(|text| text.chars().filter(|c| !c.is_whitespace()).collect())
+}
+
+/// Merges a repeated data type definition into the existing one (1516.2 table 56, C.3): the structural
+/// columns must agree, prose is not compared, enumerated types and variant records are united.
 fn merge_data_type(existing: &mut DataType, new: &DataType) -> Result<DataTypeMerge, String> {
     let mut outcome = DataTypeMerge::default();
     match (existing, new) {
         (DataType::Basic(old), DataType::Basic(new)) => {
-            same("size", &new.size, &old.size)?;
-            same("endian", &new.endian, &old.endian)?;
+            // Interpretation and encoding are prose.
+            unify("size", &mut old.size, &new.size, &mut outcome.changed)?;
+            unify("endian", &mut old.endian, &new.endian, &mut outcome.changed)?;
+            complete_prose(&mut old.interpretation, &new.interpretation);
+            complete_prose(&mut old.encoding, &new.encoding);
         }
         (DataType::Simple(old), DataType::Simple(new)) => {
-            same("representation", &new.representation, &old.representation)?;
+            // Units, resolution and accuracy are free text, like semantics.
+            unify("representation", &mut old.representation, &new.representation, &mut outcome.changed)?;
+            complete_prose(&mut old.units, &new.units);
+            complete_prose(&mut old.resolution, &new.resolution);
+            complete_prose(&mut old.accuracy, &new.accuracy);
+            complete_prose(&mut old.semantics, &new.semantics);
         }
         (DataType::Reference(old), DataType::Reference(new)) => {
             if new.representation != old.representation {
@@ -1018,12 +1234,13 @@ fn merge_data_type(existing: &mut DataType, new: &DataType) -> Result<DataTypeMe
                     new.referenced_attribute, old.referenced_attribute
                 ));
             }
+            complete_prose(&mut old.semantics, &new.semantics);
         }
         (DataType::Enumerated(old), DataType::Enumerated(new)) => {
             unify("representation", &mut old.representation, &new.representation, &mut outcome.changed)?;
-            if old.semantics.is_none() && new.semantics.is_some() {
-                old.semantics = new.semantics.clone();
-            }
+            complete_prose(&mut old.semantics, &new.semantics);
+            // Enumerators of the same name are united with the union of their values (1516.2 table 56,
+            // C.3); that no value ends up with two enumerators is checked once the call is merged.
             let known: BTreeMap<String, usize> = old
                 .enumerators
                 .iter()
@@ -1033,14 +1250,13 @@ fn merge_data_type(existing: &mut DataType, new: &DataType) -> Result<DataTypeMe
             for enumerator in &new.enumerators {
                 match known.get(&enumerator.name) {
                     Some(&index) => {
-                        let current = &old.enumerators[index].values;
-                        if *current != enumerator.values {
-                            return Err(format!(
-                                "enumerator '{}' has the value '{}' but the current FDD defines '{}'",
-                                enumerator.name,
-                                enumerator.values.join(", "),
-                                current.join(", ")
-                            ));
+                        let current = &mut old.enumerators[index].values;
+                        for value in &enumerator.values {
+                            let canonical = canonical_value(value);
+                            if !current.iter().any(|known| canonical_value(known) == canonical) {
+                                current.push(value.clone());
+                                outcome.changed = true;
+                            }
                         }
                     }
                     None => {
@@ -1051,12 +1267,27 @@ fn merge_data_type(existing: &mut DataType, new: &DataType) -> Result<DataTypeMe
             }
         }
         (DataType::Array(old), DataType::Array(new)) => {
-            same("dataType", &new.data_type, &old.data_type)?;
-            same("cardinality", &new.cardinality, &old.cardinality)?;
-            same("encoding", &new.encoding, &old.encoding)?;
+            unify("dataType", &mut old.data_type, &new.data_type, &mut outcome.changed)?;
+            match (canonical_cardinality(&old.cardinality), canonical_cardinality(&new.cardinality)) {
+                (Some(current), Some(given)) if current != given => {
+                    return Err(format!(
+                        "cardinality is {} but the current FDD defines {}",
+                        show(&new.cardinality),
+                        show(&old.cardinality)
+                    ));
+                }
+                (None, Some(_)) => {
+                    old.cardinality.clone_from(&new.cardinality);
+                    outcome.changed = true;
+                }
+                _ => {}
+            }
+            unify("encoding", &mut old.encoding, &new.encoding, &mut outcome.changed)?;
+            complete_prose(&mut old.semantics, &new.semantics);
         }
         (DataType::FixedRecord(old), DataType::FixedRecord(new)) => {
-            same("encoding", &new.encoding, &old.encoding)?;
+            unify("encoding", &mut old.encoding, &new.encoding, &mut outcome.changed)?;
+            complete_prose(&mut old.semantics, &new.semantics);
             let fields = |record: &FixedRecordData| -> Vec<String> {
                 record
                     .fields
@@ -1077,29 +1308,46 @@ fn merge_data_type(existing: &mut DataType, new: &DataType) -> Result<DataTypeMe
             unify("discriminant", &mut old.discriminant, &new.discriminant, &mut outcome.changed)?;
             unify("dataType", &mut old.data_type, &new.data_type, &mut outcome.changed)?;
             unify("encoding", &mut old.encoding, &new.encoding, &mut outcome.changed)?;
-            if old.semantics.is_none() && new.semantics.is_some() {
-                old.semantics = new.semantics.clone();
-            }
-            let known: BTreeMap<Option<String>, usize> = old
+            complete_prose(&mut old.semantics, &new.semantics);
+            // Alternatives are united by name, each with the union of its discriminant enumerators
+            // (1516.2 table 56, C.3). Whether the record may differ between definitions at all depends
+            // on its final encoding, which is known only once the call is merged.
+            let known: BTreeMap<String, usize> = old
                 .alternatives
                 .iter()
                 .enumerate()
-                .map(|(index, alternative)| (alternative.enumerator.clone(), index))
+                .map(|(index, alternative)| (alternative_key(alternative), index))
                 .collect();
+            let mut mentioned = BTreeSet::new();
             for alternative in &new.alternatives {
-                match known.get(&alternative.enumerator) {
+                let key = alternative_key(alternative);
+                match known.get(&key) {
                     Some(&index) => {
-                        let current = &old.alternatives[index];
-                        if current.name != alternative.name || current.data_type != alternative.data_type {
+                        mentioned.insert(index);
+                        let current = &mut old.alternatives[index];
+                        if current.data_type != alternative.data_type {
                             return Err(format!(
-                                "the alternative for enumerator {} is {} of data type {} but the current FDD \
-                                 defines {} of data type {}",
-                                show(&alternative.enumerator),
-                                show(&alternative.name),
+                                "the alternative '{key}' has the data type {} but the current FDD defines {}",
                                 show(&alternative.data_type),
-                                show(&current.name),
                                 show(&current.data_type)
                             ));
+                        }
+                        complete_prose(&mut current.semantics, &alternative.semantics);
+                        let mut items = enumerator_items(current.enumerator.as_deref());
+                        let given = enumerator_items(alternative.enumerator.as_deref());
+                        if items.iter().any(|item| !given.contains(item)) {
+                            outcome.extended_variant = true;
+                        }
+                        let before = items.len();
+                        for item in given {
+                            if !items.contains(&item) {
+                                items.push(item);
+                            }
+                        }
+                        if items.len() > before {
+                            current.enumerator = Some(items.join(", "));
+                            outcome.changed = true;
+                            outcome.extended_variant = true;
                         }
                     }
                     None => {
@@ -1111,12 +1359,7 @@ fn merge_data_type(existing: &mut DataType, new: &DataType) -> Result<DataTypeMe
             }
             // A definition that leaves out known alternatives differs just as much as one that adds
             // some: the outcome must not depend on the order of the definitions.
-            let repeated = new
-                .alternatives
-                .iter()
-                .filter(|alternative| known.contains_key(&alternative.enumerator))
-                .count();
-            if repeated < known.len() {
+            if mentioned.len() < known.len() {
                 outcome.extended_variant = true;
             }
         }
@@ -1129,4 +1372,85 @@ fn merge_data_type(existing: &mut DataType, new: &DataType) -> Result<DataTypeMe
         }
     }
     Ok(outcome)
+}
+
+/// A value of an enumerated data type maps to exactly one enumerator (1516.2 table 56, C.3).
+fn check_enumerated(enumerated: &EnumeratedData) -> Result<(), String> {
+    let mut owners: BTreeMap<String, &str> = BTreeMap::new();
+    for enumerator in &enumerated.enumerators {
+        for value in &enumerator.values {
+            if let Some(other) = owners.insert(canonical_value(value), &enumerator.name)
+                && other != enumerator.name
+            {
+                return Err(format!(
+                    "the value '{}' is given to the enumerators '{other}' and '{}'",
+                    value.trim(),
+                    enumerator.name
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// An extendable variant record may not use `HLAother`, and each enumerator of its discriminant, alone
+/// or in a range, selects at most one alternative (1516.2 table 56, C.3). Enumerators must be enumerators
+/// of the discriminant type once the call is merged.
+fn check_extendable_variant(fdd: &Fdd, variant: &VariantRecordData) -> Result<(), String> {
+    let label = |alternative: &Alternative| -> String {
+        alternative.name.clone().unwrap_or_else(|| alternative_key(alternative))
+    };
+    for alternative in &variant.alternatives {
+        if enumerator_items(alternative.enumerator.as_deref()).iter().any(|item| item == "HLAother") {
+            return Err(format!(
+                "the alternative '{}' is selected by HLAother, which the encoding \
+                 '{EXTENDABLE_VARIANT_RECORD}' does not allow",
+                label(alternative)
+            ));
+        }
+    }
+    let discriminant_type = variant.data_type.as_deref().unwrap_or("");
+    let Some(DataType::Enumerated(discriminant)) = fdd.data_type(discriminant_type) else {
+        // Unresolved references are reported on their own; a discriminant of another kind is a matter of
+        // the module itself.
+        return Ok(());
+    };
+    let position =
+        |name: &str| discriminant.enumerators.iter().position(|enumerator| enumerator.name == name);
+    let mut owners: BTreeMap<usize, String> = BTreeMap::new();
+    for alternative in &variant.alternatives {
+        let label = label(alternative);
+        for item in enumerator_items(alternative.enumerator.as_deref()) {
+            let range = item.strip_prefix('[').and_then(|rest| rest.strip_suffix(']'));
+            let (first, last) = match range.and_then(|range| range.split_once("..")) {
+                Some((first, last)) => (first.to_owned(), last.to_owned()),
+                None => (item.clone(), item.clone()),
+            };
+            let mut ends = Vec::with_capacity(2);
+            for name in [&first, &last] {
+                match position(name) {
+                    Some(index) => ends.push(index),
+                    None => {
+                        return Err(format!(
+                            "the alternative '{label}' is selected by '{name}', which is not an \
+                             enumerator of '{discriminant_type}'"
+                        ));
+                    }
+                }
+            }
+            let (low, high) = (ends[0].min(ends[1]), ends[0].max(ends[1]));
+            for index in low..=high {
+                if let Some(other) = owners.insert(index, label.clone())
+                    && other != label
+                {
+                    return Err(format!(
+                        "the enumerator '{}' selects both the alternative '{other}' and the alternative \
+                         '{label}'",
+                        discriminant.enumerators[index].name
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
 }

@@ -145,8 +145,9 @@ fn rule_dimension_unspecified_value_mismatch() {
     assert_rejected(&body, &["dimension Zone", "'Excluded'", "'[0..10)'"]);
     let body = format!("<dimensions>{}</dimensions>", dimension("Zone", "10", "[0..9)"));
     assert_rejected(&body, &["'[0..9)'", "'[0..10)'"]);
-    // An identical dimension (other columns are not part of the rule) is accepted.
-    let body = "<dimensions><dimension><name>Zone</name><inputDataTypes><dataType>Meters</dataType></inputDataTypes>\
+    // An identical dimension is accepted; the normalization is prose and is not compared (the input data
+    // types are, see omt_merge.rs).
+    let body = "<dimensions><dimension><name>Zone</name><inputDataTypes/>\
                 <upperBound>10</upperBound><normalization>other text</normalization><value>[0..10)</value>\
                 </dimension></dimensions>";
     let (_, report) = assert_accepted(body);
@@ -320,9 +321,10 @@ fn scaffolding_refers_to_classes_defined_elsewhere() {
 
 #[test]
 fn repeated_definitions_are_merged_by_union() {
-    // Vehicle is defined again in full with a different sharing, one known and one new attribute.
+    // Vehicle is defined again in full with one known and one new attribute (a different sharing is
+    // rejected, see omt_merge.rs).
     let body = objects(&format!(
-        "<objectClass><name>Vehicle</name><sharing>Subscribe</sharing>{}{}</objectClass>",
+        "<objectClass><name>Vehicle</name><sharing>PublishSubscribe</sharing>{}{}</objectClass>",
         attribute("Speed", "HLAbestEffort", "Receive"),
         attribute("Mass", "HLAreliable", "TimeStamp")
     )) + &interactions(&interaction_class(
@@ -336,7 +338,6 @@ fn repeated_definitions_are_merged_by_union() {
     assert_eq!(categories, [ChangeCategory::Parameter, ChangeCategory::Attribute]);
     let vehicle = fdd.object_class_by_name("Vehicle").unwrap();
     let car = fdd.object_class_by_name("Vehicle.Car").unwrap();
-    // Sharing is not a rejection rule of 4.1.4.1: the first definition stays.
     assert_eq!(fdd.object_class(vehicle).unwrap().sharing, Sharing::PublishSubscribe);
     let mass = fdd.attribute_by_name(vehicle, "Mass").unwrap();
     assert_eq!(fdd.attribute_by_name(car, "Mass"), Some(mass));
@@ -515,8 +516,15 @@ fn enumerated_types_gain_enumerators() {
         }
         other => panic!("unexpected {other:?}"),
     }
-    // A known enumerator must keep its value.
-    assert_rejected(&extension("Red", "7"), &["dataType Color", "enumerator 'Red'", "'7'", "'1'"]);
+    // A known enumerator gains the values of a later definition (1516.2 table 56, C.3), but a value may
+    // name only one enumerator.
+    let (fdd, report) = assert_accepted(&extension("Red", "7"));
+    assert_eq!(report.modules[0].changes.len(), 1);
+    match fdd.data_type("Color") {
+        Some(DataType::Enumerated(color)) => assert_eq!(color.enumerators[0].values, ["1", "7"]),
+        other => panic!("unexpected {other:?}"),
+    }
+    assert_rejected(&extension("Blue", "1"), &["dataType Color", "'1'", "'Red'", "'Blue'"]);
     let (_, report) = assert_accepted(&extension("Red", "1"));
     assert!(report.modules[0].changes.is_empty());
     // A second full definition must use the same representation.
