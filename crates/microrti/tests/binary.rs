@@ -158,6 +158,80 @@ fn check_config_explains_what_is_wrong() {
     }
 }
 
+/// A PEM file of the TLS test material of `microrti-fedpro` (LibreSSL 3.3.6 output, see its
+/// `tests/tls_keys.rs`).
+fn tls_data(name: &str) -> String {
+    format!("{}/../microrti-fedpro/tests/data/tls/{name}", env!("CARGO_MANIFEST_DIR"))
+}
+
+#[test]
+fn check_config_names_tls_material_that_tls_cannot_use() {
+    let cases = [
+        // LibreSSL's `openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256`: explicit curve parameters.
+        (
+            "ec-explicit-cert.pem",
+            "ec-explicit-key.pem",
+            "invalid setting `tls_private_key`",
+            "explicit parameters",
+        ),
+        (
+            "ec-explicit-cert.pem",
+            "rsa-pkcs1-key.pem",
+            "invalid setting `tls_certificate_chain`",
+            "ec_param_enc:named_curve",
+        ),
+        // LibreSSL's `openssl req -x509` without an extension: X.509 version 1.
+        (
+            "rsa-v1-cert.pem",
+            "rsa-pkcs1-key.pem",
+            "invalid setting `tls_certificate_chain`",
+            "X.509 version 1",
+        ),
+        (
+            "rsa-cert.pem",
+            "rsa-pkcs1-encrypted-key.pem",
+            "invalid setting `tls_private_key`",
+            "the key is encrypted",
+        ),
+        (
+            "rsa-cert.pem",
+            "rsa-pkcs8-encrypted-key.pem",
+            "invalid setting `tls_private_key`",
+            "the key is encrypted",
+        ),
+        ("rsa-cert.pem", "ec-sec1-key.pem", "invalid setting `tls_certificate_chain`", "do not fit"),
+    ];
+    for (certificate, key, setting, expected) in cases {
+        let (certificate, key) = (tls_data(certificate), tls_data(key));
+        let arguments = ["--listen", "tls://127.0.0.1:0", "--tls-cert", &certificate, "--tls-key", &key];
+        // `check-config`, then the start of the RTI.
+        for command in [&["check-config"][..], &[]] {
+            let output = microrti(&[command, &arguments[..]].concat());
+            let message = stderr(&output);
+            assert_eq!(output.status.code(), Some(2), "{key}: {message}");
+            assert!(message.contains(setting) && message.contains(expected), "{key}: {message}");
+        }
+    }
+    // The formats that work pass the check: PKCS#1, PKCS#8, SEC1 behind an EC PARAMETERS block.
+    for (certificate, key) in [
+        ("rsa-cert.pem", "rsa-pkcs1-key.pem"),
+        ("rsa-cert.pem", "rsa-pkcs8-key.pem"),
+        ("ec-sec1-cert.pem", "ec-sec1-key.pem"),
+    ] {
+        let (certificate, key) = (tls_data(certificate), tls_data(key));
+        let output = microrti(&[
+            "check-config",
+            "--listen",
+            "tls://127.0.0.1:0",
+            "--tls-cert",
+            &certificate,
+            "--tls-key",
+            &key,
+        ]);
+        assert!(output.status.success(), "{key}: {}", stderr(&output));
+    }
+}
+
 #[test]
 fn help_and_version() {
     let version = microrti(&["--version"]);

@@ -39,7 +39,12 @@
 # rti_timeout_purge = 600
 
 # TLS (12.13.5.1), needed by the "tls" and "wss" listeners. Either a certificate chain (leaf
-# certificate first) with its private key (PKCS#8, PKCS#1 or SEC1), both PEM files:
+# certificate first) with its private key (PKCS#8, PKCS#1 or SEC1, unencrypted; RSA, ECDSA on P-256 or
+# P-384, or Ed25519), both PEM files. The leaf certificate must be X.509 version 3 and an elliptic
+# curve must be named, not given by explicit parameters: LibreSSL (the openssl of macOS) writes
+# explicit parameters unless told `-pkeyopt ec_param_enc:named_curve`, and a version 1 certificate
+# from `openssl req -x509` unless an extension is given (`-addext subjectAltName=DNS:HOST`).
+# `microrti check-config` checks the files:
 # tls_certificate_chain = "certs/rti-chain.pem"
 # tls_private_key = "certs/rti-key.pem"
 # or a self-signed certificate generated at every start, for encryption without authentication of
