@@ -304,6 +304,16 @@ impl Process {
         self.signal("-TERM");
     }
 
+    /// Sends SIGSTOP: the process and its connections stay, but it does nothing until [`Process::resume`].
+    pub fn pause(&self) {
+        self.signal("-STOP");
+    }
+
+    /// Sends SIGCONT to a process stopped by [`Process::pause`].
+    pub fn resume(&self) {
+        self.signal("-CONT");
+    }
+
     /// Sends SIGKILL: the process ends without a chance to say anything to the RTI.
     pub fn kill(&mut self) {
         self.signal("-KILL");

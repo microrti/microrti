@@ -8,7 +8,9 @@ use std::time::Duration;
 use common::{Connect, Federate, SCENARIO_CALLS, TcpProxy, TestRti, basic_scenario, round_trip, wait_until};
 use microrti::TransportKind;
 use microrti_client::fedpro::{FedProConnector, FedProOptions};
-use microrti_client::{Callback, ExceptionKind, FomModule, RtiAmbassador, ServiceGroup};
+use microrti_client::{
+    Callback, ExceptionKind, FomModule, LinkState, RtiAmbassador, RtiConfiguration, RtiLink, ServiceGroup,
+};
 
 fn connection_lost(callback: &Callback) -> bool {
     matches!(callback, Callback::ConnectionLost { .. })
@@ -175,6 +177,35 @@ fn a_silent_federate_is_declared_inactive_and_resumes_unnoticed() {
 }
 
 #[test]
+fn the_link_of_a_connector_tells_when_its_session_is_being_resumed() {
+    // What a tool watches to tell an RTI it cannot reach from one that is only slow: the link that
+    // `FedProConnector::open_link` gives, as `LinkFactory::open` would, with the same report on the
+    // configuration.
+    let rti = TestRti::start();
+    let proxy = TcpProxy::start(rti.socket_addr(TransportKind::Tcp));
+    let configuration = RtiConfiguration::new()
+        .with_rti_address(proxy.address())
+        .with_additional_settings("FED_INT_RECONNECT=0.02\nFED_NOPE=1");
+    let link = FedProConnector::new(FedProOptions::new()).open_link(&configuration).expect("open");
+    let usage = link.configuration_usage();
+    assert!(usage.address_used);
+    assert_eq!(usage.applied_settings, ["FED_INT_RECONNECT"]);
+    assert_eq!(usage.unparsed_settings.len(), 1, "{usage:?}");
+    assert!(!link.is_reconnecting());
+    proxy.block();
+    wait_until("the session to be resumed", || link.is_reconnecting());
+    assert_eq!(link.state(), LinkState::Open, "resuming is invisible to the ambassador");
+    proxy.unblock();
+    wait_until("the session to be back", || !link.is_reconnecting());
+    assert_eq!(link.state(), LinkState::Open);
+    assert_eq!(rti.snapshot().sessions_opened, 1, "the same session all along");
+    link.close();
+    assert_eq!(link.state(), LinkState::Closed);
+    rti.wait_until("the session is gone", |status| status.sessions == 0);
+    rti.shutdown();
+}
+
+#[test]
 fn a_call_larger_than_max_message_size_is_refused_alone() {
     // The standard sets no message size limit (12.13.4.5); the RTI answers every call request
     // (12.13.4.6 b) 3), so a Create whose FOM modules exceed `max_message_size` fails with
@@ -210,6 +241,58 @@ fn a_call_larger_than_max_message_size_is_refused_alone() {
         federate.rti.destroy_federation_execution("Oversized").expect("destroy");
         federate.disconnect();
         rti.wait_until("the session is gone", |status| status.sessions == 0);
+    }
+    rti.shutdown();
+}
+
+#[test]
+fn over_websocket_a_call_far_larger_than_max_message_size_ends_the_session() {
+    // The WebSocket layer holds a whole message in memory and refuses, before reading it, one larger than
+    // `max_message_size` plus 1 MiB: the RTI cannot read past it to refuse the call alone, as it does
+    // below that size (see `a_call_larger_than_max_message_size_is_refused_alone`). It deletes the
+    // session at once, so the federate cannot resume it: the federate is lost (4.1.6), gets Connection
+    // Lost (4.4), and its later calls fail with NotConnected.
+    const MAX: usize = 64 * 1024;
+    let rti = TestRti::with(|settings| settings.max_message_size = MAX);
+    let fom = FomModule::file(concat!(env!("CARGO_MANIFEST_DIR"), "/../../fom/RestaurantFOMmodule-2025.xml"));
+    let restaurant = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../fom/RestaurantFOMmodule-2025.xml"
+    ))
+    .expect("the Restaurant FOM module");
+    let huge = format!("{restaurant}<!-- {} -->", "x".repeat(MAX + 1024 * 1024));
+    for transport in [TransportKind::WebSocket, TransportKind::WebSocketSecure] {
+        let federate =
+            Connect::to(&rti.address(transport)).setting("FED_INT_RECONNECT", 0.02).connect().unwrap();
+        federate.rti.create_federation_execution("Kept", &fom).expect("create");
+        federate.rti.join_federation_execution_with_name("Caller", "Caller", "Kept").expect("join");
+        let before = rti.snapshot();
+        assert_eq!((before.sessions, before.federates), (1, 1), "{transport}");
+
+        let error = federate
+            .rti
+            .create_federation_execution("Oversized", &FomModule::content("Huge.xml", huge.clone()))
+            .unwrap_err();
+        assert_eq!(error.kind, ExceptionKind::NotConnected, "{transport}: {error}");
+        let lost = federate.wait_for("Connection Lost", connection_lost);
+        let Callback::ConnectionLost { fault_description } = lost else { unreachable!() };
+        assert!(fault_description.contains("could not be resumed"), "{transport}: {fault_description}");
+        assert!(!federate.rti.is_connected(), "{transport}");
+        let refused = federate.rti.get_object_class_handle("HLAobjectRoot").unwrap_err();
+        assert_eq!(refused.kind, ExceptionKind::NotConnected, "{transport}: {refused}");
+
+        // The RTI ended the session at once and resigned the federate; the call never reached the engine.
+        let after = rti.wait_until("the session is gone", |status| status.sessions == 0);
+        assert_eq!(after.sessions_lost, before.sessions_lost + 1, "{transport}");
+        assert_eq!(after.sessions_opened, before.sessions_opened, "{transport}: no new session");
+        assert_eq!((after.connected, after.federates), (0, 0), "{transport}");
+        assert_eq!(after.calls, before.calls, "{transport}");
+        assert_eq!(after.federations, vec!["Kept".to_owned()], "{transport}");
+
+        let cleaner = Federate::connect(&rti.address(TransportKind::Tcp));
+        cleaner.rti.destroy_federation_execution("Kept").expect("destroy: nobody is joined any more");
+        cleaner.disconnect();
+        rti.wait_until("the cleaner is gone", |status| status.sessions == 0);
     }
     rti.shutdown();
 }

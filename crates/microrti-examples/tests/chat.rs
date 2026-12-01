@@ -3,7 +3,7 @@
 
 mod common;
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use common::{CHAT, CLI, Process, RtiProcess, TestCertificate, TestRti, WAIT, run};
 use microrti::{RtiConfig, TransportKind};
@@ -189,11 +189,47 @@ fn chat_quits_on_a_signal_when_the_rti_is_gone() {
         assert_eq!(gone.code(), Some(1), "{}", gone.stderr);
         assert_eq!(
             gone.stderr,
-            "chat: still not done 2 s after the signal: quitting without waiting for the RTI\n"
+            "chat: the RTI could not be reached for 2 s after the signal: quitting without waiting for the \
+             RTI\n"
         );
         assert!(took >= LEAVE_GRACE, "{took:?}: the grace is given to leaving in order first");
         assert!(!gone.has_line(|line| line.starts_with("* left")), "{:?}", gone.stdout);
     }
+}
+
+#[test]
+fn chat_leaves_in_order_after_a_signal_when_the_rti_answers_late() {
+    // The RTI is there but slow (stopped here for longer than LEAVE_GRACE): the connections stay up and
+    // the sessions are not being resumed. A signal must not cut the participants off: they wait for the
+    // answers, resign and close the room as usual.
+    let rti = RtiProcess::start(&["--listen", "tcp://127.0.0.1:0", "--log-level", "warn"]);
+    let tcp = rti.address("tcp");
+    let mut immediate = enter(&["--rti", &tcp], "alice", "Slow");
+    let mut evoked = enter(&["--rti", &tcp, "--callback-model", "evoked"], "bob", "Slow");
+    immediate.expect_line("alice discovers bob", |line| line == "* bob joined");
+    rti.process.pause();
+    immediate.terminate();
+    evoked.terminate();
+    let waited = LEAVE_GRACE + Duration::from_secs(1);
+    assert!(
+        !immediate.exits_within(waited),
+        "alice quit while the RTI was only slow: {}",
+        immediate.stderr()
+    );
+    assert!(
+        !evoked.exits_within(Duration::ZERO),
+        "bob quit while the RTI was only slow: {}",
+        evoked.stderr()
+    );
+    rti.process.resume();
+    for participant in [immediate, evoked] {
+        let left = participant.finish().success();
+        assert!(left.has_line(|line| line.starts_with("* left Slow")), "{:?}", left.stdout);
+        assert_eq!(left.stderr, "");
+    }
+    let listed = run(CLI, &["--rti", &tcp, "list"]).success();
+    assert!(listed.stdout.is_empty(), "the last one closed the room: {:?}", listed.stdout);
+    rti.stop();
 }
 
 #[test]

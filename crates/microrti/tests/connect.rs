@@ -3,11 +3,12 @@
 
 mod common;
 
-use common::{ALL_TRANSPORTS, TestRti, round_trip};
+use common::{ALL_TRANSPORTS, TestCertificate, TestRti, round_trip};
 use microrti::{RtiConfig, TransportKind};
 use microrti_client::AdditionalSettingsResultCode::{
     SettingsApplied, SettingsFailedToParse, SettingsIgnored,
 };
+use microrti_client::fedpro::{FedProConnector, FedProOptions};
 use microrti_client::{
     CallbackModel, ConfigurationResult, Credentials, ExceptionKind, NullFederateAmbassador, RtiAmbassador,
     RtiConfiguration, RtiResult, ServiceGroup,
@@ -16,6 +17,21 @@ use microrti_client::{
 /// Connects a new ambassador with the given RTI address and additional settings.
 fn connect(address: &str, settings: &str) -> RtiResult<(RtiAmbassador, ConfigurationResult)> {
     let rti = RtiAmbassador::new();
+    let configuration = RtiConfiguration::new().with_rti_address(address).with_additional_settings(settings);
+    let result =
+        rti.connect_with_configuration(NullFederateAmbassador, CallbackModel::Immediate, &configuration)?;
+    Ok((rti, result))
+}
+
+/// [`connect`] with an ambassador whose connector validates the RTI certificate against the one of
+/// `server`, set in code.
+fn connect_with_anchors_in_code(
+    server: &TestRti,
+    address: &str,
+    settings: &str,
+) -> RtiResult<(RtiAmbassador, ConfigurationResult)> {
+    let options = FedProOptions::new().with_trust_anchors_pem(server.certificate.certificate_pem.clone());
+    let rti = RtiAmbassador::with_connector(FedProConnector::new(options));
     let configuration = RtiConfiguration::new().with_rti_address(address).with_additional_settings(settings);
     let result =
         rti.connect_with_configuration(NullFederateAmbassador, CallbackModel::Immediate, &configuration)?;
@@ -103,8 +119,12 @@ fn settings_that_cannot_be_parsed_do_not_stop_the_connection() {
     );
     works(rti);
 
-    // An empty server name: the host of the address is matched, as without the setting.
-    let (rti, result) = connect(&server.address(TransportKind::Tls), "TLS_SERVER_NAME=").unwrap();
+    // An empty server name: the host of the address is matched, as without the setting; the trust anchors
+    // set in code prove it (the certificate names 127.0.0.1). Without them the line is refused over TLS,
+    // see `a_tls_setting_that_cannot_be_used_stops_the_connection_over_tls`.
+    let (rti, result) =
+        connect_with_anchors_in_code(&server, &server.address(TransportKind::Tls), "TLS_SERVER_NAME=")
+            .unwrap();
     assert_eq!(result.additional_settings_result_code, SettingsFailedToParse);
     assert!(result.message.contains("line 1: TLS_SERVER_NAME: "), "{}", result.message);
     works(rti);
@@ -119,6 +139,71 @@ fn settings_that_cannot_be_parsed_do_not_stop_the_connection() {
     let (rti, result) = connect(&address, "TLS_TRUST_ANCHORS=").unwrap();
     assert_eq!(result.additional_settings_result_code, SettingsFailedToParse);
     works(rti);
+    server.shutdown();
+}
+
+#[test]
+fn a_tls_setting_that_cannot_be_used_stops_the_connection_over_tls() {
+    // A deliberate deviation from 4.2: over `tls://` and `wss://`, a `TLS_*` line that cannot be used may
+    // be the trust anchors of 12.13.5.1 written wrong. Connecting would then skip the validation of the
+    // RTI certificate the federate asked for, so Connect fails instead.
+    let server = TestRti::start();
+    let trusted = server.certificate.trust_anchor_file();
+    let stranger = TestCertificate::generate().trust_anchor_file();
+    for transport in [TransportKind::Tls, TransportKind::WebSocketSecure] {
+        let address = server.address(transport);
+        // The right key with the trust anchors of another authority: the RTI is not authenticated.
+        let error = connect(&address, &format!("TLS_TRUST_ANCHORS={}", stranger.path_text()))
+            .expect_err("validated against other anchors");
+        assert_eq!(error.kind, ExceptionKind::ConnectionFailed, "{transport}: {error}");
+        // The same anchors under a key written wrong, or another TLS line that cannot be used: refused
+        // before any connection, with the key named.
+        for (settings, key) in [
+            (format!("TLS_TRUST_ANCHOR={}", stranger.path_text()), "TLS_TRUST_ANCHOR:"),
+            (format!("FED_INT_HEART=30\ntls_trustanchors = {}", stranger.path_text()), "TLS_TRUSTANCHORS:"),
+            (format!("TLS_TRUST_ANCHORS {}", stranger.path_text()), "TLS_TRUST_ANCHORS"),
+            ("TLS_SERVER_NAME=".to_owned(), "TLS_SERVER_NAME:"),
+            ("TLS_VERIFY=strict".to_owned(), "TLS_VERIFY:"),
+        ] {
+            let error = connect(&address, &settings).expect_err("refused");
+            assert_eq!(error.kind, ExceptionKind::ConnectionFailed, "{transport} {settings:?}: {error}");
+            assert!(error.message.contains(key), "{transport} {settings:?}: {error}");
+            assert!(error.message.contains("no connection is made"), "{transport} {settings:?}: {error}");
+        }
+        // The right key with the right anchors: validated, connected, applied.
+        let (rti, result) = connect(&address, &format!("TLS_TRUST_ANCHORS={}", trusted.path_text())).unwrap();
+        assert_eq!(result.additional_settings_result_code, SettingsApplied, "{transport}: {result:?}");
+        assert_eq!(result.message, "applied on the federate side: TLS_TRUST_ANCHORS", "{transport}");
+        works(rti);
+        // Next to usable trust anchors, a TLS line written wrong is refused all the same.
+        let settings = format!("TLS_TRUST_ANCHORS={}\nTLS_SERVR_NAME=localhost", trusted.path_text());
+        let error = connect(&address, &settings).expect_err("refused");
+        assert_eq!(error.kind, ExceptionKind::ConnectionFailed, "{transport}: {error}");
+        assert!(error.message.contains("line 2: TLS_SERVR_NAME: unknown setting"), "{transport}: {error}");
+        // The other keys of the federate side keep 4.2: reported, connected.
+        let (rti, result) = connect(&address, "FED_INT_HEART=30\nFED_NO_SUCH_SETTING=1").unwrap();
+        assert_eq!(result.additional_settings_result_code, SettingsFailedToParse, "{transport}");
+        assert!(
+            result.message.contains("line 2: FED_NO_SUCH_SETTING: unknown setting"),
+            "{transport}: {}",
+            result.message
+        );
+        works(rti);
+
+        // Trust anchors given in code keep the validation on whatever the settings say: reported, connected.
+        let settings = format!("TLS_TRUST_ANCHOR={}", stranger.path_text());
+        let (rti, result) = connect_with_anchors_in_code(&server, &address, &settings)
+            .unwrap_or_else(|error| panic!("{transport}: {error}"));
+        assert_eq!(result.additional_settings_result_code, SettingsFailedToParse, "{transport}");
+        assert!(result.message.contains("line 1: TLS_TRUST_ANCHOR: unknown setting"), "{}", result.message);
+        works(rti);
+    }
+    // Without TLS, TLS lines mean nothing: reported, connected.
+    let (rti, result) = connect(&server.address(TransportKind::Tcp), "TLS_TRUST_ANCHOR=/x.pem").unwrap();
+    assert_eq!(result.additional_settings_result_code, SettingsFailedToParse);
+    works(rti);
+    let after = server.wait_until("the sessions are gone", |status| status.sessions == 0);
+    assert_eq!(after.sessions_opened, 7, "a refused Connect never becomes a session");
     server.shutdown();
 }
 

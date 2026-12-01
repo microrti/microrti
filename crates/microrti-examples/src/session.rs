@@ -6,17 +6,17 @@ use std::fmt::Display;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, ValueEnum};
-use microrti_client::fedpro::FedProOptions;
+use microrti_client::fedpro::{FedProConnector, FedProLink, FedProOptions, SCHEMES};
 use microrti_client::{
-    Callback, CallbackFn, CallbackModel, Credentials, ExceptionKind, FomModule, RtiAmbassador,
-    RtiConfiguration,
+    Callback, CallbackFn, CallbackModel, Connectors, Credentials, ExceptionKind, FomModule, LinkError,
+    LinkFactory, RtiAmbassador, RtiConfiguration, RtiLink,
 };
 
 /// The RTI address used when `--rti` is not given: the default TCP port of the Federate Protocol.
@@ -99,9 +99,15 @@ impl ConnectOptions {
         RtiConfiguration::new().with_rti_address(self.rti.clone()).with_additional_settings(settings)
     }
 
-    /// Connects to the RTI over the network.
+    /// Connects to the RTI over the network. The link is watched: after a signal, [`shutdown_flag`]
+    /// tells an RTI that cannot be reached from one that is only slow.
     pub fn connect(&self, model: CallbackModel) -> Result<Session> {
-        self.connect_with(RtiAmbassador::new(), model)
+        let mut connectors = Connectors::new();
+        for scheme in SCHEMES {
+            connectors.register(scheme, WatchedConnector::default());
+        }
+        connectors.register_default(WatchedConnector::default());
+        self.connect_with(RtiAmbassador::with_connectors(connectors), model)
     }
 
     /// Connects the given ambassador, for example one of an embedded RTI.
@@ -235,21 +241,69 @@ impl Session {
     }
 }
 
-/// How long a tool may take to leave the federation execution and disconnect after the signal that asked
-/// it to stop.
+/// The Federate Protocol links the tools of this process opened with [`ConnectOptions::connect`].
+static LINKS: Mutex<Vec<Weak<FedProLink>>> = Mutex::new(Vec::new());
+
+/// Number of connections [`ConnectOptions::connect`] is establishing.
+static CONNECTING: AtomicUsize = AtomicUsize::new(0);
+
+/// The connector of [`ConnectOptions::connect`]: the default one, which also keeps the links it opens in
+/// [`LINKS`].
+#[derive(Default)]
+struct WatchedConnector(FedProConnector);
+
+impl LinkFactory for WatchedConnector {
+    fn open(&self, configuration: &RtiConfiguration) -> Result<Arc<dyn RtiLink>, LinkError> {
+        struct Connecting;
+        impl Drop for Connecting {
+            fn drop(&mut self) {
+                CONNECTING.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        CONNECTING.fetch_add(1, Ordering::SeqCst);
+        let _connecting = Connecting;
+        let link = Arc::new(self.0.open_link(configuration)?);
+        let mut links = LINKS.lock().unwrap_or_else(PoisonError::into_inner);
+        links.retain(|link| link.strong_count() > 0);
+        links.push(Arc::downgrade(&link));
+        Ok(link)
+    }
+}
+
+/// True while a connection to the RTI is being established (nothing has been joined yet), or while the
+/// session of a link of [`LINKS`] waits to be resumed: its connection broke (the RTI is gone, or the
+/// network) or the RTI stayed silent for `FED_TIMEOUT_HEART` (Table 32).
+fn rti_out_of_reach() -> bool {
+    if CONNECTING.load(Ordering::SeqCst) > 0 {
+        return true;
+    }
+    let links = LINKS.lock().unwrap_or_else(PoisonError::into_inner);
+    links.iter().filter_map(Weak::upgrade).any(|link| link.is_reconnecting())
+}
+
+/// How long a tool goes on trying to leave, after the signal that asked it to stop, while its RTI cannot
+/// be reached.
 ///
 /// Leaving needs the RTI. When the connection to the RTI breaks, the session waits to be resumed for up
 /// to `FED_TIMEOUT_RECONNECT` (ten minutes by default, Table 32), and every service invocation waits with
-/// it: a federate whose RTI has gone away would sit there for that long.
+/// it: a federate whose RTI has gone away would sit there for that long. An RTI that answers, however
+/// slowly, is waited for.
 pub const LEAVE_GRACE: Duration = Duration::from_secs(2);
+
+/// How often the grace of [`shutdown_flag`] looks at the sessions.
+const REACH_POLL: Duration = Duration::from_millis(50);
 
 /// Installs the handler of SIGINT (Ctrl-C), SIGTERM and SIGHUP and returns the flag that the first signal
 /// sets: the tool sees it and leaves in an orderly way. A process can do this once.
 ///
 /// When leaving does not end, the process quits without waiting for the RTI any longer, with a message
-/// on the standard error and exit status 1: at once on a second signal, and `grace` after the first one
-/// when `grace` is given (see [`LEAVE_GRACE`]). The federate has then not resigned; an RTI that is still
-/// there treats it as lost once it purges the session (4.1.6).
+/// on the standard error and exit status 1: at once on a second signal and, when `grace` is given (see
+/// [`LEAVE_GRACE`]), once the RTI has been out of reach for `grace` since the first one: the session of
+/// a connection made by [`ConnectOptions::connect`] waits to be resumed, or Connect has not got through
+/// yet. An RTI that answers, however slowly, is waited for: the federate resigns. An RTI that went
+/// silent without closing the connection is out of reach only after `FED_TIMEOUT_HEART` (three minutes
+/// by default, Table 32), when the session starts to be resumed. A federate that quits has not resigned;
+/// an RTI that is still there treats it as lost once it purges the session (4.1.6).
 pub fn shutdown_flag(program: &'static str, grace: Option<Duration>) -> Result<Arc<AtomicBool>> {
     let flag = Arc::new(AtomicBool::new(false));
     let raised = Arc::clone(&flag);
@@ -262,8 +316,19 @@ pub fn shutdown_flag(program: &'static str, grace: Option<Duration>) -> Result<A
         raised.store(true, Ordering::SeqCst);
         if let Some(grace) = grace {
             std::thread::spawn(move || {
-                std::thread::sleep(grace);
-                quit(program, &format!("still not done {} s after the signal", grace.as_secs_f64()));
+                let mut out_of_reach_since: Option<Instant> = None;
+                loop {
+                    std::thread::sleep(REACH_POLL);
+                    if !rti_out_of_reach() {
+                        out_of_reach_since = None;
+                    } else if out_of_reach_since.get_or_insert_with(Instant::now).elapsed() >= grace {
+                        let seconds = grace.as_secs_f64();
+                        quit(
+                            program,
+                            &format!("the RTI could not be reached for {seconds} s after the signal"),
+                        );
+                    }
+                }
             });
         }
     })

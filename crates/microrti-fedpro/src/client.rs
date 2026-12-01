@@ -878,6 +878,18 @@ impl Actor {
                 }
                 Ok(())
             }
+            // During the termination no callback is delivered any more (see below), and the federate waits
+            // for CTRL_SESSION_TERMINATED (12.13.4.3 e): one too large is dropped like the others.
+            Message::Oversized { message_type: MessageType::CallbackRequest, size, max, .. }
+                if terminating =>
+            {
+                self.accept_hla(sequence_number, "HLA_CALLBACK_REQUEST")?;
+                debug!(
+                    session = self.session_id,
+                    size, max, "oversized callback request ignored while terminating"
+                );
+                Ok(())
+            }
             // A callback that cannot be delivered would be lost without the federate knowing: the session
             // ends with the reason instead.
             Message::Oversized { message_type: MessageType::CallbackRequest, size, max, .. } => {

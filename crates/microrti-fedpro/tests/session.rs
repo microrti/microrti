@@ -561,6 +561,59 @@ async fn an_oversized_call_is_refused_alone_and_the_session_goes_on() {
     .await;
 }
 
+// Beyond 1 MiB above the limit, the WebSocket layer refuses the message before reading it and the stream
+// cannot be followed any further: the side that receives it treats it as a bad message (12.13.4.7), which
+// ends the session for good. On the RTI side the session is deleted, so the federate cannot resume it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn over_websocket_a_call_far_above_the_limit_ends_the_session() {
+    bounded(async {
+        const MAX: usize = 64 * 1024;
+        let (server, endpoint) = server_with_limit(TransportKind::WebSocket, MAX).await;
+        let (session, _callbacks) = ClientSession::connect(client_config(endpoint)).await.expect("connect");
+        // Just below: refused alone, the session goes on.
+        let below = echo_request(&"x".repeat(MAX + 1024 * 1024 - 4096));
+        let response = session.call(below).await.expect("a response");
+        assert_eq!(exception_of(&response).map(|e| e.exception_name), Some("RTIinternalError".to_owned()));
+        assert_eq!(session.state(), SessionState::Connected);
+        // Above: the RTI ends the session, the resume is refused, the call fails.
+        let above = echo_request(&"x".repeat(MAX + 1024 * 1024 + 4096));
+        assert_eq!(session.call(above).await, Err(FedProError::ResumeFailed(ResumeStatus::InvalidSession)));
+        assert_eq!(
+            session.closed().await,
+            SessionState::Lost(FedProError::ResumeFailed(ResumeStatus::InvalidSession))
+        );
+        wait_until("the session to end", || server.service.closed().len() == 1).await;
+        let reasons = server.service.close_reasons();
+        let [CloseReason::Lost(LossCause::BadMessage(detail))] = reasons.as_slice() else {
+            panic!("expected a bad message, got {reasons:?}")
+        };
+        assert!(detail.contains("WebSocket message too large"), "{detail}");
+        assert!(server.service.calls().is_empty(), "no call reached the service");
+        server.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn over_websocket_a_response_far_above_the_limit_of_the_federate_ends_the_session() {
+    bounded(async {
+        const MAX: usize = 64 * 1024;
+        let (server, endpoint) = server_with_limit(TransportKind::WebSocket, 4 * 1024 * 1024).await;
+        let mut config = client_config(endpoint);
+        config.max_message_size = MAX;
+        let (session, _callbacks) = ClientSession::connect(config).await.expect("connect");
+        let name = "x".repeat(MAX + 1024 * 1024 + 4096);
+        let Err(FedProError::Protocol(detail)) = session.call(echo_request(&name)).await else {
+            panic!("expected a bad message")
+        };
+        assert!(detail.contains("WebSocket message too large"), "{detail}");
+        assert!(matches!(session.closed().await, SessionState::Lost(FedProError::Protocol(_))));
+        assert_eq!(server.service.calls(), vec![name], "the call itself was executed");
+        server.stop().await;
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_oversized_callback_response_counts_as_a_failure_and_the_session_goes_on() {
     bounded(async {

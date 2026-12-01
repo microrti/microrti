@@ -44,8 +44,11 @@
 # Largest Federate Protocol message accepted from a federate, in bytes, header included
 # (1024 to 4294967295). The default is 64 MiB. A larger service call (a Create Federation Execution
 # with large FOM modules, for example) is read to its end without being kept and answered with
-# RTIinternalError; the session goes on. Over WebSocket, a message more than 1 MiB above the limit
-# still closes the connection, since the WebSocket layer holds a whole message in memory.
+# RTIinternalError; the session goes on. Over WebSocket (ws and wss), a message more than 1 MiB above
+# the limit cannot be read past, since the WebSocket layer holds a whole message in memory: the RTI
+# ends the session at once, as for a bad message, without executing the call. The federate cannot
+# resume the session; it gets Connection Lost, and if it was joined it is lost to its federation
+# execution (4.1.6), as when its session is purged.
 # max_message_size = 67108864
 
 # Federate Protocol settings of Table 31, in seconds (fractions are accepted).
