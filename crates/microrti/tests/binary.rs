@@ -200,10 +200,10 @@ mod child_process {
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
-    use microrti_client::Callback;
+    use microrti_client::{Callback, ServiceGroup};
 
     use super::BINARY;
-    use crate::common::{Connect, Federate, WAIT, basic_scenario};
+    use crate::common::{Connect, Federate, WAIT, basic_scenario, round_trip};
 
     /// Kills the child if the test ends before the child does.
     struct Running(Child);
@@ -306,6 +306,102 @@ mod child_process {
             assert!(log.contains(expected), "`{expected}` is missing in the log:\n{log}");
         }
         assert!(!log.contains('\u{1b}'), "no colour codes when the log is not a terminal");
+    }
+
+    /// Starts the binary on a loopback TCP port with the given extra arguments, the standard error stream
+    /// on a pipe that the caller may leave unread; returns the child and the RTI address it announced.
+    fn start(arguments: &[&str]) -> (Running, String) {
+        let child = Command::new(BINARY)
+            .args(["--listen", "tcp://127.0.0.1:0"])
+            .args(arguments)
+            .env_remove("MICRORTI_CONFIG")
+            .env_remove("RUST_LOG")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start the microrti binary");
+        let mut child = Running(child);
+        let out = child.0.stdout.take().expect("stdout of the child");
+        let (lines, announced) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut out = BufReader::new(out);
+            let mut line = String::new();
+            let _ = out.read_line(&mut line);
+            let _ = lines.send(line);
+            // Keep the standard output open and drained until the child ends.
+            let _ = std::io::copy(&mut out, &mut std::io::sink());
+        });
+        let line = announced.recv_timeout(WAIT).expect("the listener is announced");
+        let address =
+            line.trim().strip_prefix("listening on ").unwrap_or_else(|| panic!("unexpected: {line}"));
+        (child, address.to_owned())
+    }
+
+    /// Stops the child with SIGTERM and returns its whole log, read only from now on.
+    fn stop_and_read_log(mut child: Running) -> String {
+        let mut log = child.0.stderr.take().expect("stderr of the child");
+        let reader = std::thread::spawn(move || {
+            let mut text = String::new();
+            let _ = log.read_to_string(&mut text);
+            text
+        });
+        let pid = child.0.id().to_string();
+        assert!(Command::new("kill").args(["-TERM", &pid]).status().expect("send SIGTERM").success());
+        let status = child.wait();
+        assert!(status.success(), "exit status after SIGTERM: {status}");
+        reader.join().expect("log reader")
+    }
+
+    #[test]
+    fn a_standard_error_stream_nobody_reads_does_not_stop_the_rti() {
+        // One debug line per refused call: far more than a pipe holds (64 KiB on Linux and macOS) plus
+        // what the log thread buffers.
+        const CALLS: usize = 8000;
+        const PROGRESS: usize = 500;
+        let (child, address) = start(&["--log-level", "debug"]);
+        // Nobody reads the log until the federates are done.
+        let federate = Federate::connect(&address);
+        let (progress, done) = mpsc::channel();
+        std::thread::spawn(move || {
+            for call in 1..=CALLS {
+                round_trip(&federate.rti, ServiceGroup::SupportServices);
+                if call % PROGRESS == 0 && progress.send(call).is_err() {
+                    return;
+                }
+            }
+            federate.disconnect();
+        });
+        let mut answered = 0;
+        while answered < CALLS {
+            answered = done.recv_timeout(WAIT).unwrap_or_else(|_| {
+                panic!("the RTI stopped answering after {answered} calls while its log was not read")
+            });
+        }
+        // Federates still come and go.
+        let late = Federate::connect(&address);
+        basic_scenario(&late);
+        late.disconnect();
+
+        let log = stop_and_read_log(child);
+        assert!(log.contains("microrti stopped"), "the log goes on once it is read:\n{log}");
+        let lost = log
+            .lines()
+            .find(|line| line.contains("log lines were dropped"))
+            .and_then(|line| line.rsplit_once("lost=")?.1.trim().parse::<u64>().ok())
+            .unwrap_or_else(|| panic!("no count of the dropped lines in the log:\n{log}"));
+        assert!(lost > 0 && lost < CALLS as u64, "lost={lost}");
+    }
+
+    #[test]
+    fn a_log_that_keeps_up_loses_nothing() {
+        let (child, address) = start(&["--log-level", "debug"]);
+        let federate = Federate::connect(&address);
+        basic_scenario(&federate);
+        federate.disconnect();
+        let log = stop_and_read_log(child);
+        assert!(log.contains("microrti stopped"), "{log}");
+        assert!(!log.contains("log lines were dropped"), "{log}");
     }
 
     #[test]

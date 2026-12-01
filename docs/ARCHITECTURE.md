@@ -325,7 +325,9 @@ listeners and serves on its own threads; `RunningServer` gives `local_addrs()`, 
 * Binary: `microrti [--config FILE] [--listen [TRANSPORT://]IP[:PORT]]... [options]`,
   `microrti check-config [FILE]` (validates, prints the effective settings in RID syntax, exit status 2
   on an unusable RID), `microrti --version`. One `listening on <address>` line per listener on the
-  standard output, the log on the standard error. SIGINT / SIGTERM shut down in an orderly way.
+  standard output, the log on the standard error. A thread of its own writes the log and holds at most
+  4096 lines: when nobody reads the standard error, lines are dropped rather than the federates kept
+  waiting, and their number is logged at shutdown. SIGINT / SIGTERM shut down in an orderly way.
 * End-to-end tests: `crates/microrti/tests/`, helpers in `tests/common/mod.rs` (`TestRti`,
   `Connect`, `Federate`, `TcpProxy`, `basic_scenario`).
 

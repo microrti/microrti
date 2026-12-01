@@ -6,7 +6,8 @@ use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
 use microrti::{LogLevel, Rid, RidAuthorization, RidListener, RtiServer, ServerError, ServerSettings};
-use tracing::info;
+use tracing::{info, warn};
+use tracing_appender::non_blocking::{ErrorCounter, NonBlockingBuilder, WorkerGuard};
 use tracing_subscriber::EnvFilter;
 
 const ABOUT: &str = "MicroRTI: an HLA 4 Run-Time Infrastructure (IEEE Std 1516.1-2025)";
@@ -18,9 +19,10 @@ Hosts one RTI and serves federates over the standard HLA Federate Protocol: plai
 WebSocket and secure WebSocket. Without any option it listens for TCP on 0.0.0.0:15164.
 
 The settings come from a RID file in TOML (see microrti.example.toml for every key) and from the
-options below, which take precedence over the file. The log goes to the standard error stream; the
-addresses the RTI listens on are also printed to the standard output, one `listening on <address>`
-line per listener. Ctrl-C or SIGTERM stops the RTI in an orderly way.";
+options below, which take precedence over the file. The log goes to the standard error stream; when
+nobody reads that stream, log lines are dropped rather than the federates kept waiting, and their number
+is logged at shutdown. The addresses the RTI listens on are also printed to the standard output, one
+`listening on <address>` line per listener. Ctrl-C or SIGTERM stops the RTI in an orderly way.";
 
 const EXAMPLES: &str = "\
 Examples:
@@ -182,17 +184,57 @@ fn main() -> ExitCode {
     }
 }
 
-fn init_logging(level: LogLevel) {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(level.as_str()));
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(std::io::stderr)
-        .with_ansi(std::io::stderr().is_terminal())
-        .init();
+/// Lines of log waiting for the standard error stream. Beyond that, lines are dropped and counted: the
+/// RTI never waits for its log.
+const LOG_BUFFER_LINES: usize = 4096;
+
+/// The log of the process: a thread of its own writes the lines to the standard error stream, so that a
+/// stream nobody reads (a full pipe) costs log lines, never the service of the federates.
+struct Log {
+    lost: ErrorCounter,
+    writer: WorkerGuard,
+}
+
+impl Log {
+    fn start(level: LogLevel) -> Log {
+        let (writer, guard) = NonBlockingBuilder::default()
+            .lossy(true)
+            .buffered_lines_limit(LOG_BUFFER_LINES)
+            .thread_name("microrti-log")
+            .finish(std::io::stderr());
+        let lost = writer.error_counter();
+        let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(level.as_str()));
+        tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_writer(writer)
+            .with_ansi(std::io::stderr().is_terminal())
+            .init();
+        Log { lost, writer: guard }
+    }
+
+    /// Reports the lines that were dropped, then lets the writer finish, for about a second at most.
+    fn stop(self) {
+        let lost = self.lost.dropped_lines();
+        if lost == 0 {
+            return;
+        }
+        warn!(lost, "log lines were dropped: the standard error stream was not read fast enough");
+        if self.lost.dropped_lines() > lost {
+            // The stream is still blocked: waiting for the writer is useless, and the library would say so
+            // on the standard output.
+            std::mem::forget(self.writer);
+        }
+    }
 }
 
 fn serve(settings: ServerSettings) -> Result<(), ServerError> {
-    init_logging(settings.log_level);
+    let log = Log::start(settings.log_level);
+    let served = serve_logged(settings);
+    log.stop();
+    served
+}
+
+fn serve_logged(settings: ServerSettings) -> Result<(), ServerError> {
     info!(version = env!("CARGO_PKG_VERSION"), "microrti starting");
     let server = RtiServer::start(settings)?;
     {
