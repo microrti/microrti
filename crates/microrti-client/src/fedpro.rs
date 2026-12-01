@@ -60,14 +60,18 @@
 //! answer of the RTI with that (`address_used`, `SettingsApplied`, the keys in the message). An unknown
 //! `FED_`/`TLS_` key or an unusable value does not stop the connection (4.2): that line is skipped, the
 //! others are applied, and the result is `SettingsFailedToParse` with the line and the reason in the
-//! message. One exception: an unusable `TLS_TRUST_ANCHORS` for a `tls://` or `wss://` address, when no
-//! trust anchors are set in code, fails with `ConnectionFailed`, since connecting would silently drop the
-//! validation of the RTI certificate the federate asked for.
+//! message.
+//!
+//! One exception, a deliberate deviation from 4.2: for a `tls://` or `wss://` address, when no trust
+//! anchors are set in code, a `TLS_` line that cannot be used (an unknown key such as `TLS_TRUST_ANCHOR`,
+//! an empty value, a line without `=`) fails Connect with `ConnectionFailed` naming the line and the key.
+//! Such a line may be the trust anchors written wrong, and connecting would then silently drop the
+//! validation of the RTI certificate the federate asked for (12.13.5.1).
 //!
 //! # Faults
 //!
 //! * The RTI cannot be reached, or refuses the session, at Connect: `ConnectionFailed`. So do an address
-//!   that cannot be parsed and unusable trust anchors (see above).
+//!   that cannot be parsed and an unusable TLS setting over TLS (see above).
 //! * A broken connection is repaired by the session layer (12.13.4.4): calls wait, nothing is lost, the
 //!   federate does not notice.
 //! * The session cannot be resumed within `FED_TIMEOUT_RECONNECT`, or the RTI has purged it: services
@@ -275,6 +279,30 @@ impl FedProOptions {
     }
 }
 
+/// The `TLS_*` lines of an additional settings text that cannot be used, described as by
+/// [`SettingsError`], in the order of the text: those of `errors`, and the lines without `=` that start
+/// with such a key (`TLS_TRUST_ANCHORS /etc/ca.pem`), which would otherwise go to the RTI.
+fn unusable_tls_lines(settings: &str, errors: &[SettingsError]) -> Vec<String> {
+    let mut lines: Vec<SettingsError> =
+        errors.iter().filter(|error| starts_with_tls_key(&error.message)).cloned().collect();
+    for setting in
+        entries(settings).filter(|setting| setting.key.is_none() && starts_with_tls_key(setting.value))
+    {
+        let word = setting.value.split(|c: char| c.is_whitespace() || c == ':').next().unwrap_or_default();
+        lines.push(SettingsError {
+            line: setting.line,
+            message: format!("{}: a KEY=VALUE line is expected", word.to_ascii_uppercase()),
+        });
+    }
+    lines.sort_by_key(|error| error.line);
+    lines.iter().map(ToString::to_string).collect()
+}
+
+/// True for a text that starts with `TLS_`, in any case.
+fn starts_with_tls_key(text: &str) -> bool {
+    text.get(..4).is_some_and(|prefix| prefix.eq_ignore_ascii_case("TLS_"))
+}
+
 /// Parses a time in seconds, with an optional fraction.
 fn seconds(value: &str, zero_allowed: bool) -> Result<Duration, String> {
     let number: f64 = value.parse().map_err(|_| format!("`{value}` is not a number of seconds"))?;
@@ -352,21 +380,19 @@ impl LinkFactory for FedProConnector {
         let settings = configuration.additional_settings();
         let mut options = self.options.clone();
         let outcome = options.apply_usable_settings(settings);
-        // Trust anchors asked for and not usable: connecting would validate nothing (12.13.5.1).
+        // Over TLS, without trust anchors set in code, a TLS line that cannot be used may be the trust
+        // anchors written wrong: connecting would silently skip the validation of the RTI certificate
+        // (12.13.5.1). A deliberate deviation from 4.2, which lets unparsed settings pass.
         let encrypted = matches!(endpoint.kind, TransportKind::Tls | TransportKind::WebSocketSecure);
-        let anchors_asked = entries(settings)
-            .any(|setting| setting.key.is_some_and(|key| key.eq_ignore_ascii_case("TLS_TRUST_ANCHORS")));
-        if encrypted && anchors_asked && options.tls == TlsMode::EncryptionOnly {
-            let reasons: Vec<String> = outcome
-                .errors
-                .iter()
-                .filter(|error| error.message.starts_with("TLS_TRUST_ANCHORS:"))
-                .map(ToString::to_string)
-                .collect();
-            return Err(LinkError::Unreachable(format!(
-                "{}: the RTI certificate cannot be validated as asked, no connection is made",
-                reasons.join("; ")
-            )));
+        if encrypted && self.options.tls == TlsMode::EncryptionOnly {
+            let reasons = unusable_tls_lines(settings, &outcome.errors);
+            if !reasons.is_empty() {
+                return Err(LinkError::Unreachable(format!(
+                    "{}: over TLS such a line may be the trust anchors written wrong, and the RTI \
+                     certificate cannot be validated as asked; no connection is made",
+                    reasons.join("; ")
+                )));
+            }
         }
         let mut link = FedProLink::connect(options.client_config(endpoint))?;
         link.usage = ConfigurationUsage {
@@ -676,23 +702,70 @@ mod tests {
     fn unusable_trust_anchors_are_refused_only_where_they_would_matter() {
         // Plain transports do not use them, and anchors set in code keep the validation on: the connector
         // goes on and only fails because nobody listens on port 1.
-        for (options, address) in [
-            (FedProOptions::new(), "tcp://127.0.0.1:1"),
-            (FedProOptions::new(), "ws://127.0.0.1:1"),
-            (FedProOptions::new().with_trust_anchors_pem("PEM"), "tls://127.0.0.1:1"),
-        ] {
-            let mut options = options;
-            options.fed_timeout_connect = Duration::from_secs(2);
-            let configuration = RtiConfiguration::new()
-                .with_rti_address(address)
-                .with_additional_settings("TLS_TRUST_ANCHORS=");
-            let error = match FedProConnector::new(options).open(&configuration) {
-                Ok(_) => panic!("{address} opened a link"),
-                Err(error) => error,
-            };
-            let LinkError::Unreachable(text) = &error else { panic!("{address}: {error:?}") };
-            assert!(!text.contains("cannot be validated"), "{address}: {text}");
-            assert!(text.contains("127.0.0.1:1"), "{address}: {text}");
+        for settings in ["TLS_TRUST_ANCHORS=", "TLS_TRUST_ANCHOR=/ca.pem", "TLS_TRUST_ANCHORS /ca.pem"] {
+            for (options, address) in [
+                (FedProOptions::new(), "tcp://127.0.0.1:1"),
+                (FedProOptions::new(), "ws://127.0.0.1:1"),
+                (FedProOptions::new().with_trust_anchors_pem("PEM"), "tls://127.0.0.1:1"),
+                (FedProOptions::new().with_trust_anchors_pem("PEM"), "wss://127.0.0.1:1"),
+            ] {
+                let mut options = options;
+                options.fed_timeout_connect = Duration::from_secs(2);
+                let configuration =
+                    RtiConfiguration::new().with_rti_address(address).with_additional_settings(settings);
+                let error = match FedProConnector::new(options).open(&configuration) {
+                    Ok(_) => panic!("{address} opened a link"),
+                    Err(error) => error,
+                };
+                let LinkError::Unreachable(text) = &error else { panic!("{address}: {error:?}") };
+                assert!(!text.contains("cannot be validated"), "{address} {settings:?}: {text}");
+                assert!(text.contains("127.0.0.1:1"), "{address} {settings:?}: {text}");
+            }
         }
+    }
+
+    #[test]
+    fn unusable_tls_lines_are_refused_over_tls_before_any_attempt() {
+        // Without trust anchors in code, any TLS line that cannot be used may be the trust anchors written
+        // wrong: refused with every such line named, and nothing else.
+        let connector = FedProConnector::default();
+        for address in ["tls://127.0.0.1:1", "wss://127.0.0.1:1/fedpro"] {
+            for (settings, expected) in [
+                (
+                    "TLS_TRUST_ANCHOR=/ca.pem",
+                    "additional settings, line 1: TLS_TRUST_ANCHOR: unknown setting (known: ",
+                ),
+                (
+                    "FED_INT_HEART=5\n\n tls_trust_anchors : /ca.pem\nvendorOption",
+                    "additional settings, line 3: TLS_TRUST_ANCHORS: a KEY=VALUE line is expected: over TLS",
+                ),
+                (
+                    "FED_INT_HEART=never\nTLS_X=1\nTLS_SERVER_NAME=",
+                    "additional settings, line 2: TLS_X: unknown setting",
+                ),
+            ] {
+                let configuration =
+                    RtiConfiguration::new().with_rti_address(address).with_additional_settings(settings);
+                let error = match connector.open(&configuration) {
+                    Ok(_) => panic!("{address} opened a link"),
+                    Err(error) => error,
+                };
+                let LinkError::Unreachable(text) = &error else { panic!("{address}: {error:?}") };
+                assert!(text.starts_with(expected), "{address} {settings:?}: {text}");
+                assert!(text.ends_with("cannot be validated as asked; no connection is made"), "{text}");
+                assert!(!text.contains("FED_INT_HEART:") && !text.contains("127.0.0.1"), "{text}");
+            }
+        }
+        let configuration = RtiConfiguration::new()
+            .with_rti_address("tls://127.0.0.1:1")
+            .with_additional_settings("TLS_X=1\nTLS_SERVER_NAME=");
+        let Err(LinkError::Unreachable(text)) = connector.open(&configuration) else { panic!("not refused") };
+        assert!(
+            text.contains("line 1: TLS_X: ")
+                && text.contains(
+                    "; additional settings, line 2: TLS_SERVER_NAME: a host name is expected: over TLS"
+                ),
+            "{text}"
+        );
     }
 }
