@@ -12,6 +12,18 @@ macro_rules! __hla_repr {
     };
 }
 
+/// `true` when an optional macro fragment is present.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __hla_present {
+    () => {
+        false
+    };
+    ($value:ty) => {
+        true
+    };
+}
+
 /// Expands to a binding pattern; exists so that a pattern can depend on an optional macro fragment.
 #[doc(hidden)]
 #[macro_export]
@@ -21,7 +33,8 @@ macro_rules! __hla_pat {
     };
 }
 
-/// Declares an enumerated datatype: a fieldless enum carried by a basic representation.
+/// Declares an enumerated datatype (IEEE 1516.2 4.14.5): a fieldless enum carried by a basic
+/// representation.
 ///
 /// The generated enum derives `Debug`, `Clone`, `Copy`, `PartialEq`, `Eq` and `Hash`, implements
 /// [`Encode`](crate::Encode), [`Decode`](crate::Decode) and [`Enumerated`](crate::Enumerated), and offers
@@ -141,7 +154,8 @@ macro_rules! hla_enumerated {
 /// HLAinteger32BE`). The struct derives `Debug`, `Clone` and `PartialEq`; further attributes can be added.
 ///
 /// Fields are encoded in declaration order, each at the octet boundary of its datatype; nothing follows
-/// the last field. The octet boundary of the record is the largest boundary of its fields.
+/// the last field (IEEE 1516.2 4.14.10.1). The octet boundary of the record is the largest boundary of
+/// its fields.
 ///
 /// ```
 /// use microrti_encoding::{
@@ -245,9 +259,11 @@ macro_rules! hla_fixed_record {
 /// carry one alternative, written like a record field (`Type` or `RustType as Marker`). Enumerators that
 /// share an alternative datatype get one variant each.
 ///
-/// Encoding: the discriminant, padding to the largest octet boundary of all alternatives, then the
-/// alternative. A variant without data is the discriminant alone. Decoding a discriminant that selects
-/// no variant fails with [`DecoderError::UnknownDiscriminant`](crate::DecoderError::UnknownDiscriminant).
+/// Encoding (IEEE 1516.2 4.14.10.2): the discriminant, padding to the largest octet boundary of all
+/// alternatives, then the alternative. A variant without data is the discriminant alone, which is how
+/// the clause encodes an enumerator that no alternative applies to: declare one such variant for each
+/// enumerator that can occur. Decoding a discriminant that selects no variant fails with
+/// [`DecoderError::UnknownDiscriminant`](crate::DecoderError::UnknownDiscriminant).
 ///
 /// ```
 /// use microrti_encoding::{
@@ -364,11 +380,13 @@ macro_rules! hla_variant_record {
 /// The syntax is that of [`hla_variant_record!`](crate::hla_variant_record), but the discriminant type
 /// must implement [`Enumerated`](crate::Enumerated), and the generated enum has one more variant,
 /// `Unknown { discriminant, data }`. It receives every alternative this declaration does not list, for
-/// example one added by a FOM module the federate was not built with: `discriminant` is the raw
-/// enumerator value and `data` the octets of the alternative. Such a value is re-encoded unchanged.
+/// example one added by a FOM module the federate was not built with, including data received for a
+/// variant declared without data: `discriminant` is the raw enumerator value and `data` the octets of
+/// the alternative. Such a value is re-encoded unchanged.
 ///
-/// The encoding states the length of the alternative and has the octet boundary 8 whatever the
-/// alternatives are; see the [`extendable`](crate::extendable) module for the layout and its caveat.
+/// The encoding (IEEE 1516.2 4.14.10.3) states the length of the alternative and has the octet boundary
+/// 8 whatever the alternatives are; see the [`extendable`](crate::extendable) module for the layout. An
+/// alternative of octet boundary above 8 is not allowed: such a declaration does not compile.
 ///
 /// ```
 /// use microrti_encoding::{
@@ -406,6 +424,43 @@ macro_rules! hla_variant_record {
 /// assert_eq!(encode_to_vec(&skipped), cream);
 /// # Ok::<(), DecoderError>(())
 /// ```
+///
+/// An alternative whose octet boundary exceeds 8 is refused at compile time (IEEE 1516.2 4.14.10.3):
+///
+/// ```compile_fail,E0080
+/// use microrti_encoding::{
+///     encode_to_vec, hla_extendable_variant_record, ByteReader, ByteWriter, Decode, DecoderError, Encode,
+///     HLAoctet,
+/// };
+///
+/// /// A datatype aligned on 16 octets, which no predefined representation is.
+/// #[derive(Debug, Clone, PartialEq)]
+/// struct Aligned16(u8);
+///
+/// impl Encode for Aligned16 {
+///     const OCTET_BOUNDARY: usize = 16;
+///
+///     fn encode(&self, writer: &mut ByteWriter<'_>) {
+///         writer.align(16);
+///         writer.put_u8(self.0);
+///     }
+/// }
+///
+/// impl Decode for Aligned16 {
+///     fn decode(reader: &mut ByteReader<'_>) -> Result<Self, DecoderError> {
+///         reader.align(16)?;
+///         reader.read_u8().map(Self)
+///     }
+/// }
+///
+/// hla_extendable_variant_record! {
+///     enum TooWide: HLAoctet {
+///         Wide(Aligned16) = HLAoctet(1),
+///     }
+/// }
+///
+/// let _ = encode_to_vec(&TooWide::Wide(Aligned16(1)));
+/// ```
 #[macro_export]
 macro_rules! hla_extendable_variant_record {
     (
@@ -433,10 +488,28 @@ macro_rules! hla_extendable_variant_record {
             },
         }
 
+        impl $name {
+            /// Largest octet boundary of the alternatives. IEEE 1516.2 4.14.10.3 allows at most 8; a
+            /// declaration with a larger one does not compile.
+            pub const ALTERNATIVE_BOUNDARY: usize = {
+                let boundary = $crate::max_boundary(&[
+                    $($(
+                        <$crate::__hla_repr!($aty $(, $repr)?) as $crate::Representation<$aty>>::BOUNDARY,
+                    )?)+
+                ]);
+                assert!(
+                    boundary <= $crate::extendable::ALTERNATIVE_BOUNDARY,
+                    "an HLAextendableVariantRecord alternative has an octet boundary above 8"
+                );
+                boundary
+            };
+        }
+
         impl $crate::Encode for $name {
             const OCTET_BOUNDARY: usize = $crate::extendable::OCTET_BOUNDARY;
 
             fn encode(&self, writer: &mut $crate::ByteWriter<'_>) {
+                let _ = Self::ALTERNATIVE_BOUNDARY;
                 $crate::extendable::begin_encode(writer);
                 match self {
                     $(
@@ -477,7 +550,9 @@ macro_rules! hla_extendable_variant_record {
                     <$dty as $crate::Enumerated>::from_representation(&raw)
                 {
                     $(
-                        if discriminant == $dval {
+                        // A variant declared without data that receives some: another FOM module gives
+                        // this enumerator an alternative (annex C merges alternatives); it is passed on.
+                        if discriminant == $dval && ($crate::__hla_present!($($aty)?) || alternative.is_empty()) {
                             let decoded = Self::$variant $((
                                 <$crate::__hla_repr!($aty $(, $repr)?) as $crate::Representation<$aty>>
                                     ::decode_value(alternative.reader())?

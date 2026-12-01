@@ -20,7 +20,8 @@ fn alternative_error(writer: &ByteWriter<'_>, detail: String) -> Fail {
     fail(writer, Reason::Alternative { detail })
 }
 
-/// The octets of an integer in two's complement, after a range check.
+/// The bits of an integer in two's complement, after a range check. The bits above the size of the
+/// representation, padding when the size is no multiple of 8 (4.14.10), are zero.
 fn integer_bits(node: &Node, scalar: Scalar, number: i128) -> Result<u64, Reason> {
     let (low, high) = scalar.integer_range();
     if number < low || number > high {
@@ -28,11 +29,13 @@ fn integer_bits(node: &Node, scalar: Scalar, number: i128) -> Result<u64, Reason
         return Err(Reason::OutOfRange { detail });
     }
     // Truncation keeps the low 64 bits, which is the two's complement form of a negative number.
-    Ok(number as u64)
+    let bits = number as u64;
+    Ok(if scalar.bits < 64 { bits & ((1u64 << scalar.bits) - 1) } else { bits })
 }
 
+/// Writes a scalar of at most 64 bits, in its byte order, at its octet boundary.
 fn put_bits(scalar: Scalar, bits: u64, writer: &mut ByteWriter<'_>) {
-    writer.align(scalar.size);
+    writer.align(scalar.boundary);
     let size = scalar.size.min(8);
     if scalar.little {
         writer.put_slice(&bits.to_le_bytes()[..size]);
@@ -48,6 +51,7 @@ fn encode_scalar(
     writer: &mut ByteWriter<'_>,
 ) -> Result<(), Fail> {
     let bits = match scalar.kind {
+        ScalarKind::Opaque => return encode_opaque(node, scalar, value, writer),
         ScalarKind::Signed | ScalarKind::Unsigned | ScalarKind::Octet => {
             let number = match value {
                 Value::Integer(number) => *number,
@@ -96,6 +100,31 @@ fn encode_scalar(
         }
     };
     put_bits(scalar, bits, writer);
+    Ok(())
+}
+
+/// A scalar of more than 64 bits: exactly its size in octets, as they travel, with zero padding bits.
+fn encode_opaque(
+    node: &Node,
+    scalar: Scalar,
+    value: &Value,
+    writer: &mut ByteWriter<'_>,
+) -> Result<(), Fail> {
+    let (Value::Bytes(octets) | Value::Raw(octets)) = value else {
+        return Err(mismatch(node, value, writer));
+    };
+    if octets.len() != scalar.size {
+        let detail = format!("{} has {} octets, not {}", node.name, scalar.size, octets.len());
+        return Err(fail(writer, Reason::OutOfRange { detail }));
+    }
+    let most_significant = if scalar.little { octets.last() } else { octets.first() };
+    let padding = scalar.padding_bits();
+    if padding > 0 && most_significant.is_some_and(|octet| octet >> (8 - padding) != 0) {
+        let detail = format!("the {padding} padding bit(s) of {} must be zero", node.name);
+        return Err(fail(writer, Reason::OutOfRange { detail }));
+    }
+    writer.align(scalar.boundary);
+    writer.put_slice(octets);
     Ok(())
 }
 
@@ -316,16 +345,14 @@ impl TypeTable {
             return Err(mismatch(node, value, writer));
         };
         let given = &variant.discriminant;
-        // A number without enumerator can only be passed on, which the extendable encoding allows.
-        let (bits, entry) = enumerator_number(
-            discriminant_node,
-            enumeration,
-            given.name.as_deref(),
-            given.value,
-            info.extendable,
-        )
-        .and_then(|(number, entry)| Ok((integer_bits(discriminant_node, enumeration.repr, number)?, entry)))
-        .map_err(|reason| fail(writer, reason).inside(format!(".{}", info.discriminant_name)))?;
+        // A number without enumerator here is passed on: another FOM module may define it (annex C
+        // merges the enumerators of an enumerated data type).
+        let (bits, entry) =
+            enumerator_number(discriminant_node, enumeration, given.name.as_deref(), given.value, true)
+                .and_then(|(number, entry)| {
+                    Ok((integer_bits(discriminant_node, enumeration.repr, number)?, entry))
+                })
+                .map_err(|reason| fail(writer, reason).inside(format!(".{}", info.discriminant_name)))?;
         let alternative = entry
             .and_then(|entry| info.by_entry.get(entry).copied().flatten())
             .or(info.other)
@@ -352,8 +379,15 @@ impl TypeTable {
 
         let Some(alternative) = alternative else {
             if !info.extendable {
-                let detail = format!("the discriminant {given} selects no alternative of {}", node.name);
-                return Err(alternative_error(writer, detail));
+                // No alternative applies, to an enumerator that no row names or to a number that no
+                // enumerator has here: the discriminant alone, without padding (4.14.10.2).
+                if variant.value.is_some() {
+                    let detail = format!("the discriminant {given} of {} carries no value", node.name);
+                    return Err(alternative_error(writer, detail));
+                }
+                writer.align(node.boundary);
+                put_bits(enumeration.repr, bits, writer);
+                return Ok(());
             }
             // An alternative this FDD does not define: its octets are passed on as they are.
             let octets: &[u8] = match &variant.value {
@@ -372,6 +406,24 @@ impl TypeTable {
             return put_extendable(enumeration.repr, bits, octets, writer);
         };
 
+        if info.extendable && alternative.node.is_none() {
+            // An alternative without data here; octets that another module's alternative brought along
+            // when the value was decoded are passed on.
+            let octets: &[u8] = match &variant.value {
+                None => &[],
+                Some(Value::Raw(octets) | Value::Bytes(octets)) => octets,
+                Some(other) => {
+                    let detail = format!(
+                        "the discriminant {given} of {} carries no value here: only raw bytes can be passed \
+                         on, not {}",
+                        node.name,
+                        other.kind()
+                    );
+                    return Err(alternative_error(writer, detail));
+                }
+            };
+            return put_extendable(enumeration.repr, bits, octets, writer);
+        }
         let content = match (alternative.node, &variant.value) {
             (Some(alternative_node), Some(content)) => Some((alternative_node, content)),
             (None, None) => None,
@@ -417,7 +469,7 @@ fn put_extendable(
     alternative: &[u8],
     writer: &mut ByteWriter<'_>,
 ) -> Result<(), Fail> {
-    if u32::try_from(alternative.len()).is_err() {
+    if i32::try_from(alternative.len()).is_err() {
         let error = EncoderError::AlternativeTooLong { length: alternative.len() };
         return Err(fail(writer, Reason::Encoder(error)));
     }

@@ -75,10 +75,14 @@
 //!
 //! # Padding
 //!
-//! Every datatype has an octet boundary, and its encoding starts at an offset, counted from the start of
-//! the outermost value, that is a multiple of it. Here each element aligns itself before it writes or
-//! reads, which yields the padding the standard places between the parts of a constructed datatype and
-//! none after the last part. [`ByteWriter`] and [`ByteReader`] keep track of the offset.
+//! Every datatype has an octet boundary (IEEE 1516.2 4.14.10), and its encoding starts at an offset,
+//! counted from the start of the outermost value, that is a multiple of it. Here each element aligns
+//! itself before it writes or reads, which yields the padding that 4.14.10.1 to 4.14.10.5 place between
+//! the parts of a constructed datatype and none after the last part: a constructed datatype starts at a
+//! multiple of its own boundary, the largest of its parts, so offsets counted from the outermost value
+//! and from the start of the datatype give the same padding. [`ByteWriter`] and [`ByteReader`] keep
+//! track of the offset. Encoding writes zero padding, as 4.14.10 requires of the sender; the clause says
+//! nothing of a receiver that finds other octets there, and decoding ignores what padding holds.
 //!
 //! # Robustness
 //!

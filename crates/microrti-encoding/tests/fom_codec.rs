@@ -1593,11 +1593,17 @@ fn basic_representations_by_size_endian_and_interpretation() {
         let error = codec.encode(name, &Value::from(value)).unwrap_err();
         assert!(matches!(error.reason(), Some(Reason::OutOfRange { .. })), "{error}");
     }
-    // A size the codec has no rule for: the value stays raw, and so does an array of such values.
-    assert_eq!(codec.raw_reason("Wide128"), Some("a basic representation of 128 bits is not supported"));
-    assert_eq!(codec.decode("Wide128", &[1, 2, 3]), Ok(Value::raw([1u8, 2, 3])));
-    assert!(codec.raw_reason("Wides").is_some_and(|reason| reason.contains("Wide128")));
-    assert_eq!(codec.octet_boundary("Wide128"), Some(1));
+    // More than 64 bits: 16 octets at the octet boundary 16 (IEEE 1516.2 4.14.10), kept as octets, and an
+    // array of such values resolves too: its count is followed by 12 octets of padding.
+    assert_eq!(codec.raw_reason("Wide128"), None);
+    assert_eq!(codec.octet_boundary("Wide128"), Some(16));
+    let wide: Vec<u8> = (1..=16).collect();
+    assert_eq!(codec.decode("Wide128", &wide), Ok(Value::bytes(wide.clone())));
+    assert!(codec.decode("Wide128", &[1, 2, 3]).is_err());
+    assert_eq!(codec.raw_reason("Wides"), None);
+    let mut wides = vec![0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    wides.extend(&wide);
+    assert_eq!(codec.encode("Wides", &Value::array([Value::bytes(wide)])), Ok(wides));
 }
 
 #[test]
@@ -1991,9 +1997,13 @@ fn hostile_input_never_panics() {
     assert!(decoded > 1000, "only {decoded} inputs decoded");
 
     // Lengths that promise more than there is.
-    let huge_alternative = [0, 0, 0, 1, 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 1];
+    let huge_alternative = [0, 0, 0, 1, 0x7f, 0xff, 0xff, 0xff, 0, 0, 0, 1];
     let error = codec.decode("DrinkGarnish", &huge_alternative).unwrap_err();
     assert!(matches!(error.reason(), Some(Reason::Decoder(DecoderError::Truncated { .. }))), "{error}");
+    // The length is an HLAinteger32BE (IEEE 1516.2 4.14.10.3): with the high bit set it is negative.
+    let negative = [0, 0, 0, 1, 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 1];
+    let error = codec.decode("DrinkGarnish", &negative).unwrap_err();
+    assert!(matches!(error.reason(), Some(Reason::Decoder(DecoderError::InvalidValue { .. }))), "{error}");
     // An alternative that does not fill the length it announces.
     let error = codec.decode("DrinkGarnish", &[0, 0, 0, 1, 0, 0, 0, 6, 0, 0, 0, 1, 0, 0]).unwrap_err();
     assert_eq!(error.path(), Some("DrinkGarnish.HasSaltRim"));
@@ -2009,12 +2019,24 @@ fn hostile_input_never_panics() {
         &[("A", "Number", "HLAinteger32BE")],
     );
     let strict = tables.codec();
+    // No alternative applies to B, an enumerator that no row names, nor to 3, a number that another
+    // module may have added to Kind (annex C): the discriminant alone (IEEE 1516.2 4.14.10.2), so the four
+    // octets after it are trailing.
     for discriminant in [2, 3] {
         let error = strict.decode("Strict", &[0, 0, 0, discriminant, 0, 0, 0, 1]).unwrap_err();
-        assert!(matches!(error.reason(), Some(Reason::Alternative { .. })), "{error}");
-        assert_eq!(error.offset(), Some(0));
+        assert_eq!(
+            error.reason(),
+            Some(&Reason::Decoder(DecoderError::TrailingBytes { count: 4 })),
+            "{error}"
+        );
     }
-    let error = strict.encode("Strict", &Value::variant("B", None)).unwrap_err();
+    let bare = Value::variant(Enumerator::new("B", 2), None);
+    assert_eq!(strict.decode("Strict", &[0, 0, 0, 2]), Ok(bare));
+    let unknown = Value::variant(Enumerator::numbered(3), None);
+    assert_eq!(strict.decode("Strict", &[0, 0, 0, 3]), Ok(unknown.clone()));
+    assert_eq!(strict.encode("Strict", &unknown), Ok(vec![0, 0, 0, 3]));
+    assert_eq!(strict.encode("Strict", &Value::variant("B", None)), Ok(vec![0, 0, 0, 2]));
+    let error = strict.encode("Strict", &Value::variant("B", Some(Value::from(1)))).unwrap_err();
     assert!(matches!(error.reason(), Some(Reason::Alternative { .. })), "{error}");
 }
 
