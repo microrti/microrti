@@ -1434,3 +1434,57 @@ fn extendable_variant_records_in_the_fom_codec() {
 
     assert!(codec.raw_reason("TooWide").is_some_and(|reason| reason.contains("octet boundary 16")));
 }
+
+// ---------------------------------------------------------------------------------------------------
+// 4.14.10.4: HLAfixedArray
+// ---------------------------------------------------------------------------------------------------
+
+hla_fixed_record! {
+    /// The element of the example of 4.14.10.4: 5 octets, octet boundary 4.
+    #[derive(Default)]
+    struct IntegerThenOctet {
+        integer: HLAinteger32BE,
+        octet: HLAoctet,
+    }
+}
+
+/// Equation (5): (5 + P) mod 4 = 0, P = 3 after every element but the last; 13 octets for two.
+const EXAMPLE_4_OCTETS: [u8; 13] = [0, 0, 0, 1, 0xa1, 0, 0, 0, 0, 0, 0, 2, 0xa2];
+
+/// 3.32: the example of 4.14.10.4 in the typed layer and the dynamic container.
+#[test]
+fn fixed_array_example_of_4_14_10_4() {
+    let array = [
+        IntegerThenOctet { integer: HLAinteger32BE(1), octet: HLAoctet(0xa1) },
+        IntegerThenOctet { integer: HLAinteger32BE(2), octet: HLAoctet(0xa2) },
+    ];
+    check(array, &EXAMPLE_4_OCTETS);
+    assert_eq!(<[IntegerThenOctet; 2]>::OCTET_BOUNDARY, 4);
+    // With elements of octet boundary 8 (13 octets each, 4.14.10.1): 3 octets of padding as well.
+    let reverse =
+        FloatBooleanOctet { value: HLAfloat64BE(-2.5), flag: HLAboolean(true), octet: HLAoctet(0xab) };
+    let mut expected = float_boolean_octet_octets();
+    expected.extend([0, 0, 0]);
+    expected.extend(float_boolean_octet_octets());
+    check([reverse.clone(), reverse], &expected);
+
+    let element =
+        |integer: i32, octet: u8| HLAfixedRecord::new().with(HLAinteger32BE(integer)).with(HLAoctet(octet));
+    let dynamic = HLAfixedArray::from_elements(element(0, 0), [element(1, 0xa1), element(2, 0xa2)]).unwrap();
+    check_dynamic(&dynamic, HLAfixedArray::new(element(0, 0), 2), &EXAMPLE_4_OCTETS);
+}
+
+/// 3.32: the same through the FOM codec.
+#[cfg(feature = "fom")]
+#[test]
+fn fixed_array_example_of_4_14_10_4_in_the_fom_codec() {
+    let codec = Tables::default()
+        .record("IntegerThenOctet", &[("Integer", "HLAinteger32BE"), ("Octet", "HLAoctet")])
+        .array("Pairs", "IntegerThenOctet", "2", "HLAfixedArray")
+        .codec();
+    let element = |integer: i32, octet: u8| {
+        Value::record([("Integer", Value::from(integer)), ("Octet", Value::Octet(octet))])
+    };
+    both_ways(&codec, "Pairs", &Value::array([element(1, 0xa1), element(2, 0xa2)]), &EXAMPLE_4_OCTETS);
+    assert_eq!(codec.octet_boundary("Pairs"), Some(4));
+}
