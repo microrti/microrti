@@ -34,6 +34,35 @@ for what counts as a breaking change.
   followed by more, those octets are read as padding.
 - `HLAextendableVariantRecord`: the encoded_length field is an `HLAinteger32BE` (it was handled as
   unsigned): a negative length is refused, and no alternative longer than `i32::MAX` octets is encoded.
+- **Save format 7 (`microrti-engine`)**: federation saves are written in snapshot format 7, because the
+  FDD now records the publish/subscribe indicators that no FOM module has given yet. A snapshot written by
+  an earlier version (formats 1 to 6), kept by a `SnapshotStore` outside the process, can no longer be
+  restored: Request Federation Restore answers Request Federation Restore Failed.
+- FOM module merging (`microrti-fom`) follows IEEE 1516.2-2025 clause 7, Table 56 and Annex C on the
+  content of the FDD that IEEE 1516.1-2025 4.1.4 fixes. A repeated definition is rejected with
+  InconsistentFOM when it differs on: the publish/subscribe indicator of an object class, interaction
+  class or directed interaction (accepted before, the first definition stayed); transportation and order
+  of an attribute or interaction class; the upper bound or value when unspecified of a dimension (a
+  default written `3` and one written `[3..4)` are now the same range), its input data types (as a set)
+  or its normalization function (white space aside; neither was compared); reliability; maximum update
+  rate; switches. The other columns of attributes and parameters (data type, update type,
+  value required, ownership, sharing), the time representation table and prose are not compared, as
+  before: the first definition stays.
+- A column that a repeated definition leaves out is taken from a later definition instead of staying
+  empty, including the publish/subscribe indicator of an interaction class or directed interaction:
+  merging a definition without it and one with it gives the same indicator in either order, also across
+  Create and Join (it stayed Neither when the first definition left it out).
+- Enumerated data types unite the values of an enumerator (a known enumerator with another value was
+  rejected); variant records unite their alternatives by name, each with the union of its discriminant
+  enumerators (alternatives were matched by enumerator text). Enumerators a later module adds come after
+  the known ones, and a range of discriminant enumerators is read in that order. A definition that lists
+  an alternative twice is rejected with InconsistentFOM.
+- The FDD written back (MOM attribute `HLAcurrentFDD`) references every loaded module as "Composed From"
+  in its identification table, which it otherwise leaves blank (it carried an invented name and
+  description).
+- Class names in directed interactions and reference data types may carry their superclasses only as
+  deep as needed to identify the class (IEEE 1516.2-2025 4.4.2, 4.5.2); a name that matches several
+  classes is rejected with InconsistentFOM (only full names and names without the root were found).
 
 ### Fixed
 
