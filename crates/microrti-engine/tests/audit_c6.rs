@@ -530,19 +530,34 @@ fn the_removal_follows_its_timestamp_whenever_the_receiver_asked_to_advance() {
 enum Departure {
     DisableTimeRegulation,
     Resign(proto::ResignAction),
-    Lost,
+    /// The connection is lost and the RTI resigns the federate with this automatic resign directive.
+    Lost(proto::ResignAction),
+}
+
+impl Departure {
+    /// Does the departure delete the instance of `A`?
+    fn deletes(self) -> bool {
+        use proto::ResignAction::DeleteObjectsThenDivest;
+        matches!(self, Departure::Resign(DeleteObjectsThenDivest) | Departure::Lost(DeleteObjectsThenDivest))
+    }
 }
 
 /// 8.8 and Table 1 with 8.1.6: `B` asked to advance to 5 while `A`, at 4 with lookahead 1, could still
 /// send at 5, so the update `A` sent at 5 waits. When `A` then stops being time-regulating, nothing can
 /// come below that update any more and `B` is due it: it is reflected, in timestamp order. The
-/// Non-Regulated Grant switch is disabled, so the grant itself is held back (8.1.6). An `A` that leaves
-/// deletes or leaves behind its instance after that reflection.
+/// Non-Regulated Grant switch is disabled, so the grant itself is held back (8.1.6). An `A` that resigns
+/// deletes its instance, or leaves it behind, after that reflection: if `B` were told of the deletion
+/// first, it would drop the update (6.11.3 c).
 #[test]
 fn the_update_due_is_reflected_when_the_only_regulating_federate_leaves() {
-    use proto::ResignAction::DeleteObjectsThenDivest;
-    let departures =
-        [Departure::DisableTimeRegulation, Departure::Resign(DeleteObjectsThenDivest), Departure::Lost];
+    use proto::ResignAction::{DeleteObjectsThenDivest, NoAction, UnconditionallyDivestAttributes};
+    let departures = [
+        Departure::DisableTimeRegulation,
+        Departure::Resign(DeleteObjectsThenDivest),
+        Departure::Resign(UnconditionallyDivestAttributes),
+        Departure::Lost(DeleteObjectsThenDivest),
+        Departure::Lost(NoAction),
+    ];
     for departure in departures {
         let rti = TestRti::new();
         let Tracks { a, b, instance, position, .. } = tracks(&rti);
@@ -555,7 +570,10 @@ fn the_update_due_is_reflected_when_the_only_regulating_federate_leaves() {
                 a.call_ok(proto::DisableTimeRegulationRequest {});
             }
             Departure::Resign(action) => a.resign(action),
-            Departure::Lost => a.lose("the connection broke"),
+            Departure::Lost(directive) => {
+                a.call_ok(proto::SetAutomaticResignDirectiveRequest { value: directive as i32 });
+                a.lose("the connection broke");
+            }
         }
         let callbacks = b.callbacks();
         let reflected: Vec<&Callback> = callbacks
@@ -574,8 +592,32 @@ fn the_update_due_is_reflected_when_the_only_regulating_federate_leaves() {
         let reflection = callbacks
             .iter()
             .position(|callback| matches!(callback, Callback::ReflectAttributeValuesWithTime(_)));
+        assert_eq!(removal.is_some(), departure.deletes(), "{departure:?}: {callbacks:?}");
         assert!(removal.is_none_or(|removal| reflection < Some(removal)), "{departure:?}: {callbacks:?}");
     }
+}
+
+/// The limit of the test above, 4.12 with 6.11.3 c: when `B` asks to advance only after `A` resigned,
+/// the deletion of the resign directive, a receive-order message, has already made `B` stop knowing the
+/// instance, and the update `A` sent before it resigned is dropped. Receive-order messages are outside
+/// what timestamp order makes reproducible.
+#[test]
+fn an_update_still_queued_when_its_sender_resigns_and_deletes_the_instance_is_dropped() {
+    let rti = TestRti::new();
+    let Tracks { a, b, instance, position, .. } = tracks(&rti);
+    advance(&a, 4);
+    a.call_ok(update_at(instance, position, "final", 5));
+    a.resign(proto::ResignAction::DeleteObjectsThenDivest);
+    b.call_ok(proto::TimeAdvanceRequestRequest { time: Some(time_i64(5)) });
+    let callbacks = b.callbacks();
+    assert!(
+        callbacks.iter().any(|callback| matches!(callback, Callback::RemoveObjectInstance(_))),
+        "{callbacks:?}"
+    );
+    let reflected =
+        callbacks.iter().any(|callback| matches!(callback, Callback::ReflectAttributeValuesWithTime(_)));
+    assert!(!reflected, "{callbacks:?}");
+    b.expect_exception(known(instance), ObjectInstanceNotKnown);
 }
 
 /// 6.12, 6.13, 8.1.4: an interaction is not about the object instance, so it is received whatever its

@@ -95,6 +95,14 @@ pub(crate) fn resign(
     let last = federation.federate_count() == 1;
     let (cancel, delete, _) = actions(if last { ResignAction::DeleteObjects } else { directive });
 
+    // RESIGN HOOK of time management (clause 8), before the directive: the federate stops being
+    // time-regulating, so what the others are due because nothing can come below it any more (8.8,
+    // Table 1) is delivered while they still know the object instances the directive deletes. After the
+    // deletions, they would not know them and would drop the updates the federate sent before it
+    // resigned (6.11.3 c). 4.12 does not order the two. It also comes before coordination: the save
+    // state machine then sees the others without the constraint of the federate that leaves.
+    federation.time_federate_removed(federate);
+
     if cancel {
         federation.cancel_resigning_acquisitions(federate);
     }
@@ -114,11 +122,8 @@ pub(crate) fn resign(
     // DDM (clause 9): the subscriptions with regions, the update region associations and the regions.
     federation.ddm_federate_resigned(federate);
 
-    // RESIGN HOOKS: coordination (4.14 to 4.35), time management (clause 8), DDM (clause 9) and MOM
-    // (clause 11) drop their state of the federate here, before it leaves the federate table.
-    // Time management first: the save state machine then sees the others without the constraint of
-    // the federate that leaves.
-    federation.time_federate_removed(federate);
+    // RESIGN HOOKS: coordination (4.14 to 4.35) and MOM (clause 11) drop their state of the federate
+    // here, before it leaves the federate table (time management above, DDM just before).
     federation.coordination_federate_left(federate, crate::coordination::Departure::Resigned);
 
     let resigned = federation.remove_federate(federate);

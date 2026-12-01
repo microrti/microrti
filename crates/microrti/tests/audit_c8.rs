@@ -6,8 +6,9 @@
 mod common;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
-use common::{Federate, TestRti};
+use common::{Connect, Federate, TcpProxy, TestRti};
 use microrti::TransportKind;
 use microrti_client::{
     Callback, ExceptionKind, FomModule, LogicalTime, LogicalTimeInterval, OrderType, ResignAction,
@@ -218,4 +219,77 @@ fn order_type_services_work_end_to_end() {
     let refused = c.rti.change_attribute_order_type(&instance, &attributes, OrderType::Receive).unwrap_err();
     assert_eq!(refused.kind, ExceptionKind::AttributeNotOwned);
     leave(server, name, [a, b, c]);
+}
+
+/// 8.8 and Table 1 with 8.1.6, through the Federate Protocol: `b` asks to advance to 5 while `a`, the
+/// only time-regulating federate, at 4 with lookahead 1, can still send at 5, so the update `a` sent at
+/// 5 waits. Then `a` resigns, or its session is lost and the RTI resigns it (4.1.6), deleting its
+/// instance: nothing can come below the update any more. `b` reflects it, then removes the instance.
+/// The Non-Regulated Grant switch is disabled, so `b` gets no grant (8.1.6).
+#[test]
+fn the_update_due_is_reflected_before_the_removal_when_the_regulating_federate_leaves() {
+    for lost in [false, true] {
+        let name = if lost { "AuditC8Lost" } else { "AuditC8Resign" };
+        let server = TestRti::with(|settings| settings.rti_timeout_purge = Duration::from_millis(300));
+        let proxy = TcpProxy::start(server.socket_addr(TransportKind::Tcp));
+        let a = Connect::to(&proxy.address())
+            .setting("FED_INT_RECONNECT", 0.02)
+            .setting("FED_TIMEOUT_RECONNECT", 120)
+            .connect()
+            .unwrap();
+        let b = Federate::connect(&server.address(TransportKind::Tcp));
+        let fom = FomModule::content("AuditC8.xml", FOM);
+        a.rti.create_federation_execution_with_time(name, &fom, "HLAinteger64Time").unwrap();
+        a.rti.join_federation_execution_with_name("A", "Audit", name).unwrap();
+        b.rti.join_federation_execution_with_name("B", "Audit", name).unwrap();
+        let track = a.rti.get_object_class_handle("Track").unwrap();
+        let position = a.rti.get_attribute_handle(&track, "Position").unwrap();
+        let attributes = BTreeSet::from([position.clone()]);
+        a.rti.publish_object_class_attributes(&track, &attributes).unwrap();
+        b.rti.subscribe_object_class_attributes(&track, &attributes).unwrap();
+        a.rti.enable_time_regulation(LogicalTimeInterval::Integer64(1)).unwrap();
+        a.wait_for("time regulation", |c| matches!(c, Callback::TimeRegulationEnabled { .. }));
+        b.rti.enable_time_constrained().unwrap();
+        b.wait_for("time constrained", |c| matches!(c, Callback::TimeConstrainedEnabled { .. }));
+        a.rti.set_automatic_resign_directive(ResignAction::DeleteObjectsThenDivest).unwrap();
+        let instance = a.rti.register_object_instance(&track).unwrap();
+        b.wait_for("the discovery", |c| matches!(c, Callback::DiscoverObjectInstance { .. }));
+        a.rti.time_advance_request(t(4)).unwrap();
+        a.wait_for("grant of a at 4", |c| matches!(c, Callback::TimeAdvanceGrant { time } if *time == t(4)));
+        let values = BTreeMap::from([(position, b"p".as_slice().into())]);
+        a.rti.update_attribute_values_with_time(&instance, &values, b"due", t(5)).unwrap();
+        b.rti.time_advance_request(t(5)).unwrap();
+
+        if lost {
+            proxy.block();
+            server.wait_until("the session of a is purged", |status| status.sessions == 1);
+        } else {
+            a.rti.resign_federation_execution(ResignAction::DeleteObjectsThenDivest).unwrap();
+        }
+        b.wait_for("the removal", |c| matches!(c, Callback::RemoveObjectInstance { .. }));
+        let callbacks = b.callbacks();
+        let reflection = callbacks.iter().position(|c| tagged(c, b"due"));
+        let removal = callbacks.iter().position(|c| matches!(c, Callback::RemoveObjectInstance { .. }));
+        assert!(reflection.is_some() && reflection < removal, "lost {lost}: {callbacks:?}");
+        assert!(
+            matches!(
+                &callbacks[reflection.unwrap_or_default()],
+                Callback::ReflectAttributeValuesWithTime { time, received_order_type: OrderType::Timestamp, .. }
+                    if *time == t(5)
+            ),
+            "lost {lost}: {callbacks:?}"
+        );
+        assert!(!b.saw(|c| matches!(c, Callback::TimeAdvanceGrant { .. })), "lost {lost}: {callbacks:?}");
+
+        b.rti.resign_federation_execution(ResignAction::DeleteObjectsThenDivest).unwrap();
+        b.rti.destroy_federation_execution(name).unwrap();
+        b.disconnect();
+        if lost {
+            proxy.unblock();
+            a.wait_for("Connection Lost", |c| matches!(c, Callback::ConnectionLost { .. }));
+        } else {
+            a.disconnect();
+        }
+        server.shutdown();
+    }
 }
