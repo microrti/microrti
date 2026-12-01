@@ -446,6 +446,7 @@ impl Listener {
         } else {
             None
         };
+        refuse_shared_port(config.addr)?;
         let tcp = TcpListener::bind(config.addr)
             .await
             .map_err(|error| FedProError::Transport(format!("cannot listen on {}: {error}", config.addr)))?;
@@ -471,6 +472,65 @@ impl Listener {
         let _ = tcp.set_nodelay(true);
         Ok(Incoming { tcp, peer_addr, kind: self.kind, tls: self.tls.clone() })
     }
+}
+
+/// Fails when another socket already listens on an address that covers `addr` or that `addr` covers,
+/// with the same port.
+///
+/// tokio sets `SO_REUSEADDR` on a listening socket, so that a restarted RTI can bind its port while the
+/// connections of the previous one are in TIME_WAIT. On macOS the same option also lets one socket listen
+/// on a specific address while another listens on the wildcard address of the same port, without an
+/// error: a second RTI would silently take part of the connections. A trial bind of the other address,
+/// with `SO_REUSEADDR` too, finds a socket bound to exactly that address (connections never get in the
+/// way). Covered: a specific address under a wildcard one, the IPv4 wildcard under the IPv6 one (which
+/// accepts IPv4 too), and a wildcard address over a loopback one. A wildcard address over another
+/// specific address is not detected. Other systems are not probed: Linux refuses such a bind by itself,
+/// since a listening socket conflicts there with every overlapping address, `SO_REUSEADDR` or not.
+fn refuse_shared_port(addr: SocketAddr) -> Result<(), FedProError> {
+    for other in overlapping_addresses(addr) {
+        let socket = match other {
+            SocketAddr::V4(_) => tokio::net::TcpSocket::new_v4(),
+            SocketAddr::V6(_) => tokio::net::TcpSocket::new_v6(),
+        };
+        let trial = socket.and_then(|socket| {
+            socket.set_reuseaddr(true)?;
+            socket.bind(other)
+        });
+        if let Err(error) = trial
+            && error.kind() == std::io::ErrorKind::AddrInUse
+        {
+            return Err(FedProError::Transport(format!(
+                "cannot listen on {addr}: another socket listens on {other}, which shares the port with \
+                 it ({error})"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The addresses whose listeners the system would let share the port of `addr` without an error.
+#[cfg(target_vendor = "apple")]
+fn overlapping_addresses(addr: SocketAddr) -> Vec<SocketAddr> {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    let port = addr.port();
+    let at = |ip: IpAddr| SocketAddr::new(ip, port);
+    let (v4_any, v4_loopback) = (at(Ipv4Addr::UNSPECIFIED.into()), at(Ipv4Addr::LOCALHOST.into()));
+    let (v6_any, v6_loopback) = (at(Ipv6Addr::UNSPECIFIED.into()), at(Ipv6Addr::LOCALHOST.into()));
+    match addr.ip() {
+        _ if port == 0 => Vec::new(),
+        // The bind itself fails when the IPv6 wildcard address is taken.
+        IpAddr::V4(ip) if ip.is_unspecified() => vec![v4_loopback],
+        // The trial bind also fails when the IPv6 wildcard address is taken (it accepts IPv4 too).
+        IpAddr::V4(_) => vec![v4_any],
+        IpAddr::V6(ip) if ip.is_unspecified() => vec![v4_any, v4_loopback, v6_loopback],
+        IpAddr::V6(_) => vec![v6_any],
+    }
+}
+
+/// Not probed on other systems (see [`refuse_shared_port`]).
+#[cfg(not(target_vendor = "apple"))]
+fn overlapping_addresses(_addr: SocketAddr) -> Vec<SocketAddr> {
+    Vec::new()
 }
 
 /// An accepted TCP connection whose transport handshakes are still to be done.
