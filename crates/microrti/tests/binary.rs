@@ -130,6 +130,7 @@ fn check_config_explains_what_is_wrong() {
     let misspelt = rid("rti_timeout_hart = 10\n");
     let broken = rid("[[listener]\ntransport = \"tcp\"\n");
     let no_password = rid("[authorization]\nenabled = true\n");
+    let unquoted = rid("log_level = info\n");
     let cases: Vec<(Vec<&str>, &str)> = vec![
         (vec!["check-config", "/nonexistent/microrti.toml"], "cannot read /nonexistent/microrti.toml"),
         (vec!["check-config", zero_tick.path.to_str().unwrap()], "invalid setting `tick_period_ms`"),
@@ -139,6 +140,8 @@ fn check_config_explains_what_is_wrong() {
         ),
         (vec!["check-config", broken.path.to_str().unwrap()], "line 1"),
         (vec!["check-config", no_password.path.to_str().unwrap()], "password"),
+        // TOML reads an unquoted `info` as a broken float: the message says what to write.
+        (vec!["check-config", unquoted.path.to_str().unwrap()], "written in quotes: log_level = \"info\""),
         (vec!["check-config", "--listen", "tls://127.0.0.1:0"], "needs a certificate"),
         (vec!["check-config", "--listen", "udp://127.0.0.1:1"], "`udp` is not a transport"),
         (vec!["check-config", "--rti-timeout-purge", "0"], "invalid setting `rti_timeout_purge`"),
