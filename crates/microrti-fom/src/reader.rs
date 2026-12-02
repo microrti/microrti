@@ -1206,7 +1206,7 @@ mod tests {
         let read = FomUrlReader::default().read_all([beyond.clone()]);
         let reason = format!("the module is larger than {} bytes", FomUrlReader::MAX_MODULE_SIZE);
         assert_eq!(read.get(&beyond), Some(&Err(FomUrlError::ErrorReading(reason))));
-        assert!(FomUrlReader::MAX_MODULE_SIZE < MAX_MODULE_SIZE);
+        const { assert!(FomUrlReader::MAX_MODULE_SIZE < MAX_MODULE_SIZE) };
         // Two files that fit alone and not together.
         let first = scratch.file("first.bin", 7 * MIB);
         let second = scratch.file("second.bin", 7 * MIB);
