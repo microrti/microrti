@@ -438,6 +438,31 @@ fn abandoned_call() -> CallResponse {
     internal_error("the call was abandoned: the session ends before it could be executed")
 }
 
+/// How many modules the request names by URL (MIM included), counted without keeping anything.
+fn url_modules(request: &CallRequest) -> usize {
+    use microrti_proto::FomModuleSet;
+    use microrti_proto::fom_module::FomModule as Form;
+    let set = |modules: &Option<FomModuleSet>| modules.as_ref().map_or(0, |set| count(&set.fom_module));
+    fn count(modules: &[microrti_proto::FomModule]) -> usize {
+        modules.iter().filter(|module| matches!(module.fom_module, Some(Form::Url(_)))).count()
+    }
+    match &request.call_request {
+        Some(Request::CreateFederationExecutionRequest(r)) => count(r.fom_module.as_slice()),
+        Some(Request::CreateFederationExecutionWithTimeRequest(r)) => count(r.fom_module.as_slice()),
+        Some(Request::CreateFederationExecutionWithModulesRequest(r)) => set(&r.fom_modules),
+        Some(Request::CreateFederationExecutionWithModulesAndTimeRequest(r)) => set(&r.fom_modules),
+        Some(Request::CreateFederationExecutionWithMimRequest(r)) => {
+            count(r.mim_module.as_slice()) + set(&r.fom_modules)
+        }
+        Some(Request::CreateFederationExecutionWithMimAndTimeRequest(r)) => {
+            count(r.mim_module.as_slice()) + set(&r.fom_modules)
+        }
+        Some(Request::JoinFederationExecutionWithModulesRequest(r)) => set(&r.additional_fom_modules),
+        Some(Request::JoinFederationExecutionWithNameAndModulesRequest(r)) => set(&r.additional_fom_modules),
+        _ => 0,
+    }
+}
+
 /// At most this many characters of a URL in the log.
 const LOGGED_URL: usize = 200;
 
@@ -474,7 +499,9 @@ impl EngineService {
                 }
             })
             .collect();
-        info!(%session, service, count = urls.len(), urls = %shown.join(" "), "reading the FOM modules named by URL");
+        // Counted here, outside the engine lock, which looked at the first URLs only.
+        let count = url_modules(&call.request);
+        info!(%session, service, count, urls = %shown.join(" "), "reading the FOM modules named by URL");
         Begun::Reading(Pending { call, read: self.fom_urls.start(urls) })
     }
 
