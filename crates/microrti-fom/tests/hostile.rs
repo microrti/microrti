@@ -243,11 +243,11 @@ struct Writer<'a> {
 
 impl Writer<'_> {
     fn name(&mut self) -> &'static str {
-        *self.rng.pick(&NAMES)
+        NAMES[self.rng.below(NAMES.len())]
     }
 
     fn data_type(&mut self) -> &'static str {
-        *self.rng.pick(&TYPES)
+        TYPES[self.rng.below(TYPES.len())]
     }
 
     fn element(&mut self, tag: &str, value: &str) {
