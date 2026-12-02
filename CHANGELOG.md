@@ -7,6 +7,25 @@ for what counts as a breaking change.
 
 ## [Unreleased]
 
+### Fixed
+
+- `microrti-fedpro`, federate side: a call issued at the very moment a session ended (lost or terminated)
+  could stay without an answer, so that `PendingCall::wait` and the blocking service of the federate
+  never returned. Every call now ends, with the reason the session ended. Found by the hostile RTI
+  campaign under load.
+- With the Delay Subscription Evaluation switch enabled (IEEE 1516.1-2025, 8.1.8), the interactions and
+  the updates of the MOM object instances the RTI sends are evaluated against the subscriptions of a
+  federate when they are eligible for delivery, as those of a federate are (11.4.1 makes no exception):
+  a time-constrained federate that subscribed after a MOM report or update was generated, and before it
+  was delivered, never received it.
+
+### Changed
+
+- The tests of `microrti-fedpro` no longer let a short delay decide their outcome on a loaded machine:
+  traffic held until a connection is killed, reconnection attempts counted instead of timed, a federate
+  that answers at once instead of after a pause, heartbeats judged against how long the runtime itself
+  stalled. A failed case of the hostile RTI campaign now names its seed and number.
+
 ## [0.4.0] - 2026-12-02
 
 ### Added
