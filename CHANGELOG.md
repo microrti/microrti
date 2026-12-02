@@ -21,7 +21,8 @@ for what counts as a breaking change.
   (`--fom-url-root-certificates`) as above; `microrti check-config` checks all of them.
 - `microrti-fom`, feature `url-reader`: `FomUrlReader`, the reader the server and the embedded RTI share,
   `FomUrlRead` (a reading under way, a future) and `FomUrlPolicy`; without the feature,
-  `FomUrlContents`, `FomUrlError`, `MAX_MODULE_SIZE` and `mask_credentials`. `RtiService::begin_call`,
+  `FomUrlContents`, `FomUrlError`, `MAX_MODULE_SIZE`, `MAX_URLS_PER_CALL`, `MAX_MARKUP` and
+  `mask_credentials`. `RtiService::begin_call`,
   `CallOutcome` and `PendingResponse` (`microrti-fedpro`): a call answered later, which the session awaits
   without a thread, and how to abandon it.
   `Rti::fom_url_detail` (engine).
@@ -57,22 +58,21 @@ for what counts as a breaking change.
   feature `embedded` of `microrti-client` now depends on `microrti-fom` with an HTTP client (ureq, rustls,
   the trust store of the system through rustls-platform-verifier).
 - Reading modules named by URL is bounded and never holds the RTI: one Create or Join Federation Execution
-  reads at most 64 of them (the URLs beyond are not even looked at), each of at most 8 MiB (a module sent
-  by content keeps its 64 MiB), and 16 MiB in all, within one time
-  limit for all of them (`fom_url_timeout`, at most an hour); the RTI reads for at most 8 such calls at
-  once, on threads of the reader, never on those that serve the federates, and a call keeps its reader
-  until it has been executed, so that at most 8 × 16 MiB = 128 MiB read by URL wait in memory; the others
-  wait in
-  turn within their time limit. A federate that sends its modules by content never waits for a download.
-  One federate can keep the 8 readers busy and make the URL reads of the others wait until their time
-  limit (there is no limit per address). A federate that terminates its session while its call waits for
-  its modules gets `RTIinternalError` (abandoned, not executed) when the execution has not begun, and the
-  true response once it has; a session that ends otherwise, or the shutdown of the server, does not wait
-  for the call. Nothing is read for a federate that is
-  not connected or not authorized, nor for a Create or Join Federation Execution that fails before its
-  modules (the federation execution exists, already joined, save or restore in progress); the exceptions
-  keep the precedence of 4.5.5 and 4.11.5. An authorization service (`Authorizer`) is asked twice for a
-  Create or Join that names modules by URL: before they are read, and when the service executes.
+  reads at most 64 of them (the URLs beyond are not even looked at, by the engine or by the reader), each
+  of at most 8 MiB (a module sent by content keeps its 64 MiB), and 16 MiB in all, within one time limit
+  for all of them (`fom_url_timeout`, at most an hour); the RTI reads for at most 8 such calls at once, on
+  threads of the reader, never on those that serve the federates, and a call keeps its reader until it has
+  been executed, so that at most 8 × 16 MiB = 128 MiB read by URL wait in memory; the others wait in turn
+  within their time limit. A federate that sends its modules by content never waits for a download. One
+  federate can keep the 8 readers busy and make the URL reads of the others wait until their time limit
+  (there is no limit per address). A federate that terminates its session while its call waits for its
+  modules gets `RTIinternalError` (abandoned, not executed) when the execution has not begun, and the true
+  response once it has; a session that ends otherwise, or the shutdown of the server, does not wait for
+  the call. Nothing is read for a federate that is not connected or not authorized, nor for a Create or
+  Join Federation Execution that fails before its modules (the federation execution exists, already
+  joined, save or restore in progress); the exceptions keep the precedence of 4.5.5 and 4.11.5. An
+  authorization service (`Authorizer`) is asked twice for a Create or Join that names modules by URL:
+  before they are read, and when the service executes.
 - No exception quotes what was read by URL: the reasons of a failed request are fixed words (never a
   header of the answer or a name of a certificate), and an error of a document read by URL says what is
   wrong and where (line and column), without its names or values; `Rti::fom_url_detail` gives the host the
@@ -83,6 +83,14 @@ for what counts as a breaking change.
   `\\host\share`) is refused. The server warns at start when the reading is open and a listener accepts
   other hosts, and logs at `info` the number of URLs of each call that reads and the (at most 64) it
   reads.
+
+### Fixed
+
+- A FOM module or MIM with more than 1 048 576 `<` or `=` (`microrti_fom::MAX_MARKUP`) is refused with
+  `ErrorReadingFOM` / `ErrorReadingMIM` before it is parsed. The XML parser reserves memory for as many
+  elements and attributes as the document holds `<` and `=` before it reads it: 60 MB of `<` sent by
+  content made the RTI ask for 4.3 GiB at once, which a host may refuse and so stop the RTI. The
+  reservation is now at most about 150 MiB; real modules hold a few hundred thousand at most.
 
 ## [0.4.1] - 2026-12-02
 

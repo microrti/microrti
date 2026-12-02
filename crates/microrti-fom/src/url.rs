@@ -12,6 +12,10 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
+/// How many distinct URLs of one service invocation are read: 64. The others are not read, and the RTI
+/// looks at one of them only, whose refusal ranks first among the exceptions of the modules.
+pub const MAX_URLS_PER_CALL: usize = 64;
+
 /// Upper limit for the content of one module sent by content or as a Zip archive, in bytes, also after
 /// decompression: 64 MiB, the default largest message. A module read by URL has a lower limit
 /// (`FomUrlReader::MAX_MODULE_SIZE`, 8 MiB).

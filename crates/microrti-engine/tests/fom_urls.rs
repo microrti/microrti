@@ -110,6 +110,12 @@ fn the_urls_to_read_are_those_of_the_mim_and_the_modules() {
     // modules (4.11.5).
     assert_eq!(conn.urls_to_read(join_with("No such federation", "A", [url_module("x.xml")])), ["x.xml"]);
     assert_eq!(conn.urls_to_read(join_unnamed("No such federation", [url_module("y.xml")])), ["y.xml"]);
+    // Many URLs: the first 65 distinct ones only (the 64 a host reads and one more for the exception),
+    // whatever follows them.
+    let many = (0..200_000).map(|n| url_module(&format!("http://h/m{}.xml", n % 1000)));
+    let urls = conn.urls_to_read(create_set("F", many));
+    let first: Vec<String> = (0..65).map(|n| format!("http://h/m{n}.xml")).collect();
+    assert_eq!(urls, first);
     // Other services, and an empty request.
     assert_eq!(conn.urls_to_read(proto::ListFederationExecutionsRequest {}), [] as [String; 0]);
     let empty = proto::CallRequest { call_request: None };

@@ -274,7 +274,7 @@ impl FomUrlReader {
     pub const MAX_REDIRECTS: u32 = 5;
 
     /// How many distinct URLs of one service invocation are read; the others are not.
-    pub const MAX_URLS: usize = 64;
+    pub const MAX_URLS: usize = crate::MAX_URLS_PER_CALL;
 
     /// The largest module read by URL, in bytes: 8 MiB. A module sent by content may be larger, up to
     /// [`MAX_MODULE_SIZE`](crate::MAX_MODULE_SIZE).

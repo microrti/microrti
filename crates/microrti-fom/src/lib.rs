@@ -211,5 +211,5 @@ pub use model::{
 };
 #[cfg(feature = "url-reader")]
 pub use reader::{FomUrlPolicy, FomUrlRead, FomUrlReader};
-pub use url::{FomUrlContents, FomUrlError, MAX_MODULE_SIZE, mask_credentials};
-pub use xml::{parse_mim, parse_module, read_module_file};
+pub use url::{FomUrlContents, FomUrlError, MAX_MODULE_SIZE, MAX_URLS_PER_CALL, mask_credentials};
+pub use xml::{MAX_MARKUP, parse_mim, parse_module, read_module_file};

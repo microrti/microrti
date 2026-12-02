@@ -29,6 +29,8 @@ libc = { workspace = true, optional = true }
 
 [dev-dependencies]
 postcard.workspace = true
+# Tests only: counts what the parser allocates (`tests/markup.rs`).
+stats_alloc.workspace = true
 
 # docs.rs builds the default features only: document the URL reader as well.
 [package.metadata.docs.rs]

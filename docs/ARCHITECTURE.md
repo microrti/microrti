@@ -368,8 +368,8 @@ listeners and serves on its own threads; `RunningServer` gives `local_addrs()`, 
   otherwise the lock is released and the `FomUrlReader` reads them on threads of its own (at most 8 calls
   hold a reader at once, from the start of the reading to the end of the execution, the contents read
   holding it; the others wait in turn, without a thread; per call the first 64 distinct URLs, 8 MiB per
-  module and 16 MiB in all, and
-  one time limit), while the service gives its pool thread back (`RtiService::begin_call` answers
+  module, 16 MiB in all and one time limit), while the service gives its pool thread back
+  (`RtiService::begin_call` answers
   `CallOutcome::Pending`, which the session awaits). The engine lock is taken again for
   `Rti::call_with_fom_urls`. A federate that terminates its session has the call abandoned
   (`PendingResponse`): not executed and answered so when its execution has not begun (the flag is read

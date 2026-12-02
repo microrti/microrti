@@ -240,6 +240,11 @@ pub(crate) fn load_fom_modules(
                 if worst.as_ref().is_none_or(|worst| rank(&failure.error) < rank(&worst.error)) {
                     worst = Some(failure);
                 }
+                // Nothing that follows can rank higher, nor come first among equals: the modules after
+                // are not looked at (a request may carry a great many URLs).
+                if worst.as_ref().is_some_and(|worst| rank(&worst.error) == 0) {
+                    break;
+                }
             }
         }
     }

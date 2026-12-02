@@ -920,6 +920,7 @@ dependencies = [
  "roxmltree",
  "rustls",
  "serde",
+ "stats_alloc",
  "thiserror",
  "ureq",
 ]

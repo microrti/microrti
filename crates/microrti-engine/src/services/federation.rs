@@ -4,8 +4,8 @@
 //! `tools/gen_engine_meta.py`; this file is edited by hand and never overwritten.
 
 use microrti_core::{ExceptionKind, RtiError, RtiResult, TimeKind};
-use microrti_fom::FomUrlContents;
 use microrti_fom::{Fdd, FomError, ModuleRole, STANDARD_MIM_DESIGNATOR, parse_module};
+use microrti_fom::{FomUrlContents, MAX_URLS_PER_CALL};
 
 use crate::federation::fom::ModuleFailure;
 use microrti_proto::call_request::CallRequest as Req;
@@ -371,8 +371,11 @@ fn unknown_connection(conn: ConnId) -> RtiError {
 
 /// The URLs of the MIM and the FOM modules a Create or Join Federation Execution request names, for the
 /// host to read before the service executes (`Rti::fom_urls_to_read`): the MIM first, then the modules
-/// in their order, each URL once. None for another service, and none when the service would raise an
-/// exception before it uses its modules: the common pre-checks (not connected), then [`check_create`] or
+/// in their order, each URL once, and at most the first [`MAX_URLS_PER_CALL`] + 1 of them: those a host
+/// reads and the one after, whose refusal ranks first among the exceptions of the modules (4.5.5,
+/// 4.11.5). Nothing is done for the others, so that the engine lock is not held for each of the URLs a
+/// request may carry. None for another service, and none when the service would raise an exception
+/// before it uses its modules: the common pre-checks (not connected), then [`check_create`] or
 /// [`check_join`], the very checks the services make. Join does not look whether the federation
 /// execution exists, which ranks below the exceptions of the modules (4.11.5).
 pub(crate) fn fom_urls_to_read(rti: &Rti, conn: ConnId, request: &Req) -> Vec<String> {
@@ -380,15 +383,16 @@ pub(crate) fn fom_urls_to_read(rti: &Rti, conn: ConnId, request: &Req) -> Vec<St
         Create(&'a str),
         Join { federation: &'a str, federate: &'a str, federate_type: &'a str },
     }
-    fn set(modules: &Option<FomModuleSet>) -> Vec<&FomModule> {
-        modules.iter().flat_map(|set| &set.fom_module).collect()
+    type Modules<'a> = Box<dyn Iterator<Item = &'a FomModule> + 'a>;
+    fn set(modules: &Option<FomModuleSet>) -> Modules<'_> {
+        Box::new(modules.iter().flat_map(|set| &set.fom_module))
     }
-    let (modules, checks): (Vec<&FomModule>, Checks<'_>) = match request {
+    let (modules, checks): (Modules<'_>, Checks<'_>) = match request {
         Req::CreateFederationExecutionRequest(r) => {
-            (r.fom_module.iter().collect(), Checks::Create(&r.federation_name))
+            (Box::new(r.fom_module.iter()), Checks::Create(&r.federation_name))
         }
         Req::CreateFederationExecutionWithTimeRequest(r) => {
-            (r.fom_module.iter().collect(), Checks::Create(&r.federation_name))
+            (Box::new(r.fom_module.iter()), Checks::Create(&r.federation_name))
         }
         Req::CreateFederationExecutionWithModulesRequest(r) => {
             (set(&r.fom_modules), Checks::Create(&r.federation_name))
@@ -397,10 +401,10 @@ pub(crate) fn fom_urls_to_read(rti: &Rti, conn: ConnId, request: &Req) -> Vec<St
             (set(&r.fom_modules), Checks::Create(&r.federation_name))
         }
         Req::CreateFederationExecutionWithMimRequest(r) => {
-            (r.mim_module.iter().chain(set(&r.fom_modules)).collect(), Checks::Create(&r.federation_name))
+            (Box::new(r.mim_module.iter().chain(set(&r.fom_modules))), Checks::Create(&r.federation_name))
         }
         Req::CreateFederationExecutionWithMimAndTimeRequest(r) => {
-            (r.mim_module.iter().chain(set(&r.fom_modules)).collect(), Checks::Create(&r.federation_name))
+            (Box::new(r.mim_module.iter().chain(set(&r.fom_modules))), Checks::Create(&r.federation_name))
         }
         Req::JoinFederationExecutionWithModulesRequest(r) => (
             set(&r.additional_fom_modules),
@@ -418,11 +422,11 @@ pub(crate) fn fom_urls_to_read(rti: &Rti, conn: ConnId, request: &Req) -> Vec<St
     };
     let mut seen = std::collections::BTreeSet::new();
     let urls: Vec<String> = modules
-        .into_iter()
         .filter_map(|module| match &module.fom_module {
             Some(fom_module::FomModule::Url(url)) if seen.insert(url.as_str()) => Some(url.clone()),
             _ => None,
         })
+        .take(MAX_URLS_PER_CALL + 1)
         .collect();
     if urls.is_empty() {
         return urls;
