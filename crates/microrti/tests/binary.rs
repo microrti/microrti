@@ -38,6 +38,11 @@ fn check_config_accepts_the_example_rid() {
     assert!(shown.contains("transport = \"tcp\"\naddress = \"0.0.0.0:15164\""), "{shown}");
     assert!(shown.contains("rti_timeout_heart = 180\nrti_timeout_purge = 600"), "{shown}");
     assert!(shown.contains("# no save_directory: federation saves are kept in memory"), "{shown}");
+    assert!(
+        shown.contains("# no fom_url_directory: FOM modules and MIMs named by URL are refused"),
+        "{shown}"
+    );
+    assert!(!shown.contains("only the regular files in"), "{shown}");
     // What is printed is itself a RID with the same meaning: the example spells out the defaults.
     assert_eq!(ServerSettings::from_toml(&shown), Ok(ServerSettings::default()));
 }
@@ -70,6 +75,7 @@ fn the_example_rid_documents_every_setting_with_its_default() {
         "password_file",
         "password = ",
         "save_directory",
+        "fom_url_directory",
         "RTI_TIMEOUT_HEART",
         "RTI_TIMEOUT_PURGE",
         "\"tls\"",
@@ -186,6 +192,53 @@ fn check_config_explains_what_is_wrong() {
         assert_eq!(output.status.code(), Some(2), "{command:?}: {}", stderr(&output));
         assert!(stderr(&output).contains(&expected), "`{expected}` is missing in: {}", stderr(&output));
         assert!(stdout(&output).is_empty(), "{command:?}: no settings shown, no listener announced");
+    }
+}
+
+/// `fom_url_directory`: `check-config` shows the directory as given and as resolved, a relative one in a
+/// RID being relative to the file; one that is missing or not a directory stops `check-config` and the
+/// start alike.
+#[test]
+fn check_config_shows_the_directory_of_modules_named_by_url() {
+    let sources = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
+    let resolved = std::fs::canonicalize(sources).unwrap();
+    let output = microrti(&["check-config", "--fom-url-directory", sources]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let shown = stdout(&output);
+    assert!(shown.contains(&format!("\nfom_url_directory = \"{sources}\"\n")), "{shown}");
+    let effective = format!(
+        "\n# FOM modules and MIMs named by URL: only the regular files in {} are read\n",
+        resolved.display()
+    );
+    assert!(shown.contains(&effective), "{shown}");
+    assert!(!shown.contains("# no fom_url_directory"), "{shown}");
+
+    // Relative to the directory of the RID file.
+    let rid = TempFile::new("urls.toml", "fom_url_directory = \".\"\n");
+    let output = microrti(&["check-config", rid.path.to_str().unwrap()]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let directory = std::fs::canonicalize(rid.path.parent().unwrap()).unwrap();
+    let effective = format!(
+        "# FOM modules and MIMs named by URL: only the regular files in {} are read\n",
+        directory.display()
+    );
+    assert!(stdout(&output).contains(&effective), "{}", stdout(&output));
+
+    let missing = format!("{sources}/no-such-directory");
+    let file = format!("{sources}/main.rs");
+    for (directory, expected) in [
+        (&missing, "is not a directory the RTI can use: "),
+        (&file, "is not a directory the RTI can use: not a directory"),
+    ] {
+        let arguments = ["--listen", "tcp://127.0.0.1:0", "--fom-url-directory", directory];
+        for command in [&["check-config"][..], &[]] {
+            let output = microrti(&[command, &arguments[..]].concat());
+            let message = stderr(&output);
+            assert_eq!(output.status.code(), Some(2), "{command:?} {directory}: {message}");
+            let expected = format!("microrti: invalid setting `fom_url_directory`: {directory} {expected}");
+            assert!(message.contains(&expected), "`{expected}` is missing in: {message}");
+            assert!(stdout(&output).is_empty(), "{command:?}: no settings shown, no listener announced");
+        }
     }
 }
 
@@ -735,6 +788,35 @@ mod child_process {
         assert_eq!(restore_persist(&address, "S"), None);
         drop(child);
         let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    /// The start says once which modules named by URL the RTI reads, and the RTI does so.
+    #[test]
+    fn the_start_says_once_where_modules_named_by_url_are_read() {
+        let restaurant = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fom/RestaurantFOMmodule-2025.xml");
+        let (child, address) = start(&[]);
+        let federate = Federate::connect(&address);
+        let error = federate.rti.create_federation_execution("Url", &FomModule::url(restaurant)).unwrap_err();
+        assert_eq!(error.kind, ExceptionKind::CouldNotOpenFOM, "{error}");
+        federate.disconnect();
+        let log = stop_and_read_log(child);
+        assert_eq!(log.matches("FOM modules and MIMs named by URL are refused").count(), 1, "{log}");
+        assert!(!log.contains("named by URL are read"), "{log}");
+
+        let foms = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fom");
+        let resolved = std::fs::canonicalize(foms).unwrap();
+        let (child, address) = start(&["--fom-url-directory", foms]);
+        let federate = Federate::connect(&address);
+        let module = FomModule::url("RestaurantFOMmodule-2025.xml");
+        federate.rti.create_federation_execution("Url", &module).unwrap();
+        federate.rti.destroy_federation_execution("Url").unwrap();
+        federate.disconnect();
+        let log = stop_and_read_log(child);
+        let lines: Vec<&str> = log.lines().filter(|line| line.contains("named by URL")).collect();
+        assert_eq!(lines.len(), 1, "{log}");
+        let expected =
+            ["INFO", "are read from this directory only", &format!("directory={}", resolved.display())];
+        assert!(expected.iter().all(|word| lines[0].contains(word)), "{}", lines[0]);
     }
 
     #[test]

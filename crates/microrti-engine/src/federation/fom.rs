@@ -62,7 +62,8 @@ pub(crate) struct ModuleSource {
 /// What the directory policy does not cover: a hard link inside the directory to a file elsewhere is a
 /// file of the directory, and whoever can change the directory while the RTI reads from it (replace a
 /// component by a symbolic link between the check and the opening) is trusted, like the operator who
-/// chose it.
+/// chose it. An absolute path inside the directory is read: a federate that guesses where the directory
+/// is and the name of a file in it learns from the success that it guessed right, never from a refusal.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FomUrlPolicy(Access);
 
