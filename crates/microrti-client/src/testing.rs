@@ -151,17 +151,22 @@ impl MockLink {
         self.lock().responses.clone()
     }
 
-    /// Waits until at least `count` callback responses have arrived. Returns false on timeout.
+    /// Waits until at least `count` callback responses have arrived. Returns false on timeout; a timeout too
+    /// long to be represented has no end.
     pub fn wait_for_callback_responses(&self, count: usize, timeout: Duration) -> bool {
-        let deadline = Instant::now() + timeout;
+        let deadline = Instant::now().checked_add(timeout);
         let mut inner = self.lock();
         while inner.responses.len() < count {
-            let now = Instant::now();
-            if now >= deadline {
-                return false;
-            }
-            inner =
-                self.changed.wait_timeout(inner, deadline - now).unwrap_or_else(PoisonError::into_inner).0;
+            inner = match deadline {
+                Some(deadline) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return false;
+                    }
+                    self.changed.wait_timeout(inner, deadline - now).unwrap_or_else(PoisonError::into_inner).0
+                }
+                None => self.changed.wait(inner).unwrap_or_else(PoisonError::into_inner),
+            };
         }
         true
     }
@@ -219,7 +224,8 @@ impl RtiLink for MockLink {
     }
 
     fn next_callback(&self, timeout: Option<Duration>) -> Result<Option<LinkCallback>, LinkError> {
-        let deadline = timeout.map(|timeout| Instant::now() + timeout);
+        // A timeout too long to be represented has no end.
+        let deadline = timeout.and_then(|timeout| Instant::now().checked_add(timeout));
         let mut inner = self.lock();
         loop {
             if inner.state == LinkState::Closed {

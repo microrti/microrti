@@ -16,6 +16,12 @@ for what counts as a breaking change.
   (Annex D), for bindings to other languages. Another number is refused with the exception the standard
   has for such an argument (`UnsupportedCallbackModel` as before, `InvalidResignAction`,
   `InvalidOrderType`, `InvalidServiceGroup`), `CouldNotDecode` for the enumerations the RTI alone sends.
+- `microrti-client`: `RtiAmbassador::evoke_callback_counted` and
+  `RtiAmbassador::evoke_multiple_callbacks_counted`, the Evoke Callback and Evoke Multiple Callbacks
+  services (10.57, 10.58) returning an `EvokeOutcome`: the number of callbacks delivered as well as the
+  pending callback indicator. A federate can split a long wait into short ones without ever taking two
+  callbacks where Evoke Callback takes one. An extension of the library; the services of the standard
+  are unchanged.
 
 ### Changed
 
@@ -25,6 +31,13 @@ for what counts as a breaking change.
   `InvalidLogicalTimeInterval`, the exception the RTI raises for such an argument. Write
   `LogicalTime::try_from(x)?` (or `LogicalTime::Float64(x)` for a value known not to be NaN).
   `From<i64>` is unchanged, and so is the serialized form.
+
+### Fixed
+
+- `microrti-client`: Evoke Callback and Evoke Multiple Callbacks given a duration too long to be added to
+  the current instant (`Duration::MAX`) panicked; they wait without end, until a callback comes or the
+  connection is released. The same for `next_callback` of the in-process link and of `MockLink`, and for
+  `MockLink::wait_for_callback_responses`.
 
 ## [0.4.1] - 2026-12-02
 

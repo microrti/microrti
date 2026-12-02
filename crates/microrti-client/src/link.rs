@@ -73,8 +73,8 @@ pub trait RtiLink: Send + Sync {
 
     /// Removes the oldest undelivered callback request, waiting for one if necessary.
     ///
-    /// `None` waits without limit, `Some(Duration::ZERO)` only polls. Returns `Ok(None)` when the timeout
-    /// expires. Callbacks that arrived before a fault are still handed out; after that the fault is
+    /// `None` waits without limit, as does a timeout too long to be added to the current instant;
+    /// `Some(Duration::ZERO)` only polls. Returns `Ok(None)` when the timeout expires. Callbacks that arrived before a fault are still handed out; after that the fault is
     /// reported as [`LinkError::Lost`]. A blocked call must return promptly once [`RtiLink::close`] is
     /// called (with [`LinkError::Closed`]).
     fn next_callback(&self, timeout: Option<Duration>) -> Result<Option<LinkCallback>, LinkError>;

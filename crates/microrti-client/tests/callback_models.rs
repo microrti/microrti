@@ -165,6 +165,86 @@ fn evoke_multiple_callbacks_stops_at_the_maximum_time() {
 }
 
 #[test]
+fn counted_evocations_tell_how_many_callbacks_they_delivered() {
+    let (seen, federate) = collector();
+    let h = Harness::connected_with(federate, CallbackModel::Evoked);
+    let outcome = |delivered, pending| {
+        let mut outcome = EvokeOutcome::default();
+        outcome.delivered = delivered;
+        outcome.pending = pending;
+        outcome
+    };
+    for n in 1..=4 {
+        h.link.push_callback(discover(n));
+    }
+    // Evoke Callback delivers one at most, Evoke Multiple Callbacks what is available.
+    assert_eq!(h.rti.evoke_callback_counted(Duration::ZERO), Ok(outcome(1, true)));
+    assert_eq!(*seen.lock().unwrap(), [discovered(1)]);
+    assert_eq!(h.rti.evoke_multiple_callbacks_counted(Duration::ZERO, LONG), Ok(outcome(3, false)));
+    assert_eq!(seen.lock().unwrap().len(), 4);
+    // Nothing to deliver: the wait ends with nothing, which the pending indicator alone does not tell.
+    assert_eq!(h.rti.evoke_callback_counted(Duration::from_millis(10)), Ok(outcome(0, false)));
+    assert_eq!(h.rti.evoke_multiple_callbacks_counted(Duration::ZERO, LONG), Ok(outcome(0, false)));
+
+    // A callback request that cannot be decoded is taken and answered with a failure: it counts, as it
+    // ends an Evoke Callback the same way.
+    h.link.push_raw_callback(proto::CallbackRequest { callback_request: None });
+    h.link.push_callback(discover(5));
+    assert_eq!(h.rti.evoke_callback_counted(Duration::ZERO), Ok(outcome(1, true)));
+    assert_eq!(seen.lock().unwrap().len(), 4, "the undecodable request reached no federate method");
+    let responses = h.link.callback_responses();
+    assert!(matches!(responses[4], (5, CallbackReply::CallbackFailed(_))), "{responses:?}");
+    assert_eq!(h.rti.evoke_callback_counted(Duration::ZERO), Ok(outcome(1, false)));
+    assert_eq!(seen.lock().unwrap().last(), Some(&discovered(5)));
+
+    // The Connection Lost of a fault counts like any callback.
+    h.link.push_callback(discover(6));
+    h.link.lose_connection("cable cut");
+    assert_eq!(h.rti.evoke_multiple_callbacks_counted(Duration::ZERO, LONG), Ok(outcome(2, false)));
+    assert_eq!(seen.lock().unwrap()[5..], [discovered(6), lost("cable cut")]);
+    assert!(!h.rti.is_connected());
+
+    // In the IMMEDIATE model the services have no effect.
+    let (seen, federate) = collector();
+    let h = Harness::connected_with(federate, CallbackModel::Immediate);
+    h.link.push_callback(discover(1));
+    assert!(wait_until(LONG, || seen.lock().unwrap().len() == 1));
+    assert_eq!(h.rti.evoke_callback_counted(LONG), Ok(outcome(0, false)));
+    assert_eq!(h.rti.evoke_multiple_callbacks_counted(LONG, LONG), Ok(outcome(0, false)));
+}
+
+/// A wait too long to be added to the current instant panicked (`Instant + Duration` overflows): it waits
+/// without end instead, and ends as any wait does, with a callback or with the connection.
+#[test]
+fn evoking_with_the_longest_durations_does_not_overflow() {
+    let (seen, federate) = collector();
+    let h = Harness::connected_with(federate, CallbackModel::Evoked);
+    h.link.push_callback(discover(1));
+    assert_eq!(h.rti.evoke_callback(Duration::MAX), Ok(false));
+    h.link.push_callback(discover(2));
+    h.link.push_callback(discover(3));
+    assert_eq!(h.rti.evoke_multiple_callbacks(Duration::ZERO, Duration::MAX), Ok(false));
+    assert_eq!(seen.lock().unwrap().len(), 3);
+
+    // Endless minimum: delivers until the connection is released from another thread.
+    let evoking = {
+        let rti = h.rti.clone();
+        thread::spawn(move || rti.evoke_multiple_callbacks_counted(Duration::MAX, Duration::MAX))
+    };
+    h.link.push_callback(discover(4));
+    assert!(wait_until(LONG, || seen.lock().unwrap().len() == 4));
+    h.rti.disconnect().unwrap();
+    let outcome = evoking.join().unwrap().unwrap();
+    assert_eq!((outcome.delivered, outcome.pending), (1, false));
+
+    // The links of this crate take the same durations.
+    let link = MockLink::new();
+    link.push_callback(discover(1));
+    assert!(matches!(link.next_callback(Some(Duration::MAX)), Ok(Some(_))));
+    assert!(link.wait_for_callback_responses(0, Duration::MAX));
+}
+
+#[test]
 fn evoked_callbacks_run_on_the_evoking_thread() {
     let threads: Arc<Mutex<Vec<ThreadId>>> = Arc::default();
     let sink = threads.clone();
@@ -335,7 +415,7 @@ fn enable_and_disable_callbacks_fail_during_a_federate_save_or_restore() {
 }
 
 /// 12.8: from inside a callback every service works, except the six that raise
-/// `CallNotAllowedFromWithinCallback`.
+/// `CallNotAllowedFromWithinCallback`, and the counted variants of the two Evoke services with them.
 fn services_invoked_from_inside_a_callback(model: CallbackModel) {
     type Outcome = (&'static str, Result<(), ExceptionKind>);
     let link = MockLink::new();
@@ -369,6 +449,11 @@ fn services_invoked_from_inside_a_callback(model: CallbackModel) {
             "evoke_multiple_callbacks",
             rti.evoke_multiple_callbacks(Duration::ZERO, Duration::ZERO).map(drop),
         );
+        record("evoke_callback_counted", rti.evoke_callback_counted(Duration::ZERO).map(drop));
+        record(
+            "evoke_multiple_callbacks_counted",
+            rti.evoke_multiple_callbacks_counted(Duration::ZERO, Duration::ZERO).map(drop),
+        );
         Ok(())
     });
     rti.connect(federate, model).unwrap();
@@ -384,7 +469,7 @@ fn services_invoked_from_inside_a_callback(model: CallbackModel) {
     assert_eq!(link.callback_responses(), [(1, succeeded())]);
 
     let forbidden = Err(ExceptionKind::CallNotAllowedFromWithinCallback);
-    let expected: [Outcome; 11] = [
+    let expected: [Outcome; 13] = [
         ("get_object_instance_name", Ok(())),
         ("update_attribute_values", Ok(())),
         ("query_lookahead", Ok(())),
@@ -396,6 +481,8 @@ fn services_invoked_from_inside_a_callback(model: CallbackModel) {
         ("resign_federation_execution", forbidden),
         ("evoke_callback", forbidden),
         ("evoke_multiple_callbacks", forbidden),
+        ("evoke_callback_counted", forbidden),
+        ("evoke_multiple_callbacks_counted", forbidden),
     ];
     assert_eq!(*outcomes.lock().unwrap(), expected);
     // The allowed services reached the RTI, the forbidden ones never left the ambassador.

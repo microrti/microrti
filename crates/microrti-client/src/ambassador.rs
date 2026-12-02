@@ -286,9 +286,9 @@ impl Shared {
 
     /// Waits up to `wait` for the next thing to deliver and marks the calling thread as executing a
     /// callback. Must be called with the delivery lock held. Returns `None` on timeout and when the
-    /// connection `generation` belongs to is gone.
+    /// connection `generation` belongs to is gone. A wait too long to be represented has no end.
     fn take_deliverable(&self, generation: u64, wait: Duration) -> Option<Item> {
-        let deadline = Instant::now() + wait;
+        let deadline = Instant::now().checked_add(wait);
         loop {
             let link = {
                 let mut state = self.lock();
@@ -310,19 +310,25 @@ impl Shared {
                         }
                     }
                     // Callbacks are disabled or there is no connection: wait for that to change.
-                    let now = Instant::now();
-                    if now >= deadline {
-                        return None;
-                    }
-                    state = self
-                        .changed
-                        .wait_timeout(state, deadline - now)
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .0;
+                    state = match deadline {
+                        Some(deadline) => {
+                            let now = Instant::now();
+                            if now >= deadline {
+                                return None;
+                            }
+                            self.changed
+                                .wait_timeout(state, deadline - now)
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .0
+                        }
+                        None => self.changed.wait(state).unwrap_or_else(PoisonError::into_inner),
+                    };
                 }
             };
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            match link.next_callback(Some(remaining.min(POLL_INTERVAL))) {
+            let slice = deadline.map_or(POLL_INTERVAL, |deadline| {
+                deadline.saturating_duration_since(Instant::now()).min(POLL_INTERVAL)
+            });
+            match link.next_callback(Some(slice)) {
                 Ok(Some(callback)) => {
                     let mut state = self.lock();
                     if state.generation == generation {
@@ -330,7 +336,7 @@ impl Shared {
                     }
                 }
                 Ok(None) => {
-                    if Instant::now() >= deadline {
+                    if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                         return None;
                     }
                 }
@@ -498,6 +504,22 @@ fn immediate_loop(shared: &Shared, generation: u64) {
             shared.deliver(&mut federate, item);
         }
     }
+}
+
+/// What one invocation of [`RtiAmbassador::evoke_callback_counted`] or
+/// [`RtiAmbassador::evoke_multiple_callbacks_counted`] did. An extension of this library: the services of
+/// the standard (10.57, 10.58) return the pending callback indicator alone.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct EvokeOutcome {
+    /// The callbacks this invocation delivered, each taken once: the RTI-initiated services it invoked on
+    /// the federate ambassador, the Connection Lost of a fault the library detected (4.4), and a callback
+    /// request it could not decode, answered to the RTI with `FederateInternalError` instead of being
+    /// invoked (an RTI that conforms to Annex D sends none). At most one for Evoke Callback; zero in the
+    /// IMMEDIATE callback model.
+    pub delivered: usize,
+    /// The pending callback indicator of 10.57 and 10.58: what the services of the standard return.
+    pub pending: bool,
 }
 
 /// Releases the connection when the last [`RtiAmbassador`] clone goes away.
@@ -1028,9 +1050,10 @@ impl RtiAmbassador {
     ///
     /// Delivers at most one callback on the calling thread. If none is available it waits for one for up to
     /// `approximate_minimum_time`. Returns whether more callbacks are pending. Has no effect in the
-    /// IMMEDIATE callback model.
+    /// IMMEDIATE callback model. [`RtiAmbassador::evoke_callback_counted`] also tells whether a callback
+    /// was delivered.
     pub fn evoke_callback(&self, approximate_minimum_time: Duration) -> RtiResult<bool> {
-        self.evoke(approximate_minimum_time, None)
+        self.evoke(approximate_minimum_time, None).map(|outcome| outcome.pending)
     }
 
     /// Evoke Multiple Callbacks service (10.58).
@@ -1038,16 +1061,59 @@ impl RtiAmbassador {
     /// Delivers callbacks on the calling thread as they become available until
     /// `approximate_minimum_time` has passed, then goes on only while callbacks are immediately available
     /// and `approximate_maximum_time` has not passed. Returns whether more callbacks are pending. Has no
-    /// effect in the IMMEDIATE callback model.
+    /// effect in the IMMEDIATE callback model. [`RtiAmbassador::evoke_multiple_callbacks_counted`] also
+    /// tells how many callbacks were delivered.
     pub fn evoke_multiple_callbacks(
         &self,
         approximate_minimum_time: Duration,
         approximate_maximum_time: Duration,
     ) -> RtiResult<bool> {
+        self.evoke(approximate_minimum_time, Some(approximate_maximum_time)).map(|outcome| outcome.pending)
+    }
+
+    /// [`RtiAmbassador::evoke_callback`] that also tells whether it delivered a callback. An extension of
+    /// this library, not a service of the standard.
+    ///
+    /// The same service, with the same effect and the same exceptions; the result counts what it
+    /// delivered (see [`EvokeOutcome`]). Since Evoke Callback delivers at most one callback, a federate can
+    /// split a long wait into short ones, to look at something else in between, without ever taking two
+    /// callbacks:
+    ///
+    /// ```
+    /// # use std::time::Duration;
+    /// # use microrti_client::testing::MockLink;
+    /// # use microrti_client::{CallbackModel, NullFederateAmbassador, RtiAmbassador};
+    /// # let rti = RtiAmbassador::with_link(MockLink::new());
+    /// # rti.connect(NullFederateAmbassador, CallbackModel::Evoked)?;
+    /// # let interrupted = || true;
+    /// // At most one callback within a second, giving up early when asked to.
+    /// for _ in 0..10 {
+    ///     let outcome = rti.evoke_callback_counted(Duration::from_millis(100))?;
+    ///     if outcome.delivered > 0 || interrupted() {
+    ///         break;
+    ///     }
+    /// }
+    /// # Ok::<(), microrti_client::RtiError>(())
+    /// ```
+    pub fn evoke_callback_counted(&self, approximate_minimum_time: Duration) -> RtiResult<EvokeOutcome> {
+        self.evoke(approximate_minimum_time, None)
+    }
+
+    /// [`RtiAmbassador::evoke_multiple_callbacks`] that also tells how many callbacks it delivered. An
+    /// extension of this library, not a service of the standard.
+    ///
+    /// The same service, with the same effect and the same exceptions; the result counts what it
+    /// delivered (see [`EvokeOutcome`]).
+    pub fn evoke_multiple_callbacks_counted(
+        &self,
+        approximate_minimum_time: Duration,
+        approximate_maximum_time: Duration,
+    ) -> RtiResult<EvokeOutcome> {
         self.evoke(approximate_minimum_time, Some(approximate_maximum_time))
     }
 
-    fn evoke(&self, minimum: Duration, maximum: Option<Duration>) -> RtiResult<bool> {
+    /// A duration too long to be added to the current instant waits without end.
+    fn evoke(&self, minimum: Duration, maximum: Option<Duration>) -> RtiResult<EvokeOutcome> {
         let shared = self.shared();
         let generation = {
             let state = shared.lock();
@@ -1055,38 +1121,45 @@ impl RtiAmbassador {
                 return Err(not_allowed("Evoke Callback"));
             }
             if state.link.is_some() && state.model == CallbackModel::Immediate {
-                return Ok(false);
+                return Ok(EvokeOutcome::default());
             }
             state.generation
         };
         let start = Instant::now();
-        let minimum_deadline = start + minimum;
+        let minimum_deadline = start.checked_add(minimum);
+        let passed = |deadline: Option<Instant>| deadline.is_some_and(|deadline| Instant::now() >= deadline);
+        let mut delivered = 0;
         let mut federate = shared.lock_federate();
         match maximum {
             None => {
                 if let Some(item) = shared.take_deliverable(generation, minimum) {
                     shared.deliver(&mut federate, item);
+                    delivered += 1;
                 }
             }
             Some(maximum) => {
-                let maximum_deadline = start + maximum.max(minimum);
+                let maximum_deadline = start.checked_add(maximum.max(minimum));
                 loop {
-                    let wait = minimum_deadline.saturating_duration_since(Instant::now());
+                    let wait = minimum_deadline
+                        .map_or(Duration::MAX, |deadline| deadline.saturating_duration_since(Instant::now()));
                     match shared.take_deliverable(generation, wait) {
-                        Some(item) => shared.deliver(&mut federate, item),
+                        Some(item) => {
+                            shared.deliver(&mut federate, item);
+                            delivered += 1;
+                        }
                         None => {
-                            if Instant::now() >= minimum_deadline || shared.lock().generation != generation {
+                            if passed(minimum_deadline) || shared.lock().generation != generation {
                                 break;
                             }
                         }
                     }
-                    if Instant::now() >= maximum_deadline {
+                    if passed(maximum_deadline) {
                         break;
                     }
                 }
             }
         }
-        Ok(shared.has_pending(generation))
+        Ok(EvokeOutcome { delivered, pending: shared.has_pending(generation) })
     }
 
     /// Enable Callbacks service (10.59): callbacks are delivered again (the initial condition).
