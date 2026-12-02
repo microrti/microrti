@@ -921,26 +921,37 @@ fn a_terminated_session_gets_the_true_response() {
     let port = server.local_addrs()[0].port();
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
     let observer = host.federate();
+    let connect = || {
+        let config = ClientConfig::new(Endpoint::tcp("127.0.0.1", port));
+        let (session, _callbacks) = runtime.block_on(ClientSession::connect(config)).unwrap();
+        let connect = CallRequest { call_request: Some(Request::ConnectRequest(ConnectRequest {})) };
+        runtime.block_on(session.call(connect)).unwrap();
+        session
+    };
+    let create = |name: &str, url: String| CallRequest {
+        call_request: Some(Request::CreateFederationExecutionRequest(CreateFederationExecutionRequest {
+            federation_name: name.to_owned(),
+            fom_module: Some(microrti_proto::FomModule {
+                fom_module: Some(microrti_proto::fom_module::FomModule::Url(url)),
+            }),
+        })),
+    };
+    // While the module is downloaded: the call is abandoned, answered so before the download ends, and
+    // not executed.
+    let session = connect();
+    let pending = session.start_call(&create("Downloading", web.url("/slow?terminated")));
+    web.wait_for_slow();
+    runtime.block_on(session.terminate()).expect("terminated");
+    let response = runtime.block_on(pending.wait()).expect("a response");
+    let Some(Response::ExceptionData(exception)) = response.call_response else { panic!("{response:?}") };
+    assert!(exception.details.contains("abandoned"), "{}", exception.details);
+    web.release();
+    observer.rti.join_federation_execution("observer", "Downloading").unwrap_err();
     for attempt in 0..3 {
         let name = format!("Terminated{attempt}");
         let answered = web.answered();
-        let (session, _callbacks) = runtime
-            .block_on(ClientSession::connect(ClientConfig::new(Endpoint::tcp("127.0.0.1", port))))
-            .unwrap();
-        let connect = CallRequest { call_request: Some(Request::ConnectRequest(ConnectRequest {})) };
-        runtime.block_on(session.call(connect)).unwrap();
-        let module = microrti_proto::FomModule {
-            fom_module: Some(microrti_proto::fom_module::FomModule::Url(
-                web.url(&format!("/padded?{attempt}")),
-            )),
-        };
-        let create = CallRequest {
-            call_request: Some(Request::CreateFederationExecutionRequest(CreateFederationExecutionRequest {
-                federation_name: name.clone(),
-                fom_module: Some(module),
-            })),
-        };
-        let pending = session.start_call(&create);
+        let session = connect();
+        let pending = session.start_call(&create(&name, web.url(&format!("/padded?{attempt}"))));
         common::wait_until("the module downloaded", || web.answered() > answered);
         runtime.block_on(session.terminate()).expect("terminated");
         let response = runtime.block_on(pending.wait()).expect("a response");
