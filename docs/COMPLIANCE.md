@@ -30,15 +30,15 @@ missing, † marks the RTI-initiated services.
 | Clause | Service | Kind | Alternative | Engine | Client | Engine tests | End-to-end | Exceptions |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | 4.2 | Connect | service | `ConnectRequest`<br>`ConnectWithCredentialsRequest`<br>`ConnectWithConfigurationRequest`<br>`ConnectWithConfigurationAndCredentialsRequest` | implemented<br>implemented<br>implemented<br>implemented | method<br>method<br>method<br>method | 10 / 29<br>6 / 13<br>5 / 8<br>4 / 5 | 9 / 21<br>**none**<br>3 / 1<br>2 / 1 | 2/5<br>3/6<br>2/5<br>3/6 |
-| 4.3 | Disconnect | service | `DisconnectRequest` | implemented | method | 7 / 11 | 16 / 45 | 1/2 |
+| 4.3 | Disconnect | service | `DisconnectRequest` | implemented | method | 7 / 11 | 17 / 47 | 1/2 |
 | 4.4 | Connection Lost | callback † | `ConnectionLost` | emitted | handled | 6 / 8 | 5 / 5 | - |
-| 4.5 | Create Federation Execution | service | `CreateFederationExecutionRequest`<br>`CreateFederationExecutionWithTimeRequest`<br>`CreateFederationExecutionWithModulesRequest`<br>`CreateFederationExecutionWithModulesAndTimeRequest`<br>`CreateFederationExecutionWithMIMRequest`<br>`CreateFederationExecutionWithMIMAndTimeRequest` | implemented<br>implemented<br>implemented<br>implemented<br>implemented<br>implemented | method<br>method<br>method<br>method<br>method<br>method | 3 / 8<br>4 / 6<br>5 / 4<br>7 / 5<br>4 / 4<br>3 / 3 | 12 / 17<br>3 / 3<br>2 / 1<br>1 / 1<br>1 / 1<br>1 / 1 | 6/6<br>7/7<br>6/6<br>7/7<br>10/10<br>11/11 |
-| 4.6 | Destroy Federation Execution | service | `DestroyFederationExecutionRequest` | implemented | method | 6 / 12 | 13 / 21 | 3/3 |
+| 4.5 | Create Federation Execution | service | `CreateFederationExecutionRequest`<br>`CreateFederationExecutionWithTimeRequest`<br>`CreateFederationExecutionWithModulesRequest`<br>`CreateFederationExecutionWithModulesAndTimeRequest`<br>`CreateFederationExecutionWithMIMRequest`<br>`CreateFederationExecutionWithMIMAndTimeRequest` | implemented<br>implemented<br>implemented<br>implemented<br>implemented<br>implemented | method<br>method<br>method<br>method<br>method<br>method | 4 / 8<br>4 / 6<br>5 / 4<br>7 / 5<br>5 / 4<br>3 / 3 | 13 / 21<br>3 / 3<br>3 / 2<br>1 / 1<br>2 / 3<br>1 / 1 | 6/6<br>7/7<br>6/6<br>7/7<br>10/10<br>11/11 |
+| 4.6 | Destroy Federation Execution | service | `DestroyFederationExecutionRequest` | implemented | method | 6 / 12 | 13 / 22 | 3/3 |
 | 4.7 | List Federation Executions | service | `ListFederationExecutionsRequest` | implemented | method | 4 / 7 | 2 / 3 | - |
 | 4.8 | Report Federation Executions | callback † | `ReportFederationExecutions` | emitted | handled | 5 / 1 | 1 / 2 | - |
 | 4.9 | List Federation Execution Members | service | `ListFederationExecutionMembersRequest` | implemented | method | 3 / 4 | 1 / 1 | - |
 | 4.10 | Report Federation Execution Members | callback † | `ReportFederationExecutionMembers`<br>`ReportFederationExecutionDoesNotExist` | emitted<br>emitted | handled<br>handled | 5 / 2<br>4 / 2 | 1 / 1<br>1 / 1 | -<br>- |
-| 4.11 | Join Federation Execution | service | `JoinFederationExecutionRequest`<br>`JoinFederationExecutionWithModulesRequest`<br>`JoinFederationExecutionWithNameRequest`<br>`JoinFederationExecutionWithNameAndModulesRequest` | implemented<br>implemented<br>implemented<br>implemented | method<br>method<br>method<br>method | 6 / 10<br>4 / 3<br>7 / 7<br>7 / 9 | 3 / 3<br>1 / 1<br>14 / 20<br>1 / 1 | 3/5<br>7/9<br>4/6<br>8/10 |
+| 4.11 | Join Federation Execution | service | `JoinFederationExecutionRequest`<br>`JoinFederationExecutionWithModulesRequest`<br>`JoinFederationExecutionWithNameRequest`<br>`JoinFederationExecutionWithNameAndModulesRequest` | implemented<br>implemented<br>implemented<br>implemented | method<br>method<br>method<br>method | 6 / 10<br>5 / 3<br>7 / 7<br>7 / 9 | 3 / 3<br>2 / 3<br>14 / 20<br>1 / 1 | 3/5<br>7/9<br>4/6<br>8/10 |
 | 4.12 | Resign Federation Execution | service | `ResignFederationExecutionRequest` | implemented | method | 9 / 10 | 15 / 21 | 3/4 |
 | 4.13 | Federate Resigned | callback † | `FederateResigned` | emitted | handled | 3 / 3 | 1 / 1 | - |
 | 4.14 | Register Federation Synchronization Point | service | `RegisterFederationSynchronizationPointRequest`<br>`RegisterFederationSynchronizationPointWithSetRequest` | implemented<br>implemented | method<br>method | 7 / 9<br>2 / 1 | 3 / 4<br>1 / 1 | -<br>1/1 |
@@ -198,7 +198,7 @@ missing, † marks the RTI-initiated services.
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | 10.2 | Get Federate Handle | service | `GetFederateHandleRequest` | implemented | method | 6 / 9 | 4 / 5 | 1/1 |
 | 10.3 | Get Federate Name | service | `GetFederateNameRequest` | implemented | method | 6 / 7 | 3 / 2 | 2/2 |
-| 10.4 | Get Object Class Handle | service | `GetObjectClassHandleRequest` | implemented | method | 6 / 6 | 12 / 14 | 1/1 |
+| 10.4 | Get Object Class Handle | service | `GetObjectClassHandleRequest` | implemented | method | 6 / 6 | 13 / 15 | 1/1 |
 | 10.5 | Get Object Class Name | service | `GetObjectClassNameRequest` | implemented | method | 2 / 2 | 1 / 1 | 1/1 |
 | 10.6 | Get Known Object Class Handle | service | `GetKnownObjectClassHandleRequest` | implemented | method | 12 / 10 | 1 / 1 | 1/1 |
 | 10.7 | Get Object Instance Handle | service | `GetObjectInstanceHandleRequest` | implemented | method | 6 / 9 | 3 / 3 | 1/1 |
