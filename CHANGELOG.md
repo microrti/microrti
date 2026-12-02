@@ -7,6 +7,8 @@ for what counts as a breaking change.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-03
+
 ### Added
 
 - `microrti-client`: every enumeration of the API (`CallbackModel`, `ResignAction`, `OrderType`,

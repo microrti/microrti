@@ -799,7 +799,7 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
 name = "microrti"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "clap",
  "crc32fast",
@@ -826,7 +826,7 @@ dependencies = [
 
 [[package]]
 name = "microrti-client"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "bytes",
  "microrti-client",
@@ -842,7 +842,7 @@ dependencies = [
 
 [[package]]
 name = "microrti-core"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "microrti-proto",
  "postcard",
@@ -852,7 +852,7 @@ dependencies = [
 
 [[package]]
 name = "microrti-encoding"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "microrti-core",
  "microrti-fom",
@@ -865,7 +865,7 @@ dependencies = [
 
 [[package]]
 name = "microrti-engine"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "bytes",
  "crc32fast",
@@ -882,7 +882,7 @@ dependencies = [
 
 [[package]]
 name = "microrti-examples"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -897,7 +897,7 @@ dependencies = [
 
 [[package]]
 name = "microrti-fedpro"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "bytes",
  "futures-util",
@@ -915,7 +915,7 @@ dependencies = [
 
 [[package]]
 name = "microrti-fom"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "libc",
  "microrti-core",
@@ -930,7 +930,7 @@ dependencies = [
 
 [[package]]
 name = "microrti-proto"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "bytes",
  "postcard",
