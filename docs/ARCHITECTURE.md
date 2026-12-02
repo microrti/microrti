@@ -148,7 +148,10 @@ The engine is single threaded behind `&mut self`; the server wraps it in a mutex
 reads no clock except the `now` passed to `tick`. What has to outlive or leave the process goes through
 a port the host may replace: `SnapshotStore` (`Rti::set_snapshot_store`, federation saves) and
 `ServiceReportLog` (`Rti::set_service_report_log`, the MOM service report logs of 11.5.2); both are in
-memory by default. All state of a federation execution derives
+memory by default. One exception reads the disk: a FOM module or MIM named by URL (12.13.3.3 a)), a
+`file:` URL or a path, is read from the file system of the host, as far as the `FomUrlPolicy` the host
+sets with `Rti::set_fom_url_policy` allows (default: every path; the `microrti` server: none, or the
+files of `fom_url_directory`). All state of a federation execution derives
 `serde::Serialize + Deserialize` so that federation save/restore can snapshot it.
 
 Callback model (EVOKED / IMMEDIATE), Evoke Callback, Evoke Multiple Callbacks, Enable Callbacks and
@@ -333,6 +336,11 @@ listeners and serves on its own threads; `RunningServer` gives `local_addrs()`, 
   (Table 31, seconds), `max_message_size`, `tick_period_ms`, `service_report_directory` (one MOM service
   report log file per federate, 11.5.2), `save_directory` (federation saves as files, 4.1.2:
   `FileSnapshotStore`, given to the engine by `RtiServer::start`; without it they stay in memory),
+  `fom_url_directory` (the only directory from which FOM modules and MIMs named by URL are read:
+  `FomUrlPolicy::directory`, relative designators relative to it, `..`, symbolic links that lead out and
+  what is not a regular file the RTI can open refused alike; without it every one is refused,
+  `FomUrlPolicy::refused`; an empty value is an error; applied by `RtiServer::start` and
+  `RtiServer::start_with_rti`, logged once at start, shown by `check-config`),
   `log_level`, `[authorization]` (`enabled`,
   `authorizer`, `password` or `password_env` or `password_file`). Every other key the engine's
   `RtiConfig` serializes is accepted and handed to the engine; an unknown key is an error. Defaults: TCP

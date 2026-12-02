@@ -538,7 +538,9 @@ impl FomModule {
         FomModule::Compressed(archive.into())
     }
 
-    /// A module the RTI fetches from a URL.
+    /// A module the RTI fetches from a URL, on its own host. The `microrti` server refuses it unless its
+    /// operator offers a directory of modules (`fom_url_directory`); [`FomModule::file`] sends the content
+    /// of a local file instead.
     pub fn url(url: impl Into<String>) -> Self {
         FomModule::Url(url.into())
     }

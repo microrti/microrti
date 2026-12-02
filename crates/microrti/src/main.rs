@@ -36,6 +36,7 @@ Examples:
   microrti -l wss://[::]:8443 --tls-self-signed
   microrti --authorization true --password-env RTI_PASSWORD
   microrti --save-directory saves            federation saves kept in files, across restarts
+  microrti --fom-url-directory /srv/foms     FOM modules named by URL read from this directory only
   microrti check-config microrti.toml        validate a RID and print the effective settings
 
 A federate reaches the RTI with the RTI address tcp://HOST:15164 (or tls://, ws://, wss://).";
@@ -109,6 +110,12 @@ struct Options {
     #[arg(long, global = true, value_name = "DIRECTORY")]
     save_directory: Option<PathBuf>,
 
+    /// Read the FOM modules and MIMs that federates name by URL or path from this directory only (a
+    /// relative one is relative to it; nothing outside it is read, also through .. or a symbolic link);
+    /// without it they are all refused, and federates send their modules by content
+    #[arg(long, global = true, value_name = "DIRECTORY")]
+    fom_url_directory: Option<PathBuf>,
+
     /// Require authorization (the HLAauthorizer with a global password) or switch it off
     #[arg(long, global = true, value_name = "true|false")]
     authorization: Option<bool>,
@@ -143,6 +150,7 @@ impl Options {
             max_message_size: self.max_message_size,
             tick_period_ms: self.tick_period_ms,
             save_directory: self.save_directory,
+            fom_url_directory: self.fom_url_directory,
             log_level: self.log_level,
             authorization: RidAuthorization {
                 enabled: self.authorization,
@@ -185,6 +193,15 @@ fn main() -> ExitCode {
                 file.map_or_else(|| "defaults and options".to_owned(), |file| file.display().to_string());
             println!("# {origin}: the settings are valid. Effective settings:");
             print!("{settings}");
+            // The directory the federates can read from, every symbolic link of its path resolved.
+            if let Ok(policy) = settings.fom_url_policy()
+                && let Some(directory) = policy.directory_path()
+            {
+                println!(
+                    "# FOM modules and MIMs named by URL: only the regular files in {} are read",
+                    directory.display()
+                );
+            }
             ExitCode::SUCCESS
         }
         Command::Run => match serve(settings) {

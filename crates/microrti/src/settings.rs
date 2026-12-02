@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
 
-use microrti_engine::RtiConfig;
+use microrti_engine::{FomUrlPolicy, RtiConfig};
 use microrti_fedpro::frame::DEFAULT_MAX_MESSAGE_SIZE;
 use microrti_fedpro::{
     FedProError, ListenerConfig, RTI_TIMEOUT_HEART, RTI_TIMEOUT_PURGE, ServerConfig, ServerTls, TransportKind,
@@ -36,7 +36,7 @@ pub const MAX_MESSAGE_SIZE: usize = u32::MAX as usize;
 pub const DEFAULT_SERVICE_REPORT_DIRECTORY: &str = "microrti-service-reports";
 
 /// The top-level RID keys that belong to the server; every other accepted key belongs to the engine.
-const SERVER_KEYS: [&str; 13] = [
+const SERVER_KEYS: [&str; 14] = [
     "listener",
     "tls_certificate_chain",
     "tls_private_key",
@@ -49,6 +49,7 @@ const SERVER_KEYS: [&str; 13] = [
     "tick_period_ms",
     "service_report_directory",
     "save_directory",
+    "fom_url_directory",
     "log_level",
 ];
 
@@ -57,13 +58,14 @@ const PASSWORD_SOURCE_KEYS: [&str; 2] = ["password_env", "password_file"];
 
 /// The keys of the server, in whichever table, that take a string; those of the engine are found in its
 /// settings.
-const SERVER_STRING_KEYS: [&str; 9] = [
+const SERVER_STRING_KEYS: [&str; 10] = [
     "transport",
     "address",
     "tls_certificate_chain",
     "tls_private_key",
     "service_report_directory",
     "save_directory",
+    "fom_url_directory",
     "log_level",
     "password_env",
     "password_file",
@@ -403,6 +405,9 @@ pub struct Rid {
     pub service_report_directory: Option<PathBuf>,
     /// Directory of the federation saves (4.1.2); without it they are kept in memory.
     pub save_directory: Option<PathBuf>,
+    /// The only directory from which FOM modules and MIMs named by URL are read; without it they are
+    /// refused.
+    pub fom_url_directory: Option<PathBuf>,
     /// `error`, `warn`, `info`, `debug` or `trace`.
     pub log_level: Option<String>,
     /// The `[authorization]` table.
@@ -436,6 +441,11 @@ impl Rid {
             anchor(&mut rid.tls_private_key);
             anchor(&mut rid.service_report_directory);
             anchor(&mut rid.save_directory);
+            // An empty value stays empty, and is refused: anchored, it would offer the directory of the
+            // RID, which often holds a password file or a private key.
+            if rid.fom_url_directory.as_ref().is_some_and(|directory| !directory.as_os_str().is_empty()) {
+                anchor(&mut rid.fom_url_directory);
+            }
             anchor(&mut rid.authorization.password_file);
         }
         Ok(rid)
@@ -482,6 +492,7 @@ impl Rid {
         take(&mut self.tick_period_ms, overrides.tick_period_ms);
         take(&mut self.service_report_directory, overrides.service_report_directory);
         take(&mut self.save_directory, overrides.save_directory);
+        take(&mut self.fom_url_directory, overrides.fom_url_directory);
         take(&mut self.log_level, overrides.log_level);
         let replace_password = overrides.authorization.has_password_source();
         take(&mut self.authorization.enabled, overrides.authorization.enabled);
@@ -580,6 +591,7 @@ impl Rid {
                 .service_report_directory
                 .unwrap_or_else(|| PathBuf::from(DEFAULT_SERVICE_REPORT_DIRECTORY)),
             save_directory: self.save_directory,
+            fom_url_directory: self.fom_url_directory,
             log_level: match self.log_level {
                 Some(level) => level.parse()?,
                 None => LogLevel::default(),
@@ -795,6 +807,13 @@ pub struct ServerSettings {
     /// can write in it. Default: none, the saves are kept in the memory of the process and are lost when
     /// it stops.
     pub save_directory: Option<PathBuf>,
+    /// The only directory from which the RTI reads the FOM modules and MIMs that federates name by URL
+    /// or path (12.13.3.3 a) 1)): a relative designator is relative to it, and a file outside it, also
+    /// through `..` or a symbolic link, is refused ([`FomUrlPolicy::directory`]). Default: none, every
+    /// module named by URL is refused ([`FomUrlPolicy::refused`]) and federates send their modules by
+    /// content, so that a federate cannot have the RTI read the files of its host. Modules sent by
+    /// content or as a Zip archive are not concerned.
+    pub fom_url_directory: Option<PathBuf>,
     /// Verbosity of the log of the `microrti` binary. Default `info`.
     pub log_level: LogLevel,
     /// The settings of the engine, authorization included, with the password already fetched.
@@ -812,6 +831,7 @@ impl Default for ServerSettings {
             tick_period: DEFAULT_TICK_PERIOD,
             service_report_directory: PathBuf::from(DEFAULT_SERVICE_REPORT_DIRECTORY),
             save_directory: None,
+            fom_url_directory: None,
             log_level: LogLevel::default(),
             engine: RtiConfig::default(),
         }
@@ -849,7 +869,8 @@ impl ServerSettings {
     }
 
     /// Checks everything that can be checked without binding the listeners and without creating anything:
-    /// reads the certificate files, and checks that the save directory, when it exists, is a directory.
+    /// reads the certificate files, checks that the save directory, when it exists, is a directory, and
+    /// that the directory of the FOM modules named by URL, when there is one, is a directory.
     pub fn validate(&self) -> Result<(), SettingsError> {
         if let Some(directory) = &self.save_directory
             && directory.exists()
@@ -857,7 +878,28 @@ impl ServerSettings {
         {
             return Err(invalid("save_directory", format!("{} is not a directory", directory.display())));
         }
+        self.fom_url_policy()?;
         self.fedpro_config().map(|_| ())
+    }
+
+    /// The policy of the engine for FOM modules and MIMs named by URL that `fom_url_directory` gives:
+    /// the files of that directory, every symbolic link of its path resolved now, or none. An error when
+    /// the value is empty, or the directory does not exist or is not a directory.
+    pub fn fom_url_policy(&self) -> Result<FomUrlPolicy, SettingsError> {
+        let Some(directory) = &self.fom_url_directory else { return Ok(FomUrlPolicy::refused()) };
+        if directory.as_os_str().is_empty() {
+            return Err(invalid(
+                "fom_url_directory",
+                "the value is empty: name a directory, or leave the key out so that modules named by URL \
+                 are refused",
+            ));
+        }
+        FomUrlPolicy::directory(directory).map_err(|error| {
+            invalid(
+                "fom_url_directory",
+                format!("{} is not a directory the RTI can use: {error}", directory.display()),
+            )
+        })
     }
 
     /// What the start of the RTI checks about `save_directory` beyond [`ServerSettings::validate`], found
@@ -954,6 +996,16 @@ impl fmt::Display for ServerSettings {
             None => writeln!(
                 f,
                 "# no save_directory: federation saves are kept in memory, lost when the RTI stops"
+            )?,
+        }
+        match &self.fom_url_directory {
+            Some(directory) => {
+                writeln!(f, "fom_url_directory = {}", quoted(&directory.display().to_string()))?
+            }
+            None => writeln!(
+                f,
+                "# no fom_url_directory: FOM modules and MIMs named by URL are refused, federates send \
+                 their content"
             )?,
         }
         writeln!(f, "max_message_size = {}", self.max_message_size)?;
@@ -1167,13 +1219,15 @@ mod tests {
         let rid = TempFile::new(
             "rid.toml",
             "tls_certificate_chain = \"certs/chain.pem\"\ntls_private_key = \"/abs/key.pem\"\n\
-             save_directory = \"saves\"\n[authorization]\npassword_file = \"password.txt\"\n",
+             save_directory = \"saves\"\nfom_url_directory = \"foms\"\n\
+             [authorization]\npassword_file = \"password.txt\"\n",
         );
         let directory = rid.0.parent().unwrap();
         let parsed = Rid::from_file(&rid.0).unwrap();
         assert_eq!(parsed.tls_certificate_chain, Some(directory.join("certs/chain.pem")));
         assert_eq!(parsed.tls_private_key, Some(PathBuf::from("/abs/key.pem")));
         assert_eq!(parsed.save_directory, Some(directory.join("saves")));
+        assert_eq!(parsed.fom_url_directory, Some(directory.join("foms")));
         assert_eq!(parsed.authorization.password_file, Some(directory.join("password.txt")));
         let unreadable = Rid::from_file(Path::new("/nonexistent/microrti.toml")).unwrap_err();
         assert!(unreadable.to_string().starts_with("cannot read /nonexistent/microrti.toml: "));
@@ -1482,6 +1536,51 @@ mod tests {
         };
         let error = ServerSettings::load(Some(&generated.0), from_files).unwrap_err();
         assert!(matches!(error, SettingsError::Read { .. }), "the files are used, and missing: {error}");
+    }
+
+    #[test]
+    fn modules_named_by_url_are_refused_unless_a_directory_offers_them() {
+        let refused = ServerSettings::default();
+        assert_eq!(refused.fom_url_directory, None);
+        assert_eq!(refused.fom_url_policy(), Ok(FomUrlPolicy::refused()));
+        assert!(refused.to_string().contains("\n# no fom_url_directory: FOM modules and MIMs named by URL"));
+
+        let manifest = env!("CARGO_MANIFEST_DIR");
+        let settings =
+            ServerSettings::from_toml(&format!("fom_url_directory = {}", quoted(manifest))).unwrap();
+        assert_eq!(settings.fom_url_directory, Some(PathBuf::from(manifest)));
+        let canonical = std::fs::canonicalize(manifest).unwrap();
+        let policy = settings.fom_url_policy().unwrap();
+        assert_eq!(policy.directory_path(), Some(canonical.as_path()));
+        let shown = settings.to_string();
+        assert!(shown.contains(&format!("\nfom_url_directory = {}\n", quoted(manifest))), "{shown}");
+        assert_eq!(ServerSettings::from_toml(&shown).unwrap(), settings);
+
+        // The command line replaces the directory of the file.
+        let rid = TempFile::new("urls.toml", &format!("fom_url_directory = {}\n", quoted(manifest)));
+        let source = format!("{manifest}/src");
+        let overrides = Rid { fom_url_directory: Some(PathBuf::from(&source)), ..Rid::default() };
+        let settings = ServerSettings::load(Some(&rid.0), overrides).unwrap();
+        assert_eq!(settings.fom_url_directory, Some(PathBuf::from(&source)));
+
+        // The directory must exist and be one.
+        let missing = format!("fom_url_directory = {}", quoted(&format!("{manifest}/no-such-directory")));
+        assert_invalid(&missing, "fom_url_directory", "is not a directory the RTI can use");
+        let file = format!("fom_url_directory = {}", quoted(&format!("{manifest}/Cargo.toml")));
+        assert_invalid(&file, "fom_url_directory", "not a directory");
+        // Empty: refused, also in a RID file, where it is not made the directory of the file.
+        assert_invalid("fom_url_directory = \"\"", "fom_url_directory", "the value is empty");
+        let empty = TempFile::new("empty.toml", "fom_url_directory = \"\"\n");
+        assert_eq!(Rid::from_file(&empty.0).unwrap().fom_url_directory, Some(PathBuf::new()));
+        match ServerSettings::load(Some(&empty.0), Rid::default()) {
+            Err(SettingsError::Invalid { key, message }) => {
+                assert_eq!(key, "fom_url_directory");
+                assert!(message.starts_with("the value is empty"), "{message}");
+            }
+            other => panic!("an empty fom_url_directory in a RID file: {other:?}"),
+        }
+        let unquoted = error_of("fom_url_directory = foms").to_string();
+        assert!(unquoted.contains("written in quotes: fom_url_directory = \"foms\""), "{unquoted}");
     }
 
     #[test]
