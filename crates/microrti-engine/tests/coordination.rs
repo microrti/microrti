@@ -1123,8 +1123,10 @@ fn a_single_federate_saves_and_restores_itself() {
 
 /// A save is restored only into the FDD it was taken with (4.28): the FDD inside the saved state counts
 /// too, not only the identification recorded beside it. A save file whose state holds another FDD (here
-/// one name changed in place, which still decodes) cannot be restored, like a state that cannot be read
-/// (`RTI_UNABLE_TO_RESTORE`), and the federation execution goes on as it was.
+/// one name changed in place, which still decodes, and the checksum of the save computed again, as a
+/// deliberate edit would) cannot be restored, like a state that cannot be read
+/// (`RTI_UNABLE_TO_RESTORE`), and the federation execution goes on as it was. The same edit without a
+/// new checksum is damage: the request is refused (4.28).
 #[test]
 fn a_save_whose_state_holds_another_fdd_is_refused() {
     let rti = TestRti::new();
@@ -1138,7 +1140,11 @@ fn a_save_whose_state_holds_another_fdd_is_refused() {
     let at = bytes.windows(name.len()).position(|window| window == name).expect("the name in the save");
     bytes[at] = b'X';
     rti.with_rti(|rti| rti.snapshot_store_mut().store("F", "S", &bytes)).expect("stored");
+    a.call_ok(restore("S"));
+    assert_eq!(seen(&a), ["restore refused S"]);
 
+    let resealed = resealed_save(&bytes[..bytes.len() - 4]);
+    rti.with_rti(|rti| rti.snapshot_store_mut().store("F", "S", &resealed)).expect("stored");
     a.call_ok(restore("S"));
     assert_eq!(seen(&a), ["restore accepted S", "restore begun", "not restored (RTI_UNABLE_TO_RESTORE)"]);
     // Nothing changed: the class still has its attribute.
@@ -1158,7 +1164,7 @@ fn the_host_learns_why_a_restore_failed() {
     assert_eq!(reason(&a), None, "no request yet");
     save_all(&[&a, &b], "S");
 
-    // Refused: no such save, then a save that cannot be decoded.
+    // Refused: no such save, then a save that cannot be decoded, then a damaged save.
     b.call_ok(restore("unknown"));
     assert_eq!(seen(&b), ["restore refused unknown"]);
     assert_eq!(reason(&b).as_deref(), Some("federation execution 'F' has no save labelled 'unknown'"));
@@ -1171,12 +1177,21 @@ fn the_host_learns_why_a_restore_failed() {
     assert!(refused.starts_with("not a readable snapshot: "), "{refused}");
     // The reason belongs to the federation execution: every joined federate sees the same.
     assert_eq!(reason(&b), Some(refused));
-
-    // Confirmed, then not carried out (`RTI_UNABLE_TO_RESTORE`): the saved state holds another FDD.
     let mut altered = saved.clone();
     let name = b"NumberCups";
     let at = altered.windows(name.len()).position(|window| window == name).expect("the name in the save");
     altered[at] = b'X';
+    rti.with_rti(|rti| rti.snapshot_store_mut().store("F", "S", &altered)).expect("stored");
+    a.call_ok(restore("S"));
+    assert_eq!(seen(&a), ["restore refused S"]);
+    let damaged = reason(&a).expect("a reason");
+    let expected =
+        "not a readable snapshot: the checksum does not match the content, the snapshot is damaged";
+    assert!(damaged.starts_with(expected), "{damaged}");
+
+    // Confirmed, then not carried out (`RTI_UNABLE_TO_RESTORE`): the saved state holds another FDD, and
+    // the checksum was computed again after the edit.
+    let altered = resealed_save(&altered[..altered.len() - 4]);
     rti.with_rti(|rti| rti.snapshot_store_mut().store("F", "S", &altered)).expect("stored");
     a.call_ok(restore("S"));
     drain(&[&a, &b]);

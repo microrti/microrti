@@ -12,6 +12,7 @@ repository.workspace = true
 
 [dependencies]
 bytes.workspace = true
+crc32fast.workspace = true
 microrti-core.workspace = true
 microrti-encoding = { workspace = true, features = ["fom"] }
 microrti-fom.workspace = true

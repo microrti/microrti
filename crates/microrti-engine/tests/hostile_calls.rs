@@ -506,22 +506,27 @@ fn saved_federation(rti: &TestRti) -> ([TestFederate; 2], Vec<u8>) {
     ([a, b], bytes)
 }
 
-/// A damaged copy of a save: mostly its body (the magic and the format version kept, so that decoding
-/// gets somewhere), sometimes its envelope too, sometimes another file altogether.
-fn damaged_save(rng: &mut Rng, good: &[u8]) -> Vec<u8> {
+/// A damaged copy of a save, and whether its checksum was computed again after the damage. Mostly its body
+/// (the magic and the format version kept, so that decoding gets somewhere) with a new checksum, as a
+/// deliberate edit would leave it: the checksum is no defence against that, so the decoding and the
+/// restore of a hostile state must hold on their own. Sometimes the same damage without a new checksum,
+/// sometimes its envelope too, sometimes another file altogether.
+fn damaged_save(rng: &mut Rng, good: &[u8]) -> (Vec<u8>, bool) {
     const ENVELOPE: usize = 9;
-    match rng.below(10) {
+    const CHECKSUM: usize = 4;
+    let covered = &good[..good.len() - CHECKSUM];
+    let (damaged, resealed) = match rng.below(10) {
         0 => {
-            let mut bytes = good.to_vec();
+            let mut bytes = covered.to_vec();
             mutate(rng, &mut bytes);
-            bytes
+            (bytes, rng.one_in(2))
         }
         1 => {
             let len = rng.size(64);
-            rng.bytes(len)
+            return (rng.bytes(len), false);
         }
         _ => {
-            let mut body = good[ENVELOPE..].to_vec();
+            let mut body = covered[ENVELOPE..].to_vec();
             // Mostly octets replaced in place, which keep every length and let decoding go deep.
             for _ in 0..rng.below(4) + 1 {
                 if rng.one_in(3) {
@@ -532,10 +537,17 @@ fn damaged_save(rng: &mut Rng, good: &[u8]) -> Vec<u8> {
                     body[at] = *rng.pick(&[0, 1, 2, 0x7f, 0x80, 0xff, random]);
                 }
             }
-            let mut bytes = good[..ENVELOPE].to_vec();
+            let mut bytes = covered[..ENVELOPE].to_vec();
             bytes.extend(body);
-            bytes
+            (bytes, !rng.one_in(4))
         }
+    };
+    if resealed {
+        (resealed_save(&damaged), true)
+    } else {
+        let mut bytes = damaged;
+        bytes.extend_from_slice(&good[good.len() - CHECKSUM..]);
+        (bytes, false)
     }
 }
 
@@ -544,13 +556,13 @@ fn damaged_saves_are_refused_or_restored_and_the_rti_goes_on() {
     let pool = schema();
     let call_request = pool.get_message_by_name(&format!("{PACKAGE}.CallRequest")).expect("CallRequest");
     let call_response = pool.get_message_by_name(&format!("{PACKAGE}.CallResponse")).expect("CallResponse");
-    let (mut refused, mut restored) = (0usize, 0usize);
+    let (mut refused, mut restored, mut unsealed) = (0usize, 0usize, 0usize);
     let report = Campaign::new("engine-saves", 60).run(|rng, _| {
         let rti = TestRti::new();
         let ([a, b], good) = saved_federation(&rti);
         // Now and then the intact save, which must be restored: the witness that restores do happen.
         let intact = rng.one_in(10);
-        let bytes = if intact { good.clone() } else { damaged_save(rng, &good) };
+        let (bytes, resealed) = if intact { (good.clone(), true) } else { damaged_save(rng, &good) };
         rti.with_rti(|rti| rti.snapshot_store_mut().store("F", "S", &bytes)).expect("stored");
         // The restore: refused at once (4.28), or begun; then every federate completes its part.
         let requester = if rng.one_in(2) { &a } else { &b };
@@ -574,6 +586,16 @@ fn damaged_saves_are_refused_or_restored_and_the_rti_goes_on() {
         } else {
             assert!(!intact, "the intact save was not restored: {told:?}");
             refused += 1;
+        }
+        // Damage left without a new checksum is refused at once (4.28), and the reason says why.
+        if !resealed && bytes != good {
+            unsealed += 1;
+            let accepted =
+                |callback: &Callback| matches!(callback, Callback::RequestFederationRestoreSucceeded(_));
+            assert!(!told.iter().any(accepted), "a damaged save was accepted: {told:?}");
+            let reason = rti.with_rti(|rti| rti.restore_error(requester.id()).map(str::to_owned));
+            let reason = reason.expect("a reason");
+            assert!(reason.starts_with("not a readable snapshot: "), "{reason}");
         }
         a.callbacks();
         b.callbacks();
@@ -601,12 +623,15 @@ fn damaged_saves_are_refused_or_restored_and_the_rti_goes_on() {
             federate.close();
         }
     });
-    eprintln!("engine-saves: {refused} damaged saves refused, {restored} restored, of {}", report.cases);
+    eprintln!(
+        "engine-saves: {refused} damaged saves refused ({unsealed} without a new checksum), {restored} restored, of {}",
+        report.cases
+    );
     if report.cases >= 50 {
         // Both ends are reached: damage that is detected, and damage that decodes.
         assert!(
-            refused > report.cases as usize / 10 && restored > 0,
-            "{refused} refused, {restored} restored"
+            refused > report.cases as usize / 10 && restored > 0 && unsealed > 0,
+            "{refused} refused, {restored} restored, {unsealed} without a new checksum"
         );
     }
 }
