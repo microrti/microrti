@@ -65,3 +65,37 @@ jobs:
           restore-keys: msrv-${{ runner.os }}-
       - name: Check
         run: cargo "+$MSRV" check --workspace --all-targets --all-features --locked
+
+  smoke:
+    name: smoke test ${{ matrix.runner }}
+    # The other systems of the binary releases: the server starts and microrti-cli reaches it.
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-15-intel, windows-2022, windows-11-arm, ubuntu-24.04-arm]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install the stable toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - name: Build the server and the operator tool
+        run: cargo build --locked -p microrti -p microrti-cli --bin microrti --bin microrti-cli
+      - name: The server starts and microrti-cli reaches it
+        run: |
+          bin=target/debug
+          "$bin/microrti" --listen tcp://127.0.0.1:0 > server.out 2> server.err &
+          server=$!
+          for _ in $(seq 1 150); do grep -q "listening on" server.out && break; sleep 0.2; done
+          address=$(sed -n 's/^listening on //p' server.out | tr -d '\r' | head -1)
+          if [ -z "$address" ]; then cat server.err; exit 1; fi
+          "$bin/microrti-cli" --rti "$address" ping
+          listed=$("$bin/microrti-cli" --rti "$address" --json list)
+          if [ -n "$listed" ]; then echo "a fresh RTI listed: $listed"; exit 1; fi
+          kill "$server"
+
