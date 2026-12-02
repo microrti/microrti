@@ -20,6 +20,7 @@ use crate::callback::{Callback, FederateAmbassador};
 use crate::federate::{CallbackResult, FederateInternalError};
 use crate::handles::FederateHandle;
 use crate::link::{Connectors, LinkCallback, LinkError, LinkFactory, LinkState, RtiLink, global_connectors};
+use crate::services::request_name;
 use crate::types::{
     CallbackModel, ConfigurationResult, Credentials, FomModule, JoinResult, ResignAction, RtiConfiguration,
 };
@@ -65,6 +66,26 @@ fn not_allowed(service: &str) -> RtiError {
         ExceptionKind::CallNotAllowedFromWithinCallback,
         format!("{service} cannot be invoked from within a callback"),
     )
+}
+
+/// How the message of the error of a service given up at its call timeout begins.
+const CALL_TIMEOUT_MESSAGE: &str = "no response from the RTI within the call timeout";
+
+/// The error of a service whose request got no response within `timeout`.
+fn call_timed_out(request: &str, timeout: Duration) -> RtiError {
+    RtiError::internal(format!(
+        "{CALL_TIMEOUT_MESSAGE} of {timeout:?} to {request}; the RTI may still carry it out, its response \
+         will be ignored"
+    ))
+}
+
+/// True for the error of a service given up at the call timeout of its RTI ambassador (see
+/// [`RtiAmbassador::with_call_timeout`]): an `RTIinternalError` whose message begins with
+/// `no response from the RTI within the call timeout`. An extension of this library.
+///
+/// The test reads the message: an `RTIinternalError` the RTI itself raised with that text would pass it.
+pub fn is_call_timeout(error: &RtiError) -> bool {
+    error.kind == ExceptionKind::RTIinternalError && error.message.starts_with(CALL_TIMEOUT_MESSAGE)
 }
 
 /// Longest time a waiting thread goes without looking at the ambassador state again.
@@ -286,9 +307,9 @@ impl Shared {
 
     /// Waits up to `wait` for the next thing to deliver and marks the calling thread as executing a
     /// callback. Must be called with the delivery lock held. Returns `None` on timeout and when the
-    /// connection `generation` belongs to is gone.
+    /// connection `generation` belongs to is gone. A wait too long to be represented has no end.
     fn take_deliverable(&self, generation: u64, wait: Duration) -> Option<Item> {
-        let deadline = Instant::now() + wait;
+        let deadline = Instant::now().checked_add(wait);
         loop {
             let link = {
                 let mut state = self.lock();
@@ -310,19 +331,25 @@ impl Shared {
                         }
                     }
                     // Callbacks are disabled or there is no connection: wait for that to change.
-                    let now = Instant::now();
-                    if now >= deadline {
-                        return None;
-                    }
-                    state = self
-                        .changed
-                        .wait_timeout(state, deadline - now)
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .0;
+                    state = match deadline {
+                        Some(deadline) => {
+                            let now = Instant::now();
+                            if now >= deadline {
+                                return None;
+                            }
+                            self.changed
+                                .wait_timeout(state, deadline - now)
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .0
+                        }
+                        None => self.changed.wait(state).unwrap_or_else(PoisonError::into_inner),
+                    };
                 }
             };
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            match link.next_callback(Some(remaining.min(POLL_INTERVAL))) {
+            let slice = deadline.map_or(POLL_INTERVAL, |deadline| {
+                deadline.saturating_duration_since(Instant::now()).min(POLL_INTERVAL)
+            });
+            match link.next_callback(Some(slice)) {
                 Ok(Some(callback)) => {
                     let mut state = self.lock();
                     if state.generation == generation {
@@ -330,7 +357,7 @@ impl Shared {
                     }
                 }
                 Ok(None) => {
-                    if Instant::now() >= deadline {
+                    if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                         return None;
                     }
                 }
@@ -376,8 +403,19 @@ impl Shared {
     }
 
     /// Hands one item to the federate ambassador and answers the RTI. `take_deliverable` has already
-    /// marked the calling thread as executing a callback.
-    fn deliver(&self, federate: &mut Option<BoxedFederate>, item: Item) {
+    /// marked the calling thread as executing a callback, for the connection `generation` belongs to.
+    ///
+    /// When that connection was released during the callback (Close, or the last clone of the ambassador
+    /// dropped by the callback itself), the federate ambassador goes with it: it is taken out and returned,
+    /// for the caller to drop once it has let go of the delivery lock, since dropping it may release the
+    /// ambassador and take that lock again.
+    #[must_use]
+    fn deliver(
+        &self,
+        federate: &mut Option<BoxedFederate>,
+        item: Item,
+        generation: u64,
+    ) -> Option<BoxedFederate> {
         match item {
             Item::Lost(fault_description) => {
                 if let Some(federate) = federate.as_mut()
@@ -388,8 +426,13 @@ impl Shared {
             }
             Item::Callback(delivery) => self.deliver_request(federate, *delivery),
         }
-        self.lock().in_callback = None;
-        self.changed.notify_all();
+        let released = {
+            let mut state = self.lock();
+            state.in_callback = None;
+            self.changed.notify_all();
+            state.generation != generation
+        };
+        if released { federate.take() } else { None }
     }
 
     fn deliver_request(&self, federate: &mut Option<BoxedFederate>, delivery: LinkCallback) {
@@ -495,9 +538,27 @@ fn immediate_loop(shared: &Shared, generation: u64) {
         }
         let mut federate = shared.lock_federate();
         if let Some(item) = shared.take_deliverable(generation, POLL_INTERVAL) {
-            shared.deliver(&mut federate, item);
+            let retired = shared.deliver(&mut federate, item, generation);
+            drop(federate);
+            drop(retired);
         }
     }
+}
+
+/// What one invocation of [`RtiAmbassador::evoke_callback_counted`] or
+/// [`RtiAmbassador::evoke_multiple_callbacks_counted`] did. An extension of this library: the services of
+/// the standard (10.57, 10.58) return the pending callback indicator alone.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct EvokeOutcome {
+    /// The callbacks this invocation delivered, each taken once: the RTI-initiated services it invoked on
+    /// the federate ambassador, the Connection Lost of a fault the library detected (4.4), and a callback
+    /// request it could not decode, answered to the RTI with `FederateInternalError` instead of being
+    /// invoked (an RTI that conforms to Annex D sends none). At most one for Evoke Callback; zero in the
+    /// IMMEDIATE callback model.
+    pub delivered: usize,
+    /// The pending callback indicator of 10.57 and 10.58: what the services of the standard return.
+    pub pending: bool,
 }
 
 /// Releases the connection when the last [`RtiAmbassador`] clone goes away.
@@ -515,7 +576,8 @@ impl Drop for Owner {
 ///
 /// The ambassador is `Send + Sync` and cheap to clone; all clones are the same ambassador and services may
 /// be invoked from several threads at once (12.8). Each ambassador has at most one connection to an RTI
-/// and one federate ambassador (12.7). Dropping the last clone releases the connection.
+/// and one federate ambassador (12.7). Dropping the last clone releases the connection, as
+/// [`RtiAmbassador::close`] does.
 ///
 /// A federate ambassador that wants to invoke services from inside its callbacks should keep a
 /// [`WeakRtiAmbassador`] (see [`RtiAmbassador::downgrade`]): a strong clone stored inside the federate
@@ -523,18 +585,22 @@ impl Drop for Owner {
 #[derive(Clone)]
 pub struct RtiAmbassador {
     owner: Arc<Owner>,
+    /// How long a service waits for the RTI; this handle's own, see [`RtiAmbassador::with_call_timeout`].
+    call_timeout: Option<Duration>,
 }
 
 /// A reference to an [`RtiAmbassador`] that does not keep its connection alive.
 #[derive(Clone)]
 pub struct WeakRtiAmbassador {
     owner: Weak<Owner>,
+    call_timeout: Option<Duration>,
 }
 
 impl WeakRtiAmbassador {
-    /// The ambassador, unless its last clone was dropped.
+    /// The ambassador, unless its last clone was dropped. The handle has the call timeout of the one this
+    /// reference was made from.
     pub fn upgrade(&self) -> Option<RtiAmbassador> {
-        self.owner.upgrade().map(|owner| RtiAmbassador { owner })
+        self.owner.upgrade().map(|owner| RtiAmbassador { owner, call_timeout: self.call_timeout })
     }
 }
 
@@ -558,13 +624,14 @@ impl std::fmt::Debug for RtiAmbassador {
             .field("callback_model", &state.model)
             .field("callbacks_enabled", &state.callbacks_enabled)
             .field("time_kind", &state.time_kind)
+            .field("call_timeout", &self.call_timeout)
             .finish()
     }
 }
 
 impl RtiAmbassador {
     fn from_source(source: LinkSource) -> Self {
-        RtiAmbassador { owner: Arc::new(Owner { shared: Arc::new(Shared::new(source)) }) }
+        RtiAmbassador { owner: Arc::new(Owner { shared: Arc::new(Shared::new(source)) }), call_timeout: None }
     }
 
     /// An ambassador whose Connect opens its link with the process-wide connectors (see
@@ -591,7 +658,68 @@ impl RtiAmbassador {
 
     /// A reference that does not keep the connection alive, for use inside a federate ambassador.
     pub fn downgrade(&self) -> WeakRtiAmbassador {
-        WeakRtiAmbassador { owner: Arc::downgrade(&self.owner) }
+        WeakRtiAmbassador { owner: Arc::downgrade(&self.owner), call_timeout: self.call_timeout }
+    }
+
+    /// A handle to this same ambassador whose services wait at most `timeout` for the answer of the RTI;
+    /// `None` waits without limit, as every new ambassador does. An extension of this library, not part
+    /// of the standard.
+    ///
+    /// The handle shares everything with this one (connection, federate ambassador, joined federation
+    /// execution) but the time limit: keep it to bound every service of the federate, or make one for a
+    /// single invocation.
+    ///
+    /// ```
+    /// # use std::time::Duration;
+    /// # use microrti_client::testing::MockLink;
+    /// # use microrti_client::{CallbackModel, NullFederateAmbassador, RtiAmbassador, is_call_timeout};
+    /// # let link = MockLink::new();
+    /// # let rti = RtiAmbassador::with_link(link.clone());
+    /// # rti.connect(NullFederateAmbassador, CallbackModel::Evoked)?;
+    /// # link.push_no_reply();
+    /// let bounded = rti.with_call_timeout(Some(Duration::from_millis(50)));
+    /// match bounded.get_object_class_handle("HLAobjectRoot.Food") {
+    ///     Err(error) if is_call_timeout(&error) => println!("the RTI is slow: {error}"),
+    ///     other => println!("{other:?}"),
+    /// }
+    /// # Ok::<(), microrti_client::RtiError>(())
+    /// ```
+    ///
+    /// When the time limit passes, the service fails with `RTIinternalError`, recognized by
+    /// [`is_call_timeout`]:
+    ///
+    /// * the request was sent, and the RTI may still carry the service out. Its response, when it arrives,
+    ///   is dropped and never taken for the response of another invocation: the Federate Protocol session
+    ///   matches each response with its request by sequence number (12.13.4);
+    /// * the connection stays, and what the ambassador knows of it does not change. After Join Federation
+    ///   Execution or Resign Federation Execution given up, whether the federate is joined is unknown:
+    ///   Resign Federation Execution, or [`RtiAmbassador::close`], settles it. After Disconnect given up,
+    ///   `close` ends the connection whatever the RTI did;
+    /// * Connect given up closes the link it opened and fails with `ConnectionFailed`;
+    /// * the services the library carries out itself (Evoke Callback, Evoke Multiple Callbacks, Enable and
+    ///   Disable Callbacks) have no time limit;
+    /// * the link decides how the limit is kept ([`RtiLink::call_timeout`]): the Federate Protocol link
+    ///   keeps it within the resolution of its timer (about a millisecond); an RTI in the same process
+    ///   (`embedded`, [`crate::local`]) answers within the call and ignores it. A limit too long to be
+    ///   added to the current instant waits without end.
+    pub fn with_call_timeout(&self, timeout: Option<Duration>) -> RtiAmbassador {
+        RtiAmbassador { owner: Arc::clone(&self.owner), call_timeout: timeout }
+    }
+
+    /// The time limit of the services of this handle, `None` without one (see
+    /// [`RtiAmbassador::with_call_timeout`]). An extension of this library.
+    pub fn call_timeout(&self) -> Option<Duration> {
+        self.call_timeout
+    }
+
+    /// Sends one request over `link`, waiting for the response no longer than the call timeout of this
+    /// handle: `Ok(None)` when it did not come in time.
+    fn send(&self, link: &dyn RtiLink, request: Call) -> Result<Option<proto::CallResponse>, LinkError> {
+        let request = proto::CallRequest { call_request: Some(request) };
+        match self.call_timeout {
+            Some(timeout) => link.call_timeout(request, timeout),
+            None => link.call(request).map(Some),
+        }
     }
 
     fn shared(&self) -> &Arc<Shared> {
@@ -662,12 +790,14 @@ impl RtiAmbassador {
         let Some(link) = self.shared().lock().link.clone() else {
             return Err(RtiError::new(ExceptionKind::NotConnected, "not connected to an RTI"));
         };
-        match link.call(proto::CallRequest { call_request: Some(request) }) {
-            Ok(response) => match response.call_response {
+        let name = request_name(&request);
+        match self.send(&*link, request) {
+            Ok(Some(response)) => match response.call_response {
                 Some(Reply::ExceptionData(data)) => Err(RtiError::from_exception_data(&data)),
                 Some(reply) => Ok(reply),
                 None => Err(malformed("call response without a known alternative")),
             },
+            Ok(None) => Err(call_timed_out(name, self.call_timeout.unwrap_or_default())),
             Err(LinkError::Lost(reason)) => {
                 let error = RtiError::new(ExceptionKind::NotConnected, format!("connection lost: {reason}"));
                 self.shared().mark_lost(&link, reason);
@@ -832,21 +962,30 @@ impl RtiAmbassador {
             .source
             .open(configuration.unwrap_or(&default_configuration))
             .map_err(connection_failed)?;
-        let outcome = match link.call(proto::CallRequest { call_request: Some(request) }) {
-            Ok(response) => match (configuration.is_some(), credentials.is_some(), response.call_response) {
-                (_, _, Some(Reply::ExceptionData(data))) => Err(RtiError::from_exception_data(&data)),
-                (false, false, Some(Reply::ConnectResponse(response))) => Ok(response.configuration_result),
-                (false, true, Some(Reply::ConnectWithCredentialsResponse(response))) => {
-                    Ok(response.configuration_result)
+        let name = request_name(&request);
+        let outcome = match self.send(&*link, request) {
+            Ok(None) => Err(RtiError::new(
+                ExceptionKind::ConnectionFailed,
+                format!("{CALL_TIMEOUT_MESSAGE} of {:?} to {name}", self.call_timeout.unwrap_or_default()),
+            )),
+            Ok(Some(response)) => {
+                match (configuration.is_some(), credentials.is_some(), response.call_response) {
+                    (_, _, Some(Reply::ExceptionData(data))) => Err(RtiError::from_exception_data(&data)),
+                    (false, false, Some(Reply::ConnectResponse(response))) => {
+                        Ok(response.configuration_result)
+                    }
+                    (false, true, Some(Reply::ConnectWithCredentialsResponse(response))) => {
+                        Ok(response.configuration_result)
+                    }
+                    (true, false, Some(Reply::ConnectWithConfigurationResponse(response))) => {
+                        Ok(response.configuration_result)
+                    }
+                    (true, true, Some(Reply::ConnectWithConfigurationAndCredentialsResponse(response))) => {
+                        Ok(response.configuration_result)
+                    }
+                    _ => Err(unexpected_response("Connect")),
                 }
-                (true, false, Some(Reply::ConnectWithConfigurationResponse(response))) => {
-                    Ok(response.configuration_result)
-                }
-                (true, true, Some(Reply::ConnectWithConfigurationAndCredentialsResponse(response))) => {
-                    Ok(response.configuration_result)
-                }
-                _ => Err(unexpected_response("Connect")),
-            },
+            }
             Err(error) => Err(connection_failed(error)),
         };
         // Seen from the federate, the link is part of the RTI (4.2): it completes the RTI's answer.
@@ -877,12 +1016,16 @@ impl RtiAmbassador {
         };
         if let Some(link) = &link {
             let request = Call::DisconnectRequest(proto::DisconnectRequest {});
-            match link.call(proto::CallRequest { call_request: Some(request) }) {
-                Ok(response) => match response.call_response {
+            match self.send(&**link, request) {
+                Ok(Some(response)) => match response.call_response {
                     Some(Reply::DisconnectResponse(_)) => {}
                     Some(Reply::ExceptionData(data)) => return Err(RtiError::from_exception_data(&data)),
                     _ => return Err(unexpected_response("DisconnectRequest")),
                 },
+                // Given up: the connection stays, see `with_call_timeout`.
+                Ok(None) => {
+                    return Err(call_timed_out("DisconnectRequest", self.call_timeout.unwrap_or_default()));
+                }
                 // The connection is gone already: there is nothing left to disconnect from.
                 Err(LinkError::Lost(_) | LinkError::Closed) => {}
                 Err(error) => return Err(RtiError::internal(error.to_string())),
@@ -890,6 +1033,29 @@ impl RtiAmbassador {
         }
         shared.release();
         Ok(())
+    }
+
+    /// Ends the connection without the Disconnect service, whatever the state of the federate. An extension
+    /// of this library, not a service of the standard.
+    ///
+    /// The link is closed at once: for the Federate Protocol, the session is terminated
+    /// (`CTRL_TERMINATE_SESSION`). The RTI sees the connection of the federate end as it would see it
+    /// lost: a federate still joined is a lost federate (4.1.6), which the RTI resigns with its Automatic
+    /// Resign Directive (4.12, 10.45), and the other federates are told as for any lost federate. The
+    /// federate ambassador does not receive Connection Lost: nothing was lost. The delivery thread of the
+    /// IMMEDIATE model ends, the federate ambassador is dropped, and the ambassador is in the Not
+    /// Connected state: services fail with `NotConnected`, Connect may be invoked again (an ambassador made
+    /// with [`RtiAmbassador::with_link`] has no second link).
+    ///
+    /// `close` cannot fail and may be invoked at any time: when not connected it does nothing, so a second
+    /// invocation has no effect. Unlike Disconnect, which 12.8 forbids inside a callback, it may be invoked
+    /// by a callback of this ambassador: the connection ends at once, services invoked afterwards by that
+    /// callback fail with `NotConnected`, no other callback is delivered, and the federate ambassador is
+    /// dropped once the callback has returned. Invoked on another thread while a callback is in progress,
+    /// it returns when that callback has returned, as Disconnect does. A Connect in progress on another
+    /// thread is not interrupted. Dropping the last clone of the ambassador does the same as `close`.
+    pub fn close(&self) {
+        self.shared().release();
     }
 
     // ---- Join and Resign (4.11, 4.12) ----
@@ -1028,9 +1194,10 @@ impl RtiAmbassador {
     ///
     /// Delivers at most one callback on the calling thread. If none is available it waits for one for up to
     /// `approximate_minimum_time`. Returns whether more callbacks are pending. Has no effect in the
-    /// IMMEDIATE callback model.
+    /// IMMEDIATE callback model. [`RtiAmbassador::evoke_callback_counted`] also tells whether a callback
+    /// was delivered.
     pub fn evoke_callback(&self, approximate_minimum_time: Duration) -> RtiResult<bool> {
-        self.evoke(approximate_minimum_time, None)
+        self.evoke(approximate_minimum_time, None).map(|outcome| outcome.pending)
     }
 
     /// Evoke Multiple Callbacks service (10.58).
@@ -1038,16 +1205,59 @@ impl RtiAmbassador {
     /// Delivers callbacks on the calling thread as they become available until
     /// `approximate_minimum_time` has passed, then goes on only while callbacks are immediately available
     /// and `approximate_maximum_time` has not passed. Returns whether more callbacks are pending. Has no
-    /// effect in the IMMEDIATE callback model.
+    /// effect in the IMMEDIATE callback model. [`RtiAmbassador::evoke_multiple_callbacks_counted`] also
+    /// tells how many callbacks were delivered.
     pub fn evoke_multiple_callbacks(
         &self,
         approximate_minimum_time: Duration,
         approximate_maximum_time: Duration,
     ) -> RtiResult<bool> {
+        self.evoke(approximate_minimum_time, Some(approximate_maximum_time)).map(|outcome| outcome.pending)
+    }
+
+    /// [`RtiAmbassador::evoke_callback`] that also tells whether it delivered a callback. An extension of
+    /// this library, not a service of the standard.
+    ///
+    /// The same service, with the same effect and the same exceptions; the result counts what it
+    /// delivered (see [`EvokeOutcome`]). Since Evoke Callback delivers at most one callback, a federate can
+    /// split a long wait into short ones, to look at something else in between, without ever taking two
+    /// callbacks:
+    ///
+    /// ```
+    /// # use std::time::Duration;
+    /// # use microrti_client::testing::MockLink;
+    /// # use microrti_client::{CallbackModel, NullFederateAmbassador, RtiAmbassador};
+    /// # let rti = RtiAmbassador::with_link(MockLink::new());
+    /// # rti.connect(NullFederateAmbassador, CallbackModel::Evoked)?;
+    /// # let interrupted = || true;
+    /// // At most one callback within a second, giving up early when asked to.
+    /// for _ in 0..10 {
+    ///     let outcome = rti.evoke_callback_counted(Duration::from_millis(100))?;
+    ///     if outcome.delivered > 0 || interrupted() {
+    ///         break;
+    ///     }
+    /// }
+    /// # Ok::<(), microrti_client::RtiError>(())
+    /// ```
+    pub fn evoke_callback_counted(&self, approximate_minimum_time: Duration) -> RtiResult<EvokeOutcome> {
+        self.evoke(approximate_minimum_time, None)
+    }
+
+    /// [`RtiAmbassador::evoke_multiple_callbacks`] that also tells how many callbacks it delivered. An
+    /// extension of this library, not a service of the standard.
+    ///
+    /// The same service, with the same effect and the same exceptions; the result counts what it
+    /// delivered (see [`EvokeOutcome`]).
+    pub fn evoke_multiple_callbacks_counted(
+        &self,
+        approximate_minimum_time: Duration,
+        approximate_maximum_time: Duration,
+    ) -> RtiResult<EvokeOutcome> {
         self.evoke(approximate_minimum_time, Some(approximate_maximum_time))
     }
 
-    fn evoke(&self, minimum: Duration, maximum: Option<Duration>) -> RtiResult<bool> {
+    /// A duration too long to be added to the current instant waits without end.
+    fn evoke(&self, minimum: Duration, maximum: Option<Duration>) -> RtiResult<EvokeOutcome> {
         let shared = self.shared();
         let generation = {
             let state = shared.lock();
@@ -1055,38 +1265,50 @@ impl RtiAmbassador {
                 return Err(not_allowed("Evoke Callback"));
             }
             if state.link.is_some() && state.model == CallbackModel::Immediate {
-                return Ok(false);
+                return Ok(EvokeOutcome::default());
             }
             state.generation
         };
         let start = Instant::now();
-        let minimum_deadline = start + minimum;
+        let minimum_deadline = start.checked_add(minimum);
+        let passed = |deadline: Option<Instant>| deadline.is_some_and(|deadline| Instant::now() >= deadline);
+        let mut delivered = 0;
+        let mut retired = None;
         let mut federate = shared.lock_federate();
         match maximum {
             None => {
                 if let Some(item) = shared.take_deliverable(generation, minimum) {
-                    shared.deliver(&mut federate, item);
+                    retired = shared.deliver(&mut federate, item, generation);
+                    delivered += 1;
                 }
             }
             Some(maximum) => {
-                let maximum_deadline = start + maximum.max(minimum);
+                let maximum_deadline = start.checked_add(maximum.max(minimum));
                 loop {
-                    let wait = minimum_deadline.saturating_duration_since(Instant::now());
+                    let wait = minimum_deadline
+                        .map_or(Duration::MAX, |deadline| deadline.saturating_duration_since(Instant::now()));
                     match shared.take_deliverable(generation, wait) {
-                        Some(item) => shared.deliver(&mut federate, item),
+                        Some(item) => {
+                            retired = retired.or(shared.deliver(&mut federate, item, generation));
+                            delivered += 1;
+                        }
                         None => {
-                            if Instant::now() >= minimum_deadline || shared.lock().generation != generation {
+                            if passed(minimum_deadline) || shared.lock().generation != generation {
                                 break;
                             }
                         }
                     }
-                    if Instant::now() >= maximum_deadline {
+                    if passed(maximum_deadline) {
                         break;
                     }
                 }
             }
         }
-        Ok(shared.has_pending(generation))
+        let pending = shared.has_pending(generation);
+        // The delivery lock first: dropping a released federate ambassador may take it (`Shared::deliver`).
+        drop(federate);
+        drop(retired);
+        Ok(EvokeOutcome { delivered, pending })
     }
 
     /// Enable Callbacks service (10.59): callbacks are delivered again (the initial condition).

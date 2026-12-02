@@ -4,6 +4,7 @@
 //! and never looks inside, so it works with the handle encoding of any HLA 4 RTI.
 
 use std::fmt;
+use std::hash::Hash;
 
 use bytes::Bytes;
 use microrti_core::{ExceptionKind, RtiError, RtiResult};
@@ -18,12 +19,61 @@ fn write_hex(bytes: &[u8], f: &mut fmt::Formatter<'_>) -> fmt::Result {
     Ok(())
 }
 
+mod sealed {
+    /// Keeps [`Handle`](super::Handle) to the handle types of this crate.
+    pub trait Sealed {}
+}
+
+/// What the ten handle types have in common: the opaque byte string an RTI produced (12.2, 12.13.3.3 c),
+/// compared, ordered, hashed and printed by its bytes. For code that works with any kind of handle, such
+/// as a binding to another language. An extension of this library: the standard APIs give each handle
+/// type the same operations without a common interface.
+///
+/// The trait is sealed: the handle types of this crate are its only implementations, so that methods can
+/// be added to it later without breaking anything. Each type also has the methods as its own, usable
+/// without importing the trait.
+///
+/// ```
+/// use microrti_client::{AttributeHandle, Handle, ObjectClassHandle};
+///
+/// fn describe<H: Handle>(handle: &H) -> String {
+///     format!("{} {handle} ({} bytes)", H::TYPE_NAME, handle.encoded_length())
+/// }
+///
+/// assert_eq!(describe(&ObjectClassHandle::from_encoded(vec![0, 7])), "ObjectClassHandle 0007 (2 bytes)");
+/// let attribute = <AttributeHandle as Handle>::decode(&[1, 2, 3])?;
+/// assert_eq!(Handle::encode(&attribute).as_ref(), [1, 2, 3]);
+/// # Ok::<(), microrti_client::RtiError>(())
+/// ```
+pub trait Handle:
+    sealed::Sealed + Clone + fmt::Debug + fmt::Display + Eq + Ord + Hash + AsRef<[u8]> + Send + Sync + 'static
+{
+    /// Name of the handle type, as in the standard APIs: `"ObjectClassHandle"` for example.
+    const TYPE_NAME: &'static str;
+
+    /// Wraps the encoded form of a handle exactly as an RTI produced it.
+    fn from_encoded(encoded: impl Into<Bytes>) -> Self;
+
+    /// Reconstitutes a handle that was received as a value, for example inside an attribute or parameter
+    /// value (12.2). Fails with `CouldNotDecode` when there are no bytes at all.
+    fn decode(encoded: &[u8]) -> RtiResult<Self>;
+
+    /// The encoded form, ready to be sent as a value to other federates (12.2).
+    fn encode(&self) -> Bytes;
+
+    /// The encoded bytes.
+    fn as_bytes(&self) -> &[u8];
+
+    /// Number of bytes of the encoded form.
+    fn encoded_length(&self) -> usize;
+}
+
 macro_rules! handles {
     ($($(#[$doc:meta])* $name:ident;)+) => {$(
         $(#[$doc])*
         ///
         /// Opaque: equality, ordering and hashing work on the encoded bytes. `Display` prints them in
-        /// hexadecimal.
+        /// hexadecimal. Its methods are also those of the [`Handle`] trait.
         #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
         pub struct $name(Bytes);
 
@@ -58,6 +108,32 @@ macro_rules! handles {
             /// Number of bytes of the encoded form.
             pub fn encoded_length(&self) -> usize {
                 self.0.len()
+            }
+        }
+
+        impl sealed::Sealed for $name {}
+
+        impl Handle for $name {
+            const TYPE_NAME: &'static str = stringify!($name);
+
+            fn from_encoded(encoded: impl Into<Bytes>) -> Self {
+                $name::from_encoded(encoded)
+            }
+
+            fn decode(encoded: &[u8]) -> RtiResult<Self> {
+                $name::decode(encoded)
+            }
+
+            fn encode(&self) -> Bytes {
+                $name::encode(self)
+            }
+
+            fn as_bytes(&self) -> &[u8] {
+                $name::as_bytes(self)
+            }
+
+            fn encoded_length(&self) -> usize {
+                $name::encoded_length(self)
             }
         }
 

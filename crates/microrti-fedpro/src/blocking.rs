@@ -56,6 +56,26 @@ impl ClientSession {
         self.session.start_call(&request).wait_blocking()
     }
 
+    /// [`ClientSession::call`] that waits at most `timeout` for the response: `Ok(None)` when it has not
+    /// arrived by then. A timeout too long to be added to the current instant waits without end.
+    ///
+    /// The call was sent all the same, and the RTI may still carry it out. Its response, when it arrives,
+    /// is dropped: calls are matched with their responses by the sequence number of the request
+    /// (12.13.4), so it is never taken for the response of another call.
+    pub fn call_timeout(
+        &self,
+        request: CallRequest,
+        timeout: Duration,
+    ) -> Result<Option<CallResponse>, FedProError> {
+        let runtime = self.runtime()?;
+        let pending = self.session.start_call(&request);
+        // The timer is made inside the runtime, which drives it.
+        match runtime.block_on(async { tokio::time::timeout(timeout, pending.wait()).await }) {
+            Ok(result) => result.map(Some),
+            Err(_) => Ok(None),
+        }
+    }
+
     /// Sends one HLA service call without waiting; [`PendingCall::wait_blocking`] collects the response.
     pub fn start_call(&self, request: &CallRequest) -> PendingCall {
         self.session.start_call(request)

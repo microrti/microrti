@@ -21,6 +21,7 @@ const SHUTDOWN_WAIT: Duration = Duration::from_secs(10);
 
 /// Why an RTI server could not be started.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum ServerError {
     /// The settings cannot be used.
     #[error(transparent)]

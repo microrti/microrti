@@ -40,9 +40,16 @@ pub type ConveyedRegionSet = BTreeSet<ConveyedRegion>;
 macro_rules! wire_enums {
     ($(
         $(#[$doc:meta])*
-        $name:ident { $( $(#[$vdoc:meta])* $variant:ident ),+ $(,)? }
+        $name:ident ($invalid:ident) { $( $(#[$vdoc:meta])* $variant:ident ),+ $(,)? }
     )+) => {$(
         $(#[$doc])*
+        ///
+        #[doc = concat!(
+            "[`", stringify!($name), "::to_i32`] and `", stringify!($name), "::try_from(i32)` convert to and ",
+            "from the number of the value in `datatypes.proto` (Annex D), which is its position in [`",
+            stringify!($name), "::ALL`]. A number that names no value is refused with `", stringify!($invalid),
+            "`."
+        )]
         #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
         pub enum $name {
             $( $(#[$vdoc])* $variant, )+
@@ -52,16 +59,33 @@ macro_rules! wire_enums {
             /// Every value, in the order of the standard's enumeration.
             pub const ALL: &'static [$name] = &[$($name::$variant),+];
 
-            pub(crate) fn to_i32(self) -> i32 {
+            /// The number of the value in `datatypes.proto` (Annex D), as the Federate Protocol carries it.
+            pub const fn to_i32(self) -> i32 {
                 match self {
                     $($name::$variant => proto::$name::$variant as i32,)+
                 }
             }
 
+            /// Decodes a value of a message from the RTI: an unknown number is a malformed message.
             pub(crate) fn from_i32(value: i32) -> RtiResult<Self> {
+                Self::try_from(value).map_err(|error| malformed(error.message))
+            }
+        }
+
+        #[doc = concat!(
+            "The value with this number in `datatypes.proto`; any other number is refused with `",
+            stringify!($invalid), "`."
+        )]
+        impl TryFrom<i32> for $name {
+            type Error = RtiError;
+
+            fn try_from(value: i32) -> RtiResult<Self> {
                 match proto::$name::try_from(value) {
                     $(Ok(proto::$name::$variant) => Ok($name::$variant),)+
-                    Err(_) => Err(malformed(format!(concat!("unknown ", stringify!($name), " value {}"), value))),
+                    Err(_) => Err(RtiError::new(
+                        ExceptionKind::$invalid,
+                        format!(concat!("no value of ", stringify!($name), " has the number {}"), value),
+                    )),
                 }
             }
         }
@@ -82,7 +106,7 @@ macro_rules! wire_enums {
 
 wire_enums! {
     /// How callbacks reach the federate ambassador (4.2, 10.57 to 10.60).
-    CallbackModel {
+    CallbackModel (UnsupportedCallbackModel) {
         /// Callbacks wait until the federate calls Evoke Callback or Evoke Multiple Callbacks.
         Evoked,
         /// Callbacks are delivered as they arrive, on a thread owned by the RTI ambassador.
@@ -90,7 +114,7 @@ wire_enums! {
     }
 
     /// Outcome of the additional settings passed to Connect (4.2).
-    AdditionalSettingsResultCode {
+    AdditionalSettingsResultCode (CouldNotDecode) {
         /// The RTI used none of the settings.
         SettingsIgnored,
         /// The RTI could not parse a setting; the connection was made anyway.
@@ -100,7 +124,7 @@ wire_enums! {
     }
 
     /// What the RTI does with a federate's objects and attributes when it resigns (4.12).
-    ResignAction {
+    ResignAction (InvalidResignAction) {
         /// Give up ownership of every owned instance attribute.
         UnconditionallyDivestAttributes,
         /// Delete every object instance whose deletion privilege the federate holds.
@@ -116,7 +140,7 @@ wire_enums! {
     }
 
     /// Why a synchronization point could not be registered (4.15).
-    SynchronizationPointFailureReason {
+    SynchronizationPointFailureReason (CouldNotDecode) {
         /// The label is already in use in the federation execution.
         SynchronizationPointLabelNotUnique,
         /// A federate of the synchronization set is not joined.
@@ -124,7 +148,7 @@ wire_enums! {
     }
 
     /// Why a federation save did not complete (4.23).
-    SaveFailureReason {
+    SaveFailureReason (CouldNotDecode) {
         /// The RTI could not save its own state.
         RtiUnableToSave,
         /// A federate reported that its save failed.
@@ -140,7 +164,7 @@ wire_enums! {
     }
 
     /// Why a federation restore did not complete (4.32).
-    RestoreFailureReason {
+    RestoreFailureReason (CouldNotDecode) {
         /// The RTI could not restore its own state.
         RtiUnableToRestore,
         /// A federate reported that its restore failed.
@@ -154,7 +178,7 @@ wire_enums! {
     }
 
     /// Progress of a federate in a federation save (4.26).
-    SaveStatus {
+    SaveStatus (CouldNotDecode) {
         /// No save is in progress.
         NoSaveInProgress,
         /// The federate was told to save and has not started.
@@ -166,7 +190,7 @@ wire_enums! {
     }
 
     /// Progress of a federate in a federation restore (4.35).
-    RestoreStatus {
+    RestoreStatus (CouldNotDecode) {
         /// No restore is in progress.
         NoRestoreInProgress,
         /// A restore was requested and is not confirmed yet.
@@ -182,7 +206,7 @@ wire_enums! {
     }
 
     /// Message ordering (8.1).
-    OrderType {
+    OrderType (InvalidOrderType) {
         /// Receive order.
         Receive,
         /// Timestamp order.
@@ -190,7 +214,7 @@ wire_enums! {
     }
 
     /// The service groups of clauses 4 to 10, as used by Normalize Service Group (10.29).
-    ServiceGroup {
+    ServiceGroup (InvalidServiceGroup) {
         /// Clause 4.
         FederationManagement,
         /// Clause 5.
@@ -205,21 +229,6 @@ wire_enums! {
         DataDistributionManagement,
         /// Clause 10.
         SupportServices,
-    }
-}
-
-/// `CallbackModel` values arriving from configuration files or other languages are validated here: anything
-/// else than the two standard models is an `UnsupportedCallbackModel`.
-impl TryFrom<i32> for CallbackModel {
-    type Error = RtiError;
-
-    fn try_from(value: i32) -> RtiResult<Self> {
-        Self::from_i32(value).map_err(|_| {
-            RtiError::new(
-                ExceptionKind::UnsupportedCallbackModel,
-                format!("callback model {value} is not supported"),
-            )
-        })
     }
 }
 

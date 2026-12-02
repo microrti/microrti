@@ -953,6 +953,510 @@ impl Callback {
         })
     }
 
+    /// The callback request message of this callback, as an RTI sends it: the inverse of
+    /// [`Callback::decode`]. With the cargo feature `test-util`, for tests that feed callbacks to a
+    /// scripted link ([`MockLink::push_raw_callback`](crate::testing::MockLink::push_raw_callback)).
+    ///
+    /// Sets and maps are encoded in their order, a logical time in its own representation, an
+    /// argument without a value (12.10) as an absent field.
+    ///
+    /// ```
+    /// use microrti_client::testing::MockLink;
+    /// use microrti_client::{Callback, TimeKind};
+    ///
+    /// let callback = Callback::FederationRestoreBegun;
+    /// assert_eq!(Callback::decode(&callback.encode(), Some(TimeKind::Float64)), Ok(callback.clone()));
+    /// MockLink::new().push_raw_callback(callback.encode());
+    /// ```
+    #[cfg(feature = "test-util")]
+    pub fn encode(&self) -> proto::CallbackRequest {
+        use crate::encode::Encode;
+        let wire = match self {
+            Callback::ConnectionLost { fault_description } => {
+                WireCallback::ConnectionLost(proto::ConnectionLost {
+                    fault_description: fault_description.encode_wire(),
+                })
+            }
+            Callback::ReportFederationExecutions { report } => {
+                WireCallback::ReportFederationExecutions(proto::ReportFederationExecutions {
+                    report: report.encode_wire(),
+                })
+            }
+            Callback::ReportFederationExecutionMembers { federation_name, report } => {
+                WireCallback::ReportFederationExecutionMembers(proto::ReportFederationExecutionMembers {
+                    federation_name: federation_name.encode_wire(),
+                    report: report.encode_wire(),
+                })
+            }
+            Callback::ReportFederationExecutionDoesNotExist { federation_name } => {
+                WireCallback::ReportFederationExecutionDoesNotExist(
+                    proto::ReportFederationExecutionDoesNotExist {
+                        federation_name: federation_name.encode_wire(),
+                    },
+                )
+            }
+            Callback::FederateResigned { reason_for_resign_description } => {
+                WireCallback::FederateResigned(proto::FederateResigned {
+                    reason_for_resign_description: reason_for_resign_description.encode_wire(),
+                })
+            }
+            Callback::SynchronizationPointRegistrationSucceeded { synchronization_point_label } => {
+                WireCallback::SynchronizationPointRegistrationSucceeded(
+                    proto::SynchronizationPointRegistrationSucceeded {
+                        synchronization_point_label: synchronization_point_label.encode_wire(),
+                    },
+                )
+            }
+            Callback::SynchronizationPointRegistrationFailed { synchronization_point_label, reason } => {
+                WireCallback::SynchronizationPointRegistrationFailed(
+                    proto::SynchronizationPointRegistrationFailed {
+                        synchronization_point_label: synchronization_point_label.encode_wire(),
+                        reason: reason.encode_wire(),
+                    },
+                )
+            }
+            Callback::AnnounceSynchronizationPoint { synchronization_point_label, user_supplied_tag } => {
+                WireCallback::AnnounceSynchronizationPoint(proto::AnnounceSynchronizationPoint {
+                    synchronization_point_label: synchronization_point_label.encode_wire(),
+                    user_supplied_tag: user_supplied_tag.encode_wire(),
+                })
+            }
+            Callback::FederationSynchronized { synchronization_point_label, failed_to_sync_set } => {
+                WireCallback::FederationSynchronized(proto::FederationSynchronized {
+                    synchronization_point_label: synchronization_point_label.encode_wire(),
+                    failed_to_sync_set: failed_to_sync_set.encode_wire(),
+                })
+            }
+            Callback::InitiateFederateSave { label } => {
+                WireCallback::InitiateFederateSave(proto::InitiateFederateSave { label: label.encode_wire() })
+            }
+            Callback::InitiateFederateSaveWithTime { label, time } => {
+                WireCallback::InitiateFederateSaveWithTime(proto::InitiateFederateSaveWithTime {
+                    label: label.encode_wire(),
+                    time: time.encode_wire(),
+                })
+            }
+            Callback::FederationSaved => WireCallback::FederationSaved(proto::FederationSaved {}),
+            Callback::FederationNotSaved { reason } => {
+                WireCallback::FederationNotSaved(proto::FederationNotSaved { reason: reason.encode_wire() })
+            }
+            Callback::FederationSaveStatusResponse { response } => {
+                WireCallback::FederationSaveStatusResponse(proto::FederationSaveStatusResponse {
+                    response: response.encode_wire(),
+                })
+            }
+            Callback::RequestFederationRestoreSucceeded { label } => {
+                WireCallback::RequestFederationRestoreSucceeded(proto::RequestFederationRestoreSucceeded {
+                    label: label.encode_wire(),
+                })
+            }
+            Callback::RequestFederationRestoreFailed { label } => {
+                WireCallback::RequestFederationRestoreFailed(proto::RequestFederationRestoreFailed {
+                    label: label.encode_wire(),
+                })
+            }
+            Callback::FederationRestoreBegun => {
+                WireCallback::FederationRestoreBegun(proto::FederationRestoreBegun {})
+            }
+            Callback::InitiateFederateRestore { label, federate_name, post_restore_federate_handle } => {
+                WireCallback::InitiateFederateRestore(proto::InitiateFederateRestore {
+                    label: label.encode_wire(),
+                    federate_name: federate_name.encode_wire(),
+                    post_restore_federate_handle: post_restore_federate_handle.encode_wire(),
+                })
+            }
+            Callback::FederationRestored => WireCallback::FederationRestored(proto::FederationRestored {}),
+            Callback::FederationNotRestored { reason } => {
+                WireCallback::FederationNotRestored(proto::FederationNotRestored {
+                    reason: reason.encode_wire(),
+                })
+            }
+            Callback::FederationRestoreStatusResponse { response } => {
+                WireCallback::FederationRestoreStatusResponse(proto::FederationRestoreStatusResponse {
+                    response: response.encode_wire(),
+                })
+            }
+            Callback::StartRegistrationForObjectClass { object_class } => {
+                WireCallback::StartRegistrationForObjectClass(proto::StartRegistrationForObjectClass {
+                    object_class: object_class.encode_wire(),
+                })
+            }
+            Callback::StopRegistrationForObjectClass { object_class } => {
+                WireCallback::StopRegistrationForObjectClass(proto::StopRegistrationForObjectClass {
+                    object_class: object_class.encode_wire(),
+                })
+            }
+            Callback::TurnInteractionsOn { interaction_class } => {
+                WireCallback::TurnInteractionsOn(proto::TurnInteractionsOn {
+                    interaction_class: interaction_class.encode_wire(),
+                })
+            }
+            Callback::TurnInteractionsOff { interaction_class } => {
+                WireCallback::TurnInteractionsOff(proto::TurnInteractionsOff {
+                    interaction_class: interaction_class.encode_wire(),
+                })
+            }
+            Callback::ObjectInstanceNameReservationSucceeded { object_instance_name } => {
+                WireCallback::ObjectInstanceNameReservationSucceeded(
+                    proto::ObjectInstanceNameReservationSucceeded {
+                        object_instance_name: object_instance_name.encode_wire(),
+                    },
+                )
+            }
+            Callback::ObjectInstanceNameReservationFailed { object_instance_name } => {
+                WireCallback::ObjectInstanceNameReservationFailed(
+                    proto::ObjectInstanceNameReservationFailed {
+                        object_instance_name: object_instance_name.encode_wire(),
+                    },
+                )
+            }
+            Callback::MultipleObjectInstanceNameReservationSucceeded { object_instance_names } => {
+                WireCallback::MultipleObjectInstanceNameReservationSucceeded(
+                    proto::MultipleObjectInstanceNameReservationSucceeded {
+                        object_instance_names: object_instance_names.encode_wire(),
+                    },
+                )
+            }
+            Callback::MultipleObjectInstanceNameReservationFailed { object_instance_names } => {
+                WireCallback::MultipleObjectInstanceNameReservationFailed(
+                    proto::MultipleObjectInstanceNameReservationFailed {
+                        object_instance_names: object_instance_names.encode_wire(),
+                    },
+                )
+            }
+            Callback::DiscoverObjectInstance {
+                object_instance,
+                object_class,
+                object_instance_name,
+                producing_federate,
+            } => WireCallback::DiscoverObjectInstance(proto::DiscoverObjectInstance {
+                object_instance: object_instance.encode_wire(),
+                object_class: object_class.encode_wire(),
+                object_instance_name: object_instance_name.encode_wire(),
+                producing_federate: producing_federate.encode_wire(),
+            }),
+            Callback::ReflectAttributeValues {
+                object_instance,
+                attribute_values,
+                user_supplied_tag,
+                transportation_type,
+                producing_federate,
+                sent_regions,
+            } => WireCallback::ReflectAttributeValues(proto::ReflectAttributeValues {
+                object_instance: object_instance.encode_wire(),
+                attribute_values: attribute_values.encode_wire(),
+                user_supplied_tag: user_supplied_tag.encode_wire(),
+                transportation_type: transportation_type.encode_wire(),
+                producing_federate: producing_federate.encode_wire(),
+                optional_sent_regions: sent_regions.encode_wire(),
+            }),
+            Callback::ReflectAttributeValuesWithTime {
+                object_instance,
+                attribute_values,
+                user_supplied_tag,
+                transportation_type,
+                producing_federate,
+                sent_regions,
+                time,
+                sent_order_type,
+                received_order_type,
+                retraction,
+            } => WireCallback::ReflectAttributeValuesWithTime(proto::ReflectAttributeValuesWithTime {
+                object_instance: object_instance.encode_wire(),
+                attribute_values: attribute_values.encode_wire(),
+                user_supplied_tag: user_supplied_tag.encode_wire(),
+                transportation_type: transportation_type.encode_wire(),
+                producing_federate: producing_federate.encode_wire(),
+                optional_sent_regions: sent_regions.encode_wire(),
+                time: time.encode_wire(),
+                sent_order_type: sent_order_type.encode_wire(),
+                received_order_type: received_order_type.encode_wire(),
+                optional_retraction: retraction.encode_wire(),
+            }),
+            Callback::ReceiveInteraction {
+                interaction_class,
+                parameter_values,
+                user_supplied_tag,
+                transportation_type,
+                producing_federate,
+                sent_regions,
+            } => WireCallback::ReceiveInteraction(proto::ReceiveInteraction {
+                interaction_class: interaction_class.encode_wire(),
+                parameter_values: parameter_values.encode_wire(),
+                user_supplied_tag: user_supplied_tag.encode_wire(),
+                transportation_type: transportation_type.encode_wire(),
+                producing_federate: producing_federate.encode_wire(),
+                optional_sent_regions: sent_regions.encode_wire(),
+            }),
+            Callback::ReceiveInteractionWithTime {
+                interaction_class,
+                parameter_values,
+                user_supplied_tag,
+                transportation_type,
+                producing_federate,
+                sent_regions,
+                time,
+                sent_order_type,
+                received_order_type,
+                retraction,
+            } => WireCallback::ReceiveInteractionWithTime(proto::ReceiveInteractionWithTime {
+                interaction_class: interaction_class.encode_wire(),
+                parameter_values: parameter_values.encode_wire(),
+                user_supplied_tag: user_supplied_tag.encode_wire(),
+                transportation_type: transportation_type.encode_wire(),
+                producing_federate: producing_federate.encode_wire(),
+                optional_sent_regions: sent_regions.encode_wire(),
+                time: time.encode_wire(),
+                sent_order_type: sent_order_type.encode_wire(),
+                received_order_type: received_order_type.encode_wire(),
+                optional_retraction: retraction.encode_wire(),
+            }),
+            Callback::ReceiveDirectedInteraction {
+                interaction_class,
+                object_instance,
+                parameter_values,
+                user_supplied_tag,
+                transportation_type,
+                producing_federate,
+            } => WireCallback::ReceiveDirectedInteraction(proto::ReceiveDirectedInteraction {
+                interaction_class: interaction_class.encode_wire(),
+                object_instance: object_instance.encode_wire(),
+                parameter_values: parameter_values.encode_wire(),
+                user_supplied_tag: user_supplied_tag.encode_wire(),
+                transportation_type: transportation_type.encode_wire(),
+                producing_federate: producing_federate.encode_wire(),
+            }),
+            Callback::ReceiveDirectedInteractionWithTime {
+                interaction_class,
+                object_instance,
+                parameter_values,
+                user_supplied_tag,
+                transportation_type,
+                producing_federate,
+                time,
+                sent_order_type,
+                received_order_type,
+                retraction,
+            } => {
+                WireCallback::ReceiveDirectedInteractionWithTime(proto::ReceiveDirectedInteractionWithTime {
+                    interaction_class: interaction_class.encode_wire(),
+                    object_instance: object_instance.encode_wire(),
+                    parameter_values: parameter_values.encode_wire(),
+                    user_supplied_tag: user_supplied_tag.encode_wire(),
+                    transportation_type: transportation_type.encode_wire(),
+                    producing_federate: producing_federate.encode_wire(),
+                    time: time.encode_wire(),
+                    sent_order_type: sent_order_type.encode_wire(),
+                    received_order_type: received_order_type.encode_wire(),
+                    optional_retraction: retraction.encode_wire(),
+                })
+            }
+            Callback::RemoveObjectInstance { object_instance, user_supplied_tag, producing_federate } => {
+                WireCallback::RemoveObjectInstance(proto::RemoveObjectInstance {
+                    object_instance: object_instance.encode_wire(),
+                    user_supplied_tag: user_supplied_tag.encode_wire(),
+                    producing_federate: producing_federate.encode_wire(),
+                })
+            }
+            Callback::RemoveObjectInstanceWithTime {
+                object_instance,
+                user_supplied_tag,
+                producing_federate,
+                time,
+                sent_order_type,
+                received_order_type,
+                retraction,
+            } => WireCallback::RemoveObjectInstanceWithTime(proto::RemoveObjectInstanceWithTime {
+                object_instance: object_instance.encode_wire(),
+                user_supplied_tag: user_supplied_tag.encode_wire(),
+                producing_federate: producing_federate.encode_wire(),
+                time: time.encode_wire(),
+                sent_order_type: sent_order_type.encode_wire(),
+                received_order_type: received_order_type.encode_wire(),
+                optional_retraction: retraction.encode_wire(),
+            }),
+            Callback::AttributesInScope { object_instance, attributes } => {
+                WireCallback::AttributesInScope(proto::AttributesInScope {
+                    object_instance: object_instance.encode_wire(),
+                    attributes: attributes.encode_wire(),
+                })
+            }
+            Callback::AttributesOutOfScope { object_instance, attributes } => {
+                WireCallback::AttributesOutOfScope(proto::AttributesOutOfScope {
+                    object_instance: object_instance.encode_wire(),
+                    attributes: attributes.encode_wire(),
+                })
+            }
+            Callback::ProvideAttributeValueUpdate { object_instance, attributes, user_supplied_tag } => {
+                WireCallback::ProvideAttributeValueUpdate(proto::ProvideAttributeValueUpdate {
+                    object_instance: object_instance.encode_wire(),
+                    attributes: attributes.encode_wire(),
+                    user_supplied_tag: user_supplied_tag.encode_wire(),
+                })
+            }
+            Callback::TurnUpdatesOnForObjectInstance { object_instance, attributes } => {
+                WireCallback::TurnUpdatesOnForObjectInstance(proto::TurnUpdatesOnForObjectInstance {
+                    object_instance: object_instance.encode_wire(),
+                    attributes: attributes.encode_wire(),
+                })
+            }
+            Callback::TurnUpdatesOnForObjectInstanceWithRate {
+                object_instance,
+                attributes,
+                update_rate_designator,
+            } => WireCallback::TurnUpdatesOnForObjectInstanceWithRate(
+                proto::TurnUpdatesOnForObjectInstanceWithRate {
+                    object_instance: object_instance.encode_wire(),
+                    attributes: attributes.encode_wire(),
+                    update_rate_designator: update_rate_designator.encode_wire(),
+                },
+            ),
+            Callback::TurnUpdatesOffForObjectInstance { object_instance, attributes } => {
+                WireCallback::TurnUpdatesOffForObjectInstance(proto::TurnUpdatesOffForObjectInstance {
+                    object_instance: object_instance.encode_wire(),
+                    attributes: attributes.encode_wire(),
+                })
+            }
+            Callback::ConfirmAttributeTransportationTypeChange {
+                object_instance,
+                attributes,
+                transportation_type,
+            } => WireCallback::ConfirmAttributeTransportationTypeChange(
+                proto::ConfirmAttributeTransportationTypeChange {
+                    object_instance: object_instance.encode_wire(),
+                    attributes: attributes.encode_wire(),
+                    transportation_type: transportation_type.encode_wire(),
+                },
+            ),
+            Callback::ReportAttributeTransportationType {
+                object_instance,
+                attribute,
+                transportation_type,
+            } => WireCallback::ReportAttributeTransportationType(proto::ReportAttributeTransportationType {
+                object_instance: object_instance.encode_wire(),
+                attribute: attribute.encode_wire(),
+                transportation_type: transportation_type.encode_wire(),
+            }),
+            Callback::ConfirmInteractionTransportationTypeChange {
+                interaction_class,
+                transportation_type,
+            } => WireCallback::ConfirmInteractionTransportationTypeChange(
+                proto::ConfirmInteractionTransportationTypeChange {
+                    interaction_class: interaction_class.encode_wire(),
+                    transportation_type: transportation_type.encode_wire(),
+                },
+            ),
+            Callback::ReportInteractionTransportationType {
+                federate,
+                interaction_class,
+                transportation_type,
+            } => WireCallback::ReportInteractionTransportationType(
+                proto::ReportInteractionTransportationType {
+                    federate: federate.encode_wire(),
+                    interaction_class: interaction_class.encode_wire(),
+                    transportation_type: transportation_type.encode_wire(),
+                },
+            ),
+            Callback::RequestAttributeOwnershipAssumption {
+                object_instance,
+                offered_attributes,
+                user_supplied_tag,
+            } => WireCallback::RequestAttributeOwnershipAssumption(
+                proto::RequestAttributeOwnershipAssumption {
+                    object_instance: object_instance.encode_wire(),
+                    offered_attributes: offered_attributes.encode_wire(),
+                    user_supplied_tag: user_supplied_tag.encode_wire(),
+                },
+            ),
+            Callback::RequestDivestitureConfirmation {
+                object_instance,
+                released_attributes,
+                user_supplied_tag,
+            } => WireCallback::RequestDivestitureConfirmation(proto::RequestDivestitureConfirmation {
+                object_instance: object_instance.encode_wire(),
+                released_attributes: released_attributes.encode_wire(),
+                user_supplied_tag: user_supplied_tag.encode_wire(),
+            }),
+            Callback::AttributeOwnershipAcquisitionNotification {
+                object_instance,
+                secured_attributes,
+                user_supplied_tag,
+            } => WireCallback::AttributeOwnershipAcquisitionNotification(
+                proto::AttributeOwnershipAcquisitionNotification {
+                    object_instance: object_instance.encode_wire(),
+                    secured_attributes: secured_attributes.encode_wire(),
+                    user_supplied_tag: user_supplied_tag.encode_wire(),
+                },
+            ),
+            Callback::AttributeOwnershipUnavailable { object_instance, attributes, user_supplied_tag } => {
+                WireCallback::AttributeOwnershipUnavailable(proto::AttributeOwnershipUnavailable {
+                    object_instance: object_instance.encode_wire(),
+                    attributes: attributes.encode_wire(),
+                    user_supplied_tag: user_supplied_tag.encode_wire(),
+                })
+            }
+            Callback::RequestAttributeOwnershipRelease {
+                object_instance,
+                candidate_attributes,
+                user_supplied_tag,
+            } => WireCallback::RequestAttributeOwnershipRelease(proto::RequestAttributeOwnershipRelease {
+                object_instance: object_instance.encode_wire(),
+                candidate_attributes: candidate_attributes.encode_wire(),
+                user_supplied_tag: user_supplied_tag.encode_wire(),
+            }),
+            Callback::ConfirmAttributeOwnershipAcquisitionCancellation { object_instance, attributes } => {
+                WireCallback::ConfirmAttributeOwnershipAcquisitionCancellation(
+                    proto::ConfirmAttributeOwnershipAcquisitionCancellation {
+                        object_instance: object_instance.encode_wire(),
+                        attributes: attributes.encode_wire(),
+                    },
+                )
+            }
+            Callback::InformAttributeOwnership { object_instance, attributes, federate } => {
+                WireCallback::InformAttributeOwnership(proto::InformAttributeOwnership {
+                    object_instance: object_instance.encode_wire(),
+                    attributes: attributes.encode_wire(),
+                    federate: federate.encode_wire(),
+                })
+            }
+            Callback::AttributeIsNotOwned { object_instance, attributes } => {
+                WireCallback::AttributeIsNotOwned(proto::AttributeIsNotOwned {
+                    object_instance: object_instance.encode_wire(),
+                    attributes: attributes.encode_wire(),
+                })
+            }
+            Callback::AttributeIsOwnedByRti { object_instance, attributes } => {
+                WireCallback::AttributeIsOwnedByRti(proto::AttributeIsOwnedByRti {
+                    object_instance: object_instance.encode_wire(),
+                    attributes: attributes.encode_wire(),
+                })
+            }
+            Callback::TimeRegulationEnabled { time } => {
+                WireCallback::TimeRegulationEnabled(proto::TimeRegulationEnabled { time: time.encode_wire() })
+            }
+            Callback::TimeConstrainedEnabled { time } => {
+                WireCallback::TimeConstrainedEnabled(proto::TimeConstrainedEnabled {
+                    time: time.encode_wire(),
+                })
+            }
+            Callback::FlushQueueGrant { time, optimistic_time } => {
+                WireCallback::FlushQueueGrant(proto::FlushQueueGrant {
+                    time: time.encode_wire(),
+                    optimistic_time: optimistic_time.encode_wire(),
+                })
+            }
+            Callback::TimeAdvanceGrant { time } => {
+                WireCallback::TimeAdvanceGrant(proto::TimeAdvanceGrant { time: time.encode_wire() })
+            }
+            Callback::RequestRetraction { retraction } => {
+                WireCallback::RequestRetraction(proto::RequestRetraction {
+                    retraction: retraction.encode_wire(),
+                })
+            }
+        };
+        proto::CallbackRequest { callback_request: Some(wire) }
+    }
+
     /// Invokes the [`FederateAmbassador`] method of this callback with its arguments.
     pub fn dispatch<F: FederateAmbassador + ?Sized>(self, ambassador: &mut F) -> CallbackResult {
         match self {

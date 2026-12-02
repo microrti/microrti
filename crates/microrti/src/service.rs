@@ -495,6 +495,9 @@ impl RtiService for EngineService {
         match &reason {
             CloseReason::Terminated => info!(%session, "session closed by the federate"),
             CloseReason::Lost(cause) => warn!(%session, %cause, "session lost"),
+            // A reason a later version of microrti-fedpro may add: the session is over all the same, and
+            // the engine resigns a federate still joined (`close_connection`).
+            other => warn!(%session, reason = %other, "session ended"),
         }
         self.finish(events);
     }

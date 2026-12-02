@@ -139,22 +139,37 @@ fn finite(value: f64, what: &str) -> RtiResult<f64> {
 /// Equality and ordering are total: values of the same kind compare by value (`-0.0` equals `0.0`), and
 /// any integer time sorts before any float time. Mixing kinds never happens inside one federation
 /// execution.
+///
+/// `LogicalTime::from(5_i64)` and `LogicalTime::try_from(2.5_f64)` build a value; the second refuses NaN
+/// (`InvalidLogicalTime`). Nothing here panics.
+///
+/// ```
+/// use microrti_core::{ExceptionKind, LogicalTime};
+///
+/// assert_eq!(LogicalTime::try_from(2.5), Ok(LogicalTime::Float64(2.5)));
+/// assert_eq!(LogicalTime::try_from(f64::NAN).unwrap_err().kind, ExceptionKind::InvalidLogicalTime);
+/// assert_eq!(LogicalTime::from(7), LogicalTime::Integer64(7));
+/// ```
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub enum LogicalTime {
     /// `HLAinteger64Time` value.
     Integer64(i64),
-    /// `HLAfloat64Time` value (never NaN).
+    /// `HLAfloat64Time` value, never NaN: built with `try_from`, or decoded with [`TimeKind::decode_time`],
+    /// which refuse it. A NaN written here directly is not checked; the RTI refuses it as an argument
+    /// (`InvalidLogicalTime`).
     Float64(f64),
 }
 
 /// A (possibly zero) distance on the federation time axis; also used for lookahead.
 ///
-/// Equality and ordering follow the same rules as [`LogicalTime`].
+/// Equality and ordering follow the same rules as [`LogicalTime`], and so do the conversions:
+/// `LogicalTimeInterval::try_from(f64::NAN)` fails with `InvalidLogicalTimeInterval`.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub enum LogicalTimeInterval {
     /// `HLAinteger64Interval` value.
     Integer64(i64),
-    /// `HLAfloat64Interval` value (never NaN).
+    /// `HLAfloat64Interval` value, never NaN: built with `try_from`, or decoded with
+    /// [`TimeKind::decode_interval`], which refuse it. A NaN written here directly is not checked.
     Float64(f64),
 }
 
@@ -163,7 +178,7 @@ fn cmp_f64(a: f64, b: f64) -> Ordering {
 }
 
 macro_rules! common_impls {
-    ($ty:ident) => {
+    ($ty:ident, $invalid:ident, $what:literal) => {
         impl $ty {
             /// Representation of this value.
             pub const fn kind(self) -> TimeKind {
@@ -232,19 +247,25 @@ macro_rules! common_impls {
                 $ty::Integer64(v)
             }
         }
-        impl From<f64> for $ty {
-            /// # Panics
-            /// Panics if `v` is NaN.
-            fn from(v: f64) -> Self {
-                assert!(!v.is_nan(), "logical time values cannot be NaN");
-                $ty::Float64(v)
+        #[doc = concat!(
+            "A `Float64` value. NaN is refused with `", stringify!($invalid), "`, the exception the RTI ",
+            "raises for a NaN received as an argument."
+        )]
+        impl TryFrom<f64> for $ty {
+            type Error = RtiError;
+
+            fn try_from(v: f64) -> RtiResult<Self> {
+                if v.is_nan() {
+                    return Err(RtiError::new(ExceptionKind::$invalid, concat!($what, " cannot be NaN")));
+                }
+                Ok($ty::Float64(v))
             }
         }
     };
 }
 
-common_impls!(LogicalTime);
-common_impls!(LogicalTimeInterval);
+common_impls!(LogicalTime, InvalidLogicalTime, "a logical time");
+common_impls!(LogicalTimeInterval, InvalidLogicalTimeInterval, "a logical time interval");
 
 impl LogicalTime {
     /// True if this is the initial time of its representation.
@@ -437,6 +458,22 @@ mod tests {
             LogicalTime::Integer64(3).distance(LogicalTime::Integer64(10)).unwrap(),
             LogicalTimeInterval::Integer64(7)
         );
+    }
+
+    #[test]
+    fn conversions_refuse_nan_without_panicking() {
+        assert_eq!(LogicalTime::try_from(12.5), Ok(LogicalTime::Float64(12.5)));
+        assert_eq!(LogicalTimeInterval::try_from(-0.25), Ok(LogicalTimeInterval::Float64(-0.25)));
+        // What the decoders accept, the conversions accept: only NaN is refused.
+        assert_eq!(LogicalTime::try_from(f64::INFINITY), Ok(LogicalTime::Float64(f64::INFINITY)));
+        let time = LogicalTime::try_from(f64::NAN).unwrap_err();
+        assert_eq!(time.kind, ExceptionKind::InvalidLogicalTime);
+        assert_eq!(time.message, "a logical time cannot be NaN");
+        let interval = LogicalTimeInterval::try_from(-f64::NAN).unwrap_err();
+        assert_eq!(interval.kind, ExceptionKind::InvalidLogicalTimeInterval);
+        assert_eq!(interval.message, "a logical time interval cannot be NaN");
+        assert_eq!(LogicalTime::from(-3), LogicalTime::Integer64(-3));
+        assert_eq!(LogicalTimeInterval::from(4), LogicalTimeInterval::Integer64(4));
     }
 
     #[test]

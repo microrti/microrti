@@ -137,7 +137,8 @@ impl<R: LocalRti> RtiLink for LocalLink<R> {
     }
 
     fn next_callback(&self, timeout: Option<Duration>) -> Result<Option<LinkCallback>, LinkError> {
-        let deadline = timeout.map(|timeout| Instant::now() + timeout);
+        // A timeout too long to be represented has no end.
+        let deadline = timeout.and_then(|timeout| Instant::now().checked_add(timeout));
         let mut hub = self.inner.lock();
         loop {
             if !hub.sessions.contains_key(&self.connection) {
@@ -212,5 +213,44 @@ impl<R: LocalRti> RtiLink for LocalLink<R> {
 impl<R: LocalRti> Drop for LocalLink<R> {
     fn drop(&mut self) {
         self.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use microrti_proto::callback_request::CallbackRequest as WireCallback;
+    use microrti_proto::{CallbackRequest, FederationSaved};
+
+    use super::*;
+
+    /// An RTI that queues one Federation Saved callback per connection.
+    struct OneCallback;
+
+    impl LocalRti for OneCallback {
+        fn open_connection(&mut self) -> u64 {
+            1
+        }
+
+        fn call(&mut self, _: u64, _: CallRequest) -> CallResponse {
+            CallResponse::default()
+        }
+
+        fn take_callbacks(&mut self, _: u64) -> Vec<CallbackRequest> {
+            let saved = WireCallback::FederationSaved(FederationSaved {});
+            vec![CallbackRequest { callback_request: Some(saved) }]
+        }
+
+        fn close_connection(&mut self, _: u64) {}
+    }
+
+    #[test]
+    fn a_timeout_too_long_to_be_represented_waits_without_end() {
+        // `Instant::now() + Duration::MAX` overflows: it used to panic.
+        let link = LocalRtiHub::new(OneCallback).link();
+        let callback = link.next_callback(Some(Duration::MAX)).unwrap().unwrap();
+        assert_eq!(callback.id, 1);
+        assert!(link.next_callback(Some(Duration::ZERO)).unwrap().is_some());
+        link.close();
+        assert_eq!(link.next_callback(Some(Duration::MAX)), Err(LinkError::Closed));
     }
 }

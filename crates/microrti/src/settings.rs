@@ -73,6 +73,7 @@ const SERVER_STRING_KEYS: [&str; 10] = [
 
 /// A RID that cannot be used.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum SettingsError {
     /// A file named by the RID or on the command line cannot be read.
     #[error("cannot read {}: {reason}", .path.display())]

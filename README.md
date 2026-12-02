@@ -165,7 +165,10 @@ fn main() -> RtiResult<()> {
 Every service a federate invokes is one blocking method of `RtiAmbassador`, named after its Federate
 Protocol message; callbacks arrive through the `FederateAmbassador` trait or, as here, as values of the
 `Callback` enum. `chat` (`crates/microrti-examples/src/bin/chat.rs`) is the same federate grown up:
-object instances for the participants, both callback models, a clean exit on Ctrl-C.
+object instances for the participants, both callback models, a clean exit on Ctrl-C. Beyond the services
+of the standard, the library can end a connection at any moment (`RtiAmbassador::close`), bound the wait
+for the RTI (`RtiAmbassador::with_call_timeout`) and tell how many callbacks an evocation delivered
+(`evoke_callback_counted`); the documentation of the crate lists these extensions.
 
 ## State of the implementation
 

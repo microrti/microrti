@@ -96,6 +96,18 @@ fn not_connected_outranks_a_module_file_that_cannot_be_read() {
     }
     let error = rti.join_federation_execution_with_modules("Chef", "Lunch", &modules).unwrap_err();
     assert_eq!(error.kind, ExceptionKind::CouldNotOpenFOM);
+
+    // Neither the FOM module nor the MIM can be read: 4.5.5 ranks the MIM (i) above the FOM module (e).
+    let mim = FomModule::file(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/no-such-mim.xml"));
+    let errors = [
+        rti.create_federation_execution_with_mim("Lunch", &modules, &mim).unwrap_err(),
+        rti.create_federation_execution_with_mim_and_time("Lunch", &modules, &mim, "HLAfloat64Time")
+            .unwrap_err(),
+    ];
+    for error in errors {
+        assert_eq!(error.kind, ExceptionKind::CouldNotOpenMIM, "{error}");
+        assert!(error.message.contains("no-such-mim.xml"), "{error}");
+    }
     assert_eq!(link.requests().iter().map(request_name).collect::<Vec<_>>(), ["ConnectRequest"]);
 }
 
@@ -241,6 +253,152 @@ fn callback_model_values_outside_the_standard_are_unsupported() {
     assert_eq!(CallbackModel::try_from(1).unwrap(), CallbackModel::Immediate);
     assert_eq!(CallbackModel::try_from(2).unwrap_err().kind, ExceptionKind::UnsupportedCallbackModel);
     assert_eq!(CallbackModel::ALL, [CallbackModel::Evoked, CallbackModel::Immediate]);
+}
+
+/// Checks the conversions of one enumeration against the protobuf numbers, written independently of
+/// the code under test, and the exception that refuses any other number.
+fn check_numbers<E>(expected: &[(E, i32)], all: &[E], to_i32: fn(E) -> i32, invalid: ExceptionKind)
+where
+    E: Copy + PartialEq + std::fmt::Debug + TryFrom<i32, Error = RtiError>,
+{
+    assert_eq!(all, expected.iter().map(|(value, _)| *value).collect::<Vec<_>>());
+    for (position, (value, number)) in expected.iter().enumerate() {
+        assert_eq!(to_i32(*value), *number, "{value:?}");
+        assert_eq!(*number, position as i32, "{value:?}: the number is the position in ALL");
+        assert_eq!(E::try_from(*number), Ok(*value));
+    }
+    let name = std::any::type_name::<E>().rsplit("::").next().unwrap();
+    for number in [-1, expected.len() as i32, i32::MAX, i32::MIN] {
+        let error = E::try_from(number).unwrap_err();
+        assert_eq!(error.kind, invalid, "{name} {number}");
+        assert_eq!(error.message, format!("no value of {name} has the number {number}"));
+    }
+}
+
+#[test]
+fn every_enumeration_converts_to_and_from_its_protocol_number() {
+    use ExceptionKind::{
+        CouldNotDecode, InvalidOrderType, InvalidResignAction, InvalidServiceGroup, UnsupportedCallbackModel,
+    };
+    use proto::{
+        AdditionalSettingsResultCode as PA, CallbackModel as PC, OrderType as PO, ResignAction as PR,
+        RestoreFailureReason as PRF, RestoreStatus as PRS, SaveFailureReason as PSF, SaveStatus as PSS,
+        ServiceGroup as PG, SynchronizationPointFailureReason as PY,
+    };
+    // The number usable in a constant expression, as a binding to another language may need.
+    const IMMEDIATE: i32 = CallbackModel::Immediate.to_i32();
+    assert_eq!(IMMEDIATE, 1);
+
+    use CallbackModel as C;
+    let expected = [(C::Evoked, PC::Evoked as i32), (C::Immediate, PC::Immediate as i32)];
+    check_numbers(&expected, C::ALL, C::to_i32, UnsupportedCallbackModel);
+
+    use AdditionalSettingsResultCode as A;
+    let expected = [
+        (A::SettingsIgnored, PA::SettingsIgnored as i32),
+        (A::SettingsFailedToParse, PA::SettingsFailedToParse as i32),
+        (A::SettingsApplied, PA::SettingsApplied as i32),
+    ];
+    check_numbers(&expected, A::ALL, A::to_i32, CouldNotDecode);
+
+    use ResignAction as R;
+    let expected = [
+        (R::UnconditionallyDivestAttributes, PR::UnconditionallyDivestAttributes as i32),
+        (R::DeleteObjects, PR::DeleteObjects as i32),
+        (R::CancelPendingOwnershipAcquisitions, PR::CancelPendingOwnershipAcquisitions as i32),
+        (R::DeleteObjectsThenDivest, PR::DeleteObjectsThenDivest as i32),
+        (R::CancelThenDeleteThenDivest, PR::CancelThenDeleteThenDivest as i32),
+        (R::NoAction, PR::NoAction as i32),
+    ];
+    check_numbers(&expected, R::ALL, R::to_i32, InvalidResignAction);
+
+    use SynchronizationPointFailureReason as Y;
+    let expected = [
+        (Y::SynchronizationPointLabelNotUnique, PY::SynchronizationPointLabelNotUnique as i32),
+        (Y::SynchronizationSetMemberNotJoined, PY::SynchronizationSetMemberNotJoined as i32),
+    ];
+    check_numbers(&expected, Y::ALL, Y::to_i32, CouldNotDecode);
+
+    use SaveFailureReason as SF;
+    let expected = [
+        (SF::RtiUnableToSave, PSF::RtiUnableToSave as i32),
+        (SF::FederateReportedFailureDuringSave, PSF::FederateReportedFailureDuringSave as i32),
+        (SF::FederateResignedDuringSave, PSF::FederateResignedDuringSave as i32),
+        (SF::RtiDetectedFailureDuringSave, PSF::RtiDetectedFailureDuringSave as i32),
+        (SF::SaveTimeCannotBeHonored, PSF::SaveTimeCannotBeHonored as i32),
+        (SF::SaveAborted, PSF::SaveAborted as i32),
+    ];
+    check_numbers(&expected, SF::ALL, SF::to_i32, CouldNotDecode);
+
+    use RestoreFailureReason as RF;
+    let expected = [
+        (RF::RtiUnableToRestore, PRF::RtiUnableToRestore as i32),
+        (RF::FederateReportedFailureDuringRestore, PRF::FederateReportedFailureDuringRestore as i32),
+        (RF::FederateResignedDuringRestore, PRF::FederateResignedDuringRestore as i32),
+        (RF::RtiDetectedFailureDuringRestore, PRF::RtiDetectedFailureDuringRestore as i32),
+        (RF::RestoreAborted, PRF::RestoreAborted as i32),
+    ];
+    check_numbers(&expected, RF::ALL, RF::to_i32, CouldNotDecode);
+
+    use SaveStatus as SS;
+    let expected = [
+        (SS::NoSaveInProgress, PSS::NoSaveInProgress as i32),
+        (SS::FederateInstructedToSave, PSS::FederateInstructedToSave as i32),
+        (SS::FederateSaving, PSS::FederateSaving as i32),
+        (SS::FederateWaitingForFederationToSave, PSS::FederateWaitingForFederationToSave as i32),
+    ];
+    check_numbers(&expected, SS::ALL, SS::to_i32, CouldNotDecode);
+
+    use RestoreStatus as RS;
+    let expected = [
+        (RS::NoRestoreInProgress, PRS::NoRestoreInProgress as i32),
+        (RS::FederateRestoreRequestPending, PRS::FederateRestoreRequestPending as i32),
+        (RS::FederateWaitingForRestoreToBegin, PRS::FederateWaitingForRestoreToBegin as i32),
+        (RS::FederatePreparedToRestore, PRS::FederatePreparedToRestore as i32),
+        (RS::FederateRestoring, PRS::FederateRestoring as i32),
+        (RS::FederateWaitingForFederationToRestore, PRS::FederateWaitingForFederationToRestore as i32),
+    ];
+    check_numbers(&expected, RS::ALL, RS::to_i32, CouldNotDecode);
+
+    use OrderType as O;
+    let expected = [(O::Receive, PO::Receive as i32), (O::Timestamp, PO::Timestamp as i32)];
+    check_numbers(&expected, O::ALL, O::to_i32, InvalidOrderType);
+
+    use ServiceGroup as G;
+    let expected = [
+        (G::FederationManagement, PG::FederationManagement as i32),
+        (G::DeclarationManagement, PG::DeclarationManagement as i32),
+        (G::ObjectManagement, PG::ObjectManagement as i32),
+        (G::OwnershipManagement, PG::OwnershipManagement as i32),
+        (G::TimeManagement, PG::TimeManagement as i32),
+        (G::DataDistributionManagement, PG::DataDistributionManagement as i32),
+        (G::SupportServices, PG::SupportServices as i32),
+    ];
+    check_numbers(&expected, G::ALL, G::to_i32, InvalidServiceGroup);
+}
+
+#[test]
+fn an_unknown_enumeration_number_from_the_rti_is_a_malformed_message() {
+    // A number the RTI sends is not an argument of the federate: the fault is the RTI's, whatever the
+    // exception `try_from` raises for the same number taken from elsewhere.
+    let h = Harness::joined();
+    h.link.push_reply(Reply::GetAutomaticResignDirectiveResponse(
+        proto::GetAutomaticResignDirectiveResponse { result: 6 },
+    ));
+    let error = h.rti.get_automatic_resign_directive().unwrap_err();
+    assert_eq!(error.kind, ExceptionKind::RTIinternalError);
+    assert_eq!(error.message, "malformed message from the RTI: no value of ResignAction has the number 6");
+    h.link.push_reply(Reply::GetOrderTypeResponse(proto::GetOrderTypeResponse { result: -1 }));
+    let error = h.rti.get_order_type("HLAreliable").unwrap_err();
+    assert_eq!(
+        (error.kind, error.message.as_str()),
+        (
+            ExceptionKind::RTIinternalError,
+            "malformed message from the RTI: no value of OrderType has the number -1"
+        )
+    );
+    h.link.push_reply(Reply::GetOrderTypeResponse(proto::GetOrderTypeResponse { result: 1 }));
+    assert_eq!(h.rti.get_order_type("HLAtimestamp"), Ok(OrderType::Timestamp));
 }
 
 #[test]
@@ -747,6 +905,44 @@ fn link_failures_map_to_rti_internal_error_or_not_connected() {
     h.link.push_failure(LinkError::Lost("gone".to_owned()));
     h.rti.disconnect().unwrap();
     assert!(!h.rti.is_connected());
+}
+
+/// Everything a handle does, through the trait alone.
+fn check_handle<H: Handle>(type_name: &str) -> H {
+    assert_eq!(H::TYPE_NAME, type_name);
+    let handle = H::from_encoded(vec![0x0a, 0xff]);
+    assert_eq!(Handle::encode(&handle), Bytes::from_static(&[0x0a, 0xff]));
+    assert_eq!(Handle::as_bytes(&handle), [0x0a, 0xff]);
+    assert_eq!(handle.as_ref(), [0x0a, 0xff]);
+    assert_eq!(Handle::encoded_length(&handle), 2);
+    assert_eq!(handle.to_string(), "0aff");
+    assert_eq!(format!("{handle:?}"), format!("{type_name}(0aff)"));
+    assert_eq!(<H as Handle>::decode(&[0x0a, 0xff]), Ok(handle.clone()));
+    let empty = <H as Handle>::decode(&[]).unwrap_err();
+    assert_eq!(empty.kind, ExceptionKind::CouldNotDecode, "{type_name}");
+    assert!(empty.message.contains(type_name), "{empty}");
+    assert!(H::from_encoded(vec![0x0a]) < handle && handle < H::from_encoded(vec![0x0b]));
+    handle
+}
+
+#[test]
+fn the_ten_handle_types_share_the_handle_trait() {
+    check_handle::<FederateHandle>("FederateHandle");
+    check_handle::<ObjectClassHandle>("ObjectClassHandle");
+    check_handle::<AttributeHandle>("AttributeHandle");
+    check_handle::<InteractionClassHandle>("InteractionClassHandle");
+    check_handle::<ParameterHandle>("ParameterHandle");
+    check_handle::<ObjectInstanceHandle>("ObjectInstanceHandle");
+    check_handle::<DimensionHandle>("DimensionHandle");
+    check_handle::<RegionHandle>("RegionHandle");
+    check_handle::<TransportationTypeHandle>("TransportationTypeHandle");
+    let retraction = check_handle::<MessageRetractionHandle>("MessageRetractionHandle");
+    // The trait and the methods of the type are the same operations.
+    assert_eq!(retraction.encode(), Handle::encode(&retraction));
+    fn thread_safe<H: Handle>(handle: H) -> H {
+        std::thread::spawn(move || handle).join().unwrap()
+    }
+    assert_eq!(thread_safe(retraction.clone()), retraction);
 }
 
 #[test]

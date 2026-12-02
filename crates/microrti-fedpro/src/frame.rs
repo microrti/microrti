@@ -283,6 +283,7 @@ impl std::fmt::Display for ResumeStatus {
 
 /// Why bytes are not a valid message ("incorrect format" in 12.13.4.7).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum FrameError {
     /// The packet size field is smaller than the header itself.
     #[error("packet size {0} is smaller than the 24-byte header")]

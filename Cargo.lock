@@ -758,6 +758,7 @@ dependencies = [
  "microrti-fedpro",
  "microrti-proto",
  "thiserror",
+ "tokio",
  "tracing",
 ]
 

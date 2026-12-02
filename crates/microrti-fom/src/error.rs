@@ -36,6 +36,7 @@ impl fmt::Display for ModuleRole {
 /// * `Inconsistent`: valid modules that cannot be combined with the current FDD or with each other
 ///   (the rejection rules of 4.1.4.1, classes left without a full definition, unresolved references).
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum FomError {
     /// The module could not be located or opened.
     #[error("could not open {role} '{designator}': {reason}")]

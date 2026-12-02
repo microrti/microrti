@@ -2,6 +2,8 @@
 //!
 //! [`MockLink`] records every request, answers from a script (or with a plausible default response of the
 //! right alternative), lets a test inject callback requests and faults, and records the callback responses.
+//! [`Callback::encode`](crate::Callback::encode), also part of this feature, makes the callback request
+//! of a [`Callback`](crate::Callback) value for [`MockLink::push_raw_callback`].
 //!
 //! ```
 //! use microrti_client::testing::MockLink;
@@ -39,6 +41,7 @@ enum Step {
     Reply(Reply),
     Raw(proto::CallResponse),
     Fail(LinkError),
+    NoReply,
 }
 
 struct Inner {
@@ -54,8 +57,9 @@ struct Inner {
 /// A scripted in-memory [`RtiLink`].
 ///
 /// A call is answered, in this order of preference, by the oldest scripted step ([`MockLink::push_reply`],
-/// [`MockLink::push_exception`], [`MockLink::push_failure`]), by the responder ([`MockLink::set_responder`]),
-/// or by [`default_reply`]. The responder runs without any lock held, so calls from several threads overlap.
+/// [`MockLink::push_exception`], [`MockLink::push_failure`], [`MockLink::push_no_reply`]), by the responder
+/// ([`MockLink::set_responder`]), or by [`default_reply`]. The responder runs without any lock held, so
+/// calls from several threads overlap.
 pub struct MockLink {
     inner: Mutex<Inner>,
     changed: Condvar,
@@ -106,6 +110,12 @@ impl MockLink {
         self.lock().script.push_back(Step::Fail(error));
     }
 
+    /// Scripts no response at all for the next unscripted call: [`RtiLink::call`] waits until the link is
+    /// closed or lost, [`RtiLink::call_timeout`] gives up at its timeout. The request is recorded.
+    pub fn push_no_reply(&self) {
+        self.lock().script.push_back(Step::NoReply);
+    }
+
     /// Installs the function that answers calls once the script is empty.
     pub fn set_responder(&self, responder: impl Fn(&Call) -> Option<Reply> + Send + Sync + 'static) {
         self.lock().responder = Some(Arc::new(responder));
@@ -151,17 +161,22 @@ impl MockLink {
         self.lock().responses.clone()
     }
 
-    /// Waits until at least `count` callback responses have arrived. Returns false on timeout.
+    /// Waits until at least `count` callback responses have arrived. Returns false on timeout; a timeout too
+    /// long to be represented has no end.
     pub fn wait_for_callback_responses(&self, count: usize, timeout: Duration) -> bool {
-        let deadline = Instant::now() + timeout;
+        let deadline = Instant::now().checked_add(timeout);
         let mut inner = self.lock();
         while inner.responses.len() < count {
-            let now = Instant::now();
-            if now >= deadline {
-                return false;
-            }
-            inner =
-                self.changed.wait_timeout(inner, deadline - now).unwrap_or_else(PoisonError::into_inner).0;
+            inner = match deadline {
+                Some(deadline) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return false;
+                    }
+                    self.changed.wait_timeout(inner, deadline - now).unwrap_or_else(PoisonError::into_inner).0
+                }
+                None => self.changed.wait(inner).unwrap_or_else(PoisonError::into_inner),
+            };
         }
         true
     }
@@ -192,8 +207,13 @@ impl std::fmt::Debug for MockLink {
     }
 }
 
-impl RtiLink for MockLink {
-    fn call(&self, request: proto::CallRequest) -> Result<proto::CallResponse, LinkError> {
+impl MockLink {
+    /// One call; `timeout` bounds the wait of a call scripted without a response (`None`: no bound).
+    fn exchange(
+        &self,
+        request: proto::CallRequest,
+        timeout: Option<Duration>,
+    ) -> Result<Option<proto::CallResponse>, LinkError> {
         let Some(request) = request.call_request else {
             return Err(LinkError::Failed("call request without an alternative".to_owned()));
         };
@@ -209,17 +229,60 @@ impl RtiLink for MockLink {
         };
         let reply = match step {
             Some(Step::Fail(error)) => return Err(error),
-            Some(Step::Raw(response)) => return Ok(response),
+            Some(Step::Raw(response)) => return Ok(Some(response)),
             Some(Step::Reply(reply)) => reply,
+            Some(Step::NoReply) => return self.wait_for_the_end(timeout),
             None => {
                 responder.and_then(|responder| responder(&request)).unwrap_or_else(|| default_reply(&request))
             }
         };
-        Ok(proto::CallResponse { call_response: Some(reply) })
+        Ok(Some(proto::CallResponse { call_response: Some(reply) }))
+    }
+
+    /// A call without a response: waits until the link is closed or lost, or until `timeout`.
+    fn wait_for_the_end(&self, timeout: Option<Duration>) -> Result<Option<proto::CallResponse>, LinkError> {
+        let deadline = timeout.and_then(|timeout| Instant::now().checked_add(timeout));
+        let mut inner = self.lock();
+        loop {
+            match &inner.state {
+                LinkState::Open => {}
+                LinkState::Closed => return Err(LinkError::Closed),
+                LinkState::Lost(reason) => return Err(LinkError::Lost(reason.clone())),
+            }
+            inner = match deadline {
+                None => self.changed.wait(inner).unwrap_or_else(PoisonError::into_inner),
+                Some(deadline) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return Ok(None);
+                    }
+                    self.changed.wait_timeout(inner, deadline - now).unwrap_or_else(PoisonError::into_inner).0
+                }
+            };
+        }
+    }
+}
+
+impl RtiLink for MockLink {
+    fn call(&self, request: proto::CallRequest) -> Result<proto::CallResponse, LinkError> {
+        match self.exchange(request, None)? {
+            Some(response) => Ok(response),
+            // Without a time limit only the end of the link ends the wait.
+            None => Err(LinkError::Closed),
+        }
+    }
+
+    fn call_timeout(
+        &self,
+        request: proto::CallRequest,
+        timeout: Duration,
+    ) -> Result<Option<proto::CallResponse>, LinkError> {
+        self.exchange(request, Some(timeout))
     }
 
     fn next_callback(&self, timeout: Option<Duration>) -> Result<Option<LinkCallback>, LinkError> {
-        let deadline = timeout.map(|timeout| Instant::now() + timeout);
+        // A timeout too long to be represented has no end.
+        let deadline = timeout.and_then(|timeout| Instant::now().checked_add(timeout));
         let mut inner = self.lock();
         loop {
             if inner.state == LinkState::Closed {

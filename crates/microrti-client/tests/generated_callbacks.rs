@@ -1219,6 +1219,37 @@ fn every_callback_request_alternative_decodes_into_its_callback() {
     assert_eq!(covered, (0..ALTERNATIVES).collect::<BTreeSet<usize>>());
 }
 
+/// The samples whose protobuf form lists the elements of a set out of order (the federation executions,
+/// the conveyed regions and their dimensions), to check that decoding sorts them: encoding gives them
+/// sorted.
+const UNSORTED_SAMPLES: [&str; 5] = [
+    "ReportFederationExecutions",
+    "ReflectAttributeValues",
+    "ReflectAttributeValuesWithTime",
+    "ReceiveInteraction",
+    "ReceiveInteractionWithTime",
+];
+
+#[test]
+fn every_callback_encodes_into_the_message_it_decodes_from() {
+    let mut covered = BTreeSet::new();
+    for (wire, expected) in samples() {
+        covered.insert(ordinal(&wire));
+        let name = expected.name();
+        let encoded = expected.encode();
+        assert_eq!(Callback::decode(&encoded, Some(TimeKind::Float64)).unwrap(), expected, "{name}");
+        let request = proto::CallbackRequest { callback_request: Some(wire) };
+        if UNSORTED_SAMPLES.contains(&name) {
+            assert_ne!(encoded, request, "{name}: the sample is in order, take it off UNSORTED_SAMPLES");
+            let decoded = Callback::decode(&request, Some(TimeKind::Float64)).unwrap();
+            assert_eq!(decoded.encode(), encoded, "{name}");
+        } else {
+            assert_eq!(encoded, request, "{name}");
+        }
+    }
+    assert_eq!(covered, (0..ALTERNATIVES).collect::<BTreeSet<usize>>());
+}
+
 /// The callbacks in an order a federate can live through: the one that ends the membership and the one
 /// that ends the connection come last.
 fn delivery_order() -> Vec<(WireCallback, Callback)> {

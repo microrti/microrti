@@ -17,10 +17,13 @@
 //! | `embedded` | `embedded` | an RTI inside the federate's process, shared by any number of ambassadors |
 //! | `test-util` | `testing` | a scripted in-memory link for tests |
 //!
-//! Handles are opaque byte strings ([`ObjectClassHandle`] and friends), sets and maps are standard
-//! collections, logical times are [`LogicalTime`] / [`LogicalTimeInterval`] values in the representation
-//! of the joined federation execution ([`RtiAmbassador::time_kind`]). Every service returns
-//! [`RtiResult`]; the error names the standard exception ([`ExceptionKind`]).
+//! Handles are opaque byte strings ([`ObjectClassHandle`] and friends, with the common trait [`Handle`]),
+//! sets and maps are standard collections, logical times are [`LogicalTime`] / [`LogicalTimeInterval`]
+//! values in the representation of the joined federation execution ([`RtiAmbassador::time_kind`]). Every
+//! service returns [`RtiResult`]; the error names the standard exception ([`ExceptionKind`]). The
+//! enumerations ([`ResignAction`], [`OrderType`] and the others) convert to and from the numbers the
+//! Federate Protocol carries (`to_i32`, `TryFrom<i32>`), for bindings to other languages and for values
+//! read from files.
 //!
 //! Both callback models are implemented here, as 12.13.3.2 requires of a Federate Protocol client:
 //! with [`CallbackModel::Evoked`] callbacks wait for [`RtiAmbassador::evoke_callback`] or
@@ -48,7 +51,22 @@
 //!   raises it for any other value taken from outside, such as a configuration file.
 //!
 //! A service needs a connection before its arguments are encoded: without one, `NotConnected` comes
-//! before the `CouldNotOpenFOM` or `CouldNotOpenMIM` of a module file that cannot be read (1.6).
+//! before the `CouldNotOpenFOM` or `CouldNotOpenMIM` of a module file that cannot be read (1.6). Of a
+//! MIM and a FOM module that both cannot be read, the MIM is reported (4.5.5).
+//!
+//! # Extensions of the library
+//!
+//! These are not services of the standard; the documentation of each says so.
+//!
+//! * [`RtiAmbassador::close`] ends the connection without Disconnect, whatever the state of the federate,
+//!   also from inside a callback: the RTI resigns a federate still joined as a lost one (4.1.6).
+//! * [`RtiAmbassador::with_call_timeout`] gives a handle whose services wait at most a given time for the
+//!   RTI; [`is_call_timeout`] recognizes the error of a service given up.
+//! * [`RtiAmbassador::evoke_callback_counted`] and [`RtiAmbassador::evoke_multiple_callbacks_counted`]
+//!   tell how many callbacks they delivered ([`EvokeOutcome`]).
+//! * The trait [`Handle`] gathers what the ten handle types have in common.
+//! * With the feature `test-util`, `Callback::encode` makes the callback request message of a
+//!   [`Callback`], the inverse of [`Callback::decode`].
 //!
 //! # Generated code
 //!
@@ -114,6 +132,8 @@ mod ambassador;
 mod callback;
 #[cfg(feature = "embedded")]
 pub mod embedded;
+#[cfg(feature = "test-util")]
+mod encode;
 mod federate;
 #[cfg(feature = "fedpro")]
 pub mod fedpro;
@@ -126,13 +146,14 @@ pub mod testing;
 mod types;
 mod wire;
 
-pub use ambassador::{RtiAmbassador, WeakRtiAmbassador};
+pub use ambassador::{EvokeOutcome, RtiAmbassador, WeakRtiAmbassador, is_call_timeout};
 pub use bytes::Bytes;
 pub use callback::{Callback, FederateAmbassador};
 pub use federate::{CallbackFn, CallbackResult, FederateInternalError, NullFederateAmbassador};
 pub use handles::{
-    AttributeHandle, DimensionHandle, FederateHandle, InteractionClassHandle, MessageRetractionHandle,
-    ObjectClassHandle, ObjectInstanceHandle, ParameterHandle, RegionHandle, TransportationTypeHandle,
+    AttributeHandle, DimensionHandle, FederateHandle, Handle, InteractionClassHandle,
+    MessageRetractionHandle, ObjectClassHandle, ObjectInstanceHandle, ParameterHandle, RegionHandle,
+    TransportationTypeHandle,
 };
 pub use link::{
     ConfigurationUsage, Connectors, LinkCallback, LinkError, LinkFactory, LinkState, RtiLink,

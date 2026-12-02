@@ -5,6 +5,9 @@
 //! Connect, Disconnect, Join Federation Execution and Resign Federation Execution are in
 //! `ambassador.rs`; Evoke Callback, Evoke Multiple Callbacks, Enable Callbacks and Disable
 //! Callbacks have no message (12.13.3.2) and are there too.
+//!
+//! The arguments are encoded in the order of the request fields, but a MIM first: when both the MIM
+//! and a FOM module cannot be read, 4.5.5 ranks `CouldNotOpenMIM` above `CouldNotOpenFOM` (1.6).
 
 use std::collections::BTreeSet;
 
@@ -79,9 +82,9 @@ impl RtiAmbassador {
             mim_module: &FomModule,
         ) -> ();
         CreateFederationExecutionWithMimRequest {
+            mim_module: Mim(mim_module),
             federation_name: federation_name,
             fom_modules: fom_modules,
-            mim_module: Mim(mim_module),
         } => CreateFederationExecutionWithMimResponse
     }
 
@@ -94,9 +97,9 @@ impl RtiAmbassador {
             logical_time_implementation_name: &str,
         ) -> ();
         CreateFederationExecutionWithMimAndTimeRequest {
+            mim_module: Mim(mim_module),
             federation_name: federation_name,
             fom_modules: fom_modules,
-            mim_module: Mim(mim_module),
             logical_time_implementation_name: logical_time_implementation_name,
         } => CreateFederationExecutionWithMimAndTimeResponse
     }
