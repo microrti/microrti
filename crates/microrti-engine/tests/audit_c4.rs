@@ -519,7 +519,7 @@ where
         CouldNotOpenFOM,
     );
     if R::SET {
-        // At least one FOM module shall be supplied (4.5).
+        // Create needs one FOM module or more (4.5).
         raise(&mut raised, &conn, R::build("G", vec![], our_mim(), NO_TIME), CouldNotOpenFOM);
     }
     raise(

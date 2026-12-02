@@ -237,7 +237,7 @@ fn module_set(modules: Option<FomModuleSet>) -> Vec<FomModule> {
 /// Checks in the precedence of 4.5.5: unauthorized; the federation execution exists already; the MIM
 /// (could not open, error reading, invalid, designator is `HLAstandardMIM`); the FOM modules (could not
 /// open, error reading, invalid, inconsistent, each over all modules); the logical time implementation.
-/// At least one FOM module shall be supplied: an empty set is answered with `CouldNotOpenFOM`. A module
+/// Create needs one FOM module or more (4.5): an empty set is answered with `CouldNotOpenFOM`. A module
 /// named by URL has the content its host read ([`fom_urls_to_read`]).
 fn create(
     ctx: &mut Ctx<'_>,
