@@ -51,7 +51,22 @@
 //!   raises it for any other value taken from outside, such as a configuration file.
 //!
 //! A service needs a connection before its arguments are encoded: without one, `NotConnected` comes
-//! before the `CouldNotOpenFOM` or `CouldNotOpenMIM` of a module file that cannot be read (1.6).
+//! before the `CouldNotOpenFOM` or `CouldNotOpenMIM` of a module file that cannot be read (1.6). Of a
+//! MIM and a FOM module that both cannot be read, the MIM is reported (4.5.5).
+//!
+//! # Extensions of the library
+//!
+//! These are not services of the standard; the documentation of each says so.
+//!
+//! * [`RtiAmbassador::close`] ends the connection without Disconnect, whatever the state of the federate,
+//!   also from inside a callback: the RTI resigns a federate still joined as a lost one (4.1.6).
+//! * [`RtiAmbassador::with_call_timeout`] gives a handle whose services wait at most a given time for the
+//!   RTI; [`is_call_timeout`] recognizes the error of a service given up.
+//! * [`RtiAmbassador::evoke_callback_counted`] and [`RtiAmbassador::evoke_multiple_callbacks_counted`]
+//!   tell how many callbacks they delivered ([`EvokeOutcome`]).
+//! * The trait [`Handle`] gathers what the ten handle types have in common.
+//! * With the feature `test-util`, `Callback::encode` makes the callback request message of a
+//!   [`Callback`], the inverse of [`Callback::decode`].
 //!
 //! # Generated code
 //!
