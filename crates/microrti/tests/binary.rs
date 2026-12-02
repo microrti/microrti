@@ -223,6 +223,19 @@ fn check_config_shows_the_directory_of_modules_named_by_url() {
         directory.display()
     );
     assert!(stdout(&output).contains(&effective), "{}", stdout(&output));
+    // An empty value in a RID would offer the directory of the file: refused, by check-config and the
+    // start alike.
+    let empty = TempFile::new(
+        "empty-urls.toml",
+        "fom_url_directory = \"\"\n[[listener]]\ntransport = \"tcp\"\naddress = \"127.0.0.1:0\"\n",
+    );
+    for command in [&["check-config"][..], &[]] {
+        let output = microrti(&[command, &["--config", empty.path.to_str().unwrap()][..]].concat());
+        let message = stderr(&output);
+        assert_eq!(output.status.code(), Some(2), "{command:?}: {message}");
+        assert!(message.contains("invalid setting `fom_url_directory`: the value is empty"), "{message}");
+        assert!(stdout(&output).is_empty(), "{command:?}: no settings shown, no listener announced");
+    }
 
     let missing = format!("{sources}/no-such-directory");
     let file = format!("{sources}/main.rs");

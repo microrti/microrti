@@ -441,7 +441,11 @@ impl Rid {
             anchor(&mut rid.tls_private_key);
             anchor(&mut rid.service_report_directory);
             anchor(&mut rid.save_directory);
-            anchor(&mut rid.fom_url_directory);
+            // An empty value stays empty, and is refused: anchored, it would offer the directory of the
+            // RID, which often holds a password file or a private key.
+            if rid.fom_url_directory.as_ref().is_some_and(|directory| !directory.as_os_str().is_empty()) {
+                anchor(&mut rid.fom_url_directory);
+            }
             anchor(&mut rid.authorization.password_file);
         }
         Ok(rid)
@@ -880,9 +884,16 @@ impl ServerSettings {
 
     /// The policy of the engine for FOM modules and MIMs named by URL that `fom_url_directory` gives:
     /// the files of that directory, every symbolic link of its path resolved now, or none. An error when
-    /// the directory does not exist or is not a directory.
+    /// the value is empty, or the directory does not exist or is not a directory.
     pub fn fom_url_policy(&self) -> Result<FomUrlPolicy, SettingsError> {
         let Some(directory) = &self.fom_url_directory else { return Ok(FomUrlPolicy::refused()) };
+        if directory.as_os_str().is_empty() {
+            return Err(invalid(
+                "fom_url_directory",
+                "the value is empty: name a directory, or leave the key out so that modules named by URL \
+                 are refused",
+            ));
+        }
         FomUrlPolicy::directory(directory).map_err(|error| {
             invalid(
                 "fom_url_directory",
@@ -1557,6 +1568,17 @@ mod tests {
         assert_invalid(&missing, "fom_url_directory", "is not a directory the RTI can use");
         let file = format!("fom_url_directory = {}", quoted(&format!("{manifest}/Cargo.toml")));
         assert_invalid(&file, "fom_url_directory", "not a directory");
+        // Empty: refused, also in a RID file, where it is not made the directory of the file.
+        assert_invalid("fom_url_directory = \"\"", "fom_url_directory", "the value is empty");
+        let empty = TempFile::new("empty.toml", "fom_url_directory = \"\"\n");
+        assert_eq!(Rid::from_file(&empty.0).unwrap().fom_url_directory, Some(PathBuf::new()));
+        match ServerSettings::load(Some(&empty.0), Rid::default()) {
+            Err(SettingsError::Invalid { key, message }) => {
+                assert_eq!(key, "fom_url_directory");
+                assert!(message.starts_with("the value is empty"), "{message}");
+            }
+            other => panic!("an empty fom_url_directory in a RID file: {other:?}"),
+        }
         let unquoted = error_of("fom_url_directory = foms").to_string();
         assert!(unquoted.contains("written in quotes: fom_url_directory = \"foms\""), "{unquoted}");
     }

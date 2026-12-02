@@ -92,4 +92,15 @@ fn a_directory_policy_reads_the_files_of_its_directory_only() {
         ExceptionKind::CouldNotOpenMIM,
     );
     assert_eq!(e.message, refusal("MIM", "../fom/HLAstandardMIM-2025.xml"));
+    // The directory itself is no module: refused like a path outside, where an RTI that reads every
+    // path answers that it is not a regular file.
+    let directory = std::fs::canonicalize(repository_file("fom")).unwrap().display().to_string();
+    for url in [".", directory.as_str()] {
+        let e = conn.expect_exception(create("Directory", url_module(url)), ExceptionKind::CouldNotOpenFOM);
+        assert_eq!(e.message, refusal("FOM module", url));
+    }
+    rti.with_rti(|rti| rti.set_fom_url_policy(FomUrlPolicy::unrestricted()));
+    let e =
+        conn.expect_exception(create("Directory", url_module(&directory)), ExceptionKind::ErrorReadingFOM);
+    assert!(e.message.ends_with("not a regular file"), "{}", e.message);
 }

@@ -1,7 +1,8 @@
 //! End-to-end: FOM modules and MIMs named by URL (12.13.3.3 a) 1)), which the RTI would read on its own
 //! host. Without `fom_url_directory` the server reads none; with it, only the regular files inside that
 //! directory. Every refusal is `CouldNotOpenFOM` / `CouldNotOpenMIM` (4.5.5, 4.11.5) with one message,
-//! the same whether the file exists, cannot be read or does not exist, and without the directory in it.
+//! the same whether the file exists, cannot be read or does not exist, whatever the path names, and
+//! without the directory in it. The server imposes this on an engine the application built itself.
 //!
 //! The command line, `check-config` and the log of the binary are in `binary.rs`.
 #![cfg(unix)]
@@ -14,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use common::{Federate, TestRti};
-use microrti::{FomUrlPolicy, TransportKind};
+use microrti::{FomUrlPolicy, Rti, RtiConfig, RtiServer, ServerSettings, TransportKind};
 use microrti_client::{ExceptionKind, FomModule, RtiError};
 
 const RESTAURANT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fom/RestaurantFOMmodule-2025.xml");
@@ -175,6 +176,9 @@ impl Layout {
         symlink("../outside/Secret.xml", given.join("escape-secret.xml")).unwrap();
         symlink("../outside", given.join("escape-dir")).unwrap();
         symlink("/", given.join("root")).unwrap();
+        // Out to a sibling whose name begins like the directory's.
+        symlink("../foms-evil/Restaurant.xml", given.join("evil-link.xml")).unwrap();
+        symlink("../foms-evil", given.join("evil-dir")).unwrap();
         symlink("../foms/Restaurant.xml", outside.join("to-inside.xml")).unwrap();
         let canonical = fs::canonicalize(&given).unwrap();
         Layout { base, given, canonical }
@@ -238,7 +242,10 @@ fn with_fom_url_directory_the_server_reads_the_files_inside_it_only() {
         "escape.xml".to_owned(),
         "escape-dir/Restaurant.xml".to_owned(),
         "root/etc/hosts".to_owned(),
+        "evil-link.xml".to_owned(),
+        "evil-dir/Restaurant.xml".to_owned(),
         format!("{given}/escape.xml"),
+        format!("{canonical}/evil-link.xml"),
         // Not in the directory at all.
         "Missing.xml".to_owned(),
     ];
@@ -254,12 +261,34 @@ fn with_fom_url_directory_the_server_reads_the_files_inside_it_only() {
             assert!(!error.message.contains(&base) && !error.message.contains(&canonical), "{error}");
         }
     }
-    // Something inside that is not a regular file is no refusal: the usual exception.
-    for url in ["sub", ".", given.as_str()] {
-        let error = create(url).unwrap_err();
-        assert_eq!(error.kind, ExceptionKind::ErrorReadingFOM, "{url}: {error}");
-        assert!(error.message.contains("not a regular file"), "{url}: {error}");
+    // What is inside but not a regular file the RTI can open is refused alike: an absolute path to the
+    // directory or a subdirectory, or to a file that cannot be read, would confirm a guessed path.
+    let locked = layout.given.join("Locked.xml");
+    copy(RESTAURANT, &locked);
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    let mut not_offered = vec![
+        "sub".to_owned(),
+        ".".to_owned(),
+        "sub/".to_owned(),
+        given.clone(),
+        format!("{given}/"),
+        format!("{canonical}/sub"),
+        format!("file://{canonical}/sub/"),
+    ];
+    if fs::read(&locked).is_err() {
+        not_offered.extend(["Locked.xml".to_owned(), format!("{canonical}/Locked.xml")]);
+    } else {
+        eprintln!("skipped the unreadable file: this user reads a file without read permission (root)");
     }
+    for url in &not_offered {
+        let error = create(url).expect_err(url);
+        assert_eq!(
+            (error.kind, &error.message),
+            (ExceptionKind::CouldNotOpenFOM, &refusal("FOM module", url))
+        );
+    }
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o644)).unwrap();
+    create("Locked.xml").expect("the same file, readable");
     // A file outside, through a link, answers alike whether it exists, cannot be read or is missing.
     let secret = layout.base.path.join("outside/Secret.xml");
     for url in ["escape-secret.xml", "../outside/Secret.xml"] {
@@ -303,4 +332,41 @@ fn with_fom_url_directory_the_mim_and_the_modules_of_a_join_follow_the_same_rule
     // The extension was merged: its class is known.
     guest.rti.get_object_class_handle("HLAobjectRoot.Food.Drink.Soda").unwrap();
     server.shutdown();
+}
+
+/// An engine the application built itself, set to read every URL: the server imposes its own policy,
+/// the refusal by default and the directory when `fom_url_directory` names one.
+#[test]
+fn the_server_imposes_its_policy_on_an_engine_the_application_built() {
+    let layout = Layout::new();
+    let outside = text(&layout.base.path.join("outside/Restaurant.xml"));
+    for directory in [None, Some(layout.given.clone())] {
+        let mut engine = Rti::new(RtiConfig::default());
+        engine.set_fom_url_policy(FomUrlPolicy::unrestricted());
+        let mut settings = ServerSettings::loopback(&[TransportKind::Tcp]);
+        settings.fom_url_directory = directory.clone();
+        let server = RtiServer::start_with_rti(settings, engine).expect("start the RTI server");
+        let policy = server.engine().lock().unwrap().fom_url_policy().clone();
+        let federate = Federate::connect(&server.local_endpoint(TransportKind::Tcp).unwrap());
+        let error =
+            federate.rti.create_federation_execution("Outside", &FomModule::url(&outside)).unwrap_err();
+        assert_eq!(
+            (error.kind, error.message),
+            (ExceptionKind::CouldNotOpenFOM, refusal("FOM module", &outside))
+        );
+        let inside = federate.rti.create_federation_execution("Inside", &FomModule::url("Restaurant.xml"));
+        match directory {
+            None => {
+                assert!(policy.is_refused(), "{policy}");
+                let error = inside.unwrap_err();
+                assert_eq!(error.message, refusal("FOM module", "Restaurant.xml"));
+            }
+            Some(_) => {
+                assert_eq!(policy.directory_path(), Some(layout.canonical.as_path()));
+                inside.expect("a file of the directory");
+            }
+        }
+        federate.disconnect();
+        server.shutdown();
+    }
 }

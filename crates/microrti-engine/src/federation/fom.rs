@@ -51,11 +51,13 @@ pub(crate) struct ModuleSource {
 ///   with a `..` component, an absolute path that does not begin with the directory (exact comparison,
 ///   letter case included) and a relative path with a root are refused. Then the path is resolved, every
 ///   symbolic link included (`std::fs::canonicalize`), and must still lie inside the directory; the
-///   resolved path is the one opened. A path that cannot be resolved, a file that does not exist among
-///   them, is refused the same way.
+///   resolved path is the one opened. Whatever does not end in an opened regular file of the directory is
+///   refused the same way: a path that cannot be resolved (a file that does not exist among them), and,
+///   inside the directory, the directory itself, a subdirectory, a named pipe or a device, and a file the
+///   RTI cannot open.
 ///
 /// Every refusal carries the same reason, [`FomUrlPolicy::REFUSAL`]: it does not depend on whether the
-/// file exists or can be read, and it does not name the directory. A refusal is `CouldNotOpenFOM` or
+/// file exists or can be read, nor on what the path names, and it does not name the directory. A refusal is `CouldNotOpenFOM` or
 /// `CouldNotOpenMIM`, the exception for a designator that cannot be located (4.5.5, 4.11.5); the standard
 /// leaves open which URLs an RTI reads.
 ///
@@ -63,7 +65,8 @@ pub(crate) struct ModuleSource {
 /// file of the directory, and whoever can change the directory while the RTI reads from it (replace a
 /// component by a symbolic link between the check and the opening) is trusted, like the operator who
 /// chose it. An absolute path inside the directory is read: a federate that guesses where the directory
-/// is and the name of a file in it learns from the success that it guessed right, never from a refusal.
+/// is and the name of a readable file in it learns from the success that it guessed right, never from a
+/// refusal.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FomUrlPolicy(Access);
 
@@ -251,14 +254,23 @@ fn too_large() -> String {
 /// writer and reading a device need not end, while every federate of the RTI waits for the engine. A
 /// directory was opened and failed to read before; it is refused the same way now, with the same
 /// exception.
+///
+/// Under a directory policy, everything that fails before a regular file of the directory is open is the
+/// refusal of the policy instead: an absolute path that names the directory, a subdirectory or a file the
+/// RTI cannot open would otherwise confirm a path a federate guessed.
 fn read_url(url: &str, role: ModuleRole, policy: &FomUrlPolicy) -> Result<ModuleSource, FomError> {
     let path = policy.path_to_open(url).map_err(|reason| could_not_open(role, url, reason))?;
-    let not_regular = || error_reading(role, url, "not a regular file");
-    let metadata = std::fs::metadata(&path).map_err(|e| could_not_open(role, url, e.to_string()))?;
+    let confined = policy.directory_path().is_some();
+    let refusal = || could_not_open(role, url, FomUrlPolicy::REFUSAL);
+    let cannot_open = |error: std::io::Error| {
+        if confined { refusal() } else { could_not_open(role, url, error.to_string()) }
+    };
+    let not_regular = || if confined { refusal() } else { error_reading(role, url, "not a regular file") };
+    let metadata = std::fs::metadata(&path).map_err(cannot_open)?;
     if !metadata.is_file() {
         return Err(not_regular());
     }
-    let file = std::fs::File::open(&path).map_err(|e| could_not_open(role, url, e.to_string()))?;
+    let file = std::fs::File::open(&path).map_err(cannot_open)?;
     // The path may have changed since it was examined: what was opened is examined again.
     if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
         return Err(not_regular());
