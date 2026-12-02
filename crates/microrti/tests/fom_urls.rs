@@ -35,8 +35,8 @@ const EXTENSION: &str =
     concat!(env!("CARGO_MANIFEST_DIR"), "/../../fom/RestaurantExtensionFOMmodule-2025.xml");
 const MIM: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fom/HLAstandardMIM-2025.xml");
 
-/// The largest module, in bytes (`microrti_fom::MAX_MODULE_SIZE`).
-const MAX_MODULE_SIZE: u64 = 64 * 1024 * 1024;
+/// The largest module read by URL, in bytes (`FomUrlReader::MAX_MODULE_SIZE`).
+const MAX_MODULE_SIZE: u64 = 8 * 1024 * 1024;
 
 const NOT_A_URL: &str = "not a URL: write a file:, http: or https: URL, or send the content of the module";
 
@@ -53,10 +53,11 @@ const TINY: &str = r#"<objectModel xmlns="http://standards.ieee.org/IEEE1516-202
 /// How many calls the RTI reads for at once (`FomUrlReader::MAX_READING_CALLS`).
 const READING_CALLS: usize = 8;
 
-/// The small module, padded to 24 MiB: long for the RTI to execute.
+/// The small module, padded to 7 MiB, under the limit of a module read by URL: long for the RTI to
+/// execute.
 fn padded() -> &'static str {
     static PADDED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    PADDED.get_or_init(|| TINY.replacen("<objects>", &format!("<!--{}--><objects>", " ".repeat(24 << 20)), 1))
+    PADDED.get_or_init(|| TINY.replacen("<objects>", &format!("<!--{}--><objects>", " ".repeat(7 << 20)), 1))
 }
 
 /// True when `condition` keeps holding for `window`: a witness that something does NOT happen, for a
@@ -585,10 +586,10 @@ fn by_default_what_cannot_be_read_has_its_exception() {
         (file_url(&base.path.join("sub")), ErrorReadingFOM, "not a regular file"),
         ("file:///dev/null".to_owned(), ErrorReadingFOM, "not a regular file"),
         ("file:///dev/zero".to_owned(), ErrorReadingFOM, "not a regular file"),
-        (file_url(&base.path.join("huge.xml")), ErrorReadingFOM, "larger than 67108864 bytes"),
+        (file_url(&base.path.join("huge.xml")), ErrorReadingFOM, "larger than 8388608 bytes"),
         (web.url("/missing.xml"), CouldNotOpenFOM, "the server answered with the HTTP status 404"),
         (web.url("/loop"), CouldNotOpenFOM, "more than 5 redirections"),
-        (web.url("/huge-announced"), ErrorReadingFOM, "larger than 67108864 bytes"),
+        (web.url("/huge-announced"), ErrorReadingFOM, "larger than 8388608 bytes"),
         (format!("http://{closed}/Restaurant.xml"), CouldNotOpenFOM, "refused"),
         // A redirection never reads a file of the host of the RTI (the HTTP client takes a `file:` location
         // for a path of the same server), and never leads from https to http.
@@ -668,7 +669,7 @@ fn by_default_a_download_stops_at_the_largest_module() {
     for host in Host::both(&setup) {
         let federate = host.federate();
         let result = federate.rti.create_federation_execution(&unique(), &FomModule::url(&url));
-        assert_fails(host.name(), result, ExceptionKind::ErrorReadingFOM, &url, "larger than 67108864 bytes");
+        assert_fails(host.name(), result, ExceptionKind::ErrorReadingFOM, &url, "larger than 8388608 bytes");
     }
 }
 
@@ -742,14 +743,14 @@ fn one_call_reads_at_most_64_urls() {
     }
 }
 
-/// One call reads at most 64 MiB, all its modules together, whatever spellings of one file it uses: the
-/// memory the RTI gives one call stays bounded. Here 24 spellings of a valid module of 33 MiB: the first
-/// is read, the second already does not fit.
+/// One call reads at most 16 MiB, all its modules together, whatever spellings of one file it uses: the
+/// memory the RTI gives one call stays bounded. Here 24 spellings of a valid module of 6 MiB: the first two
+/// are read, the third already does not fit.
 #[test]
-fn one_call_reads_at_most_64_mib() {
+fn one_call_reads_at_most_16_mib() {
     let base = TempDir::new("memory");
     let big = base.path.join("big.xml");
-    let padding = " ".repeat(33 * 1024 * 1024);
+    let padding = " ".repeat(6 * 1024 * 1024);
     fs::write(&big, TINY.replacen("<objects>", &format!("<!--{padding}--><objects>"), 1)).unwrap();
     let spellings: Vec<String> =
         (0..24).map(|n| format!("file://{}/{}big.xml", text(&base.path), "./".repeat(n))).collect();
@@ -757,10 +758,10 @@ fn one_call_reads_at_most_64_mib() {
     let setup = Setup { urls: FomUrls::All, timeout: Duration::from_secs(60), roots: None };
     for host in Host::both(&setup) {
         let federate = host.federate();
-        federate.rti.create_federation_execution(&unique(), &modules[0]).expect("one spelling fits");
+        federate.rti.create_federation_execution_with_modules(&unique(), &modules[..2]).expect("two fit");
         let result = federate.rti.create_federation_execution_with_modules(&unique(), &modules);
-        let reason = "the modules named by URL in one call are larger than 67108864 bytes together";
-        assert_fails(host.name(), result, ExceptionKind::ErrorReadingFOM, &spellings[1], reason);
+        let reason = "the modules named by URL in one call are larger than 16777216 bytes together";
+        assert_fails(host.name(), result, ExceptionKind::ErrorReadingFOM, &spellings[2], reason);
     }
 }
 

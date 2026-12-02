@@ -17,7 +17,9 @@ use std::time::{Duration, Instant};
 
 use ureq::tls::{Certificate, PemItem, RootCerts, TlsConfig, TlsProvider};
 
-use crate::url::{FomUrlContents, FomUrlError, MAX_MODULE_SIZE};
+#[cfg(test)]
+use crate::url::MAX_MODULE_SIZE;
+use crate::url::{FomUrlContents, FomUrlError};
 
 /// Which FOM modules and MIMs named by URL (12.13.3.3 a) 1)) the host of an RTI reads. Modules sent by
 /// content or as a Zip archive are not concerned.
@@ -191,9 +193,12 @@ fn lexically_inside(path: &Path, canonical: &Path, given: Option<&Path>) -> Opti
 ///
 /// Limits, so that the federates of an RTI cannot exhaust it:
 ///
+/// * a module read by URL is at most [`FomUrlReader::MAX_MODULE_SIZE`] bytes, 8 MiB: real FOM modules
+///   weigh from a few KiB to a MiB or two (a module sent by content may weigh up to
+///   [`MAX_MODULE_SIZE`](crate::MAX_MODULE_SIZE), 64 MiB, the default message size);
 /// * one service invocation ([`FomUrlReader::start`]) reads at most [`FomUrlReader::MAX_URLS`] distinct
-///   URLs (the others are not read: `CouldNotOpen`), at most [`FomUrlReader::MAX_CALL_SIZE`] bytes for all
-///   of them together (beyond: `ErrorReading`), within ONE time limit for all of them
+///   URLs (the others are not read: `CouldNotOpen`), at most [`FomUrlReader::MAX_CALL_SIZE`] bytes, 16
+///   MiB, for all of them together (beyond: `ErrorReading`), within ONE time limit for all of them
 ///   ([`FomUrlReader::timeout`], [`FomUrlReader::DEFAULT_TIMEOUT`] by default, at most
 ///   [`FomUrlReader::MAX_TIMEOUT`]), the wait for a reader and the reading of files included;
 /// * a reader and its clones (one RTI) read for at most [`FomUrlReader::MAX_READING_CALLS`] service
@@ -271,9 +276,13 @@ impl FomUrlReader {
     /// How many distinct URLs of one service invocation are read; the others are not.
     pub const MAX_URLS: usize = 64;
 
-    /// How many bytes are read for one service invocation, all its modules named by URL together: 64 MiB,
-    /// the largest module.
-    pub const MAX_CALL_SIZE: u64 = MAX_MODULE_SIZE;
+    /// The largest module read by URL, in bytes: 8 MiB. A module sent by content may be larger, up to
+    /// [`MAX_MODULE_SIZE`](crate::MAX_MODULE_SIZE).
+    pub const MAX_MODULE_SIZE: u64 = 8 * 1024 * 1024;
+
+    /// How many bytes are read for one service invocation, all its modules named by URL together: 16 MiB.
+    /// With [`FomUrlReader::MAX_READING_CALLS`], what is read by URL holds at most 128 MiB of memory.
+    pub const MAX_CALL_SIZE: u64 = 16 * 1024 * 1024;
 
     /// How many service invocations a reader and its clones read for at once.
     pub const MAX_READING_CALLS: usize = 8;
@@ -661,7 +670,7 @@ impl Config {
             } else if left == 0 {
                 Err(FomUrlError::ErrorReading(size_exceeded(left)))
             } else {
-                self.read_one(url, deadline, time, left)
+                self.read_one(url, deadline, time, left.min(FomUrlReader::MAX_MODULE_SIZE))
             };
             if let Ok(content) = &read {
                 left = left.saturating_sub(content.len() as u64);
@@ -780,14 +789,10 @@ fn agent(roots: Option<&Arc<Vec<Certificate<'static>>>>) -> ureq::Agent {
     ureq::Agent::new_with_config(config)
 }
 
-fn too_large() -> String {
-    format!("the module is larger than {MAX_MODULE_SIZE} bytes")
-}
-
 /// The reason for content beyond `limit` bytes: the limit of one module, or of the invocation.
 fn size_exceeded(limit: u64) -> String {
-    if limit >= MAX_MODULE_SIZE {
-        too_large()
+    if limit >= FomUrlReader::MAX_MODULE_SIZE {
+        format!("the module is larger than {} bytes", FomUrlReader::MAX_MODULE_SIZE)
     } else {
         format!(
             "the modules named by URL in one call are larger than {} bytes together",
@@ -1159,24 +1164,28 @@ mod tests {
         }
     }
 
-    /// One invocation reads at most `MAX_URLS` distinct URLs and `MAX_CALL_SIZE` bytes in all: memory
-    /// stays bounded whatever the federate names. Here 70 spellings of the same file of 40 MiB.
+    /// One invocation reads at most `MAX_URLS` distinct URLs, `MAX_MODULE_SIZE` bytes for each and
+    /// `MAX_CALL_SIZE` bytes in all: memory stays bounded whatever the federate names. Here 70 spellings of
+    /// the same file of 6 MiB: two are read, the others no more.
     #[cfg(unix)]
     #[test]
     fn one_call_reads_a_bounded_number_of_urls_and_bytes() {
+        const MIB: u64 = 1024 * 1024;
         let scratch = Scratch::new("limits");
-        let big = scratch.file("big.bin", 40 * 1024 * 1024);
+        let big = scratch.file("big.bin", 6 * MIB);
         let spellings: Vec<String> =
             (0..70).map(|n| big.replacen("big.bin", &format!("{}big.bin", "./".repeat(n)), 1)).collect();
         let read = FomUrlReader::default().read_all(spellings.clone());
         assert_eq!(read.len(), FomUrlReader::MAX_URLS + 1, "the first 64 spellings and the one after");
         let outcome = |url: &str| read.get(url).unwrap().clone();
-        assert_eq!(outcome(&spellings[0]).map(|content| content.len()), Ok(40 * 1024 * 1024));
+        for url in &spellings[..2] {
+            assert_eq!(outcome(url).map(|content| content.len() as u64), Ok(6 * MIB));
+        }
         let together = format!(
             "the modules named by URL in one call are larger than {} bytes together",
             FomUrlReader::MAX_CALL_SIZE
         );
-        for url in &spellings[1..FomUrlReader::MAX_URLS] {
+        for url in &spellings[2..FomUrlReader::MAX_URLS] {
             assert_eq!(outcome(url), Err(FomUrlError::ErrorReading(together.clone())), "{url}");
         }
         let too_many = format!(
@@ -1189,12 +1198,22 @@ mod tests {
         }
         let bytes: usize = read.iter().filter_map(|(_, read)| read.as_ref().ok()).map(Vec::len).sum();
         assert!(bytes as u64 <= FomUrlReader::MAX_CALL_SIZE, "{bytes}");
+        // One module of 8 MiB is read, one byte more is not: a module sent by content may weigh more.
+        let largest = scratch.file("largest.bin", FomUrlReader::MAX_MODULE_SIZE);
+        let beyond = scratch.file("beyond.bin", FomUrlReader::MAX_MODULE_SIZE + 1);
+        let read = FomUrlReader::default().read_all([largest.clone()]);
+        assert!(read.get(&largest).unwrap().is_ok());
+        let read = FomUrlReader::default().read_all([beyond.clone()]);
+        let reason = format!("the module is larger than {} bytes", FomUrlReader::MAX_MODULE_SIZE);
+        assert_eq!(read.get(&beyond), Some(&Err(FomUrlError::ErrorReading(reason))));
+        assert!(FomUrlReader::MAX_MODULE_SIZE < MAX_MODULE_SIZE);
         // Two files that fit alone and not together.
-        let first = scratch.file("first.bin", 40 * 1024 * 1024);
-        let second = scratch.file("second.bin", 30 * 1024 * 1024);
-        let read = FomUrlReader::default().read_all([first.clone(), second.clone()]);
-        assert!(read.get(&first).unwrap().is_ok());
-        assert_eq!(read.get(&second), Some(&Err(FomUrlError::ErrorReading(together))));
+        let first = scratch.file("first.bin", 7 * MIB);
+        let second = scratch.file("second.bin", 7 * MIB);
+        let third = scratch.file("third.bin", 3 * MIB);
+        let read = FomUrlReader::default().read_all([first.clone(), second.clone(), third.clone()]);
+        assert!(read.get(&first).unwrap().is_ok() && read.get(&second).unwrap().is_ok());
+        assert_eq!(read.get(&third), Some(&Err(FomUrlError::ErrorReading(together))));
     }
 
     /// The time limit is one for the whole invocation, the wait for a reader included: an invocation

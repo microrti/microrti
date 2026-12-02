@@ -63,11 +63,12 @@
 # No exception quotes what was read by URL: neither a header of an answer nor a name or a value of a
 # document (the log has the full message at debug). Credentials in a URL (user:password@) are masked in
 # every designator the RTI shows (MOM, log).
-# Limits: one Create or Join Federation Execution reads at most 64 modules by URL (the others are not
-# read, nor even looked at: CouldNotOpenFOM) and 64 MiB for all of them (beyond: ErrorReadingFOM),
-# within one time limit for all of them, fom_url_timeout. The RTI reads for at most 8 such calls at
-# once, on threads of its own, and a call keeps its reader until it has been executed: at most 8 x 64
-# MiB read by URL wait in memory. The others wait in turn within their time limit. A federate that sends
+# Limits: a module read by URL is at most 8 MiB (a module sent by content may weigh up to 64 MiB); one
+# Create or Join Federation Execution reads at most 64 modules by URL (the others are not read, nor even
+# looked at: CouldNotOpenFOM) and 16 MiB for all of them (beyond: ErrorReadingFOM), within one time
+# limit for all of them, fom_url_timeout. The RTI reads for at most 8 such calls at once, on threads of
+# its own, and a call keeps its reader until it has been executed: at most 8 x 16 MiB = 128 MiB read by
+# URL wait in memory. The others wait in turn within their time limit. A federate that sends
 # its modules by content never waits for a download. One federate can keep the 8 readers busy (slow or
 # silent servers) and make the URL reads of the others wait until their time limit: there is no limit per
 # address (address translation would defeat it); send the content, or restrict, where that matters.

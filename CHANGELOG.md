@@ -12,7 +12,7 @@ for what counts as a breaking change.
 - FOM modules and MIMs named by `http:` and `https:` URL (IEEE 1516.1-2025, 12.13.3.3 a): the `microrti`
   server and the RTI embedded in a process download them, directly (no proxy), within the time limit of
   the call (`fom_url_timeout`, 30 s by default), following at most 5 redirections and never from https to
-  http, up to 64 MiB; an https server is verified against the trust
+  http, up to 8 MiB per module; an https server is verified against the trust
   store of the system, or against the certificates of `fom_url_root_certificates`. A module that cannot be
   read is `CouldNotOpenFOM` (unreachable, refused, error status, no answer in time) or `ErrorReadingFOM`
   (too large, a download that breaks or does not end in time), the MIM exceptions for a MIM.
@@ -57,10 +57,12 @@ for what counts as a breaking change.
   feature `embedded` of `microrti-client` now depends on `microrti-fom` with an HTTP client (ureq, rustls,
   the trust store of the system through rustls-platform-verifier).
 - Reading modules named by URL is bounded and never holds the RTI: one Create or Join Federation Execution
-  reads at most 64 of them (the URLs beyond are not even looked at) and 64 MiB in all, within one time
+  reads at most 64 of them (the URLs beyond are not even looked at), each of at most 8 MiB (a module sent
+  by content keeps its 64 MiB), and 16 MiB in all, within one time
   limit for all of them (`fom_url_timeout`, at most an hour); the RTI reads for at most 8 such calls at
   once, on threads of the reader, never on those that serve the federates, and a call keeps its reader
-  until it has been executed, so that at most 8 × 64 MiB read by URL wait in memory; the others wait in
+  until it has been executed, so that at most 8 × 16 MiB = 128 MiB read by URL wait in memory; the others
+  wait in
   turn within their time limit. A federate that sends its modules by content never waits for a download.
   One federate can keep the 8 readers busy and make the URL reads of the others wait until their time
   limit (there is no limit per address). A federate that terminates its session while its call waits for

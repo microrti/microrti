@@ -12,7 +12,9 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
-/// Upper limit for the content of one module in bytes, also after decompression: 64 MiB.
+/// Upper limit for the content of one module sent by content or as a Zip archive, in bytes, also after
+/// decompression: 64 MiB, the default largest message. A module read by URL has a lower limit
+/// (`FomUrlReader::MAX_MODULE_SIZE`, 8 MiB).
 pub const MAX_MODULE_SIZE: u64 = 64 * 1024 * 1024;
 
 /// `url` without the credentials it may carry before its host (`scheme://user:password@host/...`), which
@@ -39,8 +41,8 @@ pub enum FomUrlError {
     /// file does not exist, the server cannot be reached or does not answer with the module.
     #[error("{0}")]
     CouldNotOpen(String),
-    /// The module was located, but its content cannot be read: not a regular file, larger than
-    /// [`MAX_MODULE_SIZE`], a read or a download that fails or does not end in time.
+    /// The module was located, but its content cannot be read: not a regular file, larger than the
+    /// limits of the reader, a read or a download that fails or does not end in time.
     #[error("{0}")]
     ErrorReading(String),
 }
