@@ -7,6 +7,15 @@ for what counts as a breaking change.
 
 ## [Unreleased]
 
+### Changed
+
+- **Incompatible for users of `microrti-core` and `microrti-client`**: `LogicalTime` and
+  `LogicalTimeInterval` no longer implement `From<f64>`, which panicked on NaN; they implement
+  `TryFrom<f64>`, which refuses NaN with an `RtiError` of kind `InvalidLogicalTime` or
+  `InvalidLogicalTimeInterval`, the exception the RTI raises for such an argument. Write
+  `LogicalTime::try_from(x)?` (or `LogicalTime::Float64(x)` for a value known not to be NaN).
+  `From<i64>` is unchanged, and so is the serialized form.
+
 ## [0.4.1] - 2026-12-02
 
 ### Changed
