@@ -917,6 +917,103 @@ fn blocking_facade_reports_a_lost_session() {
     assert!(started.elapsed() < Duration::from_secs(2));
 }
 
+/// A blocking call with a timeout against the recording service: in time, given up, without end, after
+/// the end of the session. The call given up is executed all the same and the next call gets its own
+/// response, although the late one reaches the federate first.
+#[test]
+fn blocking_calls_with_a_timeout() {
+    let runtime =
+        tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("runtime");
+    let server = runtime.block_on(TestServer::start(tcp_server_config()));
+    let session = blocking::ClientSession::connect(client_config(server.endpoint())).expect("connect");
+    let long = Duration::from_secs(20);
+    assert_eq!(session.call_timeout(echo_request("quick"), long), Ok(Some(echo_response("quick"))));
+    // The service holds the call until its gate opens, which happens once the federate gave up.
+    assert_eq!(session.call_timeout(echo_request("gate-late"), Duration::from_millis(20)), Ok(None));
+    server.service.open_gate();
+    assert_eq!(session.call_timeout(echo_request("next"), long), Ok(Some(echo_response("next"))));
+    // Zero gives up at the first tick of the timer, before or after the response: the call is sent and
+    // executed all the same, and the next call gets its own response either way.
+    let zero = session.call_timeout(echo_request("zero"), Duration::ZERO);
+    assert!(matches!(&zero, Ok(None)) || zero == Ok(Some(echo_response("zero"))), "{zero:?}");
+    assert_eq!(session.call(echo_request("after-zero")), Ok(echo_response("after-zero")));
+    assert_eq!(server.service.calls(), ["quick", "gate-late", "next", "zero", "after-zero"]);
+    // A timeout too long to be added to the current instant waits without end.
+    assert_eq!(
+        session.call_timeout(echo_request("endless"), Duration::MAX),
+        Ok(Some(echo_response("endless")))
+    );
+
+    assert_eq!(session.terminate(), Ok(()));
+    assert_eq!(session.call_timeout(echo_request("late"), long), Err(FedProError::Closed));
+    drop(session);
+    let service = runtime.block_on(server.stop());
+    assert_eq!(service.violations(), Vec::<String>::new());
+}
+
+/// The RTI may answer the calls of a session in any order (12.8): a response that arrives after its
+/// call was given up, between the responses of two other calls in flight, goes to no other call. Each
+/// call gets the response that names its request by sequence number (12.13.4).
+#[test]
+fn a_late_response_is_never_taken_for_the_response_of_another_call() {
+    const SESSION: u64 = 0x1a7e_0001;
+    let runtime =
+        tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("runtime");
+    let fake = runtime.block_on(FakeRti::bind());
+    let endpoint = fake.endpoint();
+    let connecting = std::thread::spawn(move || blocking::ClientSession::connect(client_config(endpoint)));
+    let mut connection = runtime.block_on(fake.accept_session(SESSION));
+    let session = connecting.join().expect("thread").expect("connect");
+    let name_of = |frame: &microrti_fedpro::frame::Frame| {
+        let Message::CallRequest(payload) = &frame.message else { panic!("expected a call, got {frame:?}") };
+        let request = microrti_fedpro::frame::decode_call_request(payload).expect("decodable");
+        let Some(microrti_proto::call_request::CallRequest::GetObjectClassHandleRequest(request)) =
+            request.call_request
+        else {
+            panic!("not an echo request: {request:?}")
+        };
+        (request.object_class_name, frame.sequence_number.expect("numbered"))
+    };
+
+    // Given up while the RTI holds the response.
+    assert_eq!(session.call_timeout(echo_request("given-up"), Duration::from_millis(20)), Ok(None));
+    let (name, given_up) = name_of(&runtime.block_on(recv_frame(&mut connection)));
+    assert_eq!(name, "given-up");
+
+    std::thread::scope(|scope| {
+        let second = scope.spawn(|| session.call_timeout(echo_request("second"), Duration::from_secs(20)));
+        let third = scope.spawn(|| session.call(echo_request("third")));
+        // Both requests have left the federate: both calls wait for a response.
+        let mut sent = std::collections::BTreeMap::new();
+        for _ in 0..2 {
+            let (name, number) = name_of(&runtime.block_on(recv_frame(&mut connection)));
+            sent.insert(name, number);
+        }
+        let last = sent.values().map(|number| number.get()).max();
+        let respond = |number: u32, to: SequenceNumber, name: &str| {
+            let message = Message::call_response(to, &echo_response(name));
+            encode(number, SESSION, last, message)
+        };
+        runtime.block_on(async {
+            // The third call first, then the late response, then the second call.
+            connection.send(respond(1, sent["third"], "third")).await.expect("send");
+            connection.send(respond(2, given_up, "given-up")).await.expect("send");
+            connection.send(respond(3, sent["second"], "second")).await.expect("send");
+        });
+        assert_eq!(third.join().expect("thread"), Ok(echo_response("third")));
+        assert_eq!(second.join().expect("thread"), Ok(Some(echo_response("second"))));
+    });
+    // The session goes on.
+    let next = session.start_call(&echo_request("next"));
+    let (name, number) = name_of(&runtime.block_on(recv_frame(&mut connection)));
+    assert_eq!(name, "next");
+    let response =
+        encode(4, SESSION, Some(number.get()), Message::call_response(number, &echo_response("next")));
+    runtime.block_on(connection.send(response)).expect("send");
+    assert_eq!(next.wait_blocking(), Ok(echo_response("next")));
+    assert!(session.state().is_active());
+}
+
 #[test]
 fn transport_kinds_have_the_standard_default_ports() {
     assert_eq!(TransportKind::Tcp.default_port(), 15164);

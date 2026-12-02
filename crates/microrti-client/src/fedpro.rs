@@ -505,6 +505,19 @@ impl RtiLink for FedProLink {
         self.session.call(request).map_err(|error| self.failure(error))
     }
 
+    /// The session matches each response with its request by sequence number (12.13.4): a response that
+    /// arrives after its call was given up is dropped.
+    fn call_timeout(
+        &self,
+        request: CallRequest,
+        timeout: Duration,
+    ) -> Result<Option<CallResponse>, LinkError> {
+        if self.is_closed() {
+            return Err(LinkError::Closed);
+        }
+        self.session.call_timeout(request, timeout).map_err(|error| self.failure(error))
+    }
+
     fn next_callback(&self, timeout: Option<Duration>) -> Result<Option<LinkCallback>, LinkError> {
         loop {
             if self.is_closed() {

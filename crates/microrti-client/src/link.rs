@@ -71,6 +71,26 @@ pub trait RtiLink: Send + Sync {
     /// alternative of the response.
     fn call(&self, request: CallRequest) -> Result<CallResponse, LinkError>;
 
+    /// [`RtiLink::call`] that waits at most `timeout` for the response: `Ok(None)` when it has not arrived
+    /// by then, as [`RtiLink::next_callback`] reports a timeout. A timeout too long to be added to the
+    /// current instant waits without end.
+    ///
+    /// The request may have reached the RTI, which may still carry it out: the link drops its response
+    /// when it arrives, and never hands it to another call.
+    ///
+    /// The default waits as [`RtiLink::call`] does, whatever the timeout: right for a link whose calls do
+    /// not wait for a peer, such as an RTI in the same process ([`crate::local`]). A link that waits for a
+    /// peer implements it; [`RtiAmbassador::with_call_timeout`](crate::RtiAmbassador::with_call_timeout)
+    /// relies on it.
+    fn call_timeout(
+        &self,
+        request: CallRequest,
+        timeout: Duration,
+    ) -> Result<Option<CallResponse>, LinkError> {
+        let _ = timeout;
+        self.call(request).map(Some)
+    }
+
     /// Removes the oldest undelivered callback request, waiting for one if necessary.
     ///
     /// `None` waits without limit, as does a timeout too long to be added to the current instant;

@@ -128,7 +128,7 @@ pub mod testing;
 mod types;
 mod wire;
 
-pub use ambassador::{EvokeOutcome, RtiAmbassador, WeakRtiAmbassador};
+pub use ambassador::{EvokeOutcome, RtiAmbassador, WeakRtiAmbassador, is_call_timeout};
 pub use bytes::Bytes;
 pub use callback::{Callback, FederateAmbassador};
 pub use federate::{CallbackFn, CallbackResult, FederateInternalError, NullFederateAmbassador};

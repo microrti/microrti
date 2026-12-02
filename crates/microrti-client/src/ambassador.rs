@@ -20,6 +20,7 @@ use crate::callback::{Callback, FederateAmbassador};
 use crate::federate::{CallbackResult, FederateInternalError};
 use crate::handles::FederateHandle;
 use crate::link::{Connectors, LinkCallback, LinkError, LinkFactory, LinkState, RtiLink, global_connectors};
+use crate::services::request_name;
 use crate::types::{
     CallbackModel, ConfigurationResult, Credentials, FomModule, JoinResult, ResignAction, RtiConfiguration,
 };
@@ -65,6 +66,26 @@ fn not_allowed(service: &str) -> RtiError {
         ExceptionKind::CallNotAllowedFromWithinCallback,
         format!("{service} cannot be invoked from within a callback"),
     )
+}
+
+/// How the message of the error of a service given up at its call timeout begins.
+const CALL_TIMEOUT_MESSAGE: &str = "no response from the RTI within the call timeout";
+
+/// The error of a service whose request got no response within `timeout`.
+fn call_timed_out(request: &str, timeout: Duration) -> RtiError {
+    RtiError::internal(format!(
+        "{CALL_TIMEOUT_MESSAGE} of {timeout:?} to {request}; the RTI may still carry it out, its response \
+         will be ignored"
+    ))
+}
+
+/// True for the error of a service given up at the call timeout of its RTI ambassador (see
+/// [`RtiAmbassador::with_call_timeout`]): an `RTIinternalError` whose message begins with
+/// `no response from the RTI within the call timeout`. An extension of this library.
+///
+/// The test reads the message: an `RTIinternalError` the RTI itself raised with that text would pass it.
+pub fn is_call_timeout(error: &RtiError) -> bool {
+    error.kind == ExceptionKind::RTIinternalError && error.message.starts_with(CALL_TIMEOUT_MESSAGE)
 }
 
 /// Longest time a waiting thread goes without looking at the ambassador state again.
@@ -564,18 +585,22 @@ impl Drop for Owner {
 #[derive(Clone)]
 pub struct RtiAmbassador {
     owner: Arc<Owner>,
+    /// How long a service waits for the RTI; this handle's own, see [`RtiAmbassador::with_call_timeout`].
+    call_timeout: Option<Duration>,
 }
 
 /// A reference to an [`RtiAmbassador`] that does not keep its connection alive.
 #[derive(Clone)]
 pub struct WeakRtiAmbassador {
     owner: Weak<Owner>,
+    call_timeout: Option<Duration>,
 }
 
 impl WeakRtiAmbassador {
-    /// The ambassador, unless its last clone was dropped.
+    /// The ambassador, unless its last clone was dropped. The handle has the call timeout of the one this
+    /// reference was made from.
     pub fn upgrade(&self) -> Option<RtiAmbassador> {
-        self.owner.upgrade().map(|owner| RtiAmbassador { owner })
+        self.owner.upgrade().map(|owner| RtiAmbassador { owner, call_timeout: self.call_timeout })
     }
 }
 
@@ -599,13 +624,14 @@ impl std::fmt::Debug for RtiAmbassador {
             .field("callback_model", &state.model)
             .field("callbacks_enabled", &state.callbacks_enabled)
             .field("time_kind", &state.time_kind)
+            .field("call_timeout", &self.call_timeout)
             .finish()
     }
 }
 
 impl RtiAmbassador {
     fn from_source(source: LinkSource) -> Self {
-        RtiAmbassador { owner: Arc::new(Owner { shared: Arc::new(Shared::new(source)) }) }
+        RtiAmbassador { owner: Arc::new(Owner { shared: Arc::new(Shared::new(source)) }), call_timeout: None }
     }
 
     /// An ambassador whose Connect opens its link with the process-wide connectors (see
@@ -632,7 +658,68 @@ impl RtiAmbassador {
 
     /// A reference that does not keep the connection alive, for use inside a federate ambassador.
     pub fn downgrade(&self) -> WeakRtiAmbassador {
-        WeakRtiAmbassador { owner: Arc::downgrade(&self.owner) }
+        WeakRtiAmbassador { owner: Arc::downgrade(&self.owner), call_timeout: self.call_timeout }
+    }
+
+    /// A handle to this same ambassador whose services wait at most `timeout` for the answer of the RTI;
+    /// `None` waits without limit, as every new ambassador does. An extension of this library, not part
+    /// of the standard.
+    ///
+    /// The handle shares everything with this one (connection, federate ambassador, joined federation
+    /// execution) but the time limit: keep it to bound every service of the federate, or make one for a
+    /// single invocation.
+    ///
+    /// ```
+    /// # use std::time::Duration;
+    /// # use microrti_client::testing::MockLink;
+    /// # use microrti_client::{CallbackModel, NullFederateAmbassador, RtiAmbassador, is_call_timeout};
+    /// # let link = MockLink::new();
+    /// # let rti = RtiAmbassador::with_link(link.clone());
+    /// # rti.connect(NullFederateAmbassador, CallbackModel::Evoked)?;
+    /// # link.push_no_reply();
+    /// let bounded = rti.with_call_timeout(Some(Duration::from_millis(50)));
+    /// match bounded.get_object_class_handle("HLAobjectRoot.Food") {
+    ///     Err(error) if is_call_timeout(&error) => println!("the RTI is slow: {error}"),
+    ///     other => println!("{other:?}"),
+    /// }
+    /// # Ok::<(), microrti_client::RtiError>(())
+    /// ```
+    ///
+    /// When the time limit passes, the service fails with `RTIinternalError`, recognized by
+    /// [`is_call_timeout`]:
+    ///
+    /// * the request was sent, and the RTI may still carry the service out. Its response, when it arrives,
+    ///   is dropped and never taken for the response of another invocation: the Federate Protocol session
+    ///   matches each response with its request by sequence number (12.13.4);
+    /// * the connection stays, and what the ambassador knows of it does not change. After Join Federation
+    ///   Execution or Resign Federation Execution given up, whether the federate is joined is unknown:
+    ///   Resign Federation Execution, or [`RtiAmbassador::close`], settles it. After Disconnect given up,
+    ///   `close` ends the connection whatever the RTI did;
+    /// * Connect given up closes the link it opened and fails with `ConnectionFailed`;
+    /// * the services the library carries out itself (Evoke Callback, Evoke Multiple Callbacks, Enable and
+    ///   Disable Callbacks) have no time limit;
+    /// * the link decides how the limit is kept ([`RtiLink::call_timeout`]): the Federate Protocol link
+    ///   keeps it within the resolution of its timer (about a millisecond); an RTI in the same process
+    ///   (`embedded`, [`crate::local`]) answers within the call and ignores it. A limit too long to be
+    ///   added to the current instant waits without end.
+    pub fn with_call_timeout(&self, timeout: Option<Duration>) -> RtiAmbassador {
+        RtiAmbassador { owner: Arc::clone(&self.owner), call_timeout: timeout }
+    }
+
+    /// The time limit of the services of this handle, `None` without one (see
+    /// [`RtiAmbassador::with_call_timeout`]). An extension of this library.
+    pub fn call_timeout(&self) -> Option<Duration> {
+        self.call_timeout
+    }
+
+    /// Sends one request over `link`, waiting for the response no longer than the call timeout of this
+    /// handle: `Ok(None)` when it did not come in time.
+    fn send(&self, link: &dyn RtiLink, request: Call) -> Result<Option<proto::CallResponse>, LinkError> {
+        let request = proto::CallRequest { call_request: Some(request) };
+        match self.call_timeout {
+            Some(timeout) => link.call_timeout(request, timeout),
+            None => link.call(request).map(Some),
+        }
     }
 
     fn shared(&self) -> &Arc<Shared> {
@@ -703,12 +790,14 @@ impl RtiAmbassador {
         let Some(link) = self.shared().lock().link.clone() else {
             return Err(RtiError::new(ExceptionKind::NotConnected, "not connected to an RTI"));
         };
-        match link.call(proto::CallRequest { call_request: Some(request) }) {
-            Ok(response) => match response.call_response {
+        let name = request_name(&request);
+        match self.send(&*link, request) {
+            Ok(Some(response)) => match response.call_response {
                 Some(Reply::ExceptionData(data)) => Err(RtiError::from_exception_data(&data)),
                 Some(reply) => Ok(reply),
                 None => Err(malformed("call response without a known alternative")),
             },
+            Ok(None) => Err(call_timed_out(name, self.call_timeout.unwrap_or_default())),
             Err(LinkError::Lost(reason)) => {
                 let error = RtiError::new(ExceptionKind::NotConnected, format!("connection lost: {reason}"));
                 self.shared().mark_lost(&link, reason);
@@ -873,21 +962,30 @@ impl RtiAmbassador {
             .source
             .open(configuration.unwrap_or(&default_configuration))
             .map_err(connection_failed)?;
-        let outcome = match link.call(proto::CallRequest { call_request: Some(request) }) {
-            Ok(response) => match (configuration.is_some(), credentials.is_some(), response.call_response) {
-                (_, _, Some(Reply::ExceptionData(data))) => Err(RtiError::from_exception_data(&data)),
-                (false, false, Some(Reply::ConnectResponse(response))) => Ok(response.configuration_result),
-                (false, true, Some(Reply::ConnectWithCredentialsResponse(response))) => {
-                    Ok(response.configuration_result)
+        let name = request_name(&request);
+        let outcome = match self.send(&*link, request) {
+            Ok(None) => Err(RtiError::new(
+                ExceptionKind::ConnectionFailed,
+                format!("{CALL_TIMEOUT_MESSAGE} of {:?} to {name}", self.call_timeout.unwrap_or_default()),
+            )),
+            Ok(Some(response)) => {
+                match (configuration.is_some(), credentials.is_some(), response.call_response) {
+                    (_, _, Some(Reply::ExceptionData(data))) => Err(RtiError::from_exception_data(&data)),
+                    (false, false, Some(Reply::ConnectResponse(response))) => {
+                        Ok(response.configuration_result)
+                    }
+                    (false, true, Some(Reply::ConnectWithCredentialsResponse(response))) => {
+                        Ok(response.configuration_result)
+                    }
+                    (true, false, Some(Reply::ConnectWithConfigurationResponse(response))) => {
+                        Ok(response.configuration_result)
+                    }
+                    (true, true, Some(Reply::ConnectWithConfigurationAndCredentialsResponse(response))) => {
+                        Ok(response.configuration_result)
+                    }
+                    _ => Err(unexpected_response("Connect")),
                 }
-                (true, false, Some(Reply::ConnectWithConfigurationResponse(response))) => {
-                    Ok(response.configuration_result)
-                }
-                (true, true, Some(Reply::ConnectWithConfigurationAndCredentialsResponse(response))) => {
-                    Ok(response.configuration_result)
-                }
-                _ => Err(unexpected_response("Connect")),
-            },
+            }
             Err(error) => Err(connection_failed(error)),
         };
         // Seen from the federate, the link is part of the RTI (4.2): it completes the RTI's answer.
@@ -918,12 +1016,16 @@ impl RtiAmbassador {
         };
         if let Some(link) = &link {
             let request = Call::DisconnectRequest(proto::DisconnectRequest {});
-            match link.call(proto::CallRequest { call_request: Some(request) }) {
-                Ok(response) => match response.call_response {
+            match self.send(&**link, request) {
+                Ok(Some(response)) => match response.call_response {
                     Some(Reply::DisconnectResponse(_)) => {}
                     Some(Reply::ExceptionData(data)) => return Err(RtiError::from_exception_data(&data)),
                     _ => return Err(unexpected_response("DisconnectRequest")),
                 },
+                // Given up: the connection stays, see `with_call_timeout`.
+                Ok(None) => {
+                    return Err(call_timed_out("DisconnectRequest", self.call_timeout.unwrap_or_default()));
+                }
                 // The connection is gone already: there is nothing left to disconnect from.
                 Err(LinkError::Lost(_) | LinkError::Closed) => {}
                 Err(error) => return Err(RtiError::internal(error.to_string())),

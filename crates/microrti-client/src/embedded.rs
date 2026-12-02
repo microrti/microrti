@@ -207,6 +207,10 @@ mod tests {
         // The same ambassador connects again: the connector opens a new link.
         first.connect(NullFederateAmbassador, CallbackModel::Evoked).unwrap();
         assert!(first.is_connected());
+        // The engine answers within the call: a call timeout, even zero, has nothing to give up.
+        let answered =
+            first.with_call_timeout(Some(Duration::ZERO)).normalize_service_group(ServiceGroup::ALL[0]);
+        assert_eq!(answered.unwrap_err().kind, ExceptionKind::FederateNotExecutionMember);
     }
 
     #[test]

@@ -37,6 +37,8 @@ tracing.workspace = true
 # The crate's own tests and doctests use the mock link. A path without a version: cargo leaves such a
 # development dependency out of the published package, where the crate could not depend on itself.
 microrti-client = { path = ".", features = ["test-util"] }
+# The tests of the call timeout run a Federate Protocol server of `microrti-fedpro`, which needs a runtime.
+tokio.workspace = true
 
 [lints]
 workspace = true

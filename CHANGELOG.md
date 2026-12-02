@@ -28,6 +28,14 @@ for what counts as a breaking change.
   It cannot fail, a second invocation does nothing, and unlike Disconnect it may be invoked inside a
   callback: the connection ends at once and the federate ambassador is dropped when the callback
   returns. Dropping the last clone of an ambassador does the same. An extension of the library.
+- `microrti-client`: a call timeout. `RtiAmbassador::with_call_timeout(Some(duration))` gives a handle to
+  the same ambassador whose services wait at most that long for the RTI, then fail with
+  `RTIinternalError`, recognized by the new function `is_call_timeout`; `RtiAmbassador::call_timeout`
+  reads it. Without one, nothing changes. The service may still be carried out by the RTI; its response,
+  when it arrives, is dropped and never taken for the response of another call. Connect given up fails
+  with `ConnectionFailed`. Behind it: `RtiLink::call_timeout`, with a default that waits as `call` does
+  (an RTI in the same process answers within the call), `MockLink::push_no_reply`, and
+  `microrti_fedpro::blocking::ClientSession::call_timeout`.
 
 ### Changed
 

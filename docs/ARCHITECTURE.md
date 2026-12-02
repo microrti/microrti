@@ -249,7 +249,9 @@ offers `call(CallRequest) -> CallResponse` plus a stream of `CallbackRequest`.
   among those pushed for the session, from zero; the wire carries only the sequence number.
 * Federate side: `ClientSession` (async) and `blocking::ClientSession`. A connection fault is repaired
   by reconnecting and resuming for up to `FED_TIMEOUT_RECONNECT`; pending calls wait and are neither lost
-  nor executed twice. `Endpoint` parses `tcp://`, `tls://`, `ws://`, `wss://` and bare `host[:port]`;
+  nor executed twice. Responses are matched with their calls by the sequence number of the request, so
+  the RTI may answer in any order, and `blocking::ClientSession::call_timeout` can give up waiting: the
+  response that arrives afterwards is dropped, never handed to another call. `Endpoint` parses `tcp://`, `tls://`, `ws://`, `wss://` and bare `host[:port]`;
   `TlsMode` selects encryption only or validation against trust anchors (12.13.5.1).
 * Message size: the standard sets no limit (12.13.4.5); each side has a `max_message_size`. A larger HLA
   service message is read to its end without being kept (`frame::Message::Oversized`), so the stream stays
@@ -295,7 +297,13 @@ named configurations, the address unused, the keys other than `FED_*` and `TLS_*
 
 Faults: an RTI that cannot be reached at Connect is `ConnectionFailed`; a resumed session is invisible;
 a session lost for good gives `NotConnected` and the Connection Lost callback (4.4). Disconnect
-terminates the session and closes the transport. `EmbeddedRti` is built on `local::LocalRtiHub` and is
+terminates the session and closes the transport.
+
+Extensions of the library, each said to be one in its documentation: `RtiAmbassador::close` ends the
+connection without Disconnect (the RTI resigns a federate still joined as a lost one, 4.1.6), also from
+inside a callback; `RtiAmbassador::with_call_timeout` gives a handle whose services wait at most a given
+time for the RTI (`RtiLink::call_timeout`; the RTI may still carry out a service given up);
+`evoke_callback_counted` and `evoke_multiple_callbacks_counted` tell how many callbacks they delivered. `EmbeddedRti` is built on `local::LocalRtiHub` and is
 itself a connector (`EmbeddedRti::ambassador()`, `EmbeddedRti::register(scheme)`).
 
 With `embedded`, the federates of one process share one RTI without a network. Each `RtiAmbassador` has a
