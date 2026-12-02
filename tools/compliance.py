@@ -238,6 +238,8 @@ def fill(rows, engine_prod, engine_tests, warn):
             handlers.setdefault(m.group(1), []).append(code[m.end() : block_end(code, m.end())])
     emitted = emitted_callbacks(engine_prod)
     client_prod, client_tests = load_crate(CLIENT)
+    # Exceptions the client library raises itself: their proof is in its tests and in the end-to-end tests.
+    client_raised = set(re.findall(r"\bExceptionKind::(\w+)", "\n".join(client_prod.values())))
     methods = set(FN.findall(blocks(client_prod, r"\bimpl\s+RtiAmbassador\b")))
     variants = idents(blocks(client_prod, r"\benum\s+Callback\b"))
     callback_methods = set(FN.findall(blocks(client_prod, r"\btrait\s+FederateAmbassador\b")))
@@ -269,7 +271,12 @@ def fill(rows, engine_prod, engine_tests, warn):
                 item["engine"] = "missing" if not bodies else "stub" if stub else "implemented"
                 item["client"] = "method" if method in methods else "missing"
             specific = [e for e in item["exceptions"] if e not in GENERAL]
-            tested = [e for e in specific if any(e in function[1] for function in functions)]
+            library = []  # the client and end-to-end test functions that call the method of the alternative
+            if alt and row["kind"] == "service":
+                library = client_tests.evidence(names, {method})[1] + (e2e.evidence(names, {method})[1] if e2e else [])
+            in_engine = lambda e: any(e in function[1] for function in functions)
+            in_library = lambda e: e in client_raised and any(e in function[1] for function in library)
+            tested = [e for e in specific if in_engine(e) or in_library(e)]
             item["exceptions"] = {"tested": tested, "untested": [e for e in specific if e not in tested]}
             item["tests"] = {"files": files, "functions": len(functions)}
             found = e2e.evidence(names, {method}) if e2e else None
@@ -354,8 +361,11 @@ Text searches by `tools/compliance.py` over the tree with comments blanked; noth
   method or `FederateAmbassador` method counts too; `n/a` when that directory does not exist.
 * **Exceptions**: of the exceptions of the `ServiceMeta` row, minus the five that `dispatch` raises centrally
   (NotConnected, FederateNotExecutionMember, SaveInProgress, RestoreInProgress, RTIinternalError), how many
-  an engine test function names together with the request type. A rough heuristic: sharing a test function
-  does not prove that the exception is asserted for that request.
+  an engine test function names together with the request type. An exception that the client library raises
+  itself (`ExceptionKind::X` in its code outside tests) also counts when a test function of the client or an
+  end-to-end test calls the client method of the alternative and names it: the engine cannot raise
+  ConnectionFailed or CallNotAllowedFromWithinCallback, for example. A rough heuristic: sharing a test
+  function does not prove that the exception is asserted for that request.
 """
 
 
