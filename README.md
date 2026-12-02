@@ -222,7 +222,8 @@ What is not established:
 * Federation saves outlive the RTI only when its RID names a `save_directory`; by default they are kept in
   memory, as an RTI embedded in a federate (`microrti-client`, feature `embedded`) keeps them. A file holds
   the snapshot format of the version that wrote it: a save written by a version with another snapshot
-  format is refused by Request Federation Restore, there is no migration.
+  format is refused by Request Federation Restore, there is no migration. A file ends with a checksum: one
+  damaged after it was written is refused as well, and the log of `microrti` says why.
 * On macOS, `microrti` refuses to listen on a port that another program already serves on an overlapping
   address (127.0.0.1:15164 while 0.0.0.0:15164 is taken, or the reverse), but it cannot tell when a
   wildcard address is asked for while another program listens on the same port of a specific,

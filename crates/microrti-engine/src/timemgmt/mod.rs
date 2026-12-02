@@ -170,10 +170,11 @@
 //!   instruction, and 8.2 (the smallest time that keeps every constraint of timestamp-order delivery)
 //!   starts every later time-regulating federate where it cannot send up to t, until the instructed
 //!   federate's own grants carry its floor further. This holds after Federation Saved †, after a save
-//!   that failed or was aborted, and after a restore of that save (not of a save written by a version
-//!   without this rule). A constrained federate whose implicit Time Advance Request Available (8.2)
-//!   must therefore go beyond t is held by the save barrier. While it is held it receives the
-//!   timestamp-order messages up to t that are final, as an explicit request held by the save does (8.2
+//!   that failed or was aborted, and after a restore of that save (a save of a version without this
+//!   rule, snapshot format 7 or earlier, is not restored). A constrained federate whose implicit Time
+//!   Advance Request Available (8.2) must therefore go beyond t is held by the save barrier. While it
+//!   is held it receives the timestamp-order messages up to t that are final, as an explicit request
+//!   held by the save does (8.2
 //!   lets it receive them before Time Regulation Enabled †); each closes its timestamp in the floor of
 //!   the federate, and the time of the implicit advance never goes below what that floor closes, so
 //!   Table 1 holds although that time may still go down. Its pending request counts as the Time

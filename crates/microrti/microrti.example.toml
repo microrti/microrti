@@ -37,9 +37,10 @@
 # replaces it. The directory is created at start; the RTI does not start when it cannot write in it,
 # and `microrti check-config` refuses such a directory too, without creating it.
 # A save that cannot be written ends with Federation Not Saved (RTI_UNABLE_TO_SAVE) and a warning in
-# the log; a file that cannot be read or decoded, for example one cut short or written by a version of
-# MicroRTI with another snapshot format, is refused through Confirm Federation Restoration Request,
-# and the log says why in a warning.
+# the log; a file that cannot be read or decoded, for example one cut short, damaged after it was
+# written (it ends with a checksum of its content) or written by a version of MicroRTI with another
+# snapshot format, is refused through Confirm Federation Restoration Request, and the log says why in a
+# warning.
 # The RTI never deletes a save.
 # Without this key the saves are kept in the memory of the process and are lost when it stops; the RTI
 # says so in its log at start.

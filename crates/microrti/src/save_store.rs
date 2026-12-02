@@ -26,8 +26,9 @@ static TEMPORARY: AtomicU64 = AtomicU64::new(0);
 /// Keeps every federation save in a file of its own in one directory, so that saves outlive the
 /// federation execution and the RTI process (4.1.2).
 ///
-/// A file holds the bytes the engine hands over, unchanged: the snapshot format and its version are the
-/// engine's, and a snapshot the engine cannot read is refused by Request Federation Restore (4.28).
+/// A file holds the bytes the engine hands over, unchanged: the snapshot format, its version and the
+/// checksum that ends it are the engine's, and a snapshot the engine cannot read, damaged or of another
+/// format, is refused by Request Federation Restore (4.28).
 ///
 /// The key of a save, the federation execution name and the save label, is chosen by federates and may
 /// hold anything. The file name never derives a path from it: it is made of a readable part (letters,

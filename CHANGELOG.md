@@ -7,6 +7,20 @@ for what counts as a breaking change.
 
 ## [Unreleased]
 
+### Changed
+
+- **Incompatible: save format 8 (`microrti-engine`)**: a federation save now ends with a checksum, the
+  CRC-32 of every byte before it, which Request Federation Restore checks before it decodes anything. The
+  saves written by 0.4.x (format 7), kept by a `SnapshotStore` outside the process such as the
+  `save_directory` of `microrti`, can no longer be restored: Request Federation Restore answers Request
+  Federation Restore Failed (4.28), and the reason, `format version 7 instead of 8`, is in
+  `Rti::restore_error` and in the log of `microrti`. A save damaged after it was written (a bad copy, a
+  disk, a change by hand) is refused the same way, with the reason `the checksum does not match the
+  content, the snapshot is damaged`. Before, such a save was restored with what the damage left when the
+  damage still decoded, and most others were confirmed, then ended with Federation Not Restored
+  (`RTI_UNABLE_TO_RESTORE`). The checksum is there against accidental damage; it proves nothing about who
+  wrote a save.
+
 ## [0.4.1] - 2026-12-02
 
 ### Changed
