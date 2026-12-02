@@ -116,6 +116,8 @@ mod ambassador;
 mod callback;
 #[cfg(feature = "embedded")]
 pub mod embedded;
+#[cfg(feature = "test-util")]
+mod encode;
 mod federate;
 #[cfg(feature = "fedpro")]
 pub mod fedpro;

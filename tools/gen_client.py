@@ -334,7 +334,7 @@ def gen_services(services):
 
 
 def gen_callbacks(callbacks):
-    enum, names, decode, dispatch, trait = [], [], [], [], []
+    enum, names, decode, encode, dispatch, trait = [], [], [], [], [], []
     for c in callbacks:
         enum.append("    /// " + c.doc())
         if c.fields:
@@ -357,6 +357,13 @@ def gen_callbacks(callbacks):
             decode.append("            },")
         else:
             decode.append("            WireCallback::%s(_) => Callback::%s," % (c.variant, c.variant))
+        if c.fields:
+            encode.append("            Callback::%s { %s } => WireCallback::%s(proto::%s {" % (
+                c.variant, ", ".join(f[3] for f in c.fields), c.variant, c.variant))
+            encode += ["                %s: %s.encode_wire()," % (f[2], f[3]) for f in c.fields]
+            encode.append("            }),")
+        else:
+            encode.append("            Callback::%s => WireCallback::%s(proto::%s {})," % (c.variant, c.variant, c.variant))
         api = [f[3] for f in c.fields]
         if api:
             dispatch.append("            Callback::%s { %s } => {" % (c.variant, ", ".join(api)))
@@ -432,6 +439,30 @@ def gen_callbacks(callbacks):
     out.append("        Ok(match wire {")
     out += decode
     out.append("        })")
+    out.append("    }")
+    out.append("")
+    out.append("    /// The callback request message of this callback, as an RTI sends it: the inverse of")
+    out.append("    /// [`Callback::decode`]. With the cargo feature `test-util`, for tests that feed callbacks to a")
+    out.append("    /// scripted link ([`MockLink::push_raw_callback`](crate::testing::MockLink::push_raw_callback)).")
+    out.append("    ///")
+    out.append("    /// Sets and maps are encoded in their order, a logical time in its own representation, an")
+    out.append("    /// argument without a value (12.10) as an absent field.")
+    out.append("    ///")
+    out.append("    /// ```")
+    out.append("    /// use microrti_client::testing::MockLink;")
+    out.append("    /// use microrti_client::{Callback, TimeKind};")
+    out.append("    ///")
+    out.append("    /// let callback = Callback::FederationRestoreBegun;")
+    out.append("    /// assert_eq!(Callback::decode(&callback.encode(), Some(TimeKind::Float64)), Ok(callback.clone()));")
+    out.append("    /// MockLink::new().push_raw_callback(callback.encode());")
+    out.append("    /// ```")
+    out.append("    #[cfg(feature = \"test-util\")]")
+    out.append("    pub fn encode(&self) -> proto::CallbackRequest {")
+    out.append("        use crate::encode::Encode;")
+    out.append("        let wire = match self {")
+    out += encode
+    out.append("        };")
+    out.append("        proto::CallbackRequest { callback_request: Some(wire) }")
     out.append("    }")
     out.append("")
     out.append("    /// Invokes the [`FederateAmbassador`] method of this callback with its arguments.")
@@ -800,6 +831,37 @@ fn every_callback_request_alternative_decodes_into_its_callback() {
         let request = proto::CallbackRequest { callback_request: Some(wire) };
         let decoded = Callback::decode(&request, Some(TimeKind::Float64)).unwrap();
         assert_eq!(decoded, expected, "{}", expected.name());
+    }
+    assert_eq!(covered, (0..ALTERNATIVES).collect::<BTreeSet<usize>>());
+}
+
+/// The samples whose protobuf form lists the elements of a set out of order (the federation executions,
+/// the conveyed regions and their dimensions), to check that decoding sorts them: encoding gives them
+/// sorted.
+const UNSORTED_SAMPLES: [&str; 5] = [
+    "ReportFederationExecutions",
+    "ReflectAttributeValues",
+    "ReflectAttributeValuesWithTime",
+    "ReceiveInteraction",
+    "ReceiveInteractionWithTime",
+];
+
+#[test]
+fn every_callback_encodes_into_the_message_it_decodes_from() {
+    let mut covered = BTreeSet::new();
+    for (wire, expected) in samples() {
+        covered.insert(ordinal(&wire));
+        let name = expected.name();
+        let encoded = expected.encode();
+        assert_eq!(Callback::decode(&encoded, Some(TimeKind::Float64)).unwrap(), expected, "{name}");
+        let request = proto::CallbackRequest { callback_request: Some(wire) };
+        if UNSORTED_SAMPLES.contains(&name) {
+            assert_ne!(encoded, request, "{name}: the sample is in order, take it off UNSORTED_SAMPLES");
+            let decoded = Callback::decode(&request, Some(TimeKind::Float64)).unwrap();
+            assert_eq!(decoded.encode(), encoded, "{name}");
+        } else {
+            assert_eq!(encoded, request, "{name}");
+        }
     }
     assert_eq!(covered, (0..ALTERNATIVES).collect::<BTreeSet<usize>>());
 }

@@ -2,6 +2,8 @@
 //!
 //! [`MockLink`] records every request, answers from a script (or with a plausible default response of the
 //! right alternative), lets a test inject callback requests and faults, and records the callback responses.
+//! [`Callback::encode`](crate::Callback::encode), also part of this feature, makes the callback request
+//! of a [`Callback`](crate::Callback) value for [`MockLink::push_raw_callback`].
 //!
 //! ```
 //! use microrti_client::testing::MockLink;

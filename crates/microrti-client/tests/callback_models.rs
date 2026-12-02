@@ -244,6 +244,39 @@ fn evoking_with_the_longest_durations_does_not_overflow() {
     assert!(link.wait_for_callback_responses(0, Duration::MAX));
 }
 
+/// An argument without a value (12.10) is an absent field, and comes back without a value.
+#[test]
+fn encoding_leaves_out_the_arguments_without_a_value() {
+    let callback = Callback::ReflectAttributeValuesWithTime {
+        object_instance: t_object_instance_handle(1),
+        attribute_values: AttributeHandleValueMap::new(),
+        user_supplied_tag: Bytes::new(),
+        time: LogicalTime::Integer64(-7),
+        sent_order_type: OrderType::Timestamp,
+        received_order_type: OrderType::Receive,
+        transportation_type: t_transportation_type_handle(2),
+        producing_federate: t_federate_handle(3),
+        sent_regions: None,
+        retraction: None,
+    };
+    let encoded = callback.encode();
+    let Some(WireCallback::ReflectAttributeValuesWithTime(wire)) = &encoded.callback_request else {
+        panic!("{encoded:?}")
+    };
+    assert_eq!((&wire.optional_sent_regions, &wire.optional_retraction), (&None, &None));
+    assert_eq!(wire.time, Some(proto::LogicalTime { data: Bytes::copy_from_slice(&(-7_i64).to_be_bytes()) }));
+    assert_eq!(Callback::decode(&encoded, Some(TimeKind::Integer64)), Ok(callback));
+    // Through the scripted link, as a test of a federate does.
+    let (seen, federate) = collector();
+    let h = Harness::joined_with(federate, CallbackModel::Evoked, TimeKind::Integer64);
+    h.link.push_raw_callback(encoded);
+    assert_eq!(h.rti.evoke_callback(LONG), Ok(false));
+    assert!(matches!(
+        seen.lock().unwrap()[..],
+        [Callback::ReflectAttributeValuesWithTime { retraction: None, .. }]
+    ));
+}
+
 #[test]
 fn evoked_callbacks_run_on_the_evoking_thread() {
     let threads: Arc<Mutex<Vec<ThreadId>>> = Arc::default();
