@@ -52,8 +52,9 @@ async fn a_pending_call_holds_up_only_the_calls_of_its_session() {
     .await;
 }
 
-/// The federate asks to terminate its session while a call is pending: the call is abandoned and
-/// answered with `RTIinternalError`, then the termination is confirmed, without waiting for it.
+/// The federate asks to terminate its session while a call is pending and not executed: the service is
+/// told to abandon it, the call is answered with the exception the service gives, then the termination
+/// is confirmed, without waiting for the reading.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_termination_abandons_a_pending_call() {
     bounded(async {
@@ -69,15 +70,34 @@ async fn a_termination_abandons_a_pending_call() {
         let response = decode_call_response(&response).expect("a call response");
         let exception = exception_of(&response).expect("an exception");
         assert_eq!(exception.exception_name, "RTIinternalError");
-        assert!(exception.details.contains("abandoned"), "{}", exception.details);
+        assert_eq!(exception.details, "abandoned: later:t");
         assert_eq!(recv_frame(&mut connection).await.message, Message::SessionTerminated);
         expect_closed(&mut connection).await;
         wait_until("the session to be closed", || server.service.closed().len() == 1).await;
         assert_eq!(server.service.close_reasons(), vec![CloseReason::Terminated]);
-        wait_until("the pending call to be dropped", || {
-            server.service.pending().dropped.load(Ordering::SeqCst) == 1
-        })
-        .await;
+        assert_eq!(server.service.pending().abandoned.load(Ordering::SeqCst), 1);
+        server.stop().await;
+    })
+    .await;
+}
+
+/// The federate asks to terminate its session while its call is being executed: the session waits for
+/// the true response, sends it, then confirms the termination.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_termination_waits_for_a_call_being_executed() {
+    bounded(async {
+        let server = TestServer::start(tcp_server_config()).await;
+        let (mut connection, id) = raw_session(server.addr()).await;
+        connection.send(call(1, id, "busy:x")).await.expect("send");
+        wait_until("the pending call", || server.service.pending().begun.load(Ordering::SeqCst) == 1).await;
+        connection.send(encode(2, id, None, Message::TerminateSession)).await.expect("send");
+        wait_until("the abandon request", || server.service.pending().abandoned.load(Ordering::SeqCst) == 1)
+            .await;
+        server.service.release_pending();
+        assert_eq!(response(&mut connection, 1).await, "busy:x");
+        assert_eq!(recv_frame(&mut connection).await.message, Message::SessionTerminated);
+        expect_closed(&mut connection).await;
+        assert_eq!(server.service.pending().dropped.load(Ordering::SeqCst), 0);
         server.stop().await;
     })
     .await;
@@ -97,6 +117,7 @@ async fn a_shutdown_abandons_a_pending_call() {
         let stopped = tokio::time::timeout(Duration::from_secs(20), server.stop()).await;
         assert!(stopped.is_ok(), "the shutdown waited for the pending call");
         assert_eq!(service.pending().dropped.load(Ordering::SeqCst), 1);
+        assert_eq!(service.pending().abandoned.load(Ordering::SeqCst), 1);
         assert!(
             matches!(service.close_reasons().as_slice(), [CloseReason::Lost(_)]),
             "{:?}",

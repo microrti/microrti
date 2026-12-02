@@ -197,8 +197,11 @@ fn lexically_inside(path: &Path, canonical: &Path, given: Option<&Path>) -> Opti
 ///   ([`FomUrlReader::timeout`], [`FomUrlReader::DEFAULT_TIMEOUT`] by default, at most
 ///   [`FomUrlReader::MAX_TIMEOUT`]), the wait for a reader and the reading of files included;
 /// * a reader and its clones (one RTI) read for at most [`FomUrlReader::MAX_READING_CALLS`] service
-///   invocations at once, each on a thread of the reader that does nothing else; the others wait in turn,
-///   without a thread, within their own time limit.
+///   invocations at once, each on a thread of the reader that does nothing else; an invocation keeps its
+///   reader until the contents it read are dropped, once the RTI has executed it, so that at most that
+///   many invocations' contents wait in memory; the others wait in turn, without a thread, within their
+///   own time limit. One federate can keep every reader busy and make the others wait until their time
+///   limit: there is no limit per federate or per address.
 ///
 /// Exceptions: whatever fails before there is content to read (a refused, malformed or unsupported URL, a
 /// file that cannot be opened, a server that cannot be reached, answers with an error status or does not
@@ -351,12 +354,21 @@ impl FomUrlReader {
     /// Starts reading the modules named by `urls` for one service invocation, each URL once, within the
     /// limits of the reader; the time limit runs from now. The reading happens on a thread of the reader,
     /// at once or when one is free: [`FomUrlRead`] waits for it, blocking ([`FomUrlRead::wait`]) or as a
-    /// future, and dropping it abandons the reading.
+    /// future, and dropping it abandons the reading. The contents it gives hold the reader until they are
+    /// dropped ([`FomUrlContents`]).
+    ///
+    /// Only the first [`FomUrlReader::MAX_URLS`] distinct URLs and the one after them are kept, in their
+    /// order: the others are not even looked at (the one after is answered as not read, which ranks first
+    /// among the exceptions of the modules, 4.5.5, 4.11.5). The cost is linear in the URLs looked at.
     pub fn start(&self, urls: impl IntoIterator<Item = impl Into<String>>) -> FomUrlRead {
+        let mut seen = std::collections::HashSet::new();
         let mut unique = Vec::new();
         for url in urls {
+            if unique.len() > FomUrlReader::MAX_URLS {
+                break;
+            }
             let url = url.into();
-            if !unique.contains(&url) {
+            if seen.insert(url.clone()) {
                 unique.push(url);
             }
         }
@@ -375,6 +387,13 @@ impl FomUrlReader {
     /// [`FomUrlReader::start`], then [`FomUrlRead::wait`].
     pub fn read_all(&self, urls: impl IntoIterator<Item = impl Into<String>>) -> FomUrlContents {
         self.start(urls).wait()
+    }
+
+    /// How many service invocations hold a reader of this reader and its clones now: being read, or read
+    /// and not yet executed (their contents are not dropped). At most
+    /// [`FomUrlReader::MAX_READING_CALLS`].
+    pub fn reading_calls(&self) -> usize {
+        lock(&self.pool.state).readers
     }
 }
 
@@ -497,14 +516,16 @@ impl Job {
         matches!(*lock(&self.slot), Slot::Abandoned)
     }
 
-    fn run(&self) {
+    /// Reads, with `reader` held by the contents until they are dropped.
+    fn run(&self, reader: Reader) {
         if self.is_abandoned() {
             return;
         }
         let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.config.read_call(&self.urls, self.deadline, &|| self.is_abandoned())
         }));
-        let contents = read.unwrap_or_else(|_| self.unread("the reader of the RTI failed"));
+        let mut contents = read.unwrap_or_else(|_| self.unread("the reader of the RTI failed"));
+        contents.hold(Arc::new(reader));
         self.complete(contents);
     }
 
@@ -518,21 +539,37 @@ impl Job {
 
     fn complete(&self, contents: FomUrlContents) {
         let mut slot = lock(&self.slot);
+        if !matches!(*slot, Slot::Waiting(_)) {
+            // Abandoned meanwhile: what was read is dropped, and its reader released, out of the lock.
+            drop(slot);
+            drop(contents);
+            return;
+        }
         if let Slot::Waiting(waker) = std::mem::replace(&mut *slot, Slot::Done(contents)) {
             drop(slot);
             self.done.notify_all();
             if let Some(waker) = waker {
                 waker.wake();
             }
-        } else {
-            // Abandoned meanwhile: what was read is dropped.
-            *slot = Slot::Abandoned;
         }
     }
 }
 
-/// The threads of a reader: at most [`FomUrlReader::MAX_READING_CALLS`], each reading for one service
-/// invocation after the other; the invocations beyond wait in a queue, without a thread.
+/// One of the [`FomUrlReader::MAX_READING_CALLS`] readers of a pool, held from the start of the reading of
+/// an invocation to the drop of what it read: once the RTI has executed the invocation. Released, it
+/// goes to the next invocation that waits.
+struct Reader(Arc<Pool>);
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
+/// The readers of a [`FomUrlReader`] and its clones: at most [`FomUrlReader::MAX_READING_CALLS`]
+/// invocations hold one ([`Reader`]), each read on a thread of its own; the invocations beyond wait in a
+/// queue, without a thread. A reader is released when what it read is dropped, after the execution of
+/// the invocation: what was read and not yet executed stays within the limits.
 #[derive(Default)]
 struct Pool {
     state: Mutex<PoolState>,
@@ -540,48 +577,65 @@ struct Pool {
 
 #[derive(Default)]
 struct PoolState {
-    /// Threads reading.
-    reading: usize,
+    /// Readers held.
+    readers: usize,
     waiting: VecDeque<Arc<Job>>,
 }
 
 impl Pool {
     fn submit(self: &Arc<Pool>, job: Arc<Job>) {
-        let mut state = lock(&self.state);
-        if state.reading >= FomUrlReader::MAX_READING_CALLS {
-            state.waiting.push_back(job);
-            return;
+        {
+            let mut state = lock(&self.state);
+            if state.readers >= FomUrlReader::MAX_READING_CALLS {
+                state.waiting.push_back(job);
+                return;
+            }
+            state.readers += 1;
         }
-        state.reading += 1;
-        drop(state);
+        if !self.begin(job) {
+            self.release();
+        }
+    }
+
+    /// Reads `job` on a thread of its own, for a reader already counted. False when no thread can be
+    /// started: the job is then answered without reading, and the reader is still counted.
+    fn begin(self: &Arc<Pool>, job: Arc<Job>) -> bool {
         let pool = Arc::clone(self);
-        let first = Arc::clone(&job);
-        let spawned =
-            std::thread::Builder::new().name("microrti-fom-url".to_owned()).spawn(move || pool.work(first));
+        let reading = Arc::clone(&job);
+        let spawned = std::thread::Builder::new()
+            .name("microrti-fom-url".to_owned())
+            .spawn(move || reading.run(Reader(pool)));
         if spawned.is_err() {
             job.complete(job.unread("the RTI cannot start a reader"));
-            lock(&self.state).reading -= 1;
         }
+        spawned.is_ok()
     }
 
-    fn work(&self, first: Arc<Job>) {
-        let mut next = Some(first);
-        while let Some(job) = next {
-            job.run();
-            next = self.next();
-        }
-    }
-
-    /// The next invocation that still waits; `None`, and one thread less, when there is none.
-    fn next(&self) -> Option<Arc<Job>> {
-        let mut state = lock(&self.state);
-        while let Some(job) = state.waiting.pop_front() {
-            if !job.is_abandoned() {
-                return Some(job);
+    /// A reader is free: it goes to the next invocation that still waits, or is given back.
+    fn release(self: &Arc<Pool>) {
+        loop {
+            let next = {
+                let mut state = lock(&self.state);
+                loop {
+                    match state.waiting.pop_front() {
+                        Some(job) if job.is_abandoned() => {}
+                        Some(job) => break Some(job),
+                        None => {
+                            state.readers -= 1;
+                            break None;
+                        }
+                    }
+                }
+            };
+            match next {
+                Some(job) => {
+                    if self.begin(job) {
+                        return;
+                    }
+                }
+                None => return,
             }
         }
-        state.reading -= 1;
-        None
     }
 }
 
@@ -834,6 +888,19 @@ fn percent_decode(text: &str) -> Result<String, String> {
     String::from_utf8(decoded).map_err(|_| "the URL path is not UTF-8 after decoding".to_owned())
 }
 
+/// Opens a file to read without waiting: a named pipe without a writer opens at once (`O_NONBLOCK`) instead
+/// of holding the thread until one comes. On a regular file the flag changes nothing.
+fn open_without_waiting(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    options.open(path)
+}
+
 /// Reads a regular file of at most `limit` bytes before `deadline`. `confined`: the file was found through
 /// a directory policy, and everything that fails before a regular file of the directory is open is the
 /// refusal of the policy, so that an absolute path to the directory, a subdirectory or a file the RTI
@@ -861,14 +928,7 @@ fn read_file(
     if !metadata.is_file() {
         return Err(not_regular());
     }
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NONBLOCK);
-    }
-    let mut file = options.open(path).map_err(cannot_open)?;
+    let mut file = open_without_waiting(path).map_err(cannot_open)?;
     // The path may have changed since it was examined: what was opened is examined again.
     let opened = match file.metadata() {
         Ok(metadata) if metadata.is_file() => metadata,
@@ -1109,7 +1169,7 @@ mod tests {
         let spellings: Vec<String> =
             (0..70).map(|n| big.replacen("big.bin", &format!("{}big.bin", "./".repeat(n)), 1)).collect();
         let read = FomUrlReader::default().read_all(spellings.clone());
-        assert_eq!(read.len(), 70, "each spelling once");
+        assert_eq!(read.len(), FomUrlReader::MAX_URLS + 1, "the first 64 spellings and the one after");
         let outcome = |url: &str| read.get(url).unwrap().clone();
         assert_eq!(outcome(&spellings[0]).map(|content| content.len()), Ok(40 * 1024 * 1024));
         let together = format!(
@@ -1123,8 +1183,9 @@ mod tests {
             "more than {} modules named by URL in one call: this one is not read",
             FomUrlReader::MAX_URLS
         );
-        for url in &spellings[FomUrlReader::MAX_URLS..] {
-            assert_eq!(outcome(url), Err(FomUrlError::CouldNotOpen(too_many.clone())), "{url}");
+        assert_eq!(outcome(&spellings[FomUrlReader::MAX_URLS]), Err(FomUrlError::CouldNotOpen(too_many)));
+        for url in &spellings[FomUrlReader::MAX_URLS + 1..] {
+            assert_eq!(read.get(url), None, "{url} is not even looked at");
         }
         let bytes: usize = read.iter().filter_map(|(_, read)| read.as_ref().ok()).map(Vec::len).sum();
         assert!(bytes as u64 <= FomUrlReader::MAX_CALL_SIZE, "{bytes}");
@@ -1159,6 +1220,69 @@ mod tests {
             let reason = "the modules named by URL were not read within the time limit of the call (20ms)";
             assert_eq!(read, &Err(FomUrlError::CouldNotOpen(reason.to_owned())));
         }
+    }
+
+    /// A named pipe that replaced a file after it was examined does not hold the reader: it opens at once,
+    /// and is then refused as not a regular file.
+    #[cfg(unix)]
+    #[test]
+    fn a_named_pipe_opens_without_waiting_for_a_writer() {
+        let scratch = Scratch::new("fifo");
+        let pipe = scratch.0.join("pipe.xml");
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status().expect("run mkfifo");
+        assert!(made.success());
+        let (done, opened) = std::sync::mpsc::channel();
+        let path = pipe.clone();
+        std::thread::spawn(move || {
+            let _ = done.send(open_without_waiting(&path).map(|file| file.metadata().map(|m| m.is_file())));
+        });
+        let Ok(result) = opened.recv_timeout(Duration::from_secs(10)) else {
+            // Free the thread that waits in the pipe before failing.
+            let _ = std::fs::OpenOptions::new().write(true).open(&pipe);
+            panic!("the opening waits for a writer");
+        };
+        assert!(matches!(result, Ok(Ok(false))), "{result:?}");
+    }
+
+    /// A reader stays held until the contents it read are dropped, after the execution of the call: a
+    /// ninth invocation waits for it, without a thread.
+    #[cfg(unix)]
+    #[test]
+    fn a_reader_is_held_until_its_contents_are_dropped() {
+        let scratch = Scratch::new("held");
+        let reader = FomUrlReader::default();
+        let urls: Vec<String> =
+            (0..=FomUrlReader::MAX_READING_CALLS).map(|n| scratch.file(&format!("m{n}.xml"), 10)).collect();
+        let mut pending: Vec<FomUrlRead> = urls.iter().map(|url| reader.start([url.clone()])).collect();
+        let mut ninth = pending.pop().expect("the ninth");
+        let held: Vec<FomUrlContents> = pending.into_iter().map(FomUrlRead::wait).collect();
+        assert!(held.iter().all(FomUrlContents::holds_a_reader));
+        assert_eq!(reader.reading_calls(), FomUrlReader::MAX_READING_CALLS);
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(Pin::new(&mut ninth).poll(&mut context).is_pending(), "read while eight readers are held");
+        // One call executed: its contents are dropped, the ninth is read.
+        let mut held = held;
+        drop(held.pop());
+        let read = ninth.wait();
+        assert_eq!(read.get(&urls[FomUrlReader::MAX_READING_CALLS]).unwrap().as_ref().map(Vec::len), Ok(10));
+        drop(held);
+        drop(read);
+        assert_eq!(reader.reading_calls(), 0, "every reader given back");
+    }
+
+    /// Only the first `MAX_URLS` distinct URLs and the one after are looked at, whatever their number.
+    #[test]
+    fn an_invocation_keeps_the_first_urls_only() {
+        let reader = FomUrlReader::new(FomUrlPolicy::refused());
+        let urls = (0..200_000).map(|n| format!("http://127.0.0.1:1/u{}", n % 150_000));
+        let read = reader.start(urls);
+        let kept: Vec<String> =
+            (0..=FomUrlReader::MAX_URLS).map(|n| format!("http://127.0.0.1:1/u{n}")).collect();
+        assert_eq!(read.urls(), kept.as_slice());
+        let contents = read.wait();
+        assert_eq!(contents.len(), FomUrlReader::MAX_URLS + 1);
+        let last = contents.get(&kept[FomUrlReader::MAX_URLS]).unwrap();
+        assert!(matches!(last, Err(FomUrlError::CouldNotOpen(reason)) if reason.contains("more than 64")));
     }
 
     /// Reading a file counts in the time limit of the invocation.

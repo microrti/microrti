@@ -64,10 +64,15 @@
 # document (the log has the full message at debug). Credentials in a URL (user:password@) are masked in
 # every designator the RTI shows (MOM, log).
 # Limits: one Create or Join Federation Execution reads at most 64 modules by URL (the others are not
-# read: CouldNotOpenFOM) and 64 MiB for all of them (beyond: ErrorReadingFOM), within one time limit
-# for all of them, fom_url_timeout. The RTI reads for at most 8 such calls at once, on threads of its
-# own; the others wait in turn within their time limit. A federate that sends its modules by content
-# never waits for a download.
+# read, nor even looked at: CouldNotOpenFOM) and 64 MiB for all of them (beyond: ErrorReadingFOM),
+# within one time limit for all of them, fom_url_timeout. The RTI reads for at most 8 such calls at
+# once, on threads of its own, and a call keeps its reader until it has been executed: at most 8 x 64
+# MiB read by URL wait in memory. The others wait in turn within their time limit. A federate that sends
+# its modules by content never waits for a download. One federate can keep the 8 readers busy (slow or
+# silent servers) and make the URL reads of the others wait until their time limit: there is no limit per
+# address (address translation would defeat it); send the content, or restrict, where that matters.
+# A federate that terminates its session while its call waits for its modules gets RTIinternalError
+# (abandoned, not executed) when the execution has not begun, and the true response otherwise.
 # The RTI reads nothing for a federate that is not connected or not authorized, nor for a service it
 # would refuse before looking at the modules (the federation execution exists already, for example):
 # with [authorization], only the federates allowed to create or join make the RTI read. The

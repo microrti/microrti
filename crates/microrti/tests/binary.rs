@@ -952,14 +952,21 @@ mod child_process {
             .create_federation_execution("Missing", &FomModule::url(with_credentials))
             .unwrap_err();
         assert_eq!(error.kind, ExceptionKind::CouldNotOpenFOM, "{error}");
+        // A hundred URLs: the line gives their number and the 64 the RTI looks at, never all of them.
+        let many: Vec<FomModule> =
+            (0..100).map(|n| FomModule::url(format!("http://127.0.0.1:1/m{n}.xml"))).collect();
+        federate.rti.create_federation_execution_with_modules("Many", &many).unwrap_err();
         federate.disconnect();
         let log = stop_and_read_log(child);
         assert_eq!(proxied.load(std::sync::atomic::Ordering::SeqCst), 0, "a connection went to the proxy");
         let reading: Vec<&str> =
             log.lines().filter(|line| line.contains("reading the FOM modules named by URL")).collect();
-        assert_eq!(reading.len(), 2, "{log}");
+        assert_eq!(reading.len(), 3, "{log}");
         assert!(reading[0].contains(" INFO ") && reading[0].contains("/Restaurant.xml"), "{}", reading[0]);
+        assert!(reading[0].contains("count=1 "), "{}", reading[0]);
         assert!(reading[1].contains(&format!("http://***@{web}/missing.xml")), "{}", reading[1]);
+        assert!(reading[2].contains("count=100 ") && reading[2].contains("/m63.xml"), "{}", reading[2]);
+        assert!(!reading[2].contains("/m64.xml"), "{}", reading[2]);
         assert!(!log.contains("SECRET-PASS"), "{log}");
     }
 

@@ -11,10 +11,11 @@
 //! waiting when a hand-over starts go with it instead of taking one each.
 //!
 //! A call that has to wait for something outside the RTI ([`RtiService::begin_call`] answers
-//! [`CallOutcome::Pending`]) gives its pool thread back: the session awaits the future, the events of the
-//! session that follow wait with it, and the federate keeps its heartbeats. When the session ends first,
-//! or its federate asks to terminate it, the future is dropped: the call is abandoned, answered with
-//! `RTIinternalError` when the federate still waits for the termination.
+//! [`CallOutcome::Pending`]) gives its pool thread back: the session awaits the response, the events of
+//! the session that follow wait with it, and the federate keeps its heartbeats. When its federate asks to
+//! terminate the session, the service is told to abandon the call ([`PendingResponse`]) and the session
+//! waits for the response, which says whether the call was executed, then confirms the termination. When
+//! the session ends (lost, RTI shutdown), the call is abandoned and the session does not wait.
 //!
 //! # Ordering of what a session sends
 //!
@@ -169,20 +170,37 @@ impl CallbackSender {
 }
 
 /// The response to a call, now or later: see [`RtiService::begin_call`].
+#[derive(Debug)]
 pub enum CallOutcome {
     /// The response.
     Ready(CallResponse),
-    /// The response is what the future gives. The session awaits it without holding a thread, and drops
-    /// it when the session ends first or its federate asks to terminate it: the call is then abandoned.
-    Pending(Pin<Box<dyn Future<Output = CallResponse> + Send>>),
+    /// The response comes later; the session awaits it without holding a thread.
+    Pending(PendingResponse),
 }
 
-impl fmt::Debug for CallOutcome {
+/// A response that comes later ([`CallOutcome::Pending`]) and how to abandon the call.
+pub struct PendingResponse {
+    response: Pin<Box<dyn Future<Output = CallResponse> + Send>>,
+    abandon: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl fmt::Debug for PendingResponse {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            CallOutcome::Ready(response) => f.debug_tuple("Ready").field(response).finish(),
-            CallOutcome::Pending(_) => f.write_str("Pending"),
-        }
+        f.write_str("PendingResponse")
+    }
+}
+
+impl PendingResponse {
+    /// `response` gives the response to the call. `abandon` is called once when the session no longer
+    /// needs the call: when its federate asks to terminate the session, the session goes on waiting for
+    /// `response`, which should then end soon, with an exception that says the call was abandoned when it
+    /// has not been executed, and with its true response when its execution has begun; when the session
+    /// ends (lost, RTI shutdown), the session drops `response` at once, after the call.
+    pub fn new(
+        response: impl Future<Output = CallResponse> + Send + 'static,
+        abandon: impl FnOnce() + Send + 'static,
+    ) -> PendingResponse {
+        PendingResponse { response: Box::pin(response), abandon: Some(Box::new(abandon)) }
     }
 }
 
@@ -592,7 +610,7 @@ enum InFlight {
 enum ServiceOutput {
     Done,
     CallResponse(CallResponse),
-    Pending(Pin<Box<dyn Future<Output = CallResponse> + Send>>),
+    Pending(PendingResponse),
 }
 
 /// The state machine of one session (Figures 31 to 33).
@@ -616,6 +634,8 @@ struct Session {
     callbacks_taken: u64,
     service_queue: VecDeque<ServiceEvent>,
     in_flight: Option<(InFlight, JoinHandle<ServiceOutput>)>,
+    /// How to abandon the call whose response the session awaits ([`InFlight::Waiting`]).
+    abandon: Option<Box<dyn FnOnce() + Send>>,
     heart_deadline: Instant,
     purge_deadline: Instant,
     /// `CTRL_TERMINATE_SESSION` was received; the confirmation waits for the calls received before it.
@@ -670,6 +690,7 @@ impl Session {
             callbacks_taken: 0,
             service_queue: VecDeque::new(),
             in_flight: None,
+            abandon: None,
             terminating: false,
             ended: false,
             finished: false,
@@ -778,7 +799,7 @@ impl Session {
                 }
                 Some(ServiceEvent::Call { request, .. }) => match service.begin_call(id, request) {
                     CallOutcome::Ready(response) => ServiceOutput::CallResponse(response),
-                    CallOutcome::Pending(future) => ServiceOutput::Pending(future),
+                    CallOutcome::Pending(pending) => ServiceOutput::Pending(pending),
                 },
                 Some(ServiceEvent::Refused { response, .. }) => ServiceOutput::CallResponse(response),
                 Some(ServiceEvent::CallbackResponse(callback, response)) => {
@@ -803,19 +824,23 @@ impl Session {
             InFlight::Closed => self.finished = true,
             InFlight::Notification => self.drain_callbacks(),
             InFlight::Call(request_number) | InFlight::Waiting(request_number) => {
+                self.abandon = None;
                 let response = match result {
                     Ok(ServiceOutput::CallResponse(response)) => response,
-                    Ok(ServiceOutput::Pending(future)) => {
+                    Ok(ServiceOutput::Pending(PendingResponse { response, abandon })) => {
                         if self.ended {
-                            return;
-                        }
-                        if self.terminating {
-                            self.answer(request_number, &abandoned());
+                            if let Some(abandon) = abandon {
+                                abandon();
+                            }
                             return;
                         }
                         // Awaited without a thread; the next events of the session wait for it.
-                        let task = tokio::spawn(async move { ServiceOutput::CallResponse(future.await) });
+                        let task = tokio::spawn(async move { ServiceOutput::CallResponse(response.await) });
                         self.in_flight = Some((InFlight::Waiting(request_number), task));
+                        self.abandon = abandon;
+                        if self.terminating {
+                            self.abandon_waiting_call();
+                        }
                         return;
                     }
                     Err(error) if error.is_cancelled() => abandoned(),
@@ -826,6 +851,15 @@ impl Session {
                 self.answer(request_number, &response);
                 self.drain_callbacks();
             }
+        }
+    }
+
+    /// Tells the service to abandon the call whose response the session awaits, once.
+    fn abandon_waiting_call(&mut self) {
+        if matches!(self.in_flight, Some((InFlight::Waiting(_), _)))
+            && let Some(abandon) = self.abandon.take()
+        {
+            abandon();
         }
     }
 
@@ -962,16 +996,11 @@ impl Session {
                 self.send_control(Message::HeartbeatResponse { in_response_to: sequence_number.get() });
             }
             // Figure 31, TERMINATE: confirmed once the calls received before it are answered; a call that
-            // waits for something outside the RTI is abandoned and answered at once.
+            // waits for something outside the RTI is abandoned, and its response tells whether it was
+            // executed.
             Message::TerminateSession => {
                 self.terminating = true;
-                if let Some((InFlight::Waiting(request_number), _)) = &self.in_flight {
-                    let request_number = *request_number;
-                    if let Some((_, task)) = self.in_flight.take() {
-                        task.abort();
-                    }
-                    self.answer(request_number, &abandoned());
-                }
+                self.abandon_waiting_call();
             }
             _ => return Err(format!("{message_type} is not allowed in an established session")),
         }
@@ -1039,6 +1068,7 @@ impl Session {
         self.context.shared.remove(self.id);
         self.ended = true;
         // A call that waits for something outside the RTI is abandoned: the end does not wait for it.
+        self.abandon_waiting_call();
         if matches!(self.in_flight, Some((InFlight::Waiting(_), _)))
             && let Some((_, task)) = self.in_flight.take()
         {

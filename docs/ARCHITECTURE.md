@@ -366,11 +366,13 @@ listeners and serves on its own threads; `RunningServer` gives `local_addrs()`, 
   Create or Join Federation Execution that names modules by URL is the exception to "one lock per call":
   under the lock `Rti::fom_urls_to_read`; when it names nothing, the call follows under the same lock;
   otherwise the lock is released and the `FomUrlReader` reads them on threads of its own (at most 8 calls
-  at once; the others wait in turn, without a thread; per call at most 64 URLs, 64 MiB and one time
-  limit), while the service gives its pool thread back (`RtiService::begin_call` answers
+  hold a reader at once, from the start of the reading to the end of the execution, the contents read
+  holding it; the others wait in turn, without a thread; per call the first 64 distinct URLs, 64 MiB and
+  one time limit), while the service gives its pool thread back (`RtiService::begin_call` answers
   `CallOutcome::Pending`, which the session awaits). The engine lock is taken again for
-  `Rti::call_with_fom_urls`. A session that ends, or whose federate terminates it, abandons the call:
-  the session layer drops the future and the engine never executes it.
+  `Rti::call_with_fom_urls`. A federate that terminates its session has the call abandoned
+  (`PendingResponse`): not executed and answered so when its execution has not begun (the flag is read
+  under the engine lock), executed and truly answered otherwise; a session that ends otherwise drops it.
   `session_closed(Terminated)` is `close_connection`; `session_closed(Lost)` is `connection_lost` then
   `close_connection`. Disconnect keeps the session. A callback response goes to the engine
   (`Rti::callback_response`) only while the engine waits for the outcome of a callback (MOM service

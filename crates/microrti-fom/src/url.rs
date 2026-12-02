@@ -6,8 +6,11 @@
 //! ([`FomUrlError`]). With the feature `url-reader`, [`FomUrlReader`](crate::FomUrlReader) is such a
 //! host-side reader.
 
+use std::any::Any;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::Arc;
 
 /// Upper limit for the content of one module in bytes, also after decompression: 64 MiB.
 pub const MAX_MODULE_SIZE: u64 = 64 * 1024 * 1024;
@@ -44,9 +47,32 @@ pub enum FomUrlError {
 
 /// What the host read for the FOM modules and MIMs one service invocation names by URL, by URL as
 /// supplied: the content, or why there is none.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+///
+/// Contents that a [`FomUrlReader`](crate::FomUrlReader) read hold one of its readers until they are
+/// dropped: the RTI drops them once it has executed the invocation, so that what was read and not yet
+/// executed stays within the limits of the reader. Two contents are equal when they read the same.
+#[derive(Clone, Default)]
 pub struct FomUrlContents {
     read: BTreeMap<String, Result<Vec<u8>, FomUrlError>>,
+    /// What these contents keep from being released while they live: the reader that read them.
+    hold: Option<Arc<dyn Any + Send + Sync>>,
+}
+
+impl PartialEq for FomUrlContents {
+    fn eq(&self, other: &FomUrlContents) -> bool {
+        self.read == other.read
+    }
+}
+
+impl Eq for FomUrlContents {}
+
+impl fmt::Debug for FomUrlContents {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FomUrlContents")
+            .field("read", &self.read)
+            .field("holds_a_reader", &self.hold.is_some())
+            .finish()
+    }
 }
 
 impl FomUrlContents {
@@ -73,6 +99,17 @@ impl FomUrlContents {
     /// True when no URL is recorded.
     pub fn is_empty(&self) -> bool {
         self.read.is_empty()
+    }
+
+    /// True while these contents (or a clone) hold a reader.
+    pub fn holds_a_reader(&self) -> bool {
+        self.hold.is_some()
+    }
+
+    /// Keeps `hold` alive as long as these contents (or a clone).
+    #[cfg_attr(not(feature = "url-reader"), allow(dead_code))]
+    pub(crate) fn hold(&mut self, hold: Arc<dyn Any + Send + Sync>) {
+        self.hold = Some(hold);
     }
 
     /// The URLs recorded and what was read for each, in the order of the URLs.

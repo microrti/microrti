@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use microrti_engine::{ConnId, Rti, meta};
-use microrti_fedpro::{CallOutcome, CallbackSender, CloseReason, RtiService, SessionId};
+use microrti_fedpro::{CallOutcome, CallbackSender, CloseReason, PendingResponse, RtiService, SessionId};
 use microrti_fom::{FomUrlContents, FomUrlRead, FomUrlReader, mask_credentials};
 use microrti_proto::call_request::CallRequest as Request;
 use microrti_proto::call_response::CallResponse as Response;
@@ -410,21 +410,36 @@ struct Pending {
     read: FomUrlRead,
 }
 
+/// A pending call the session abandoned: the flag `complete` reads under the engine lock, and the wake-up
+/// of the future while it waits for the reader.
+#[derive(Default)]
+struct Abandoned {
+    flag: AtomicBool,
+    woken: tokio::sync::Notify,
+}
+
 /// Marks a call abandoned when dropped, unless disarmed.
-struct Abandon(Arc<AtomicBool>);
+struct Abandon(Arc<Abandoned>);
 
 impl Abandon {
     fn disarm(self) {
-        self.0.store(false, Ordering::Release);
         std::mem::forget(self);
     }
 }
 
 impl Drop for Abandon {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::Release);
+        self.0.flag.store(true, Ordering::Release);
     }
 }
+
+/// The response to a call abandoned before its execution began.
+fn abandoned_call() -> CallResponse {
+    internal_error("the call was abandoned: the session ends before it could be executed")
+}
+
+/// At most this many characters of a URL in the log.
+const LOGGED_URL: usize = 200;
 
 impl EngineService {
     /// Executes a call, or, when it needs FOM modules named by URL and goes as far as them, starts reading
@@ -447,18 +462,28 @@ impl EngineService {
         drop(rti);
         // Read by the threads of the reader, never by those of the server; the engine then judges the
         // call on its state at that time.
-        info!(
-            %session, service, urls = %urls.iter().map(|url| mask_credentials(url)).collect::<Vec<_>>().join(" "),
-            "reading the FOM modules named by URL"
-        );
+        // The number of URLs, and those the reader will look at: never the whole list a federate may send.
+        let shown: Vec<String> = urls
+            .iter()
+            .take(FomUrlReader::MAX_URLS)
+            .map(|url| {
+                let masked = mask_credentials(url);
+                match masked.char_indices().nth(LOGGED_URL) {
+                    Some((end, _)) => format!("{}...", &masked[..end]),
+                    None => masked.into_owned(),
+                }
+            })
+            .collect();
+        info!(%session, service, count = urls.len(), urls = %shown.join(" "), "reading the FOM modules named by URL");
         Begun::Reading(Pending { call, read: self.fom_urls.start(urls) })
     }
 
-    /// Executes a call with what was read for it, unless it was abandoned meanwhile.
+    /// Executes a call with what was read for it, unless it was abandoned before: the flag is read under
+    /// the engine lock, so the call is either executed and answered, or neither.
     fn complete(&self, call: Call, contents: FomUrlContents, abandoned: &AtomicBool) -> CallResponse {
         let rti = self.lock_rti();
         if abandoned.load(Ordering::Acquire) || !self.lock_registry().sessions.contains_key(&call.session) {
-            return internal_error("the call was abandoned: the session ends before it could be executed");
+            return abandoned_call();
         }
         self.execute(rti, call, Some(contents))
     }
@@ -567,24 +592,39 @@ impl RtiService for EngineService {
         let Some(service) = self.me.upgrade() else {
             return CallOutcome::Ready(internal_error("the RTI is stopping"));
         };
-        CallOutcome::Pending(Box::pin(async move {
-            // Dropped before the end (the session ended, or its federate terminates it): the call is
-            // abandoned, and the engine must not execute it any more.
-            let abandoned = Arc::new(AtomicBool::new(false));
-            let guard = Abandon(Arc::clone(&abandoned));
-            let Pending { call, mut read } = reading;
-            // The reader gives up at its time limit; a reader stuck where nothing interrupts it is given
-            // up a second later.
-            let limit = tokio::time::Instant::from_std(read.deadline() + READER_GRACE);
-            let contents = match tokio::time::timeout_at(limit, &mut read).await {
-                Ok(contents) => contents,
-                Err(_) => read.give_up(),
-            };
-            let flag = Arc::clone(&abandoned);
-            let finished = tokio::task::spawn_blocking(move || service.complete(call, contents, &flag)).await;
-            guard.disarm();
-            finished.unwrap_or_else(|_| internal_error("the RTI failed to execute the service"))
-        }))
+        // Abandoned (the federate terminates its session, or the session ends): a call whose execution
+        // has not begun is not executed any more and says so; one being executed gives its response.
+        let abandoned = Arc::new(Abandoned::default());
+        let request = Arc::clone(&abandoned);
+        let abandon = move || {
+            request.flag.store(true, Ordering::Release);
+            request.woken.notify_one();
+        };
+        CallOutcome::Pending(PendingResponse::new(
+            async move {
+                // Dropped before the end (the session ended): the same as abandoned.
+                let guard = Abandon(Arc::clone(&abandoned));
+                let Pending { call, mut read } = reading;
+                // The reader gives up at its time limit; a reader stuck where nothing interrupts it is
+                // given up a second later.
+                let limit = tokio::time::Instant::from_std(read.deadline() + READER_GRACE);
+                let read_in_time = tokio::select! {
+                    biased;
+                    () = abandoned.woken.notified() => return abandoned_call(),
+                    read_in_time = tokio::time::timeout_at(limit, &mut read) => read_in_time.ok(),
+                };
+                let contents = match read_in_time {
+                    Some(contents) => contents,
+                    None => read.give_up(),
+                };
+                let state = Arc::clone(&abandoned);
+                let finished =
+                    tokio::task::spawn_blocking(move || service.complete(call, contents, &state.flag)).await;
+                guard.disarm();
+                finished.unwrap_or_else(|_| internal_error("the RTI failed to execute the service"))
+            },
+            abandon,
+        ))
     }
 
     fn callback_response(&self, session: SessionId, callback: u64, response: CallbackResponse) {

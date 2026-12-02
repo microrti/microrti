@@ -19,7 +19,7 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
@@ -52,6 +52,25 @@ const TINY: &str = r#"<objectModel xmlns="http://standards.ieee.org/IEEE1516-202
 
 /// How many calls the RTI reads for at once (`FomUrlReader::MAX_READING_CALLS`).
 const READING_CALLS: usize = 8;
+
+/// The small module, padded to 24 MiB: long for the RTI to execute.
+fn padded() -> &'static str {
+    static PADDED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    PADDED.get_or_init(|| TINY.replacen("<objects>", &format!("<!--{}--><objects>", " ".repeat(24 << 20)), 1))
+}
+
+/// True when `condition` keeps holding for `window`: a witness that something does NOT happen, for a
+/// fault that would show at once. A loaded machine can only make it miss a fault, never fail correct code.
+fn holds_for(window: Duration, condition: impl Fn() -> bool) -> bool {
+    let end = std::time::Instant::now() + window;
+    while std::time::Instant::now() < end {
+        if !condition() {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    condition()
+}
 
 // ---------------------------------------------------------------------------------------------------
 // files, names, errors
@@ -201,6 +220,8 @@ struct WebState {
     /// Told when a request for `/slow` arrives; its answer waits for `release`.
     arrived: Mutex<mpsc::Sender<()>>,
     release: Mutex<mpsc::Receiver<()>>,
+    /// Answers sent to `/slow` and `/padded`.
+    answered: AtomicUsize,
 }
 
 /// A small HTTP/1.1 server on the loopback interface, plain or over TLS, one request per connection:
@@ -233,6 +254,7 @@ impl WebServer {
             stopped: AtomicBool::new(false),
             arrived: Mutex::new(arrived_sender),
             release: Mutex::new(release_receiver),
+            answered: AtomicUsize::new(0),
         });
         let config = tls.map(|authority| Arc::clone(&authority.tls));
         let shared = Arc::clone(&state);
@@ -267,6 +289,11 @@ impl WebServer {
     /// Waits until a request for `/slow` has arrived; panics after [`WAIT`].
     fn wait_for_slow(&self) {
         self.arrived.lock().unwrap().recv_timeout(WAIT).expect("the request for /slow arrives");
+    }
+
+    /// The answers sent to `/slow` and `/padded` so far.
+    fn answered(&self) -> usize {
+        self.state.answered.load(Ordering::SeqCst)
     }
 
     /// Lets one request for `/slow` be answered.
@@ -373,7 +400,16 @@ fn serve(stream: &mut (impl Read + Write), state: &WebState) {
             let _ = state.arrived.lock().unwrap().send(());
             if state.release.lock().unwrap().recv_timeout(WAIT).is_ok() {
                 module(stream, RESTAURANT);
+                let _ = stream.flush();
+                state.answered.fetch_add(1, Ordering::SeqCst);
             }
+        }
+        "/padded" => {
+            let body = padded();
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+            let _ = stream.write_all(body.as_bytes());
+            let _ = stream.flush();
+            state.answered.fetch_add(1, Ordering::SeqCst);
         }
         _ => {
             let _ =
@@ -797,6 +833,131 @@ fn silent_servers_hold_neither_the_rti_nor_its_shutdown() {
     // when the shutdown gave up waiting.
     let left = status.snapshot();
     assert_eq!((left.sessions, left.connected, left.federates), (0, 0, 0), "{left:?}");
+}
+
+/// What was read and not yet executed keeps its reader: while the engine is busy (here: locked by the
+/// test), eight calls read and wait for it, and a ninth is not read, so the memory of the contents that
+/// wait stays within eight calls. Once the engine executes them, the ninth is read.
+#[test]
+fn what_was_read_keeps_its_reader_until_it_is_executed() {
+    let web = WebServer::start(None);
+    let setup = Setup { urls: FomUrls::All, timeout: Duration::from_secs(60), roots: None };
+    let host = Host::server(&setup, Rti::new(RtiConfig::default()));
+    let Kind::Server(server) = &host.kind else { unreachable!() };
+    let federates: Vec<Federate> = (0..=READING_CALLS).map(|_| host.federate()).collect();
+    let (created, outcomes) = mpsc::channel();
+    for (n, federate) in federates.iter().enumerate() {
+        let (rti, url, created) =
+            (federate.rti.clone(), web.url(&format!("/slow?held-{n}")), created.clone());
+        std::thread::spawn(move || {
+            let _ = created.send(rti.create_federation_execution(&unique(), &FomModule::url(&url)));
+        });
+    }
+    for _ in 0..READING_CALLS {
+        web.wait_for_slow();
+    }
+    let engine = server.engine();
+    let busy = engine.lock().unwrap();
+    for _ in 0..READING_CALLS {
+        web.release();
+    }
+    common::wait_until("eight modules sent", || web.answered() == READING_CALLS);
+    let slow = || web.requests().iter().filter(|target| target.starts_with("/slow?held")).count();
+    assert!(
+        holds_for(Duration::from_secs(1), || slow() == READING_CALLS),
+        "a ninth call is read while eight wait for the engine: {:?}",
+        web.requests()
+    );
+    drop(busy);
+    web.wait_for_slow();
+    web.release();
+    for _ in 0..=READING_CALLS {
+        outcomes.recv_timeout(WAIT).expect("every call ends").expect("its federation execution");
+    }
+}
+
+/// A Create that names 100 000 URLs costs what its size costs: the URLs are deduplicated with a set and
+/// cut to the first 64 (and the one after) before anything is done for each. Measured against a quarter
+/// of them: a linear cost gives at most four times as long, a quadratic one sixteen.
+#[test]
+fn a_hundred_thousand_urls_cost_what_their_size_costs() {
+    let setup = Setup { urls: FomUrls::All, timeout: Duration::from_secs(60), roots: None };
+    let host = Host::server(&setup, Rti::new(RtiConfig::default()));
+    let federate = host.federate();
+    let time = |count: usize| {
+        let modules: Vec<FomModule> =
+            (0..count).map(|n| FomModule::url(format!("http://127.0.0.1:1/u{n}"))).collect();
+        (0..3)
+            .map(|_| {
+                let started = std::time::Instant::now();
+                let error =
+                    federate.rti.create_federation_execution_with_modules(&unique(), &modules).unwrap_err();
+                assert_eq!(error.kind, ExceptionKind::CouldNotOpenFOM, "{error}");
+                started.elapsed()
+            })
+            .min()
+            .unwrap_or_default()
+    };
+    let quarter = time(25_000);
+    let all = time(100_000);
+    assert!(all < quarter * 10, "100 000 URLs took {all:?}, 25 000 took {quarter:?}");
+}
+
+/// A session terminated by its federate while its call executes or waits: the response always tells the
+/// truth. Here the module is long to execute and the termination comes as soon as it is downloaded,
+/// three times: a response that says the call was abandoned goes with a federation execution that does
+/// not exist, a success with one that does.
+#[test]
+fn a_terminated_session_gets_the_true_response() {
+    use microrti_fedpro::{ClientConfig, ClientSession, Endpoint};
+    use microrti_proto::call_request::CallRequest as Request;
+    use microrti_proto::call_response::CallResponse as Response;
+    use microrti_proto::{CallRequest, ConnectRequest, CreateFederationExecutionRequest};
+
+    let web = WebServer::start(None);
+    let setup = Setup { urls: FomUrls::All, timeout: Duration::from_secs(60), roots: None };
+    let host = Host::server(&setup, Rti::new(RtiConfig::default()));
+    let Kind::Server(server) = &host.kind else { unreachable!() };
+    let port = server.local_addrs()[0].port();
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let observer = host.federate();
+    for attempt in 0..3 {
+        let name = format!("Terminated{attempt}");
+        let answered = web.answered();
+        let (session, _callbacks) = runtime
+            .block_on(ClientSession::connect(ClientConfig::new(Endpoint::tcp("127.0.0.1", port))))
+            .unwrap();
+        let connect = CallRequest { call_request: Some(Request::ConnectRequest(ConnectRequest {})) };
+        runtime.block_on(session.call(connect)).unwrap();
+        let module = microrti_proto::FomModule {
+            fom_module: Some(microrti_proto::fom_module::FomModule::Url(
+                web.url(&format!("/padded?{attempt}")),
+            )),
+        };
+        let create = CallRequest {
+            call_request: Some(Request::CreateFederationExecutionRequest(CreateFederationExecutionRequest {
+                federation_name: name.clone(),
+                fom_module: Some(module),
+            })),
+        };
+        let pending = session.start_call(&create);
+        common::wait_until("the module downloaded", || web.answered() > answered);
+        runtime.block_on(session.terminate()).expect("terminated");
+        let response = runtime.block_on(pending.wait()).expect("a response");
+        // The federation execution exists if and only if the response says the call was executed.
+        let exists = observer.rti.join_federation_execution("observer", &name).is_ok();
+        if exists {
+            observer.rti.resign_federation_execution(ResignAction::NoAction).unwrap();
+        }
+        match response.call_response {
+            Some(Response::CreateFederationExecutionResponse(_)) => assert!(exists, "{attempt}: executed"),
+            Some(Response::ExceptionData(exception)) => {
+                assert!(exception.details.contains("abandoned"), "{attempt}: {}", exception.details);
+                assert!(!exists, "{attempt}: answered as abandoned, yet executed");
+            }
+            other => panic!("{attempt}: {other:?}"),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------
