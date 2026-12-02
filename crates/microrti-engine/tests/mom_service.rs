@@ -1941,6 +1941,60 @@ fn a_queued_mom_report_is_received_at_the_class_subscribed_when_it_is_delivered(
     );
 }
 
+/// The Delay Subscription Evaluation switch (8.1.8) holds for the receive-order messages the RTI sends
+/// too: 11.4.1 makes no exception for them. A time-constrained federate that is not advancing queues
+/// receive-order messages (8.1.6); it subscribes to the report class after the report is generated and
+/// before the report is eligible for delivery.
+#[test]
+fn a_queued_mom_report_follows_the_delay_subscription_evaluation_switch() {
+    const POINTS: &str = "HLAmanager.HLAfederation.HLAreport.HLAreportSynchronizationPoints";
+    for enabled in [false, true] {
+        let fom = std::str::from_utf8(RESTAURANT_FOM).unwrap().replace(
+            "<interactionRelevanceAdvisory isEnabled=\"true\"/>",
+            &format!(
+                "<interactionRelevanceAdvisory isEnabled=\"true\"/>\
+                 <delaySubscriptionEvaluation isEnabled=\"{enabled}\"/>"
+            ),
+        );
+        assert!(fom.contains("delaySubscriptionEvaluation"));
+        let rti = TestRti::new();
+        let [manager, late, early] = federation_with(&rti, file_module("RestaurantFOMmodule.xml", fom));
+        let request = manager
+            .publish_interaction("HLAmanager.HLAfederation.HLArequest.HLArequestSynchronizationPoints");
+        for observer in [&late, &early] {
+            observer.call_ok(proto::EnableTimeConstrainedRequest {});
+            let _: proto::TimeConstrainedEnabled = observer.expect();
+        }
+        let points = early.subscribe_interaction(POINTS);
+
+        manager.send(request, &[], "");
+        late.expect_no_callbacks();
+        early.expect_no_callbacks();
+        late.subscribe_interaction(POINTS);
+        let delivered = |observer: &TestFederate| -> Vec<String> {
+            // Without a time-regulating federate the grant comes at once at the current time only.
+            observer.call_ok(proto::TimeAdvanceRequestRequest { time: Some(time_f64(0.0)) });
+            observer
+                .callbacks()
+                .into_iter()
+                .map(|callback| match callback {
+                    Callback::ReceiveInteraction(message) => {
+                        assert_eq!(interaction_of(&message.interaction_class), points);
+                        "report".to_owned()
+                    }
+                    Callback::TimeAdvanceGrant(_) => "grant".to_owned(),
+                    other => format!("{other:?}"),
+                })
+                .collect()
+        };
+        // Subscribed when the report was generated: received whatever the switch.
+        assert_eq!(delivered(&early), ["report", "grant"], "delay={enabled}");
+        // Subscribed only before delivery: the switch decides (8.1.8).
+        let expected: &[&str] = if enabled { &["report", "grant"] } else { &["grant"] };
+        assert_eq!(delivered(&late), expected, "delay={enabled}");
+    }
+}
+
 /// A well-formed federate handle nobody is joined with is answered the same way by the three families
 /// of HLAmanager.HLAfederate the RTI acts on: an exception that is not a parameter error (Table 20:
 /// HLAparameterError is about the number and the format of the parameters).

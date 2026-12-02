@@ -875,19 +875,19 @@ impl TimeHooks<QueuedCallback> for Federation {
         queued: bool,
         receiver_time: LogicalTime,
     ) -> Option<Delivery<QueuedCallback>> {
-        let Delivery { receiver, payload, timestamp, received_order, sender, retraction, flush, .. } =
-            delivery;
+        let Delivery { receiver, payload, timestamp, received_order, retraction, flush, .. } = delivery;
         let QueuedCallback { callback, sent_regions } = payload;
         // An interaction or a directed interaction always carries its sent class: its
         // received class is the candidate received class at the moment of receipt (6.1.7, 5.1.3). A
-        // reflection is evaluated here when it was not at generation (8.1.8, switch enabled).
-        // The interactions the RTI sends (MOM reports) are built the same way.
+        // reflection is evaluated here when it was not at generation (8.1.8, switch enabled), an
+        // update of a MOM object instance included (`route_update`). The interactions the RTI sends
+        // (MOM reports) are built the same way.
         let evaluated_at_receipt = match &callback {
             Callback::ReceiveInteraction(_)
             | Callback::ReceiveInteractionWithTime(_)
             | Callback::ReceiveDirectedInteraction(_)
             | Callback::ReceiveDirectedInteractionWithTime(_) => true,
-            _ => sender.is_some() && self.switches.delay_subscription_evaluation && sent_regions.is_some(),
+            _ => self.switches.delay_subscription_evaluation && sent_regions.is_some(),
         };
         // MOM (clause 11): an interaction is counted by its sent class, which only this point knows.
         let sent_interaction = crate::mom::federate_object::sent_interaction(&callback);

@@ -151,11 +151,17 @@ impl Federation {
         }
         let class = InteractionClassHandle::from(class);
         let sent = regions.unwrap_or_else(|| self.sent_regions_of_interaction(class, None));
+        // With the Delay Subscription Evaluation switch enabled (8.1.8; 11.4.1 makes no exception for
+        // the RTI), every joined federate gets a candidate and its subscriptions are evaluated when the
+        // message is eligible for delivery, as for an interaction a federate sends (`route_interaction`).
+        let defer = self.switches.delay_subscription_evaluation;
         let mut recipients = Vec::new();
         for federate in self.federates() {
-            let Some(received) = self.candidate_received_class(federate, class) else { continue };
-            if !self.ddm_sent_interaction_reaches(&sent, federate, received) {
-                continue;
+            if !defer {
+                let Some(received) = self.candidate_received_class(federate, class) else { continue };
+                if !self.ddm_sent_interaction_reaches(&sent, federate, received) {
+                    continue;
+                }
             }
             let conveyed = federate.switches.convey_region_designator_sets.then(|| sent.conveyed()).flatten();
             recipients.push((federate.handle(), conveyed));
