@@ -23,7 +23,17 @@ pub const WAIT: Duration = Duration::from_secs(30);
 
 pub const CHAT: &str = env!("CARGO_BIN_EXE_chat");
 pub const RESTAURANT: &str = env!("CARGO_BIN_EXE_restaurant");
-pub const CLI: &str = env!("CARGO_BIN_EXE_microrti-cli");
+
+/// The binary of the operator tool, from the crate `microrti-cli`. Cargo gives a test the binaries of its
+/// own crate only, so this one is built (or found up to date) with cargo, once per test process.
+pub fn cli() -> &'static str {
+    static PATH: OnceLock<String> = OnceLock::new();
+    PATH.get_or_init(|| {
+        cargo_built(&["-p", "microrti-cli", "--bin", "microrti-cli"], "microrti-cli")
+            .to_string_lossy()
+            .into_owned()
+    })
+}
 
 /// The Restaurant FOM module file of the repository.
 pub const RESTAURANT_FOM_FILE: &str =

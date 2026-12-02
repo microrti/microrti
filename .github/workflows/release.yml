@@ -44,7 +44,7 @@ jobs:
           rustup toolchain install stable --profile minimal --target ${{ matrix.target }}
           rustup default stable
       - name: Build
-        run: cargo build --release --locked --target ${{ matrix.target }} -p microrti -p microrti-examples --bin microrti --bin microrti-cli
+        run: cargo build --release --locked --target ${{ matrix.target }} -p microrti -p microrti-cli --bin microrti --bin microrti-cli
       - name: Check that the binaries are static and start
         run: |
           bin=target/${{ matrix.target }}/release

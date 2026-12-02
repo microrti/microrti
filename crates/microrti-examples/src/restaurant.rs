@@ -39,7 +39,7 @@ use crate::observer::{Event, Observer};
 use crate::session::{Session, counted, print_line};
 
 /// The Restaurant FOM module of IEEE 1516.2-2025 (`fom/RestaurantFOMmodule-2025.xml`).
-pub const RESTAURANT_FOM: &[u8] = include_bytes!("../../../fom/RestaurantFOMmodule-2025.xml");
+pub const RESTAURANT_FOM: &[u8] = include_bytes!("../fom/RestaurantFOMmodule-2025.xml");
 
 /// Designator under which the roles hand the FOM module to the RTI.
 pub const RESTAURANT_FOM_NAME: &str = "RestaurantFOMmodule-2025.xml";

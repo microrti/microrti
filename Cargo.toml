@@ -21,6 +21,7 @@ microrti-fedpro = { path = "crates/microrti-fedpro", version = "0.5.0" }
 microrti-engine = { path = "crates/microrti-engine", version = "0.5.0" }
 microrti-client = { path = "crates/microrti-client", version = "0.5.0" }
 microrti = { path = "crates/microrti", version = "0.5.0" }
+microrti-cli = { path = "crates/microrti-cli", version = "0.5.0" }
 
 # external crates (declare every external dependency here, once)
 anyhow = "1"

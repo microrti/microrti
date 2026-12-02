@@ -43,15 +43,16 @@ builds the same archives without publishing anything.
 
 ## Publishing the crates
 
-Every crate except `microrti-examples` can be published on crates.io. A published version is permanent:
-it can be yanked, not deleted.
+Every crate is published on crates.io, `microrti-cli` and `microrti-examples` included. A published version
+is permanent: it can be yanked, not deleted.
 
 ```sh
-cargo package --workspace --exclude microrti-examples    # builds each package on its own, uploads nothing
-cargo publish --workspace --exclude microrti-examples    # uploads, in dependency order
+cargo package --workspace    # builds each package on its own, uploads nothing
+cargo publish --workspace    # uploads, in dependency order
 ```
 
-`microrti-proto` and `microrti-fom` package the IEEE files they need through links into `proto/` and
-`fom/` (`crates/microrti-proto/proto`, `crates/microrti-fom/mim`), and every crate links `LICENSE` and
+`microrti-proto`, `microrti-fom` and `microrti-examples` package the IEEE files they need through links
+into `proto/` and `fom/` (`crates/microrti-proto/proto`, `crates/microrti-fom/mim`,
+`crates/microrti-examples/fom/RestaurantFOMmodule-2025.xml`), and every crate links `LICENSE` and
 `NOTICE` from the root. The tests of a packaged crate that read other files of `fom/` only run from the
 repository.

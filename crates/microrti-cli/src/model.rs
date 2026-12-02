@@ -261,7 +261,10 @@ mod tests {
     use super::*;
 
     fn restaurant() -> FomModel {
-        FomModel::from_content("Restaurant.xml", crate::restaurant::RESTAURANT_FOM).unwrap()
+        // The sample module of IEEE 1516.2-2025, kept at the root of the repository.
+        const RESTAURANT_FOM: &[u8] =
+            include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../fom/RestaurantFOMmodule-2025.xml"));
+        FomModel::from_content("Restaurant.xml", RESTAURANT_FOM).unwrap()
     }
 
     #[test]

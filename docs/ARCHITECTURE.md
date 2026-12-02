@@ -67,7 +67,8 @@ microrti-fedpro    Federate Protocol: framing, session layer (both roles), trans
 microrti-engine    the RTI itself: a synchronous, deterministic state machine, no I/O
 microrti    binary `microrti`: hosts the engine behind Federate Protocol listeners
 microrti-client    federate side: RtiAmbassador + FederateAmbassador in Rust
-microrti-examples  example federates and command line tools
+microrti-cli       the operator tool microrti-cli and its library (connection options, FOM codec, observer)
+microrti-examples  example federates (chat, restaurant), the interoperability scenario; uses microrti-cli's library
 ```
 
 Dependency direction (no cycles): `proto <- core <- {encoding, fom} <- engine <- server` and
@@ -75,8 +76,8 @@ Dependency direction (no cycles): `proto <- core <- {encoding, fom} <- engine <-
 `proto` and `core`, on `fedpro` with its default feature `fedpro`, and on `engine` and `fom` (feature
 `url-reader`) with the optional feature `embedded`. It does not depend on `encoding`, uses `fom` only to
 read the FOM modules named by URL for its embedded RTI, and re-exports neither (it re-exports `proto`): a
-federate that encodes values with them or reads FOM modules depends on them itself, as `microrti-examples`
-does. `fom` reaches the network (ureq, rustls) only with its feature `url-reader`, which the server and the
+federate that encodes values with them or reads FOM modules depends on them itself, as `microrti-cli`
+does; `microrti-examples` depends on `microrti-cli` for its library. `fom` reaches the network (ureq, rustls) only with its feature `url-reader`, which the server and the
 embedded RTI enable and the engine does not.
 `encoding` depends on `fom` only with its optional feature `fom` (module `microrti_encoding::fom`: the
 FOM-driven codec `FomCodec` and its `Value` tree, used for MOM values and by tools).
