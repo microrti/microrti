@@ -180,10 +180,21 @@
 //!   Advancing state of 4.19 and 4.20 (`implicit_advance`); this is a reading, since 8.2 says the case is
 //!   not shown in Figure 17 and the standard says nothing more. So it is instructed once it has received
 //!   everything up to t, and Time Regulation Enabled † follows the save (`tests/audit_c8.rs`, section
-//!   "8.2 and 8.3 with 4.19"). A save at the final time cannot be closed: the time after it is
-//!   `Horizon::Never`, `regulation_time` takes the final time, a federate with zero lookahead starts
-//!   there and may send with the final timestamp, and the instructed federate receives that message in
-//!   receive order, as after a grant at the final time (E.8.1.1).
+//!   "8.2 and 8.3 with 4.19"). One case has no way through: no federate is time-regulating, the
+//!   Non-Regulated Grant switch is disabled, and a constrained federate with a positive lookahead asks
+//!   to become time-regulating after another was instructed at t. It has to start at t plus one step
+//!   minus its lookahead (8.2 with 4.19); when that is beyond its logical time 8.1.6 does not grant it
+//!   without a time-regulating federate, and as that grant is not beyond t it cannot be instructed
+//!   either (4.19, Available form). The save waits for it. This is one of the degenerate states 8.1.6
+//!   leaves to the federates to avoid or get out of, and safety comes first: a federate that becomes
+//!   time-regulating (GALT is defined again), Abort Federation Save, or that federate's Disable Time
+//!   Constrained or resignation ends it; a host that changes the switch would too
+//!   (`a_save_that_waits_for_a_federate_held_back_by_8_1_6_ends_by_the_ways_out_of_that_state`). On
+//!   0.4.0 it could start lower and send up to t to the instructed federate. A save at the final time
+//!   cannot be closed: the time after it is `Horizon::Never`, `regulation_time` takes the final time, a
+//!   federate with zero lookahead starts there and may send with the final timestamp, and the
+//!   instructed federate receives that message in receive order, as after a grant at the final time
+//!   (E.8.1.1).
 //!
 //! # Invariants
 //!
@@ -211,8 +222,9 @@
 //! The component is embedded in the federation execution as `Federation::time.manager`
 //! (`federation/time.rs`, `federation/delivery.rs`); this is what the engine does with it.
 //!
-//! * Create Federation Execution: `TimeManager::new(time kind, FDD switch nonRegulatedGrant)`; MOM
-//!   changes the switch with `set_non_regulated_grant`.
+//! * Create Federation Execution: `TimeManager::new(time kind, FDD switch nonRegulatedGrant)`. No
+//!   service of the engine changes the switch afterwards (10.56 only reads it, the MOM attribute is
+//!   static); `set_non_regulated_grant` is there for a host that would.
 //! * Join: `add_federate`. Resign and lost federate: `remove_federate`; the result has the last logical
 //!   time (HLAreportFederateLost when `was_regulating`) and the undelivered payloads.
 //! * Handlers of `services/time.rs`: decode the arguments with the time kind of the federation

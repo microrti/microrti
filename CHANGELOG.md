@@ -17,6 +17,11 @@ for what counts as a breaking change.
   could send messages at or before t that the instructed federate received after Federation Saved. A
   save written by 0.4.0 does not carry this protection: after its restore, the old behaviour is
   possible until the federates it instructed are granted beyond its time.
+- With no time-regulating federate and the Non-Regulated Grant switch disabled (a degenerate state of
+  8.1.6), a save with timestamp now waits for a time-constrained federate that asks to become
+  time-regulating with a positive lookahead after another federate was instructed, instead of letting it
+  send messages up to the save time: make a federate time-regulating, abort the save (Abort Federation
+  Save), or have that federate disable time constrained or resign to go on.
 
 ## [0.4.0] - 2026-12-02
 
