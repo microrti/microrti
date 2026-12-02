@@ -29,6 +29,11 @@ set(HLA_1516_2010_FEDPRO_INCLUDE "${FEDPRO_CPP}/api/HLA_1516-2010")
 set(HLA_1516_2025_FEDPRO_INCLUDE "${FEDPRO_CPP}/api/HLA_1516-2025")
 set(FEDPRO_CXX_FLAGS_EVOLVED -Wno-deprecated-declarations)
 set(FEDPRO_CXX_FLAGS_HLA4 "")
+# GCC 13 no longer brings <cstdint> in through the other standard headers, and some files of the library use
+# its types without including it: every file of the library gets it, its sources are left as they are.
+if (CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+   set(FEDPRO_CXX_FLAGS_HLA4 "SHELL:-include cstdint")
+endif ()
 
 # Only the targets the federate needs are built: the HLA 4 library, not the HLA Evolved one.
 add_subdirectory("${FEDPRO_CPP}/src" fedpro EXCLUDE_FROM_ALL)
