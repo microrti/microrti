@@ -18,6 +18,13 @@ use crate::model::*;
 /// Maximum nesting depth of class trees accepted from a document.
 pub(crate) const MAX_CLASS_DEPTH: usize = 128;
 
+/// The most `<`, and the most `=`, a document may hold: 1 048 576 of each. The XML parser reserves memory
+/// for as many elements and attributes before it reads the document (about 70 bytes each), so this bounds
+/// that reservation to about 150 MiB whatever the document; without it, 60 MB of `<` sent by content would
+/// have it ask for more than 4 GiB at once. Real modules hold a few hundred thousand at
+/// most. A document beyond is `ErrorReadingFOM` / `ErrorReadingMIM`.
+pub const MAX_MARKUP: usize = 1 << 20;
+
 /// Parses and validates one OMT DIF XML document.
 ///
 /// Accepts the 2025 namespace and, mapped onto the 2025 model, the 2010 namespace. The character encoding
@@ -27,6 +34,7 @@ pub(crate) const MAX_CLASS_DEPTH: usize = 128;
 /// Errors are labelled for a FOM module; use [`parse_mim`] or [`FomError::into_mim`] for a MIM.
 pub fn parse_module(designator: &str, content: &[u8]) -> Result<FomModule, FomError> {
     let text = decode(designator, content)?;
+    check_markup(designator, &text)?;
     let document = Document::parse(&text).map_err(|error| FomError::ErrorReading {
         role: ModuleRole::Fom,
         designator: designator.to_owned(),
@@ -72,6 +80,26 @@ pub fn read_module_file(path: impl AsRef<Path>) -> Result<FomModule, FomError> {
 // ---------------------------------------------------------------------------------------------------
 // Character decoding
 // ---------------------------------------------------------------------------------------------------
+
+/// Refuses a document with more than [`MAX_MARKUP`] `<` or `=`, before the parser reserves memory for
+/// them. The reason quotes nothing of the document.
+fn check_markup(designator: &str, text: &str) -> Result<(), FomError> {
+    let (mut opening, mut equals) = (0_usize, 0_usize);
+    for byte in text.bytes() {
+        match byte {
+            b'<' => opening += 1,
+            b'=' => equals += 1,
+            _ => {}
+        }
+    }
+    if opening > MAX_MARKUP || equals > MAX_MARKUP {
+        return Err(reading_error(
+            designator,
+            format!("the document holds more than {MAX_MARKUP} '<' or '=': more markup than the RTI reads"),
+        ));
+    }
+    Ok(())
+}
 
 fn reading_error(designator: &str, reason: impl Into<String>) -> FomError {
     FomError::ErrorReading { role: ModuleRole::Fom, designator: designator.to_owned(), reason: reason.into() }

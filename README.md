@@ -176,7 +176,10 @@ The RTI implements every service of clauses 4 to 10 of IEEE 1516.1-2025 (federat
 ownership, time and data distribution management, support services) and the Management Object Model of
 clause 11, over all four transports with session resume. It reads, checks and merges FOM modules and
 encodes data as IEEE 1516.2-2025 prescribes (the OMT DIF, the MIM, the merging rules of clause 7 and
-Annex C, the data representations of 4.14). The rules of IEEE 1516-2025 that bear on an RTI were checked
+Annex C, the data representations of 4.14). A federate gives a FOM module by content or by a `file:`,
+`http:` or `https:` URL that the RTI reads itself, by default wherever it leads: restrict it when the RTI
+is reachable from outside a trusted network ([`crates/microrti/README.md`](crates/microrti/README.md)).
+The rules of IEEE 1516-2025 that bear on an RTI were checked
 against the code; the others bind federations and federates. Federation save and restore covers the whole
 state, MOM included. [`docs/COMPLIANCE.md`](docs/COMPLIANCE.md) lists every service with its status and
 the tests that name it; it is a text search over the tree, not a certificate.

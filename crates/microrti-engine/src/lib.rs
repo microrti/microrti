@@ -32,8 +32,11 @@
 //! * [`ServiceReportLog`], [`MemoryServiceReportLog`]: where the MOM service reports of a federate are
 //!   recorded while its Send Service Reports To File Switch is enabled (11.5.2); a host provides a log
 //!   that writes files with [`Rti::set_service_report_log`].
-//! * [`FomUrlPolicy`]: which FOM modules and MIMs named by URL the RTI reads on its host (all by default,
-//!   none, or the files of one directory); a host sets it with [`Rti::set_fom_url_policy`].
+//! * FOM modules and MIMs named by URL (12.13.3.3 a) 1)): the engine reads none. Its host asks
+//!   [`Rti::fom_urls_to_read`] which URLs a Create or Join Federation Execution request needs, reads them
+//!   without holding the engine (`microrti_fom::FomUrlReader` with the feature `url-reader` of
+//!   `microrti-fom`) and hands the result to [`Rti::call_with_fom_urls`] ([`FomUrlContents`]). [`Rti::call`]
+//!   answers every URL as a module that cannot be opened.
 #![warn(missing_docs)]
 
 pub mod auth;
@@ -53,7 +56,7 @@ mod timemgmt;
 
 pub use conn::ConnId;
 pub use coordination::{MemorySnapshotStore, SnapshotError, SnapshotStore};
-pub use federation::fom::FomUrlPolicy;
 pub use meta::{ServiceGroup, ServiceMeta, ServiceRequest};
+pub use microrti_fom::{FomUrlContents, FomUrlError};
 pub use mom::{MemoryServiceReportLog, ServiceReportLog};
 pub use rti::{AuthorizationConfig, ConfigError, Rti, RtiConfig};

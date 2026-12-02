@@ -189,3 +189,72 @@ fn a_join_is_observed_with_the_name_and_the_type_it_gives() {
         Observed::Join { federate, federate_type, .. } if federate == "Chef" && federate_type == "Cook"
     ));
 }
+
+/// A module of one class, by content or as what was read for a URL.
+const TINY: &str = r#"<objectModel xmlns="http://standards.ieee.org/IEEE1516-2025">
+  <objects><objectClass><name>HLAobjectRoot</name>
+    <objectClass><name>Tiny</name><sharing>PublishSubscribe</sharing>
+      <attribute><name>Size</name><dataType>HLAinteger32BE</dataType>
+        <transportation>HLAreliable</transportation><order>Receive</order></attribute>
+    </objectClass>
+  </objectClass></objects>
+</objectModel>"#;
+
+fn create(federation: &str, module: microrti_proto::FomModule) -> CallRequest {
+    CallRequest {
+        call_request: Some(Request::CreateFederationExecutionRequest(CreateFederationExecutionRequest {
+            federation_name: federation.to_owned(),
+            fom_module: Some(module),
+        })),
+    }
+}
+
+/// A call abandoned before its execution began is not executed: `complete` reads the flag under the
+/// engine lock and answers that the call was abandoned; the federation execution does not exist, so the
+/// same Create by content succeeds afterwards. Without the flag, the call is executed.
+#[test]
+fn an_abandoned_call_is_not_executed() {
+    use microrti_proto::fom_module::FomModule as Form;
+
+    let (session, callbacks) = protocol_session();
+    let service =
+        EngineService::start(Rti::new(microrti_engine::RtiConfig::default()), FomUrlReader::default());
+    service.session_opened(session, callbacks);
+    let connected =
+        service.call(session, CallRequest { call_request: Some(Request::ConnectRequest(ConnectRequest {})) });
+    assert!(matches!(connected.call_response, Some(Response::ConnectResponse(_))), "{connected:?}");
+    let url = "http://modules.invalid/Tiny.xml";
+    let by_url = microrti_proto::FomModule { fom_module: Some(Form::Url(url.to_owned())) };
+    let read = || -> FomUrlContents { [(url, Ok(TINY.as_bytes().to_vec()))].into_iter().collect() };
+    let pending = |request: CallRequest| {
+        let conn = service.lock_registry().sessions[&session].conn;
+        let (observed, name) = match &request.call_request {
+            Some(alternative) => (observe(alternative), meta::meta_of(alternative).name),
+            None => unreachable!("a request"),
+        };
+        Call { session, conn, observed, service: name, request }
+    };
+
+    let response = service.complete(pending(create("Lunch", by_url.clone())), read(), &AtomicBool::new(true));
+    let Some(Response::ExceptionData(exception)) = response.call_response else { panic!("{response:?}") };
+    assert!(exception.details.contains("abandoned"), "{}", exception.details);
+    assert!(service.snapshot().federations.is_empty(), "nothing was created");
+    let by_content = microrti_proto::FomModule {
+        fom_module: Some(Form::File(microrti_proto::FileFomModule {
+            name: "Tiny.xml".to_owned(),
+            content: TINY.as_bytes().to_vec().into(),
+        })),
+    };
+    let created = service.call(session, create("Lunch", by_content));
+    assert!(
+        matches!(created.call_response, Some(Response::CreateFederationExecutionResponse(_))),
+        "{created:?}"
+    );
+
+    let response = service.complete(pending(create("Dinner", by_url)), read(), &AtomicBool::new(false));
+    assert!(
+        matches!(response.call_response, Some(Response::CreateFederationExecutionResponse(_))),
+        "{response:?}"
+    );
+    assert_eq!(service.snapshot().federations, ["Dinner", "Lunch"]);
+}

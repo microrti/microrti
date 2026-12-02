@@ -5,9 +5,9 @@
 //!   listeners (TCP, TLS, WebSocket, secure WebSocket), the TLS certificate, `RTI_TIMEOUT_HEART` and
 //!   `RTI_TIMEOUT_PURGE` (Table 31), authorization (4.1.7, 12.5), the tick period, the directory of the
 //!   MOM service report logs (11.5.2, [`FileServiceReportLog`]), the directory of the federation saves
-//!   (4.1.2, [`FileSnapshotStore`]; without it they stay in memory and are lost when the RTI stops), the
-//!   only directory from which FOM modules and MIMs named by URL are read ([`FomUrlPolicy`]; without it
-//!   they are refused, and federates send their modules by content).
+//!   (4.1.2, [`FileSnapshotStore`]; without it they stay in memory and are lost when the RTI stops), which
+//!   FOM modules and MIMs named by URL are read ([`FomUrls`], [`FomUrlReader`]: by default every `file:`,
+//!   `http:` and `https:` URL; none, or the files of one directory, when the operator restricts it).
 //! * [`RtiServer::start`] validates the settings, creates the engine, binds the listeners and serves on
 //!   its own threads; [`RunningServer`] reports the bound addresses, gives a [`ServerStatus`] and shuts
 //!   the server down.
@@ -36,7 +36,7 @@
 //! | Session event | Engine |
 //! | --- | --- |
 //! | session opened | `open_connection` |
-//! | `HLA_CALL_REQUEST` | `call`; the Disconnect service keeps the session, Connect may follow |
+//! | `HLA_CALL_REQUEST` | `call`; the Disconnect service keeps the session, Connect may follow. For a Create or Join Federation Execution that names modules by URL: `fom_urls_to_read`, then the engine lock is released while the [`FomUrlReader`] reads them, then `call_with_fom_urls` |
 //! | terminated by the federate | `close_connection` |
 //! | lost (purged after the timeouts, fatal protocol error, RTI shutdown) | `connection_lost`, then `close_connection`: the federate is resigned (4.1.6) and the others are told |
 #![warn(missing_docs)]
@@ -48,13 +48,14 @@ mod server;
 mod service;
 pub mod settings;
 
-pub use microrti_engine::{AuthorizationConfig, FomUrlPolicy, Rti, RtiConfig, SnapshotError, SnapshotStore};
+pub use microrti_engine::{AuthorizationConfig, Rti, RtiConfig, SnapshotError, SnapshotStore};
 pub use microrti_fedpro::{ServerTls, TransportKind};
+pub use microrti_fom::{FomUrlPolicy, FomUrlReader};
 pub use report_log::FileServiceReportLog;
 pub use save_store::FileSnapshotStore;
 pub use server::{RtiServer, RunningServer, ServerError};
 pub use service::{ServerStatus, StatusSnapshot};
 pub use settings::{
-    ListenerSettings, LogLevel, Rid, RidAuthorization, RidListener, ServerSettings, SettingsError,
+    FomUrls, ListenerSettings, LogLevel, Rid, RidAuthorization, RidListener, ServerSettings, SettingsError,
     TlsSettings,
 };

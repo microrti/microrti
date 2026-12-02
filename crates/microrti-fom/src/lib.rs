@@ -10,6 +10,10 @@
 //!   handles: they are append-only and deterministic.
 //! * [`Fdd::to_xml`] writes the current FDD back as one OMT XML document.
 //! * [`FomError::kind`] names the RTI exception to raise.
+//! * FOM modules and MIMs named by URL (12.13.3.3 a) 1)): the RTI reads none itself; its host gives it
+//!   what it read for each URL ([`FomUrlContents`], [`FomUrlError`]). With the feature `url-reader`,
+//!   `FomUrlReader` reads `file:`, `http:` and `https:` URLs under a `FomUrlPolicy` (every URL, none, or
+//!   the files of one directory); it is the only part of this crate that reaches the network.
 //!
 //! # Rules applied, and how they were derived
 //!
@@ -182,6 +186,9 @@ mod fdd;
 mod ids;
 mod merge;
 mod model;
+#[cfg(feature = "url-reader")]
+mod reader;
+mod url;
 mod writer;
 mod xml;
 
@@ -202,4 +209,7 @@ pub use model::{
     ResignAction, STANDARD_MIM_DESIGNATOR, Sharing, SimpleData, Switch, SwitchValue, Switches, TimeTypes,
     TransportationDef, UpdateRateDef, UpdateType, VariantRecordData,
 };
-pub use xml::{parse_mim, parse_module, read_module_file};
+#[cfg(feature = "url-reader")]
+pub use reader::{FomUrlPolicy, FomUrlRead, FomUrlReader};
+pub use url::{FomUrlContents, FomUrlError, MAX_MODULE_SIZE, MAX_URLS_PER_CALL, mask_credentials};
+pub use xml::{MAX_MARKUP, parse_mim, parse_module, read_module_file};

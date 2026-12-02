@@ -12,9 +12,9 @@ use bytes::Bytes;
 use microrti_fedpro::frame::{Frame, Message, NO_SESSION_ID, NewSessionStatus, PROTOCOL_VERSION};
 use microrti_fedpro::transport::{Listener, MessageStream};
 use microrti_fedpro::{
-    CallbackSender, CallbackStream, ClientConfig, CloseReason, Endpoint, FedProError, ListenerConfig,
-    RtiService, SequenceNumber, Server, ServerConfig, ServerHandle, ServerTls, SessionId, TlsMode,
-    TrustAnchors,
+    CallOutcome, CallbackSender, CallbackStream, ClientConfig, CloseReason, Endpoint, FedProError,
+    ListenerConfig, PendingResponse, RtiService, SequenceNumber, Server, ServerConfig, ServerHandle,
+    ServerTls, SessionId, TlsMode, TrustAnchors,
 };
 use microrti_proto::{
     CallRequest, CallResponse, CallbackRequest, CallbackResponse, ExceptionData, GetObjectClassHandleRequest,
@@ -173,11 +173,43 @@ pub struct Recorded {
 ///
 /// A callback response that reports a failure with the exception name `panic` makes the service panic;
 /// one with the exception name `callback:NAME` makes it push a callback named `NAME`.
+///
+/// A call whose name starts with `later:` is answered later ([`CallOutcome::Pending`]): once
+/// [`TestService::release_pending`] is called, with the echo of its name; abandoned before, with the
+/// exception `RTIinternalError` "abandoned". One whose name starts with `busy:` stands for a call whose
+/// execution has begun: abandoned, it still answers with its echo once released.
 #[derive(Default)]
 pub struct TestService {
     recorded: Mutex<Recorded>,
     gate_open: Mutex<bool>,
     gate_changed: std::sync::Condvar,
+    pending: Arc<PendingCalls>,
+}
+
+/// The calls answered later, as the service sees them.
+#[derive(Default)]
+pub struct PendingCalls {
+    released: AtomicBool,
+    release: tokio::sync::Notify,
+    /// Pending calls that began.
+    pub begun: AtomicUsize,
+    /// Pending calls the session asked to abandon.
+    pub abandoned: AtomicUsize,
+    /// Pending calls whose future was dropped before it ended.
+    pub dropped: AtomicUsize,
+    /// Set by the last abandon request.
+    abandon_requested: AtomicBool,
+}
+
+/// Counts a pending call as dropped unless it ended.
+struct DropWitness(Arc<PendingCalls>, bool);
+
+impl Drop for DropWitness {
+    fn drop(&mut self) {
+        if !self.1 {
+            self.0.dropped.fetch_add(1, Ordering::SeqCst);
+        }
+    }
 }
 
 impl TestService {
@@ -217,6 +249,17 @@ impl TestService {
         self.recorded().events.clone()
     }
 
+    /// The calls answered later: how many began, how many were abandoned.
+    pub fn pending(&self) -> &PendingCalls {
+        &self.pending
+    }
+
+    /// Lets the pending calls end, the ones to come included.
+    pub fn release_pending(&self) {
+        self.pending.released.store(true, Ordering::SeqCst);
+        self.pending.release.notify_waiters();
+    }
+
     /// Lets the calls whose name starts with `gate` return, the ones to come included.
     pub fn open_gate(&self) {
         *self.gate_open.lock().unwrap_or_else(PoisonError::into_inner) = true;
@@ -234,6 +277,56 @@ impl TestService {
 }
 
 impl RtiService for TestService {
+    fn begin_call(&self, session: SessionId, request: CallRequest) -> CallOutcome {
+        let name = match &request.call_request {
+            Some(call_request::CallRequest::GetObjectClassHandleRequest(request))
+                if request.object_class_name.starts_with("later:")
+                    || request.object_class_name.starts_with("busy:") =>
+            {
+                request.object_class_name.clone()
+            }
+            _ => return CallOutcome::Ready(self.call(session, request)),
+        };
+        {
+            let mut recorded = self.recorded();
+            recorded.calls.push((session, name.clone()));
+            recorded.events.push(format!("call:{name}"));
+        }
+        let pending = Arc::clone(&self.pending);
+        pending.begun.fetch_add(1, Ordering::SeqCst);
+        let abandoning = Arc::clone(&pending);
+        let abandon = move || {
+            abandoning.abandoned.fetch_add(1, Ordering::SeqCst);
+            abandoning.abandon_requested.store(true, Ordering::SeqCst);
+            abandoning.release.notify_waiters();
+        };
+        let busy = name.starts_with("busy:");
+        CallOutcome::Pending(PendingResponse::new(
+            async move {
+                let mut witness = DropWitness(Arc::clone(&pending), false);
+                let response = loop {
+                    let woken = pending.release.notified();
+                    if pending.released.load(Ordering::SeqCst) {
+                        break echo_response(&name);
+                    }
+                    if !busy && pending.abandon_requested.load(Ordering::SeqCst) {
+                        let exception = ExceptionData {
+                            exception_name: "RTIinternalError".to_owned(),
+                            details: format!("abandoned: {name}"),
+                        };
+                        break CallResponse {
+                            call_response: Some(call_response::CallResponse::ExceptionData(exception)),
+                        };
+                    }
+                    woken.await;
+                };
+                witness.1 = true;
+                response
+            },
+            abandon,
+        ))
+    }
+
     fn session_opened(&self, session: SessionId, callbacks: CallbackSender) {
         let mut recorded = self.recorded();
         assert_eq!(callbacks.session(), session);

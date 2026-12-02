@@ -15,11 +15,12 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
 
-use microrti_engine::{FomUrlPolicy, RtiConfig};
+use microrti_engine::RtiConfig;
 use microrti_fedpro::frame::DEFAULT_MAX_MESSAGE_SIZE;
 use microrti_fedpro::{
     FedProError, ListenerConfig, RTI_TIMEOUT_HEART, RTI_TIMEOUT_PURGE, ServerConfig, ServerTls, TransportKind,
 };
+use microrti_fom::{FomUrlPolicy, FomUrlReader};
 use serde::Deserialize;
 
 /// Default period of the engine tick.
@@ -36,7 +37,7 @@ pub const MAX_MESSAGE_SIZE: usize = u32::MAX as usize;
 pub const DEFAULT_SERVICE_REPORT_DIRECTORY: &str = "microrti-service-reports";
 
 /// The top-level RID keys that belong to the server; every other accepted key belongs to the engine.
-const SERVER_KEYS: [&str; 14] = [
+const SERVER_KEYS: [&str; 17] = [
     "listener",
     "tls_certificate_chain",
     "tls_private_key",
@@ -49,7 +50,10 @@ const SERVER_KEYS: [&str; 14] = [
     "tick_period_ms",
     "service_report_directory",
     "save_directory",
+    "fom_urls",
     "fom_url_directory",
+    "fom_url_timeout",
+    "fom_url_root_certificates",
     "log_level",
 ];
 
@@ -58,14 +62,16 @@ const PASSWORD_SOURCE_KEYS: [&str; 2] = ["password_env", "password_file"];
 
 /// The keys of the server, in whichever table, that take a string; those of the engine are found in its
 /// settings.
-const SERVER_STRING_KEYS: [&str; 10] = [
+const SERVER_STRING_KEYS: [&str; 12] = [
     "transport",
     "address",
     "tls_certificate_chain",
     "tls_private_key",
     "service_report_directory",
     "save_directory",
+    "fom_urls",
     "fom_url_directory",
+    "fom_url_root_certificates",
     "log_level",
     "password_env",
     "password_file",
@@ -157,6 +163,24 @@ impl FromStr for LogLevel {
             )),
         }
     }
+}
+
+/// Which FOM modules and MIMs that federates name by URL (12.13.3.3 a) 1)) the RTI reads: the RID keys
+/// `fom_urls` and `fom_url_directory`. Modules sent by content or as a Zip archive are not concerned.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum FomUrls {
+    /// Every `file:` URL of an absolute path the RTI can read, and every `http:` and `https:` URL
+    /// ([`FomUrlPolicy::unrestricted`]): `fom_urls = "all"`, the default. Any federate that reaches the
+    /// RTI has it read the files of its host and request any address its host reaches.
+    #[default]
+    All,
+    /// None ([`FomUrlPolicy::refused`]): `fom_urls = "none"`. Federates send the content of their
+    /// modules.
+    None,
+    /// Only the regular files of this directory, named by `file:` URLs, a relative one relative to it
+    /// ([`FomUrlPolicy::directory`]): `fom_url_directory`. Nothing outside it is read, also through `..`
+    /// or a symbolic link, and `http:` and `https:` URLs are refused.
+    Directory(PathBuf),
 }
 
 /// One listening address of the RTI.
@@ -406,9 +430,16 @@ pub struct Rid {
     pub service_report_directory: Option<PathBuf>,
     /// Directory of the federation saves (4.1.2); without it they are kept in memory.
     pub save_directory: Option<PathBuf>,
-    /// The only directory from which FOM modules and MIMs named by URL are read; without it they are
-    /// refused.
+    /// `all` or `none`: which FOM modules and MIMs named by URL are read, when `fom_url_directory` does
+    /// not name a directory.
+    pub fom_urls: Option<String>,
+    /// The only directory from which FOM modules and MIMs named by `file:` URL are read.
     pub fom_url_directory: Option<PathBuf>,
+    /// Time limit for one module named by an `http:` or `https:` URL, in seconds.
+    pub fom_url_timeout: Option<f64>,
+    /// PEM file of the certificates `https:` servers are verified against, instead of the trust store
+    /// of the system.
+    pub fom_url_root_certificates: Option<PathBuf>,
     /// `error`, `warn`, `info`, `debug` or `trace`.
     pub log_level: Option<String>,
     /// The `[authorization]` table.
@@ -447,6 +478,7 @@ impl Rid {
             if rid.fom_url_directory.as_ref().is_some_and(|directory| !directory.as_os_str().is_empty()) {
                 anchor(&mut rid.fom_url_directory);
             }
+            anchor(&mut rid.fom_url_root_certificates);
             anchor(&mut rid.authorization.password_file);
         }
         Ok(rid)
@@ -493,7 +525,16 @@ impl Rid {
         take(&mut self.tick_period_ms, overrides.tick_period_ms);
         take(&mut self.service_report_directory, overrides.service_report_directory);
         take(&mut self.save_directory, overrides.save_directory);
+        // `fom_urls` and `fom_url_directory` exclude each other: the one in `overrides` wins.
+        if overrides.fom_urls.is_some() {
+            self.fom_url_directory = None;
+        } else if overrides.fom_url_directory.is_some() {
+            self.fom_urls = None;
+        }
+        take(&mut self.fom_urls, overrides.fom_urls);
         take(&mut self.fom_url_directory, overrides.fom_url_directory);
+        take(&mut self.fom_url_timeout, overrides.fom_url_timeout);
+        take(&mut self.fom_url_root_certificates, overrides.fom_url_root_certificates);
         take(&mut self.log_level, overrides.log_level);
         let replace_password = overrides.authorization.has_password_source();
         take(&mut self.authorization.enabled, overrides.authorization.enabled);
@@ -572,6 +613,30 @@ impl Rid {
             }
         }
 
+        let fom_urls = match (self.fom_urls, self.fom_url_directory) {
+            (None, None) => FomUrls::All,
+            (None, Some(directory)) => FomUrls::Directory(directory),
+            (Some(value), None) => match value.trim().to_ascii_lowercase().as_str() {
+                "all" => FomUrls::All,
+                "none" => FomUrls::None,
+                _ => {
+                    return Err(invalid(
+                        "fom_urls",
+                        format!(
+                            "`{value}` is not accepted: all (every file, http and https URL) or none; to read \
+                             the files of one directory, set fom_url_directory instead"
+                        ),
+                    ));
+                }
+            },
+            (Some(_), Some(_)) => {
+                return Err(invalid(
+                    "fom_urls",
+                    "cannot be combined with fom_url_directory, which reads the files of one directory only: \
+                     choose one",
+                ));
+            }
+        };
         let settings = ServerSettings {
             listeners,
             tls,
@@ -592,7 +657,12 @@ impl Rid {
                 .service_report_directory
                 .unwrap_or_else(|| PathBuf::from(DEFAULT_SERVICE_REPORT_DIRECTORY)),
             save_directory: self.save_directory,
-            fom_url_directory: self.fom_url_directory,
+            fom_urls,
+            fom_url_timeout: match self.fom_url_timeout {
+                Some(seconds) => fom_url_timeout(seconds)?,
+                None => FomUrlReader::DEFAULT_TIMEOUT,
+            },
+            fom_url_root_certificates: self.fom_url_root_certificates,
             log_level: match self.log_level {
                 Some(level) => level.parse()?,
                 None => LogLevel::default(),
@@ -754,6 +824,30 @@ fn timeout(key: &str, seconds: f64) -> Result<Duration, SettingsError> {
     Duration::try_from_secs_f64(seconds).map_err(|_| invalid(key, format!("{seconds} seconds is too long")))
 }
 
+/// `fom_url_timeout`: a time greater than zero and at most [`FomUrlReader::MAX_TIMEOUT`].
+fn fom_url_timeout(seconds: f64) -> Result<Duration, SettingsError> {
+    let time = timeout("fom_url_timeout", seconds)?;
+    check_fom_url_timeout(time)?;
+    Ok(time)
+}
+
+fn check_fom_url_timeout(time: Duration) -> Result<(), SettingsError> {
+    if time.is_zero() {
+        return Err(invalid("fom_url_timeout", "the time must be greater than zero"));
+    }
+    if time > FomUrlReader::MAX_TIMEOUT {
+        return Err(invalid(
+            "fom_url_timeout",
+            format!(
+                "{} seconds is beyond the limit of {} seconds",
+                time.as_secs_f64(),
+                FomUrlReader::MAX_TIMEOUT.as_secs()
+            ),
+        ));
+    }
+    Ok(())
+}
+
 fn password_from_env(variable: &str) -> Result<String, SettingsError> {
     let key = "authorization.password_env";
     match std::env::var(variable) {
@@ -808,13 +902,18 @@ pub struct ServerSettings {
     /// can write in it. Default: none, the saves are kept in the memory of the process and are lost when
     /// it stops.
     pub save_directory: Option<PathBuf>,
-    /// The only directory from which the RTI reads the FOM modules and MIMs that federates name by URL
-    /// or path (12.13.3.3 a) 1)): a relative designator is relative to it, and a file outside it, also
-    /// through `..` or a symbolic link, is refused ([`FomUrlPolicy::directory`]). Default: none, every
-    /// module named by URL is refused ([`FomUrlPolicy::refused`]) and federates send their modules by
-    /// content, so that a federate cannot have the RTI read the files of its host. Modules sent by
-    /// content or as a Zip archive are not concerned.
-    pub fom_url_directory: Option<PathBuf>,
+    /// Which FOM modules and MIMs that federates name by URL (12.13.3.3 a) 1)) the RTI reads. Default:
+    /// [`FomUrls::All`], every `file:`, `http:` and `https:` URL: restrict it when federates outside a
+    /// trusted network can reach the RTI. A module named by a path without scheme is never read. Modules
+    /// sent by content or as a Zip archive are not concerned.
+    pub fom_urls: FomUrls,
+    /// How long the FOM modules and MIMs one Create or Join Federation Execution names by URL may take,
+    /// all of them together: the wait for a reader, the files, the connections and the downloads. Default
+    /// 30 s ([`FomUrlReader::DEFAULT_TIMEOUT`]), at most an hour ([`FomUrlReader::MAX_TIMEOUT`]).
+    pub fom_url_timeout: Duration,
+    /// A PEM file of the certificates `https:` servers are verified against, instead of the trust store
+    /// of the system (a network with a certificate authority of its own). Default: none.
+    pub fom_url_root_certificates: Option<PathBuf>,
     /// Verbosity of the log of the `microrti` binary. Default `info`.
     pub log_level: LogLevel,
     /// The settings of the engine, authorization included, with the password already fetched.
@@ -832,7 +931,9 @@ impl Default for ServerSettings {
             tick_period: DEFAULT_TICK_PERIOD,
             service_report_directory: PathBuf::from(DEFAULT_SERVICE_REPORT_DIRECTORY),
             save_directory: None,
-            fom_url_directory: None,
+            fom_urls: FomUrls::All,
+            fom_url_timeout: FomUrlReader::DEFAULT_TIMEOUT,
+            fom_url_root_certificates: None,
             log_level: LogLevel::default(),
             engine: RtiConfig::default(),
         }
@@ -871,7 +972,7 @@ impl ServerSettings {
 
     /// Checks everything that can be checked without binding the listeners and without creating anything:
     /// reads the certificate files, checks that the save directory, when it exists, is a directory, and
-    /// that the directory of the FOM modules named by URL, when there is one, is a directory.
+    /// the settings of the FOM modules named by URL ([`ServerSettings::fom_url_reader`]).
     pub fn validate(&self) -> Result<(), SettingsError> {
         if let Some(directory) = &self.save_directory
             && directory.exists()
@@ -879,20 +980,23 @@ impl ServerSettings {
         {
             return Err(invalid("save_directory", format!("{} is not a directory", directory.display())));
         }
-        self.fom_url_policy()?;
+        self.fom_url_reader()?;
         self.fedpro_config().map(|_| ())
     }
 
-    /// The policy of the engine for FOM modules and MIMs named by URL that `fom_url_directory` gives:
-    /// the files of that directory, every symbolic link of its path resolved now, or none. An error when
-    /// the value is empty, or the directory does not exist or is not a directory.
+    /// The policy for FOM modules and MIMs named by URL that `fom_urls` gives: every URL, none, or the
+    /// files of the directory, every symbolic link of its path resolved now. An error when the directory
+    /// is empty, does not exist or is not a directory.
     pub fn fom_url_policy(&self) -> Result<FomUrlPolicy, SettingsError> {
-        let Some(directory) = &self.fom_url_directory else { return Ok(FomUrlPolicy::refused()) };
+        let directory = match &self.fom_urls {
+            FomUrls::All => return Ok(FomUrlPolicy::unrestricted()),
+            FomUrls::None => return Ok(FomUrlPolicy::refused()),
+            FomUrls::Directory(directory) => directory,
+        };
         if directory.as_os_str().is_empty() {
             return Err(invalid(
                 "fom_url_directory",
-                "the value is empty: name a directory, or leave the key out so that modules named by URL \
-                 are refused",
+                "the value is empty: name a directory, or leave the key out so that fom_urls decides",
             ));
         }
         FomUrlPolicy::directory(directory).map_err(|error| {
@@ -903,6 +1007,23 @@ impl ServerSettings {
         })
     }
 
+    /// The reader of the FOM modules and MIMs named by URL these settings give: [`ServerSettings::fom_url_policy`],
+    /// `fom_url_timeout` and the certificates of `fom_url_root_certificates`, read now. An error for a
+    /// policy that cannot be used, a time that is not greater than zero, and a certificate file that
+    /// cannot be read or holds no usable certificate.
+    pub fn fom_url_reader(&self) -> Result<FomUrlReader, SettingsError> {
+        check_fom_url_timeout(self.fom_url_timeout)?;
+        let mut reader = FomUrlReader::new(self.fom_url_policy()?).with_timeout(self.fom_url_timeout);
+        if let Some(file) = &self.fom_url_root_certificates {
+            let pem = std::fs::read(file)
+                .map_err(|error| SettingsError::Read { path: file.clone(), reason: error.to_string() })?;
+            reader = reader.with_root_certificates(&pem).map_err(|error| {
+                invalid("fom_url_root_certificates", format!("{}: {error}", file.display()))
+            })?;
+        }
+        Ok(reader)
+    }
+
     /// What the start of the RTI checks about `save_directory` beyond [`ServerSettings::validate`], found
     /// without creating anything ([`crate::FileSnapshotStore::check`]): the directory exists or can be
     /// created, and a file can be written in it. The answer holds for the user who runs the check.
@@ -911,6 +1032,12 @@ impl ServerSettings {
         let Some(directory) = &self.save_directory else { return Ok(()) };
         crate::FileSnapshotStore::check(directory)
             .map_err(|error| invalid("save_directory", error.to_string()))
+    }
+
+    /// True when a listener accepts connections from other hosts than this one: an address that is not a
+    /// loopback address, the unspecified one included.
+    pub(crate) fn listens_beyond_loopback(&self) -> bool {
+        self.listeners.iter().any(|listener| !listener.address.ip().is_loopback())
     }
 
     /// The settings of the Federate Protocol server, validated.
@@ -999,14 +1126,27 @@ impl fmt::Display for ServerSettings {
                 "# no save_directory: federation saves are kept in memory, lost when the RTI stops"
             )?,
         }
-        match &self.fom_url_directory {
-            Some(directory) => {
+        match &self.fom_urls {
+            FomUrls::All => {
+                writeln!(f, "fom_urls = \"all\"")?;
+                writeln!(
+                    f,
+                    "# FOM modules and MIMs named by file:, http: or https: URL are read wherever they are: \
+                     restrict with fom_urls = \"none\" or fom_url_directory"
+                )?;
+            }
+            FomUrls::None => writeln!(f, "fom_urls = \"none\"")?,
+            FomUrls::Directory(directory) => {
                 writeln!(f, "fom_url_directory = {}", quoted(&directory.display().to_string()))?
             }
+        }
+        writeln!(f, "fom_url_timeout = {}", self.fom_url_timeout.as_secs_f64())?;
+        match &self.fom_url_root_certificates {
+            Some(file) => writeln!(f, "fom_url_root_certificates = {}", quoted(&file.display().to_string()))?,
             None => writeln!(
                 f,
-                "# no fom_url_directory: FOM modules and MIMs named by URL are refused, federates send \
-                 their content"
+                "# no fom_url_root_certificates: https servers are verified against the trust store of the \
+                 system"
             )?,
         }
         writeln!(f, "max_message_size = {}", self.max_message_size)?;
@@ -1221,6 +1361,7 @@ mod tests {
             "rid.toml",
             "tls_certificate_chain = \"certs/chain.pem\"\ntls_private_key = \"/abs/key.pem\"\n\
              save_directory = \"saves\"\nfom_url_directory = \"foms\"\n\
+             fom_url_root_certificates = \"ca.pem\"\n\
              [authorization]\npassword_file = \"password.txt\"\n",
         );
         let directory = rid.0.parent().unwrap();
@@ -1229,6 +1370,7 @@ mod tests {
         assert_eq!(parsed.tls_private_key, Some(PathBuf::from("/abs/key.pem")));
         assert_eq!(parsed.save_directory, Some(directory.join("saves")));
         assert_eq!(parsed.fom_url_directory, Some(directory.join("foms")));
+        assert_eq!(parsed.fom_url_root_certificates, Some(directory.join("ca.pem")));
         assert_eq!(parsed.authorization.password_file, Some(directory.join("password.txt")));
         let unreadable = Rid::from_file(Path::new("/nonexistent/microrti.toml")).unwrap_err();
         assert!(unreadable.to_string().starts_with("cannot read /nonexistent/microrti.toml: "));
@@ -1540,29 +1682,59 @@ mod tests {
     }
 
     #[test]
-    fn modules_named_by_url_are_refused_unless_a_directory_offers_them() {
-        let refused = ServerSettings::default();
-        assert_eq!(refused.fom_url_directory, None);
-        assert_eq!(refused.fom_url_policy(), Ok(FomUrlPolicy::refused()));
-        assert!(refused.to_string().contains("\n# no fom_url_directory: FOM modules and MIMs named by URL"));
+    fn modules_named_by_url_are_read_unless_the_operator_restricts_them() {
+        let all = ServerSettings::default();
+        assert_eq!(all.fom_urls, FomUrls::All);
+        assert_eq!(all.fom_url_policy(), Ok(FomUrlPolicy::unrestricted()));
+        let shown = all.to_string();
+        assert!(
+            shown
+                .contains("\nfom_urls = \"all\"\n# FOM modules and MIMs named by file:, http: or https: URL")
+        );
+        assert!(shown.contains("\nfom_url_timeout = 30\n# no fom_url_root_certificates: https servers"));
+        assert_eq!(ServerSettings::from_toml(&shown).unwrap(), all);
+        assert_eq!(ServerSettings::from_toml("fom_urls = \"all\"").unwrap(), all);
+
+        for text in ["fom_urls = \"none\"", "fom_urls = \" None \""] {
+            let none = ServerSettings::from_toml(text).unwrap();
+            assert_eq!(none.fom_urls, FomUrls::None);
+            assert_eq!(none.fom_url_policy(), Ok(FomUrlPolicy::refused()));
+            assert!(none.to_string().contains("\nfom_urls = \"none\"\nfom_url_timeout = 30\n"));
+            assert_eq!(ServerSettings::from_toml(&none.to_string()).unwrap(), none);
+        }
+        assert_invalid("fom_urls = \"some\"", "fom_urls", "`some` is not accepted: all");
+        let unquoted = error_of("fom_urls = none").to_string();
+        assert!(unquoted.contains("written in quotes: fom_urls = \"none\""), "{unquoted}");
 
         let manifest = env!("CARGO_MANIFEST_DIR");
         let settings =
             ServerSettings::from_toml(&format!("fom_url_directory = {}", quoted(manifest))).unwrap();
-        assert_eq!(settings.fom_url_directory, Some(PathBuf::from(manifest)));
+        assert_eq!(settings.fom_urls, FomUrls::Directory(PathBuf::from(manifest)));
         let canonical = std::fs::canonicalize(manifest).unwrap();
         let policy = settings.fom_url_policy().unwrap();
         assert_eq!(policy.directory_path(), Some(canonical.as_path()));
         let shown = settings.to_string();
         assert!(shown.contains(&format!("\nfom_url_directory = {}\n", quoted(manifest))), "{shown}");
+        assert!(!shown.contains("fom_urls"), "{shown}");
         assert_eq!(ServerSettings::from_toml(&shown).unwrap(), settings);
+        // The two keys exclude each other.
+        for value in ["all", "none"] {
+            let both = format!("fom_urls = \"{value}\"\nfom_url_directory = {}", quoted(manifest));
+            assert_invalid(&both, "fom_urls", "cannot be combined with fom_url_directory");
+        }
 
-        // The command line replaces the directory of the file.
+        // The command line replaces the setting of the file, whichever key each uses.
         let rid = TempFile::new("urls.toml", &format!("fom_url_directory = {}\n", quoted(manifest)));
         let source = format!("{manifest}/src");
         let overrides = Rid { fom_url_directory: Some(PathBuf::from(&source)), ..Rid::default() };
         let settings = ServerSettings::load(Some(&rid.0), overrides).unwrap();
-        assert_eq!(settings.fom_url_directory, Some(PathBuf::from(&source)));
+        assert_eq!(settings.fom_urls, FomUrls::Directory(PathBuf::from(&source)));
+        let overrides = Rid { fom_urls: Some("none".into()), ..Rid::default() };
+        assert_eq!(ServerSettings::load(Some(&rid.0), overrides).unwrap().fom_urls, FomUrls::None);
+        let closed = TempFile::new("closed.toml", "fom_urls = \"none\"\n");
+        let overrides = Rid { fom_url_directory: Some(PathBuf::from(&source)), ..Rid::default() };
+        let settings = ServerSettings::load(Some(&closed.0), overrides).unwrap();
+        assert_eq!(settings.fom_urls, FomUrls::Directory(PathBuf::from(&source)));
 
         // The directory must exist and be one.
         let missing = format!("fom_url_directory = {}", quoted(&format!("{manifest}/no-such-directory")));
@@ -1582,6 +1754,61 @@ mod tests {
         }
         let unquoted = error_of("fom_url_directory = foms").to_string();
         assert!(unquoted.contains("written in quotes: fom_url_directory = \"foms\""), "{unquoted}");
+    }
+
+    #[test]
+    fn the_time_limit_and_the_certificates_of_modules_named_by_url() {
+        let settings = ServerSettings::from_toml("fom_url_timeout = 2.5").unwrap();
+        assert_eq!(settings.fom_url_timeout, Duration::from_millis(2500));
+        assert_eq!(settings.fom_url_reader().unwrap().timeout(), Duration::from_millis(2500));
+        assert!(settings.to_string().contains("\nfom_url_timeout = 2.5\n"));
+        for bad in ["0", "-1", "nan", "inf"] {
+            assert_invalid(&format!("fom_url_timeout = {bad}"), "fom_url_timeout", "greater than zero");
+        }
+        // At most an hour: never a time the clock of the HTTP client cannot add.
+        assert_eq!(
+            ServerSettings::from_toml("fom_url_timeout = 3600").unwrap().fom_url_timeout.as_secs(),
+            3600
+        );
+        for beyond in ["3600.5", "1.8e19"] {
+            let text = format!("fom_url_timeout = {beyond}");
+            assert_invalid(&text, "fom_url_timeout", "beyond the limit of 3600 seconds");
+        }
+        let long = ServerSettings { fom_url_timeout: Duration::MAX, ..ServerSettings::default() };
+        assert!(long.validate().is_err());
+        let zero = ServerSettings { fom_url_timeout: Duration::ZERO, ..ServerSettings::default() };
+        assert_eq!(zero.validate(), Err(invalid("fom_url_timeout", "the time must be greater than zero")));
+        assert!(!ServerSettings::default().fom_url_reader().unwrap().has_root_certificates());
+
+        let generated = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+        let anchor = TempFile::new("anchor.pem", &generated.cert.pem());
+        let text = format!("fom_url_root_certificates = {}", quoted(&anchor.0.display().to_string()));
+        let settings = ServerSettings::from_toml(&text).unwrap();
+        assert_eq!(settings.fom_url_root_certificates, Some(anchor.0.clone()));
+        assert!(settings.fom_url_reader().unwrap().has_root_certificates());
+        assert!(settings.to_string().contains(&format!("\n{text}\n")));
+        assert_eq!(ServerSettings::from_toml(&settings.to_string()).unwrap(), settings);
+
+        let missing = error_of("fom_url_root_certificates = \"/nonexistent/ca.pem\"");
+        assert!(matches!(missing, SettingsError::Read { path, .. } if path.ends_with("ca.pem")));
+        let key = TempFile::new("key.pem", &generated.signing_key.serialize_pem());
+        let text = format!("fom_url_root_certificates = {}", quoted(&key.0.display().to_string()));
+        assert_invalid(&text, "fom_url_root_certificates", "no PEM certificate");
+    }
+
+    #[test]
+    fn listeners_beyond_the_loopback_interface() {
+        assert!(ServerSettings::default().listens_beyond_loopback(), "0.0.0.0 by default");
+        let loopback = ServerSettings::loopback(&[TransportKind::Tcp, TransportKind::WebSocket]);
+        assert!(!loopback.listens_beyond_loopback());
+        for address in ["192.0.2.1:0", "[::]:0", "0.0.0.0:0"] {
+            let mut settings = loopback.clone();
+            settings.listeners.push(ListenerSettings::parse("tcp", address).unwrap());
+            assert!(settings.listens_beyond_loopback(), "{address}");
+        }
+        let mut settings = loopback;
+        settings.listeners.push(ListenerSettings::parse("tcp", "[::1]:0").unwrap());
+        assert!(!settings.listens_beyond_loopback());
     }
 
     #[test]

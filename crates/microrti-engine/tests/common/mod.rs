@@ -40,7 +40,7 @@ pub use microrti_engine::handles::{
     TransportationTypeHandle,
 };
 pub use microrti_engine::meta::{self, ServiceGroup, ServiceMeta, ServiceRequest};
-pub use microrti_engine::{AuthorizationConfig, ConnId, Rti, RtiConfig};
+pub use microrti_engine::{AuthorizationConfig, ConnId, FomUrlContents, FomUrlError, Rti, RtiConfig};
 pub use microrti_proto as proto;
 pub use microrti_proto::call_request::CallRequest as Req;
 pub use microrti_proto::call_response::CallResponse as Resp;
@@ -125,6 +125,19 @@ impl TestRti {
     }
 }
 
+/// The response message of the service `R`, or the exception. Panics on the alternative of another
+/// service.
+#[track_caller]
+fn typed<R: ServiceRequest>(response: Resp) -> Result<R::Response, RtiError> {
+    match response {
+        Resp::ExceptionData(exception) => Err(exception.into()),
+        response => match R::response_from(response) {
+            Ok(response) => Ok(response),
+            Err(other) => panic!("{}: response of another service: {other:?}", R::meta().request),
+        },
+    }
+}
+
 /// One connection of a [`TestRti`].
 #[derive(Clone)]
 pub struct TestConn {
@@ -154,13 +167,26 @@ impl TestConn {
     /// is the alternative of another service.
     #[track_caller]
     pub fn call<R: ServiceRequest>(&self, request: R) -> Result<R::Response, RtiError> {
-        match self.call_raw(request.into_call_request()) {
-            Resp::ExceptionData(exception) => Err(exception.into()),
-            response => match R::response_from(response) {
-                Ok(response) => Ok(response),
-                Err(other) => panic!("{}: response of another service: {other:?}", R::meta().request),
-            },
-        }
+        typed::<R>(self.call_raw(request.into_call_request()))
+    }
+
+    /// `Rti::fom_urls_to_read`: the URLs the host is to read before it executes `request`.
+    pub fn urls_to_read<R: ServiceRequest>(&self, request: R) -> Vec<String> {
+        let message = proto::CallRequest { call_request: Some(request.into_call_request()) };
+        self.rti.borrow().fom_urls_to_read(self.id, &message)
+    }
+
+    /// Calls a service with what the host read for the FOM modules and MIMs it names by URL
+    /// (`Rti::call_with_fom_urls`), as [`TestConn::call`] does without.
+    #[track_caller]
+    pub fn call_with_urls<R: ServiceRequest>(
+        &self,
+        request: R,
+        contents: FomUrlContents,
+    ) -> Result<R::Response, RtiError> {
+        let message = proto::CallRequest { call_request: Some(request.into_call_request()) };
+        let response = self.rti.borrow_mut().call_with_fom_urls(self.id, message, contents);
+        typed::<R>(response.call_response.expect("the engine always sets a response alternative"))
     }
 
     /// Calls a service that must succeed and returns its response message.

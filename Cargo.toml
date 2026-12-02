@@ -30,6 +30,7 @@ clap = { version = "4", features = ["derive", "env"] }
 crc32fast = "1"
 ctrlc = { version = "3", features = ["termination"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+libc = "0.2"
 log = "0.4"
 postcard = { version = "1", features = ["use-std"] }
 prost = "0.14"
@@ -53,6 +54,9 @@ tracing = "0.1"
 tracing-appender = "0.2"
 tracing-log = "0.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# HTTP client of the reader of FOM modules named by URL (`microrti-fom`, feature `url-reader`): rustls with
+# the `ring` provider given by the reader, the trust store of the system, no compression.
+ureq = { version = "3.5", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
 zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [workspace.lints.rust]

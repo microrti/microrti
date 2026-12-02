@@ -5,16 +5,22 @@
 
 use microrti_core::{ExceptionKind, RtiError, RtiResult, TimeKind};
 use microrti_fom::{Fdd, FomError, ModuleRole, STANDARD_MIM_DESIGNATOR, parse_module};
+use microrti_fom::{FomUrlContents, MAX_URLS_PER_CALL};
+
+use crate::federation::fom::ModuleFailure;
+use microrti_proto::call_request::CallRequest as Req;
 use microrti_proto::callback_request::CallbackRequest as Callback;
 use microrti_proto::*;
 
 use crate::auth;
-use crate::conn::Membership;
+use crate::conn::{ConnId, Membership};
 use crate::convert;
-use crate::dispatch::Ctx;
-use crate::federation::fom::{self, FomUrlPolicy};
+use crate::dispatch::{CallerState, Ctx, precheck};
+use crate::federation::fom;
 use crate::federation::{Federation, resign};
 use crate::handles::FederateHandle;
+use crate::meta::meta_of;
+use crate::rti::Rti;
 
 /// Connect (4.2).
 pub(crate) fn connect(ctx: &mut Ctx<'_>, req: ConnectRequest) -> RtiResult<ConnectResponse> {
@@ -231,7 +237,8 @@ fn module_set(modules: Option<FomModuleSet>) -> Vec<FomModule> {
 /// Checks in the precedence of 4.5.5: unauthorized; the federation execution exists already; the MIM
 /// (could not open, error reading, invalid, designator is `HLAstandardMIM`); the FOM modules (could not
 /// open, error reading, invalid, inconsistent, each over all modules); the logical time implementation.
-/// At least one FOM module shall be supplied: an empty set is answered with `CouldNotOpenFOM`.
+/// At least one FOM module shall be supplied: an empty set is answered with `CouldNotOpenFOM`. A module
+/// named by URL has the content its host read ([`fom_urls_to_read`]).
 fn create(
     ctx: &mut Ctx<'_>,
     name: &str,
@@ -239,16 +246,13 @@ fn create(
     mim: Option<Option<FomModule>>,
     time: Option<&str>,
 ) -> RtiResult<()> {
-    ctx.authorize_federation_operation(name)?;
-    if ctx.rti.federation(name).is_some() {
-        return Err(RtiError::new(
-            ExceptionKind::FederationExecutionAlreadyExists,
-            format!("a federation execution named '{name}' exists already"),
-        ));
-    }
+    check_create(ctx.rti, ctx.conn_id(), name)?;
     let mut fdd = match mim {
         None => Fdd::with_standard_mim(),
-        Some(module) => user_mim(&module.unwrap_or_default(), ctx.rti.fom_url_policy())?,
+        Some(module) => {
+            let fdd = user_mim(&module.unwrap_or_default(), ctx.rti.fom_url_contents());
+            fdd.map_err(|failure| ctx.rti.module_failure(failure))?
+        }
     };
     if modules.is_empty() {
         return Err(RtiError::new(
@@ -256,8 +260,10 @@ fn create(
             "no FOM module was supplied: at least one is required to create a federation execution",
         ));
     }
-    let parsed = fom::load_fom_modules(&modules, ctx.rti.fom_url_policy())?;
-    fdd.merge(&parsed)?;
+    let parsed = fom::load_fom_modules(&modules, ctx.rti.fom_url_contents())
+        .map_err(|failure| ctx.rti.module_failure(failure))?;
+    // A conflict may quote a module read by URL: concealed whenever one of them takes part.
+    fdd.merge(&parsed).map_err(|error| merge_failure(ctx, error, &modules))?;
     // 4.5.1 d): without a logical time implementation the federation execution uses HLAfloat64Time.
     // The C++ API of the standard has no "not provided": its default argument is the empty string, and
     // a federate library sends it as it is. An empty name therefore means that none was provided.
@@ -286,16 +292,154 @@ fn create(
 /// Builds the FDD from a user-supplied MIM (4.5), with the precedence of 4.5.5 among the MIM
 /// exceptions: could not open, error reading, invalid, and last the designator that is reserved for the
 /// standard MIM. For that order a MIM with the reserved designator is validated under another one.
-fn user_mim(module: &FomModule, policy: &FomUrlPolicy) -> RtiResult<Fdd> {
-    let source = fom::resolve(module, ModuleRole::Mim, policy)?;
-    let reserved = source.designator == STANDARD_MIM_DESIGNATOR;
-    let designator = if reserved { "user-supplied MIM" } else { source.designator.as_str() };
-    let parsed = parse_module(designator, &source.content).map_err(FomError::into_mim)?;
-    let fdd = Fdd::with_mim(parsed)?;
+fn user_mim(module: &FomModule, contents: &FomUrlContents) -> Result<Fdd, ModuleFailure> {
+    let mut reserved = false;
+    let (parsed, from_url) = fom::load(module, ModuleRole::Mim, contents, |designator, content| {
+        reserved = designator == STANDARD_MIM_DESIGNATOR;
+        let designator = if reserved { "user-supplied MIM" } else { designator };
+        parse_module(designator, content).map_err(FomError::into_mim)
+    })?;
+    let fdd = Fdd::with_mim(parsed).map_err(|error| match from_url {
+        true => fom::conceal(error),
+        false => error.into(),
+    })?;
     if reserved {
         return Err(FomError::DesignatorIsHlaStandardMim.into());
     }
     Ok(fdd)
+}
+
+/// The error of a merge, concealed when a module of the invocation was read by URL.
+fn merge_failure(ctx: &mut Ctx<'_>, error: FomError, modules: &[FomModule]) -> RtiError {
+    let failure = if fom::names_a_url(modules) { fom::conceal(error) } else { error.into() };
+    ctx.rti.module_failure(failure)
+}
+
+/// The checks of Create Federation Execution that come before its MIM and its FOM modules, in the
+/// precedence of 4.5.5: unauthorized, the federation execution exists already.
+fn check_create(rti: &Rti, conn: ConnId, name: &str) -> RtiResult<()> {
+    let connection = rti.connection(conn).ok_or_else(|| unknown_connection(conn))?;
+    rti.authorize_federation_operation(connection.credentials(), name)?;
+    if rti.federation(name).is_some() {
+        return Err(RtiError::new(
+            ExceptionKind::FederationExecutionAlreadyExists,
+            format!("a federation execution named '{name}' exists already"),
+        ));
+    }
+    Ok(())
+}
+
+/// The checks of Join Federation Execution that come before its FOM modules, in the precedence of
+/// 4.11.5: unauthorized; the federate is already joined (to any federation execution: a connection is one
+/// federate); restore in progress, save in progress (hooks of the federation execution to join).
+fn check_join(
+    rti: &Rti,
+    conn: ConnId,
+    federation_name: &str,
+    federate_name: Option<&str>,
+    federate_type: &str,
+) -> RtiResult<()> {
+    let connection = rti.connection(conn).ok_or_else(|| unknown_connection(conn))?;
+    let credentials = connection.credentials();
+    rti.authorize_federate_operation(credentials, federation_name, federate_name, federate_type)?;
+    if let Some(membership) = connection.membership() {
+        return Err(RtiError::new(
+            ExceptionKind::FederateAlreadyExecutionMember,
+            format!(
+                "the federate is joined to federation execution '{}' as federate {}",
+                membership.federation, membership.federate
+            ),
+        ));
+    }
+    if let Some(federation) = rti.federation(federation_name) {
+        if federation.restore_in_progress_for_join() {
+            return Err(RtiError::new(
+                ExceptionKind::RestoreInProgress,
+                "a federation restore is in progress",
+            ));
+        }
+        if federation.save_in_progress_for_join() {
+            return Err(RtiError::new(ExceptionKind::SaveInProgress, "a federation save is in progress"));
+        }
+    }
+    Ok(())
+}
+
+fn unknown_connection(conn: ConnId) -> RtiError {
+    RtiError::internal(format!("unknown connection {conn}"))
+}
+
+/// The URLs of the MIM and the FOM modules a Create or Join Federation Execution request names, for the
+/// host to read before the service executes (`Rti::fom_urls_to_read`): the MIM first, then the modules
+/// in their order, each URL once, and at most the first [`MAX_URLS_PER_CALL`] + 1 of them: those a host
+/// reads and the one after, whose refusal ranks first among the exceptions of the modules (4.5.5,
+/// 4.11.5). Nothing is done for the others, so that the engine lock is not held for each of the URLs a
+/// request may carry. None for another service, and none when the service would raise an exception
+/// before it uses its modules: the common pre-checks (not connected), then [`check_create`] or
+/// [`check_join`], the very checks the services make. Join does not look whether the federation
+/// execution exists, which ranks below the exceptions of the modules (4.11.5).
+pub(crate) fn fom_urls_to_read(rti: &Rti, conn: ConnId, request: &Req) -> Vec<String> {
+    enum Checks<'a> {
+        Create(&'a str),
+        Join { federation: &'a str, federate: &'a str, federate_type: &'a str },
+    }
+    type Modules<'a> = Box<dyn Iterator<Item = &'a FomModule> + 'a>;
+    fn set(modules: &Option<FomModuleSet>) -> Modules<'_> {
+        Box::new(modules.iter().flat_map(|set| &set.fom_module))
+    }
+    let (modules, checks): (Modules<'_>, Checks<'_>) = match request {
+        Req::CreateFederationExecutionRequest(r) => {
+            (Box::new(r.fom_module.iter()), Checks::Create(&r.federation_name))
+        }
+        Req::CreateFederationExecutionWithTimeRequest(r) => {
+            (Box::new(r.fom_module.iter()), Checks::Create(&r.federation_name))
+        }
+        Req::CreateFederationExecutionWithModulesRequest(r) => {
+            (set(&r.fom_modules), Checks::Create(&r.federation_name))
+        }
+        Req::CreateFederationExecutionWithModulesAndTimeRequest(r) => {
+            (set(&r.fom_modules), Checks::Create(&r.federation_name))
+        }
+        Req::CreateFederationExecutionWithMimRequest(r) => {
+            (Box::new(r.mim_module.iter().chain(set(&r.fom_modules))), Checks::Create(&r.federation_name))
+        }
+        Req::CreateFederationExecutionWithMimAndTimeRequest(r) => {
+            (Box::new(r.mim_module.iter().chain(set(&r.fom_modules))), Checks::Create(&r.federation_name))
+        }
+        Req::JoinFederationExecutionWithModulesRequest(r) => (
+            set(&r.additional_fom_modules),
+            Checks::Join { federation: &r.federation_name, federate: "", federate_type: &r.federate_type },
+        ),
+        Req::JoinFederationExecutionWithNameAndModulesRequest(r) => (
+            set(&r.additional_fom_modules),
+            Checks::Join {
+                federation: &r.federation_name,
+                federate: &r.federate_name,
+                federate_type: &r.federate_type,
+            },
+        ),
+        _ => return Vec::new(),
+    };
+    let mut seen = std::collections::BTreeSet::new();
+    let urls: Vec<String> = modules
+        .filter_map(|module| match &module.fom_module {
+            Some(fom_module::FomModule::Url(url)) if seen.insert(url.as_str()) => Some(url.clone()),
+            _ => None,
+        })
+        .take(MAX_URLS_PER_CALL + 1)
+        .collect();
+    if urls.is_empty() {
+        return urls;
+    }
+    let ready = CallerState::of(rti, conn).is_some_and(|state| precheck(meta_of(request), state).is_ok())
+        && match checks {
+            Checks::Create(name) => check_create(rti, conn, name).is_ok(),
+            Checks::Join { federation, federate, federate_type } => {
+                let federate = Some(federate).filter(|name| !name.is_empty());
+                check_join(rti, conn, federation, federate, federate_type).is_ok()
+            }
+        };
+    if ready { urls } else { Vec::new() }
 }
 
 /// Destroy Federation Execution (4.6).
@@ -432,7 +576,8 @@ pub(crate) fn join_federation_execution_with_name_and_modules(
 /// all modules, then inconsistent with the current FDD); the federation execution does not exist; the
 /// federate name is in use. Whether modules are consistent with the current FDD can only be said for a
 /// federation execution that exists. The logical time implementation is the one of the federation
-/// execution, so `CouldNotCreateLogicalTimeFactory` is never raised here: it is for the federate side.
+/// execution, so `CouldNotCreateLogicalTimeFactory` is never raised here: it is for the federate side. A
+/// module named by URL has the content its host read ([`fom_urls_to_read`]).
 fn join(
     ctx: &mut Ctx<'_>,
     federate_name: Option<String>,
@@ -441,28 +586,9 @@ fn join(
     modules: Vec<FomModule>,
 ) -> RtiResult<JoinResult> {
     let federate_name = federate_name.filter(|name| !name.is_empty());
-    ctx.authorize_federate_operation(&federation_name, federate_name.as_deref(), &federate_type)?;
-    if let Some(membership) = ctx.connection()?.membership() {
-        return Err(RtiError::new(
-            ExceptionKind::FederateAlreadyExecutionMember,
-            format!(
-                "the federate is joined to federation execution '{}' as federate {}",
-                membership.federation, membership.federate
-            ),
-        ));
-    }
-    if let Some(federation) = ctx.rti.federation(&federation_name) {
-        if federation.restore_in_progress_for_join() {
-            return Err(RtiError::new(
-                ExceptionKind::RestoreInProgress,
-                "a federation restore is in progress",
-            ));
-        }
-        if federation.save_in_progress_for_join() {
-            return Err(RtiError::new(ExceptionKind::SaveInProgress, "a federation save is in progress"));
-        }
-    }
-    let parsed = fom::load_fom_modules(&modules, ctx.rti.fom_url_policy())?;
+    check_join(ctx.rti, ctx.conn_id(), &federation_name, federate_name.as_deref(), &federate_type)?;
+    let parsed = fom::load_fom_modules(&modules, ctx.rti.fom_url_contents())
+        .map_err(|failure| ctx.rti.module_failure(failure))?;
     let conn = ctx.conn_id();
     let origin = ctx.connection()?.origin().clone();
     let Some(federation) = ctx.rti.federation_mut(&federation_name) else {
@@ -474,8 +600,10 @@ fn join(
         None
     } else {
         let mut fdd = federation.fdd().clone();
-        fdd.merge(&parsed)?;
-        Some(fdd)
+        match fdd.merge(&parsed) {
+            Ok(_) => Some(fdd),
+            Err(error) => return Err(merge_failure(ctx, error, &modules)),
+        }
     };
     if let Some(name) = &federate_name {
         federation.check_federate_name_free(name)?;

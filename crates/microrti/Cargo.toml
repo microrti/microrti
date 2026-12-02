@@ -22,6 +22,8 @@ clap.workspace = true
 log.workspace = true
 microrti-engine.workspace = true
 microrti-fedpro.workspace = true
+# The reader of the FOM modules and MIMs that federates name by URL.
+microrti-fom = { workspace = true, features = ["url-reader"] }
 microrti-proto.workspace = true
 rcgen.workspace = true
 ring.workspace = true
@@ -41,6 +43,8 @@ crc32fast.workspace = true
 # The end-to-end tests run real federates, over the network and embedded.
 microrti-client = { workspace = true, features = ["embedded"] }
 microrti-core.workspace = true
+# The HTTPS server that serves FOM modules to the tests of modules named by URL.
+rustls.workspace = true
 
 [lints]
 workspace = true

@@ -46,24 +46,75 @@
 # says so in its log at start.
 # save_directory = "microrti-saves"
 
-# Directory of the FOM modules and MIMs that federates name by URL. A federate gives a FOM module to
-# Create Federation Execution and Join Federation Execution, and a MIM to Create Federation Execution,
-# by content or as a URL (12.13.3.3 a); the client libraries of MicroRTI (Rust, Python) send the
-# content of a local file. A URL, a `file:` URL or a path, is read by the RTI on its own host. Without
-# this key the RTI reads none: such a module is refused with CouldNotOpenFOM (CouldNotOpenMIM for the
-# MIM), so that a federate cannot have the RTI read the files of its host. With it, only the regular
-# files inside this directory are read. A relative path is relative to this directory (no longer to the
-# working directory of the RTI). An absolute path must begin with the directory as written here or
-# with its canonical path (every symbolic link resolved); any other spelling is refused. A path with
-# `..`, a file that a symbolic link takes out of the directory, the directory itself or one of its
-# subdirectories named as a module, and a file the RTI cannot read are refused too; the files inside
-# its subdirectories are read. Every refusal of a path or `file:` URL has the same message, which does
-# not say whether the file exists and does not name the directory; a URL of another scheme (`https:`,
-# for example) is refused with a message that names the scheme only. A hard link in this directory is read
-# like any of its files: keep it for FOM modules, and keep save_directory and service_report_directory
-# out of it. The directory must exist and the value cannot be empty; the RTI says in its log at start
-# which of the two policies applies.
+# FOM modules and MIMs that federates name by URL. A federate gives a FOM module to Create Federation
+# Execution and Join Federation Execution, and a MIM to Create Federation Execution, by content or as a
+# URL (12.13.3.3 a); the client libraries of MicroRTI (Rust, Python) send the content of a local file
+# unless the federate asks for a URL. The RTI reads a URL itself:
+#   file:   a file of the host of the RTI, written with its absolute path (file:///srv/fom/Lunch.xml) and
+#           without a host other than localhost; only a regular file is read, never a directory, a named
+#           pipe or a device;
+#   http:, https:   downloaded by the RTI, directly: the proxy settings of the environment (http_proxy,
+#           HTTPS_PROXY, ALL_PROXY...) are not followed; at most 5 redirections, never from https to
+#           http; an https server is verified against the trust store of the system, or against
+#           fom_url_root_certificates (a host without a trust store, such as a container image without
+#           its certificate package, needs one of them, or SSL_CERT_FILE on Linux).
+# A path without a scheme (Lunch.xml, /srv/fom/Lunch.xml) is not a URL and is refused, as is any other
+# scheme, and a file URL that names another host or a network path (//host/share). A module that cannot be
+# read is answered with CouldNotOpenFOM or ErrorReadingFOM (CouldNotOpenMIM, ErrorReadingMIM for the MIM).
+# No exception quotes what was read by URL: neither a header of an answer nor a name or a value of a
+# document (the log has the full message at debug). Credentials in a URL (user:password@) are masked in
+# every designator the RTI shows (MOM, log).
+# Limits: a module read by URL is at most 8 MiB (a module sent by content may weigh up to 64 MiB); one
+# Create or Join Federation Execution reads at most 64 modules by URL (the others are not read, nor even
+# looked at: CouldNotOpenFOM) and 16 MiB for all of them (beyond: ErrorReadingFOM), within one time
+# limit for all of them, fom_url_timeout. The RTI reads for at most 8 such calls at once, on threads of
+# its own, and a call keeps its reader until it has been executed: at most 8 x 16 MiB = 128 MiB read by
+# URL wait in memory. The others wait in turn within their time limit. A federate that sends
+# its modules by content never waits for a download. One federate can keep the 8 readers busy (slow or
+# silent servers) and make the URL reads of the others wait until their time limit: there is no limit per
+# address (address translation would defeat it); send the content, or restrict, where that matters.
+# A federate that terminates its session while its call waits for its modules gets RTIinternalError
+# (abandoned, not executed) when the execution has not begun, and the true response otherwise.
+# The RTI reads nothing for a federate that is not connected or not authorized, nor for a service it
+# would refuse before looking at the modules (the federation execution exists already, for example):
+# with [authorization], only the federates allowed to create or join make the RTI read. The
+# authorization service is asked before the reading and again when the service executes.
+#
+# Risk: by default ("all") any federate that reaches the RTI has it read any file the RTI process may
+# read, and request any address its host reaches, the hosts of its own network included. The content is
+# not sent back in an exception, but a valid FOM module becomes part of the FDD, which the MOM reports
+# like every module (HLAcurrentFDD, HLArequestFOMmoduleData), and whether and how a read fails tells
+# something about the host and its network. When federates from outside a trusted network can reach the
+# RTI, restrict it: fom_urls = "none" (federates send the content of their modules), or
+# fom_url_directory. The RTI warns at start when the reading is open and a listener accepts other
+# hosts, and logs at info the URLs every call reads.
+#
+# fom_urls: "all" (the default) or "none". Cannot be combined with fom_url_directory; on the command
+# line, --fom-urls and --fom-url-directory each replace the other one of the RID.
+# fom_urls = "all"
+#
+# fom_url_directory: only the regular files inside this directory are read, named by file: URLs;
+# http: and https: URLs are refused. A relative file: URL (file:Lunch.xml) is relative to this
+# directory. An absolute path must begin with the directory as written here or with its canonical path
+# (every symbolic link resolved); any other spelling is refused. A path with `..`, a file that a
+# symbolic link takes out of the directory, the directory itself or one of its subdirectories named as a
+# module, and a file the RTI cannot read are refused too; the files inside its subdirectories are read.
+# Every refusal has the same message, which does not say whether the file exists and does not name the
+# directory. A hard link in this directory is read like any of its files: keep it for FOM modules, and
+# keep save_directory and service_report_directory out of it. The directory must exist and the value
+# cannot be empty.
 # fom_url_directory = "fom"
+#
+# fom_url_timeout: the longest the modules one call names by URL may take, all of them together: the
+# wait for a reader, the files, the connections and the downloads; in seconds (fractions are accepted),
+# at most 3600.
+# fom_url_timeout = 30
+#
+# fom_url_root_certificates: a PEM file of the certificates https servers are verified against, instead
+# of the trust store of the system (for a network with a certificate authority of its own).
+# fom_url_root_certificates = "internal-ca.pem"
+#
+# The RTI says in its log at start which modules named by URL it reads.
 
 # Largest Federate Protocol message accepted from a federate, in bytes, header included
 # (1024 to 4294967295). The default is 64 MiB. A larger service call (a Create Federation Execution
