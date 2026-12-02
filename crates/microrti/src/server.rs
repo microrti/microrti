@@ -90,19 +90,36 @@ impl RtiServer {
     /// own authorization service; the engine settings in `settings` are then only validated and shown,
     /// and the engine keeps the service report log and the snapshot store the application gave it (in
     /// memory by default): `save_directory` is not applied; give the engine a [`FileSnapshotStore`] for
-    /// that.
+    /// that. The policy for FOM modules named by URL is applied as by [`RtiServer::start`]: whatever the
+    /// engine had, a server reads no file its federates name unless `fom_url_directory` offers it (to
+    /// choose another [`FomUrlPolicy`](microrti_engine::FomUrlPolicy), lock
+    /// [`RunningServer::engine`] once started).
     pub fn start_with_rti(settings: ServerSettings, rti: Rti) -> Result<RunningServer, ServerError> {
         RtiServer::serve(settings, rti, false)
     }
 
-    /// Validates the settings, gives the engine the store of the federation saves the settings name when
-    /// `apply_save_directory`, binds the listeners and serves.
+    /// Validates the settings, gives the engine the policy for FOM modules named by URL and, when
+    /// `apply_save_directory`, the store of the federation saves the settings name, binds the listeners
+    /// and serves.
     fn serve(
         settings: ServerSettings,
         mut rti: Rti,
         apply_save_directory: bool,
     ) -> Result<RunningServer, ServerError> {
         let config = settings.fedpro_config()?;
+        // Federates of other hosts must not have the RTI read the files of its host (12.13.3.3 a) 1)).
+        let fom_urls = settings.fom_url_policy()?;
+        match fom_urls.directory_path() {
+            Some(directory) => info!(
+                directory = %directory.display(),
+                "FOM modules and MIMs named by URL are read from this directory only"
+            ),
+            None => info!(
+                "FOM modules and MIMs named by URL are refused, federates send their content: set \
+                 fom_url_directory to offer the files of a directory"
+            ),
+        }
+        rti.set_fom_url_policy(fom_urls);
         if apply_save_directory {
             // Federation saves on a persistent medium (4.1.2), when the RID names one.
             match &settings.save_directory {
