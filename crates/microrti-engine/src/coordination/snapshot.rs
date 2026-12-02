@@ -133,31 +133,58 @@ const MAGIC: &[u8; 8] = b"MRTISNAP";
 /// instances and their handle history. Version 6 adds the MOM state of the federates: the counters
 /// and last reflected values of their MOM objects, the report periods and the service report serial
 /// numbers. Version 7 adds to the FDD the sharing that no FOM module has given yet (interaction classes
-/// and directed interactions), which a later Join may complete. Version 3 was used on the experimental
-/// MOM branch.
-const FORMAT: u8 = 7;
+/// and directed interactions), which a later Join may complete. Version 8 serializes the same state as
+/// version 7 and ends the snapshot with a checksum of everything before it ([`CHECKSUM_LEN`]), checked
+/// before the body is decoded: a snapshot damaged after it was written is refused instead of restored
+/// with what the damage left. Version 3 was used on the experimental MOM branch.
+const FORMAT: u8 = 8;
+/// Length of the checksum that ends a snapshot: the CRC-32 of IEEE 802.3 (the one of zip and PNG) of
+/// every byte before it, magic and format version included, in little-endian order. It is there against
+/// accidental damage (a bad copy, a disk, a hand edit); it proves nothing about who wrote the bytes.
+const CHECKSUM_LEN: usize = 4;
 
 impl Snapshot {
-    /// The bytes handed to the [`SnapshotStore`]: magic, format version, then the postcard encoding.
+    /// The bytes handed to the [`SnapshotStore`]: magic, format version, the postcard encoding, then
+    /// the checksum of all three.
     pub(crate) fn encode(&self) -> Result<Vec<u8>, SnapshotError> {
-        let mut bytes = Vec::with_capacity(MAGIC.len() + 1 + self.federation_state.len() + 64);
+        let capacity = MAGIC.len() + 1 + self.federation_state.len() + 64 + CHECKSUM_LEN;
+        let mut bytes = Vec::with_capacity(capacity);
         bytes.extend_from_slice(MAGIC);
         bytes.push(FORMAT);
-        postcard::to_extend(self, bytes).map_err(|e| SnapshotError::Storage(format!("encoding failed: {e}")))
+        let mut bytes = postcard::to_extend(self, bytes)
+            .map_err(|e| SnapshotError::Storage(format!("encoding failed: {e}")))?;
+        let checksum = crc32fast::hash(&bytes);
+        bytes.extend_from_slice(&checksum.to_le_bytes());
+        Ok(bytes)
     }
 
-    /// Reads back what [`Snapshot::encode`] wrote.
+    /// Reads back what [`Snapshot::encode`] wrote. The magic and the format version are compared first,
+    /// so that a snapshot of another format is named as such; then the checksum, before anything is
+    /// decoded.
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self, SnapshotError> {
         let Some(rest) = bytes.strip_prefix(MAGIC.as_slice()) else {
             return Err(SnapshotError::Corrupt("the magic bytes are missing".into()));
         };
-        let Some((format, body)) = rest.split_first() else {
+        let Some((format, _)) = rest.split_first() else {
             return Err(SnapshotError::Corrupt("the format version is missing".into()));
         };
         if *format != FORMAT {
             return Err(SnapshotError::Corrupt(format!("format version {format} instead of {FORMAT}")));
         }
-        let (snapshot, trailing) = postcard::take_from_bytes::<Snapshot>(body)
+        let header = MAGIC.len() + 1;
+        let Some((covered, recorded)) =
+            bytes.split_last_chunk::<CHECKSUM_LEN>().filter(|(covered, _)| covered.len() >= header)
+        else {
+            return Err(SnapshotError::Corrupt("the checksum is missing".into()));
+        };
+        let (recorded, computed) = (u32::from_le_bytes(*recorded), crc32fast::hash(covered));
+        if recorded != computed {
+            return Err(SnapshotError::Corrupt(format!(
+                "the checksum does not match the content, the snapshot is damaged \
+                 (CRC-32 {computed:08x}, recorded {recorded:08x})"
+            )));
+        }
+        let (snapshot, trailing) = postcard::take_from_bytes::<Snapshot>(&covered[header..])
             .map_err(|e| SnapshotError::Corrupt(format!("decoding failed: {e}")))?;
         if !trailing.is_empty() {
             return Err(SnapshotError::Corrupt(format!("{} bytes after the snapshot", trailing.len())));
@@ -242,6 +269,59 @@ mod tests {
         assert_eq!(Snapshot::decode(&untimed.encode().unwrap()), Ok(untimed));
     }
 
+    /// The CRC-32 of IEEE 802.3 computed bit by bit, independently of the crate the RTI uses, so that
+    /// the format stays what its documentation says.
+    fn reference_crc32(bytes: &[u8]) -> u32 {
+        let mut crc = !0u32;
+        for byte in bytes {
+            crc ^= u32::from(*byte);
+            for _ in 0..8 {
+                crc = if crc & 1 == 1 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+            }
+        }
+        !crc
+    }
+
+    #[test]
+    fn a_snapshot_is_magic_format_body_and_the_checksum_of_all_three() {
+        assert_eq!(reference_crc32(b"123456789"), 0xCBF4_3926, "the check value of CRC-32");
+        let snapshot = sample();
+        let bytes = snapshot.encode().unwrap();
+        let (covered, checksum) = bytes.split_at(bytes.len() - 4);
+        assert_eq!(&covered[..8], b"MRTISNAP");
+        assert_eq!(covered[8], 8, "format version");
+        assert_eq!(covered[9..], postcard::to_stdvec(&snapshot).unwrap(), "the postcard body");
+        assert_eq!(checksum, reference_crc32(covered).to_le_bytes(), "little-endian CRC-32 of the rest");
+    }
+
+    #[test]
+    fn a_checksum_that_does_not_match_names_both_values() {
+        let mut bytes = sample().encode().unwrap();
+        let at = bytes.len() / 2;
+        bytes[at] ^= 0x01;
+        let (covered, recorded) = bytes.split_at(bytes.len() - 4);
+        let recorded = u32::from_le_bytes(recorded.try_into().unwrap());
+        let computed = reference_crc32(covered);
+        assert_eq!(
+            Snapshot::decode(&bytes),
+            Err(SnapshotError::Corrupt(format!(
+                "the checksum does not match the content, the snapshot is damaged \
+                 (CRC-32 {computed:08x}, recorded {recorded:08x})"
+            )))
+        );
+        // Too short to hold a checksum after the magic and the format version.
+        for len in 9..13 {
+            let mut short = MAGIC.to_vec();
+            short.push(FORMAT);
+            short.resize(len, 0);
+            assert_eq!(
+                Snapshot::decode(&short),
+                Err(SnapshotError::Corrupt("the checksum is missing".into())),
+                "{len} bytes"
+            );
+        }
+    }
+
     #[test]
     fn decode_rejects_what_is_not_a_snapshot() {
         let bytes = sample().encode().unwrap();
@@ -262,10 +342,83 @@ mod tests {
         assert!(corrupt(&trailing));
     }
 
+    const CHECKSUM_MISMATCH: &str = "the checksum does not match the content, the snapshot is damaged (";
+
+    /// Every change of one byte, wherever it is and whatever its new value, is refused, by the check that
+    /// guards that place: the magic, the format version, or the checksum, before anything is decoded.
+    /// Without the checksum, a change inside the federation state or in most names still decodes.
+    #[test]
+    fn every_change_of_one_byte_is_refused() {
+        let good = sample().encode().unwrap();
+        for at in 0..good.len() {
+            let expected = match at {
+                0..8 => "the magic bytes are missing",
+                8 => "format version ",
+                _ => CHECKSUM_MISMATCH,
+            };
+            for value in (0..=u8::MAX).filter(|value| *value != good[at]) {
+                let mut bytes = good.clone();
+                bytes[at] = value;
+                let Err(SnapshotError::Corrupt(reason)) = Snapshot::decode(&bytes) else {
+                    panic!("byte {at} of {} changed to {value:#04x} was accepted", good.len());
+                };
+                assert!(reason.starts_with(expected), "byte {at} changed to {value:#04x}: {reason}");
+            }
+        }
+    }
+
+    /// A snapshot cut short anywhere, with bytes added at its end or inserted or removed in its middle is
+    /// refused.
+    #[test]
+    fn a_snapshot_cut_short_or_with_bytes_added_or_removed_is_refused() {
+        let good = sample().encode().unwrap();
+        for len in 0..good.len() {
+            let expected = match len {
+                0..8 => "the magic bytes are missing",
+                8 => "the format version is missing",
+                9..13 => "the checksum is missing",
+                _ => CHECKSUM_MISMATCH,
+            };
+            let Err(SnapshotError::Corrupt(reason)) = Snapshot::decode(&good[..len]) else {
+                panic!("cut to {len} bytes and accepted");
+            };
+            assert!(reason.starts_with(expected), "cut to {len} bytes: {reason}");
+        }
+        let added: [&[u8]; 6] = [&[0], &[0xFF], &[0; 4], &[0xFF; 4], &[1, 2, 3, 4, 5, 6, 7, 8], &good];
+        for added in added {
+            let mut bytes = good.clone();
+            bytes.extend_from_slice(added);
+            let Err(SnapshotError::Corrupt(reason)) = Snapshot::decode(&bytes) else {
+                panic!("{} bytes added and accepted", added.len());
+            };
+            assert!(reason.starts_with(CHECKSUM_MISMATCH), "{} bytes added: {reason}", added.len());
+        }
+        for at in [9, 10, good.len() / 2, good.len() - 5, good.len() - 4, good.len() - 1] {
+            let mut inserted = good.clone();
+            inserted.insert(at, 0);
+            let mut removed = good.clone();
+            removed.remove(at);
+            for (what, bytes) in [("inserted", inserted), ("removed", removed)] {
+                let Err(SnapshotError::Corrupt(reason)) = Snapshot::decode(&bytes) else {
+                    panic!("a byte {what} at {at} and accepted");
+                };
+                assert!(reason.starts_with(CHECKSUM_MISMATCH), "a byte {what} at {at}: {reason}");
+            }
+        }
+        // A CRC leaves a constant residue: a snapshot followed by its own checksum ends with a checksum
+        // that matches again. What follows the body still refuses it.
+        let mut sealed_twice = good.clone();
+        sealed_twice.extend_from_slice(&crc32fast::hash(&good).to_le_bytes());
+        assert_eq!(
+            Snapshot::decode(&sealed_twice),
+            Err(SnapshotError::Corrupt("4 bytes after the snapshot".into()))
+        );
+    }
+
     #[test]
     fn incompatible_snapshot_versions_are_rejected_before_decoding() {
         let old_body = postcard::to_stdvec(&sample()).unwrap();
-        for version in [1, 2, 3, 4, 5, 6] {
+        for version in [1, 2, 3, 4, 5, 6, 7] {
             let mut bytes = MAGIC.to_vec();
             bytes.push(version);
             bytes.extend_from_slice(&old_body);
@@ -273,15 +426,25 @@ mod tests {
                 panic!("obsolete snapshot format {version} must be rejected");
             };
             assert!(reason.starts_with(&format!("format version {version} instead of ")), "{reason}");
+            // Even with a checksum that matches: the version decides first.
+            let checksum = crc32fast::hash(&bytes);
+            bytes.extend_from_slice(&checksum.to_le_bytes());
+            assert_eq!(
+                Snapshot::decode(&bytes),
+                Err(SnapshotError::Corrupt(format!("format version {version} instead of 8"))),
+                "format {version} with a checksum"
+            );
         }
-        // The format just before this one: its FDD has no record of the sharing left unspecified.
+        // The format just before this one, as 0.4 wrote it: the same state, without a checksum. Its body
+        // is still one this RTI could decode, which is why the version alone has to refuse it.
         let mut previous = MAGIC.to_vec();
-        previous.push(6);
+        previous.push(7);
         previous.extend_from_slice(&old_body);
+        assert_eq!(postcard::from_bytes::<Snapshot>(&previous[9..]).ok(), Some(sample()));
         assert_eq!(
             Snapshot::decode(&previous),
-            Err(SnapshotError::Corrupt("format version 6 instead of 7".into())),
-            "a snapshot of format 6 must not be restored"
+            Err(SnapshotError::Corrupt("format version 7 instead of 8".into())),
+            "a snapshot of format 7 must not be restored"
         );
     }
 

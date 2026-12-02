@@ -771,32 +771,46 @@ mod child_process {
         let (child, address) = start(&["--save-directory", &saves_text, "--log-level", "info"]);
         assert_eq!(restore_persist(&address, "S"), Some(vec!["A".to_owned(), "B".to_owned()]));
         assert_eq!(restore_persist(&address, "unknown"), None);
-        // A damaged file is refused, and the log says why (no callback does).
+        // A damaged file is refused, and the log says why (no callback does): the file cut short, then
+        // one byte changed in place, in the name of a saved federate, which decodes as well as the
+        // original: the checksum that ends the file (snapshot format 8) tells it.
         let file = files[0].path();
         let bytes = std::fs::read(&file).unwrap();
         std::fs::write(&file, &bytes[..bytes.len() / 2]).unwrap();
         assert_eq!(restore_persist(&address, "S"), None);
+        let census = b"\x01A\x04Cook";
+        let at = bytes.windows(census.len()).position(|window| window == census).expect("the census");
+        let mut renamed = bytes.clone();
+        renamed[at + 1] = b'Z';
+        std::fs::write(&file, &renamed).unwrap();
+        assert_eq!(restore_persist(&address, "S"), None);
+        std::fs::write(&file, &bytes).unwrap();
+        assert_eq!(restore_persist(&address, "S"), Some(vec!["A".to_owned(), "B".to_owned()]));
         let log = stop_and_read_log(child);
         assert!(
             log.lines().any(|line| line.contains("federation save read") && line.contains("label=S")),
             "{log}"
         );
-        let failed = |label: &str| {
+        let failed = |label: &str| -> Vec<&str> {
             log.lines()
-                .find(|line| line.contains("federation restore failed") && line.contains(label))
-                .unwrap_or_else(|| panic!("no failed restore with {label} in the log:\n{log}"))
+                .filter(|line| line.contains("federation restore failed") && line.contains(label))
+                .collect()
         };
         let unknown = failed("label=unknown");
         let damaged = failed("label=S");
+        assert_eq!((unknown.len(), damaged.len()), (1, 2), "{log}");
+        let checksum = "reason=not a readable snapshot: the checksum does not match the content, the snapshot \
+                        is damaged (CRC-32 ";
         for (line, reason) in [
-            (unknown, "reason=federation execution 'Persist' has no save labelled 'unknown'"),
-            (damaged, "reason=not a readable snapshot: "),
+            (unknown[0], "reason=federation execution 'Persist' has no save labelled 'unknown'"),
+            (damaged[0], checksum),
+            (damaged[1], checksum),
         ] {
             for field in [" WARN ", "federation=Persist", "federate=D ", reason] {
                 assert!(line.contains(field), "`{field}` is missing in: {line}");
             }
         }
-        assert_eq!(log.matches("federation restore failed").count(), 2, "{log}");
+        assert_eq!(log.matches("federation restore failed").count(), 3, "{log}");
         let (child, address) = start(&[]);
         assert_eq!(restore_persist(&address, "S"), None);
         drop(child);

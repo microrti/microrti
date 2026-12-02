@@ -157,6 +157,13 @@ files of `fom_url_directory`). All state of a federation execution derives
 Callback model (EVOKED / IMMEDIATE), Evoke Callback, Evoke Multiple Callbacks, Enable Callbacks and
 Disable Callbacks are implemented in the client library (12.13.3.2), not in the engine.
 
+The bytes of a federation save that the engine hands to the `SnapshotStore` are the magic `MRTISNAP`, the
+number of the snapshot format (8, `FORMAT` in `src/coordination/snapshot.rs`), the postcard encoding of
+the snapshot, then the CRC-32 of all three in little-endian order. Request Federation Restore compares the
+magic and the format, then the checksum, before it decodes anything: a save of another format, or one
+damaged after it was written, is refused (4.28) with the reason in `Rti::restore_error`. The checksum is
+against accidental damage, not a signature: decoding has to stay robust on its own.
+
 ### 4.2 Source layout and ownership
 
 ```
@@ -361,9 +368,10 @@ listeners and serves on its own threads; `RunningServer` gives `local_addrs()`, 
   (`Rti::federate_name`), which the RTI chooses when the federate gives none (4.11); after Request
   Federation Restore, why the restore failed (`Rti::restore_error`), which no callback carries (4.28,
   4.32). Logged with `tracing` at `info`; a federate is named by its federate name and its federate
-  type. A restore that failed is a warning with its reason, for example a save file that cannot be
-  decoded. A service refused by the authorization service (`Unauthorized`, `InvalidCredentials`, 4.1.7)
-  is a warning with the address of the peer; the other exceptions are logged at `debug`.
+  type. A restore that failed is a warning with its reason, for example a save file whose checksum does
+  not match (damaged) or that cannot be decoded. A service refused by the authorization service
+  (`Unauthorized`, `InvalidCredentials`, 4.1.7) is a warning with the address of the peer; the other
+  exceptions are logged at `debug`.
   `microrti-fedpro` logs a failed TLS handshake at `info` with the address of the peer, except when the
   peer closed or reset the connection during it (port scans), which stays at `debug`, and except the
   same failure from the same address again within a minute (the repeated connection attempts of a client
@@ -413,8 +421,8 @@ written in the tests, in `tests/fuzz/mod.rs` of each crate concerned.
 
 | Way in | Campaigns |
 | --- | --- |
-| Federate Protocol (12.13.4, 12.13.5) | `microrti-fedpro/tests/hostile.rs`: byte streams decoded whole and in pieces (same result, decoder failed for good after a bad message, no reservation on the word of a header), protobuf payloads, TLS material on `ServerTls::check`, addresses, a federate against a hostile RTI, an RTI against hostile WebSocket peers; `microrti/tests/hostile_wire.rs`: a real server against hostile TCP peers (noise, sessions with wrong numbers, types, identifiers, payloads, oversized messages, resumes), then damaged save files under a live federation |
-| Service requests | `microrti-engine/tests/hostile_calls.rs`: requests generated from the protobuf schema of Annex D (`protox`), handles learned from the responses, against a populated federation; damaged saves restored and used |
+| Federate Protocol (12.13.4, 12.13.5) | `microrti-fedpro/tests/hostile.rs`: byte streams decoded whole and in pieces (same result, decoder failed for good after a bad message, no reservation on the word of a header), protobuf payloads, TLS material on `ServerTls::check`, addresses, a federate against a hostile RTI, an RTI against hostile WebSocket peers; `microrti/tests/hostile_wire.rs`: a real server against hostile TCP peers (noise, sessions with wrong numbers, types, identifiers, payloads, oversized messages, resumes), then damaged save files under a live federation (most with their checksum computed again) |
+| Service requests | `microrti-engine/tests/hostile_calls.rs`: requests generated from the protobuf schema of Annex D (`protox`), handles learned from the responses, against a populated federation; damaged saves restored and used, most with their checksum computed again so that decoding goes deep, the others refused |
 | FOM modules | `microrti-fom/tests/hostile.rs`: mutations of the modules of `fom/` and of the examples (elements removed, repeated, moved, nested thousands deep, hostile values, cycles of types, DTDs and entities), documents of the OMT grammar, large tables in linear time |
 | Encoded values | `microrti-encoding/tests/hostile_fom.rs`: every data type of the MIM and of the modules, codecs of damaged data type tables; `microrti-encoding/tests/allocation.rs`: what decoding allocates, counted with `stats_alloc`, stays within 64 KiB plus 128 octets per octet of input whatever the counts announce |
 

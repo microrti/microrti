@@ -727,6 +727,7 @@ name = "microrti"
 version = "0.4.1"
 dependencies = [
  "clap",
+ "crc32fast",
  "log",
  "microrti-client",
  "microrti-core",
@@ -788,6 +789,7 @@ name = "microrti-engine"
 version = "0.4.1"
 dependencies = [
  "bytes",
+ "crc32fast",
  "microrti-core",
  "microrti-encoding",
  "microrti-fom",

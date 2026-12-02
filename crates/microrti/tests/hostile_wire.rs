@@ -385,7 +385,9 @@ fn wait_more(federate: &Federate, what: &str, before: usize, predicate: impl Fn(
 
 /// Save files of the server's save directory (`FileSnapshotStore`) replaced by damaged copies, cut
 /// copies, noise and the files of other saves: Request Federation Restore refuses them (4.28) or, when the
-/// damage still decodes, restores them; the RTI goes on serving the federation either way.
+/// damage still decodes, restores them; the RTI goes on serving the federation either way. Most damaged
+/// copies get their checksum computed again, as a deliberate edit would, so that decoding goes deep; a
+/// copy damaged in place without it is always refused.
 fn damaged_save_files(campaign: &Campaign) -> (usize, usize) {
     let directory = std::env::temp_dir().join(format!("microrti-hostile-saves-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&directory);
@@ -435,6 +437,7 @@ fn damaged_save_files(campaign: &Campaign) -> (usize, usize) {
         let mut bytes = good.clone();
         // Now and then the intact file, which must be restored: the witness that restores do happen.
         let intact = number % 10 == 0;
+        let mut unsealed = false;
         match if intact { 4 } else { rng.below(4) } {
             4 => {}
             0 => bytes.truncate(rng.below(bytes.len())),
@@ -443,9 +446,18 @@ fn damaged_save_files(campaign: &Campaign) -> (usize, usize) {
                 bytes = rng.bytes(len);
             }
             _ => {
+                // In place, between the format version and the checksum.
+                let mut body = good[..good.len() - 4].to_vec();
                 for _ in 0..rng.below(4) + 1 {
-                    let at = 9 + rng.below(bytes.len() - 9);
-                    bytes[at] = rng.next_u64() as u8;
+                    let at = 9 + rng.below(body.len() - 9);
+                    body[at] = rng.next_u64() as u8;
+                }
+                if rng.one_in(4) {
+                    unsealed = body != good[..good.len() - 4];
+                    body.extend_from_slice(&good[good.len() - 4..]);
+                    bytes = body;
+                } else {
+                    bytes = common::resealed_save(&body);
                 }
             }
         }
@@ -483,6 +495,9 @@ fn damaged_save_files(campaign: &Campaign) -> (usize, usize) {
         } else {
             assert!(!intact, "the intact save file was not restored; {}", campaign.replay_hint(number));
             refused += 1;
+        }
+        if unsealed {
+            assert_eq!(count(requester, succeeded), successes, "{}", campaign.replay_hint(number));
         }
         // The federation is served after the restore or its refusal.
         let class = federates[0].rti.get_object_class_handle("HLAobjectRoot.Food.Drink.Soda");

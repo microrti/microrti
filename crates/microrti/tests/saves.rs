@@ -375,8 +375,9 @@ fn a_damaged_or_foreign_save_file_is_refused_and_changes_nothing() {
     let store = FileSnapshotStore::open(&saves.path).unwrap();
     let file = store.path_of("Damaged", "S");
     let good = fs::read(&file).unwrap();
-    // The envelope of the engine: eight magic bytes, then the version of the snapshot format.
-    assert!(good.starts_with(b"MRTISNAP") && good.len() > 9);
+    // The envelope of the engine: eight magic bytes, the version of the snapshot format, the body, then
+    // the checksum of everything before it (four bytes).
+    assert!(good.starts_with(b"MRTISNAP") && good.len() > 13);
     let format = good[8];
     let with_format = |version: u8| {
         let mut bytes = good.clone();
@@ -385,13 +386,24 @@ fn a_damaged_or_foreign_save_file_is_refused_and_changes_nothing() {
     };
     let mut trailing = good.clone();
     trailing.push(0);
+    let changed = |at: usize| {
+        let mut bytes = good.clone();
+        bytes[at] ^= 0x01;
+        bytes
+    };
+    // A save of format 7, as MicroRTI 0.4 wrote it: no checksum.
+    let mut written_by_0_4 = good[..good.len() - 4].to_vec();
+    written_by_0_4[8] = 7;
     let variants = [
         ("not a snapshot", b"definitely not a snapshot".to_vec()),
         ("empty", Vec::new()),
         ("cut short", good[..good.len() / 2].to_vec()),
         ("an earlier format", with_format(format - 1)),
         ("a later format", with_format(format + 1)),
+        ("format 7 without a checksum", written_by_0_4),
         ("a byte too many", trailing),
+        ("a byte changed", changed(good.len() / 2)),
+        ("a byte of the checksum changed", changed(good.len() - 1)),
         ("the save of another label", fs::read(store.path_of("Damaged", "T")).unwrap()),
     ];
     let begun = |callback: &Callback| matches!(callback, Callback::FederationRestoreBegun);

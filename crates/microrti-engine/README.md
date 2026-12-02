@@ -537,10 +537,12 @@ holds, `src/federation/hold.rs` keeps callbacks back during a save or a restore.
   completes the save has run (`coordination::settle`, called by `Rti::commit_deliveries`). State that has
   to survive a restore is a serializable field of `Federation` or `Federate`; the staged callbacks are
   not saved, the hold queues are.
-  The snapshot format is 7 (`FORMAT` in `src/coordination/snapshot.rs`, whose comment says what each
-  version added): 6 plus the sharing of interaction classes and directed interactions that no FOM module
-  has given yet, which a later Join may complete. Versions 1 to 6 are rejected before decoding; there is
-  no migration.
+  The snapshot format is 8 (`FORMAT` in `src/coordination/snapshot.rs`, whose comment says what each
+  version added): the state of 7 (6 plus the sharing of interaction classes and directed interactions
+  that no FOM module has given yet, which a later Join may complete), followed by the CRC-32 of every byte
+  before it, which is checked before anything is decoded: a save damaged after it was written is refused
+  (4.28) instead of being restored with what the damage left. Versions 1 to 7 are rejected before
+  decoding; there is no migration. A change of the saved state or of this envelope needs a new number.
 * A restore replaces the whole `Federation` inside Request Federation Restore and gives each saved
   federate to the connection of the joined federate that takes it over: `Federate::conn` and the
   `Membership` of the connection are bound anew, nothing else that is keyed by `ConnId` or kept outside

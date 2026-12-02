@@ -32,6 +32,15 @@ use microrti_client::{
     RtiAmbassador, RtiConfiguration, RtiResult, ServiceGroup,
 };
 
+/// The checksum that ends a federation save (snapshot format 8 of the engine: the CRC-32 of every byte
+/// before it, little-endian) computed again over `body`, a save without its last four bytes, as a
+/// deliberate edit of a save file would do.
+pub fn resealed_save(body: &[u8]) -> Vec<u8> {
+    let mut bytes = body.to_vec();
+    bytes.extend_from_slice(&crc32fast::hash(body).to_le_bytes());
+    bytes
+}
+
 /// Upper bound of every wait in the suites. Generous: it only matters when something is broken.
 pub const WAIT: Duration = Duration::from_secs(20);
 

@@ -605,6 +605,15 @@ pub fn zip_module(name: &str, content: impl AsRef<[u8]>) -> proto::FomModule {
     }
 }
 
+/// The checksum that ends a federation save (snapshot format 8: the CRC-32 of every byte before it,
+/// little-endian) computed again over `body`, a save without its last four bytes, as a deliberate edit
+/// of a save would do: what follows the checksum check then decides whether the save is restored.
+pub fn resealed_save(body: &[u8]) -> Vec<u8> {
+    let mut bytes = body.to_vec();
+    bytes.extend_from_slice(&crc32fast::hash(body).to_le_bytes());
+    bytes
+}
+
 /// A set of FOM module arguments.
 pub fn module_set(modules: impl IntoIterator<Item = proto::FomModule>) -> proto::FomModuleSet {
     proto::FomModuleSet { fom_module: modules.into_iter().collect() }

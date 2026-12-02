@@ -88,8 +88,9 @@
 //! ## Federation restore (Figure 4; `restore.rs`)
 //!
 //! Request Federation Restore (4.27) is validated inside the call: a snapshot with the label exists for
-//! this federation execution name, its FDD fingerprint is the current one, the joined federates match
-//! the saved ones in number and type, and neither a restore nor a save is in progress anywhere.
+//! this federation execution name, it has the current format and its checksum matches (`snapshot.rs`),
+//! its FDD fingerprint is the current one, the joined federates match the saved ones in number and
+//! type, and neither a restore nor a save is in progress anywhere.
 //! Otherwise Confirm Federation Restoration Request (4.28) reports failure and nothing else happens.
 //! On success, in one step: confirmation, Federation Restore Begun (4.29) to every joined federate, the
 //! federation state is replaced (undelivered messages are lost, 4.1.2), a requested save that was not

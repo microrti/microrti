@@ -1123,8 +1123,10 @@ fn a_single_federate_saves_and_restores_itself() {
 
 /// A save is restored only into the FDD it was taken with (4.28): the FDD inside the saved state counts
 /// too, not only the identification recorded beside it. A save file whose state holds another FDD (here
-/// one name changed in place, which still decodes) cannot be restored, like a state that cannot be read
-/// (`RTI_UNABLE_TO_RESTORE`), and the federation execution goes on as it was.
+/// one name changed in place, which still decodes, and the checksum of the save computed again, as a
+/// deliberate edit would) cannot be restored, like a state that cannot be read
+/// (`RTI_UNABLE_TO_RESTORE`), and the federation execution goes on as it was. The same edit without a
+/// new checksum is damage: the request is refused (4.28).
 #[test]
 fn a_save_whose_state_holds_another_fdd_is_refused() {
     let rti = TestRti::new();
@@ -1138,13 +1140,75 @@ fn a_save_whose_state_holds_another_fdd_is_refused() {
     let at = bytes.windows(name.len()).position(|window| window == name).expect("the name in the save");
     bytes[at] = b'X';
     rti.with_rti(|rti| rti.snapshot_store_mut().store("F", "S", &bytes)).expect("stored");
+    a.call_ok(restore("S"));
+    assert_eq!(seen(&a), ["restore refused S"]);
 
+    let resealed = resealed_save(&bytes[..bytes.len() - 4]);
+    rti.with_rti(|rti| rti.snapshot_store_mut().store("F", "S", &resealed)).expect("stored");
     a.call_ok(restore("S"));
     assert_eq!(seen(&a), ["restore accepted S", "restore begun", "not restored (RTI_UNABLE_TO_RESTORE)"]);
     // Nothing changed: the class still has its attribute.
     let water = a.object_class("Food.Drink.Water");
     a.attribute(water, "NumberCups");
     assert_eq!(restore_status(&a), [(1, None, NO_RESTORE)]);
+}
+
+/// A save in which one byte changed after it was written is refused at once (4.28), wherever the byte is
+/// and whatever its new value, and the reason the host logs names the check that found it: a draw with a
+/// fixed seed over a real save, plus the first and last bytes. Without the checksum that ends a save
+/// (snapshot format 8), part of these saves was accepted, and some restored with what the change left.
+#[test]
+fn a_save_with_one_byte_changed_is_refused_wherever_the_byte_is() {
+    let rti = TestRti::new();
+    let [a, b] = rti.restaurant("F");
+    let water = a.publish("Food.Drink.Water", &["NumberCups"]);
+    let cups = a.attribute(water, "NumberCups");
+    b.subscribe("Food.Drink", &["NumberCups"]);
+    let glass = a.register_named("Food.Drink.Water", "glass");
+    a.update(glass, &[(cups, "3")], "poured");
+    a.call_ok(point("P"));
+    drain(&[&a, &b]);
+    save_all(&[&a, &b], "S");
+    let load = |rti: &mut Rti| rti.snapshot_store().load("F", "S");
+    let good = rti.with_rti(load).expect("the store answers").expect("the save");
+    let reason = || rti.with_rti(|rti| rti.restore_error(a.id()).map(str::to_owned)).expect("a reason");
+
+    // splitmix64 with a fixed seed.
+    let mut state = 0x5EED_0008_u64;
+    let mut next = || {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    };
+    let len = good.len();
+    let mut places: Vec<usize> = (0..16).chain(len - 8..len).collect();
+    places.extend((0..400).map(|_| usize::try_from(next() % len as u64).expect("an index")));
+    for at in places {
+        let flip = u8::try_from(next() % 255).expect("a byte") + 1;
+        let mut bytes = good.clone();
+        bytes[at] ^= flip;
+        rti.with_rti(|rti| rti.snapshot_store_mut().store("F", "S", &bytes)).expect("stored");
+        a.call_ok(restore("S"));
+        let what = format!("byte {at} of {len} changed to {:#04x}", bytes[at]);
+        assert_eq!(seen(&a), ["restore refused S"], "{what}");
+        let expected = match at {
+            0..8 => "not a readable snapshot: the magic bytes are missing",
+            8 => "not a readable snapshot: format version ",
+            _ => "not a readable snapshot: the checksum does not match the content, the snapshot is damaged",
+        };
+        let reason = reason();
+        assert!(reason.starts_with(expected), "{what}: {reason}");
+    }
+    b.expect_no_callbacks();
+
+    // The intact save is restored.
+    rti.with_rti(|rti| rti.snapshot_store_mut().store("F", "S", &good)).expect("stored");
+    a.call_ok(restore("S"));
+    assert_eq!(seen(&a), ["restore accepted S", "restore begun", "initiate restore S as A (1)"]);
+    drain(&[&b]);
+    restore_own_states(&[&a, &b]);
 }
 
 /// The callbacks of a failed restore carry no reason (4.28, 4.32): the host asks the engine for it, to
@@ -1158,7 +1222,7 @@ fn the_host_learns_why_a_restore_failed() {
     assert_eq!(reason(&a), None, "no request yet");
     save_all(&[&a, &b], "S");
 
-    // Refused: no such save, then a save that cannot be decoded.
+    // Refused: no such save, then a save that cannot be decoded, then a damaged save.
     b.call_ok(restore("unknown"));
     assert_eq!(seen(&b), ["restore refused unknown"]);
     assert_eq!(reason(&b).as_deref(), Some("federation execution 'F' has no save labelled 'unknown'"));
@@ -1171,12 +1235,21 @@ fn the_host_learns_why_a_restore_failed() {
     assert!(refused.starts_with("not a readable snapshot: "), "{refused}");
     // The reason belongs to the federation execution: every joined federate sees the same.
     assert_eq!(reason(&b), Some(refused));
-
-    // Confirmed, then not carried out (`RTI_UNABLE_TO_RESTORE`): the saved state holds another FDD.
     let mut altered = saved.clone();
     let name = b"NumberCups";
     let at = altered.windows(name.len()).position(|window| window == name).expect("the name in the save");
     altered[at] = b'X';
+    rti.with_rti(|rti| rti.snapshot_store_mut().store("F", "S", &altered)).expect("stored");
+    a.call_ok(restore("S"));
+    assert_eq!(seen(&a), ["restore refused S"]);
+    let damaged = reason(&a).expect("a reason");
+    let expected =
+        "not a readable snapshot: the checksum does not match the content, the snapshot is damaged";
+    assert!(damaged.starts_with(expected), "{damaged}");
+
+    // Confirmed, then not carried out (`RTI_UNABLE_TO_RESTORE`): the saved state holds another FDD, and
+    // the checksum was computed again after the edit.
+    let altered = resealed_save(&altered[..altered.len() - 4]);
     rti.with_rti(|rti| rti.snapshot_store_mut().store("F", "S", &altered)).expect("stored");
     a.call_ok(restore("S"));
     drain(&[&a, &b]);
