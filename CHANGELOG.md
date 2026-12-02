@@ -7,6 +7,25 @@ for what counts as a breaking change.
 
 ## [Unreleased]
 
+### Changed
+
+- The Exceptions column of `docs/COMPLIANCE.md` also counts an exception that the federate library
+  raises itself when a test of the client or an end-to-end test proves it for the alternative: the
+  engine cannot raise `ConnectionFailed`, `CallNotAllowedFromWithinCallback` or, at Join,
+  `CouldNotCreateLogicalTimeFactory`. Each of them is now tested for every alternative of Connect,
+  Disconnect, Join Federation Execution and Resign Federation Execution, the second also against a real
+  server. The engine README and the documentation of `microrti-client` say why, and why
+  `UnsupportedCallbackModel` cannot occur at Connect (the four cells that stay open).
+
+### Fixed
+
+- `microrti-client`: Join Federation Execution invoked from within a callback of the same federate is
+  refused with `CallNotAllowedFromWithinCallback` before its arguments are encoded (12.8). With a FOM
+  module file that could not be read, it read the file and answered `CouldNotOpenFOM`.
+- `microrti-client`: a service invoked while not connected answers `NotConnected` without reading its
+  FOM module or MIM files; a file that could not be read gave `CouldNotOpenFOM` or `CouldNotOpenMIM`
+  first (1.6, 4.5, 4.11).
+
 ## [0.4.0] - 2026-12-02
 
 ### Added
