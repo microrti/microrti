@@ -28,6 +28,7 @@ pub const DEFAULT_HISTORY_LIMIT: usize = 2000;
 
 /// Why lost messages cannot be resent from a history buffer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum HistoryError {
     /// Messages the peer has not received are no longer in the buffer.
     #[error("not enough buffered messages to resend after {}", crate::seq::show(*.last_received))]

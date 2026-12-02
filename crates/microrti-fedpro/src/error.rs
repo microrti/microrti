@@ -8,6 +8,7 @@ use crate::history::HistoryError;
 /// The type is `Clone` so that the reason a session was lost can be handed to every pending call and to
 /// every observer of the session state.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum FedProError {
     /// An endpoint description could not be parsed.
     #[error("invalid endpoint `{input}`: {detail}")]

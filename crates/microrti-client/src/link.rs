@@ -22,6 +22,7 @@ use crate::types::{AdditionalSettingsResultCode, ConfigurationResult, RtiConfigu
 
 /// Failure of an [`RtiLink`] or of a [`LinkFactory`].
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum LinkError {
     /// The connection to the RTI broke; the text describes the fault. The RTI ambassador reports it to the
     /// federate with the Connection Lost callback (4.4).
@@ -40,6 +41,7 @@ pub enum LinkError {
 
 /// Condition of an [`RtiLink`].
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum LinkState {
     /// Messages can be exchanged.
     Open,

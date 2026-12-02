@@ -55,6 +55,7 @@ const CLOSE_LINGER: Duration = Duration::from_secs(1);
 
 /// Life-cycle state of a federate session, as seen through [`ClientSession::state`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SessionState {
     /// The session is established and its connection is up.
     Connected,

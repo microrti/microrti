@@ -14,6 +14,7 @@ use crate::handles::FederateHandle;
 
 /// Failure of a snapshot store or of the decoding of a snapshot.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum SnapshotError {
     /// The store could not read or write.
     #[error("snapshot storage failed: {0}")]

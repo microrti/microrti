@@ -555,9 +555,11 @@ impl RtiLink for FedProLink {
             return LinkState::Closed;
         }
         match self.session.state() {
-            SessionState::Connected | SessionState::Reconnecting | SessionState::Resumed => LinkState::Open,
-            SessionState::Terminated => LinkState::Closed,
             SessionState::Lost(reason) => LinkState::Lost(reason.to_string()),
+            // Connected, reconnecting or resumed: the session still carries calls.
+            state if state.is_active() => LinkState::Open,
+            // Terminated, and any other end a later version of the session layer may tell apart.
+            _ => LinkState::Closed,
         }
     }
 

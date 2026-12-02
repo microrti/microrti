@@ -86,6 +86,7 @@ impl fmt::Display for SessionId {
 
 /// Why a session was lost.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum LossCause {
     /// The session stayed inactive for `RTI_TIMEOUT_PURGE`.
     Purged,
@@ -110,6 +111,7 @@ impl fmt::Display for LossCause {
 
 /// Why a session is over.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum CloseReason {
     /// The federate terminated the session with `CTRL_TERMINATE_SESSION`.
     Terminated,

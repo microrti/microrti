@@ -53,6 +53,16 @@ for what counts as a breaking change.
   `InvalidLogicalTimeInterval`, the exception the RTI raises for such an argument. Write
   `LogicalTime::try_from(x)?` (or `LogicalTime::Float64(x)` for a value known not to be NaN).
   `From<i64>` is unchanged, and so is the serialized form.
+- **Incompatible for code that matches on the errors, causes and states of the libraries**: these
+  enumerations are now `#[non_exhaustive]`, so that later versions can add variants without breaking
+  anything: a `match` outside their crate needs a `_` arm. `microrti-client`: `LinkError`, `LinkState`;
+  `microrti-fedpro`: `FedProError`, `FrameError`, `HistoryError`, `LossCause`, `CloseReason`,
+  `SessionState`; `microrti-engine`: `ConfigError`, `SnapshotError`; `microrti-fom`: `FomError`;
+  `microrti`: `ServerError`, `SettingsError` (the error types of `microrti-encoding` already were). The
+  enumerations the standard or the Federate Protocol fix (`ExceptionKind`, `Callback`, `Message`,
+  `MessageType`, the statuses of the session messages, `TimeKind`, the enumerations of the services,
+  `ServiceGroup`, `AuthorizationCode`, ...) and the settings (`TransportKind`, `TlsMode`, `TrustAnchors`,
+  `TlsSettings`, `LogLevel`) stay exhaustive.
 
 ### Fixed
 

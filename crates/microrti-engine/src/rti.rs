@@ -88,6 +88,7 @@ impl std::fmt::Debug for AuthorizationConfig {
 
 /// A configuration the RTI cannot work with.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum ConfigError {
     /// Authorization is enabled with a service this RTI does not have.
     #[error("unknown authorization service '{0}' (available: HLAauthorizer)")]
