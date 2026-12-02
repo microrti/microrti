@@ -873,9 +873,16 @@ async fn resume_on_the_federate_side() {
         assert!(broken_at.elapsed() >= Duration::from_millis(500), "repeated before FED_TIMEOUT_HEART");
 
         // The RTI received "b" but not "c": only "c" is sent again, with its original sequence number.
+        // From the status on, FED_TIMEOUT_HEART runs again at the federate: the RTI answers at once and
+        // checks afterwards, so that no step of the test waits for anything but a message.
         let status = Message::ResumeStatus { status: ResumeStatus::Ok, last_received_federate: Some(seq(2)) };
         connection.send(encode(2, SESSION, Some(2), status)).await.expect("send");
         let resent = recv_frame(&mut connection).await;
+        let last_message_at = Instant::now();
+        let response = Message::call_response(seq(2), &echo_response("b"));
+        connection.send(encode(3, SESSION, Some(3), response)).await.expect("send");
+        let response = Message::call_response(seq(3), &echo_response("c"));
+        connection.send(encode(4, SESSION, Some(3), response)).await.expect("send");
         let Message::CallRequest(payload) = &resent.message else {
             panic!("expected a call, got {resent:?}")
         };
@@ -883,17 +890,11 @@ async fn resume_on_the_federate_side() {
         assert_eq!(resent.sequence_number, Some(seq(3)));
         assert_eq!(resent.last_received, Some(seq(1)));
         assert_eq!(events.next().await, Some(SessionState::Resumed));
-        let nothing = tokio::time::timeout(Duration::from_millis(80), connection.recv()).await;
-        assert!(nothing.is_err(), "nothing else is sent again: {nothing:?}");
-        let last_message_at = Instant::now();
-        let response = Message::call_response(seq(2), &echo_response("b"));
-        connection.send(encode(3, SESSION, Some(3), response)).await.expect("send");
-        let response = Message::call_response(seq(3), &echo_response("c"));
-        connection.send(encode(4, SESSION, Some(3), response)).await.expect("send");
         assert_eq!(calls.next().expect("call b").wait().await, Ok(echo_response("b")));
         assert_eq!(calls.next().expect("call c").wait().await, Ok(echo_response("c")));
 
         // The RTI falls silent: after FED_TIMEOUT_HEART the federate closes the connection and resumes.
+        // Nothing else is sent again before (`expect_closed` fails on any message).
         expect_closed(&mut connection).await;
         assert!(last_message_at.elapsed() >= Duration::from_millis(500), "closed before FED_TIMEOUT_HEART");
         assert_eq!(events.next().await, Some(SessionState::Reconnecting));

@@ -46,13 +46,29 @@ async fn resume_after_the_connection_is_killed_in_the_middle_of_traffic() {
         let (names, _consumer) = answer_callbacks(callbacks);
         wait_until("the session to be opened", || server.service.recorded().opened.len() == 1).await;
         let sender = server.service.only_sender();
+        // Each kill comes when both directions have passed a threshold. The traffic may go on, but stops
+        // HOLD messages further until that kill is done: the kill cannot come after the end of the
+        // traffic, however the threads are scheduled.
+        const HOLD: usize = 200;
+        let thresholds = [100, 400];
+        let (killed, kills) = tokio::sync::watch::channel(0_usize);
+        let barrier = move |index: usize| {
+            let mut kills = kills.clone();
+            async move {
+                if let Some(kill) = thresholds.iter().position(|threshold| index == threshold + HOLD) {
+                    kills.wait_for(|done| *done > kill).await.expect("the test kills the connection");
+                }
+            }
+        };
 
         // Federate to RTI: calls, up to 16 in flight, paced so that the traffic lasts a while.
         let caller = {
             let session = session.clone();
+            let barrier = barrier.clone();
             tokio::spawn(async move {
                 let mut in_flight = VecDeque::new();
                 for index in 0..CALLS {
+                    barrier(index).await;
                     in_flight.push_back((index, session.start_call(&echo_request(&format!("call-{index}")))));
                     if in_flight.len() >= 16 {
                         let (sent, call) = in_flight.pop_front().expect("in flight");
@@ -70,6 +86,7 @@ async fn resume_after_the_connection_is_killed_in_the_middle_of_traffic() {
         // RTI to federate: callbacks pushed at any time.
         let pusher = tokio::spawn(async move {
             for index in 0..CALLBACKS {
+                barrier(index).await;
                 sender.send(named_callback(&format!("cb-{index}"))).expect("session open");
                 if index % 2 == 0 {
                     tokio::time::sleep(Duration::from_millis(1)).await;
@@ -78,7 +95,7 @@ async fn resume_after_the_connection_is_killed_in_the_middle_of_traffic() {
         });
 
         // Kill the connection twice while messages travel in both directions.
-        for threshold in [100, 400] {
+        for threshold in thresholds {
             wait_until("traffic in both directions", || {
                 server.service.calls().len() >= threshold && names.lock().unwrap().len() >= threshold
             })
@@ -88,6 +105,7 @@ async fn resume_after_the_connection_is_killed_in_the_middle_of_traffic() {
                 "killed too late"
             );
             proxy.kill_connections();
+            killed.send_modify(|done| *done += 1);
             assert_eq!(events.next().await, Some(SessionState::Reconnecting));
             assert_eq!(events.next().await, Some(SessionState::Resumed));
         }
@@ -138,7 +156,10 @@ async fn messages_issued_while_disconnected_are_sent_after_the_resume() {
         for index in 0..3 {
             sender.send(named_callback(&format!("offline-cb-{index}"))).expect("session open");
         }
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        // The federate tries again and again, every FED_INT_RECONNECT, without giving the session up
+        // (FED_TIMEOUT_RECONNECT keeps its default here): three refused attempts after the first
+        // connection, counted by the proxy, whatever the time they take.
+        wait_until("several refused reconnection attempts", || proxy.accepted() >= 4).await;
         assert_eq!(session.state(), SessionState::Reconnecting);
         assert_eq!(server.service.calls(), vec!["online".to_owned()]);
         assert!(names.lock().unwrap().is_empty());
@@ -607,7 +628,9 @@ async fn the_session_is_lost_after_fed_timeout_reconnect() {
         assert_eq!(events.next().await, Some(SessionState::Reconnecting));
         assert_eq!(events.next().await, Some(lost));
         assert_eq!(events.next().await, None, "no further state change");
-        assert!(proxy.accepted() > 2, "several reconnection attempts were made");
+        // How many attempts fit in FED_TIMEOUT_RECONNECT depends on how the threads are scheduled: the
+        // repeated attempts are counted in `messages_issued_while_disconnected_are_sent_after_the_resume`,
+        // where nothing ends them but the test.
         server.stop().await;
     })
     .await;

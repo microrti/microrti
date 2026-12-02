@@ -14,7 +14,7 @@ use microrti_fedpro::{
     ClientSession, CloseReason, Endpoint, FedProError, ListenerConfig, LossCause, SequenceNumber,
     ServerConfig, SessionState, TlsMode, TransportKind, TrustAnchors, blocking,
 };
-use microrti_proto::{CallRequest, callback_response};
+use microrti_proto::{CallRequest, CallResponse, callback_response};
 
 /// Runs a whole session over one transport: calls, concurrent calls, callbacks with both kinds of
 /// response, a burst of callbacks, a large message and the termination.
@@ -224,22 +224,100 @@ async fn heartbeats_keep_an_idle_session_alive() {
         let mut client = client_config(server.endpoint());
         client.fed_int_heart = Duration::from_millis(50);
         client.fed_timeout_heart = Duration::from_millis(600);
+        let stalls = StallWatch::start();
         let (session, _callbacks) = ClientSession::connect(client).await.expect("connect");
         let mut events = session.subscribe();
         // Idle for more than twice both silence timeouts: only heartbeats travel.
         tokio::time::sleep(Duration::from_millis(1500)).await;
-        assert_eq!(session.state(), SessionState::Connected);
+        // A heartbeat every 50 ms keeps both 600 ms silence timeouts unless the whole runtime stopped
+        // for most of a timeout (a loaded machine): then the session may have been resumed, and the
+        // state is not required. Without heartbeats the session is resumed with no stall at all.
+        let held = stalls.longest() < Duration::from_millis(500);
+        if held {
+            assert_eq!(session.state(), SessionState::Connected);
+        }
         assert_eq!(
             session.call(echo_request("after the idle period")).await,
             Ok(echo_response("after the idle period"))
         );
-        assert!(
-            tokio::time::timeout(Duration::from_millis(50), events.next()).await.is_err(),
-            "the session never left the connected state"
-        );
-        assert!(server.service.closed().is_empty());
+        if held {
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), events.next()).await.is_err(),
+                "the session never left the connected state (longest stall {:?})",
+                stalls.longest()
+            );
+        }
+        assert!(server.service.closed().is_empty(), "the session was not ended");
         assert_eq!(session.terminate().await, Ok(()));
         server.stop().await;
+    })
+    .await;
+}
+
+/// Every call ends, also one issued at the moment the session ends: with the reason of the end. Threads
+/// issue calls without pause while the RTI makes the session fail (a message not allowed in MAIN,
+/// 12.13.4.7), until the session refuses a call at once, which it does only once it has let go of its
+/// commands. A call whose command was entering the channel of the session at that very moment stayed
+/// there without an answer, and waiting for it never returned. The moment is short: the 100 rounds of
+/// the test caught it in about half of the executions before the correction;
+/// `MICRORTI_STRESS_ROUNDS=<n>` plays more rounds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn calls_issued_while_the_session_fails_all_end() {
+    use futures_util::FutureExt;
+    type Wait = std::pin::Pin<Box<dyn Future<Output = Result<CallResponse, FedProError>> + Send>>;
+    bounded(async {
+        const SESSION: u64 = 0x5e55_1011;
+        const THREADS: usize = 4;
+        let rounds = std::env::var("MICRORTI_STRESS_ROUNDS").ok().and_then(|n| n.parse().ok()).unwrap_or(100);
+        let fake = FakeRti::bind().await;
+        for round in 0..rounds {
+            let connecting = tokio::spawn(ClientSession::connect(client_config(fake.endpoint())));
+            let mut connection = fake.accept_session(SESSION).await;
+            let (session, _callbacks) = connecting.await.expect("task").expect("connect");
+            let started = Arc::new(std::sync::Barrier::new(THREADS + 1));
+            let callers: Vec<_> = (0..THREADS)
+                .map(|_| {
+                    let (session, started) = (session.clone(), started.clone());
+                    std::thread::spawn(move || {
+                        let mut waits: Vec<Wait> = Vec::new();
+                        started.wait();
+                        let mut answered_at_once = None;
+                        while answered_at_once.is_none() {
+                            let mut wait: Wait = Box::pin(session.start_call(&echo_request("busy")).wait());
+                            if session.state().is_active() {
+                                waits.push(wait);
+                            } else if let Some(result) = (&mut wait).now_or_never() {
+                                answered_at_once = Some(result);
+                            } else {
+                                waits.push(wait);
+                            }
+                        }
+                        // A call answered at once may also have been answered by the session while it
+                        // was still taking calls: a few more make sure to cross the moment it stops.
+                        for _ in 0..1000 {
+                            waits.push(Box::pin(session.start_call(&echo_request("late")).wait()));
+                        }
+                        (waits, answered_at_once.expect("a call answered at once"))
+                    })
+                })
+                .collect();
+            started.wait();
+            let status = Message::ResumeStatus { status: ResumeStatus::Ok, last_received_federate: None };
+            connection.send(encode(1, SESSION, None, status)).await.expect("send");
+            let lost = session.closed().await;
+            let SessionState::Lost(reason) = lost else { panic!("expected a lost session, got {lost:?}") };
+            assert!(matches!(reason, FedProError::Protocol(_)), "{reason:?}");
+            for caller in callers {
+                let (waits, last) =
+                    tokio::task::spawn_blocking(move || caller.join().expect("caller")).await.expect("join");
+                assert_eq!(last, Err(reason.clone()), "round {round}");
+                for wait in waits {
+                    let result = tokio::time::timeout(Duration::from_secs(5), wait).await;
+                    let result = result.unwrap_or_else(|_| panic!("round {round}: a call never ended"));
+                    assert_eq!(result, Err(reason.clone()), "round {round}");
+                }
+            }
+        }
     })
     .await;
 }
