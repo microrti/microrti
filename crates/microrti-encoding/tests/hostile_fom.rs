@@ -110,7 +110,7 @@ fn every_data_type_of_the_repository_decodes_hostile_octets_without_panicking() 
     for _ in 0..50_000 {
         let (_, _, codec, types) = &codecs[finder.below(codecs.len())];
         let bytes = octets(&mut finder);
-        if codec.decode_prefix(finder.pick(types), &bytes).is_ok() {
+        if codec.decode_prefix(finder.pick(types.as_slice()).as_str(), &bytes).is_ok() {
             seeds.push(bytes);
             if seeds.len() == 512 {
                 break;

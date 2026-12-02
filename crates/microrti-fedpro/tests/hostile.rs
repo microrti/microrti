@@ -554,7 +554,7 @@ fn hostile_addresses_are_refused_without_panicking() {
             if rng.one_in(4) {
                 text.push(char::from_u32(rng.below(0x3000) as u32).unwrap_or('x'));
             } else {
-                text.push_str(rng.pick(&PIECES));
+                text.push_str(*rng.pick(&PIECES));
             }
         }
         if let Ok(endpoint) = text.parse::<Endpoint>() {
