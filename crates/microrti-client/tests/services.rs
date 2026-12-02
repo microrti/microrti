@@ -62,6 +62,43 @@ fn services_require_a_connection() {
     assert_eq!(rti.hla_version(), HLA_VERSION);
 }
 
+/// 1.6 with 4.5.5 (l above e and i) and 4.11.5 (l above g): without a connection a FOM module or MIM file
+/// that cannot be read does not matter, Not Connected comes first and nothing is read or sent. Connected,
+/// the ambassador refuses the same file before sending anything.
+#[test]
+fn not_connected_outranks_a_module_file_that_cannot_be_read() {
+    let (rti, link) = unconnected();
+    let unreadable = FomModule::file(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/no-such-module.xml"));
+    let modules = [unreadable.clone()];
+    let readable = [t_fom_module(1)];
+    let errors = [
+        rti.create_federation_execution("Lunch", &unreadable).unwrap_err(),
+        rti.create_federation_execution_with_modules("Lunch", &modules).unwrap_err(),
+        rti.create_federation_execution_with_mim("Lunch", &readable, &unreadable).unwrap_err(),
+        rti.join_federation_execution_with_modules("Chef", "Lunch", &modules).unwrap_err(),
+        rti.join_federation_execution_with_name_and_modules("chef-1", "Chef", "Lunch", &modules).unwrap_err(),
+    ];
+    for error in errors {
+        assert_eq!(error.kind, ExceptionKind::NotConnected, "{error}");
+    }
+    assert!(link.requests().is_empty());
+
+    rti.connect(NullFederateAmbassador, CallbackModel::Evoked).unwrap();
+    let errors = [
+        (rti.create_federation_execution_with_modules("Lunch", &modules), ExceptionKind::CouldNotOpenFOM),
+        (
+            rti.create_federation_execution_with_mim("Lunch", &readable, &unreadable),
+            ExceptionKind::CouldNotOpenMIM,
+        ),
+    ];
+    for (outcome, kind) in errors {
+        assert_eq!(outcome.unwrap_err().kind, kind);
+    }
+    let error = rti.join_federation_execution_with_modules("Chef", "Lunch", &modules).unwrap_err();
+    assert_eq!(error.kind, ExceptionKind::CouldNotOpenFOM);
+    assert_eq!(link.requests().iter().map(request_name).collect::<Vec<_>>(), ["ConnectRequest"]);
+}
+
 #[test]
 fn connect_twice_is_already_connected() {
     let h = Harness::connected();
@@ -135,6 +172,67 @@ fn connect_fails_with_connection_failed_when_the_rti_cannot_be_reached() {
     h.rti.disconnect().unwrap();
     let error = h.rti.connect(NullFederateAmbassador, CallbackModel::Evoked).unwrap_err();
     assert_eq!(error.kind, ExceptionKind::ConnectionFailed);
+}
+
+/// 4.2.5 c for each alternative of Connect: no link to the RTI can be opened, or the link breaks during the
+/// Connect exchange. The ambassador stays not connected and the same alternative succeeds once the RTI
+/// answers.
+#[test]
+fn every_alternative_of_connect_fails_with_connection_failed() {
+    let configuration = RtiConfiguration::new().with_rti_address("mock://rti");
+    let credentials = Credentials::plain_text_password("secret");
+    let connect = |rti: &RtiAmbassador, request: &str| match request {
+        "ConnectRequest" => rti.connect(NullFederateAmbassador, CallbackModel::Evoked),
+        "ConnectWithCredentialsRequest" => {
+            rti.connect_with_credentials(NullFederateAmbassador, CallbackModel::Evoked, &credentials)
+        }
+        "ConnectWithConfigurationRequest" => {
+            rti.connect_with_configuration(NullFederateAmbassador, CallbackModel::Immediate, &configuration)
+        }
+        "ConnectWithConfigurationAndCredentialsRequest" => rti.connect_with_configuration_and_credentials(
+            NullFederateAmbassador,
+            CallbackModel::Immediate,
+            &configuration,
+            &credentials,
+        ),
+        other => panic!("not an alternative of Connect: {other}"),
+    };
+    for request in [
+        "ConnectRequest",
+        "ConnectWithCredentialsRequest",
+        "ConnectWithConfigurationRequest",
+        "ConnectWithConfigurationAndCredentialsRequest",
+    ] {
+        // Nothing answers at the address.
+        let rti =
+            RtiAmbassador::with_connector(|_: &RtiConfiguration| -> Result<Arc<dyn RtiLink>, LinkError> {
+                Err(LinkError::Unreachable("connection refused".to_owned()))
+            });
+        let error = connect(&rti, request).unwrap_err();
+        assert_eq!(error.kind, ExceptionKind::ConnectionFailed, "{request}: {error}");
+        assert!(error.message.contains("connection refused"), "{request}: {error}");
+        assert!(!rti.is_connected(), "{request}");
+        assert_eq!(rti.callback_model(), None, "{request}");
+
+        // The link breaks while the request of this alternative is on its way.
+        let (rti, link) = unconnected();
+        link.push_failure(LinkError::Lost("reset by peer".to_owned()));
+        let error = connect(&rti, request).unwrap_err();
+        assert_eq!(error.kind, ExceptionKind::ConnectionFailed, "{request}: {error}");
+        assert!(error.message.contains("reset by peer"), "{request}: {error}");
+        let sent: Vec<&str> = link.requests().iter().map(request_name).collect();
+        assert_eq!(sent, [request]);
+        assert!(link.is_closed(), "{request}");
+        assert!(!rti.is_connected(), "{request}");
+        assert_eq!(rti.get_federate_handle("chef").unwrap_err().kind, ExceptionKind::NotConnected);
+
+        // The same alternative connects when the RTI answers.
+        let (rti, link) = unconnected();
+        connect(&rti, request).unwrap_or_else(|error| panic!("{request}: {error}"));
+        assert!(rti.is_connected(), "{request}");
+        assert_eq!(link.requests().iter().map(request_name).collect::<Vec<_>>(), [request]);
+        rti.disconnect().unwrap();
+    }
 }
 
 #[test]
@@ -409,6 +507,76 @@ fn join_with_an_unknown_time_implementation_is_undone() {
     assert_eq!(h.link.last_request(), Some(Call::ResignFederationExecutionRequest(undo)));
     assert_eq!(h.rti.time_kind().unwrap_err().kind, ExceptionKind::FederateNotExecutionMember);
     assert!(h.rti.is_connected());
+}
+
+/// 4.11.5 a (12.11.5.3, 12.12.5.3) for each alternative of Join Federation Execution: the RTI names a
+/// logical time implementation that this API cannot create. The federate is resigned at once and stays
+/// connected and not joined; the same alternative joins a federation execution that uses a standard
+/// implementation.
+#[test]
+fn every_alternative_of_join_refuses_a_time_implementation_it_cannot_create() {
+    let modules = [t_fom_module(1)];
+    let join = |rti: &RtiAmbassador, request: &str| match request {
+        "JoinFederationExecutionRequest" => rti.join_federation_execution("Chef", "Lunch"),
+        "JoinFederationExecutionWithModulesRequest" => {
+            rti.join_federation_execution_with_modules("Chef", "Lunch", &modules)
+        }
+        "JoinFederationExecutionWithNameRequest" => {
+            rti.join_federation_execution_with_name("chef-1", "Chef", "Lunch")
+        }
+        "JoinFederationExecutionWithNameAndModulesRequest" => {
+            rti.join_federation_execution_with_name_and_modules("chef-1", "Chef", "Lunch", &modules)
+        }
+        other => panic!("not an alternative of Join Federation Execution: {other}"),
+    };
+    let reply = |request: &str, time: &str| {
+        let result = Some(proto::JoinResult {
+            federate_handle: p_federate_handle(1),
+            logical_time_implementation_name: time.to_owned(),
+        });
+        match request {
+            "JoinFederationExecutionRequest" => {
+                Reply::JoinFederationExecutionResponse(proto::JoinFederationExecutionResponse { result })
+            }
+            "JoinFederationExecutionWithModulesRequest" => Reply::JoinFederationExecutionWithModulesResponse(
+                proto::JoinFederationExecutionWithModulesResponse { result },
+            ),
+            "JoinFederationExecutionWithNameRequest" => Reply::JoinFederationExecutionWithNameResponse(
+                proto::JoinFederationExecutionWithNameResponse { result },
+            ),
+            "JoinFederationExecutionWithNameAndModulesRequest" => {
+                Reply::JoinFederationExecutionWithNameAndModulesResponse(
+                    proto::JoinFederationExecutionWithNameAndModulesResponse { result },
+                )
+            }
+            other => panic!("not an alternative of Join Federation Execution: {other}"),
+        }
+    };
+    let undo = Call::ResignFederationExecutionRequest(proto::ResignFederationExecutionRequest {
+        resign_action: proto::ResignAction::NoAction as i32,
+    });
+    for request in [
+        "JoinFederationExecutionRequest",
+        "JoinFederationExecutionWithModulesRequest",
+        "JoinFederationExecutionWithNameRequest",
+        "JoinFederationExecutionWithNameAndModulesRequest",
+    ] {
+        let h = Harness::connected();
+        h.link.push_reply(reply(request, "AcmeCalendarTime"));
+        let error = join(&h.rti, request).unwrap_err();
+        assert_eq!(error.kind, ExceptionKind::CouldNotCreateLogicalTimeFactory, "{request}: {error}");
+        assert!(error.message.contains("AcmeCalendarTime"), "{request}: {error}");
+        let sent: Vec<&str> = h.link.requests().iter().map(request_name).collect();
+        assert_eq!(sent, ["ConnectRequest", request, "ResignFederationExecutionRequest"]);
+        assert_eq!(h.link.last_request().as_ref(), Some(&undo), "{request}");
+        assert_eq!(h.rti.time_kind().unwrap_err().kind, ExceptionKind::FederateNotExecutionMember);
+        assert!(h.rti.is_connected(), "{request}");
+
+        h.link.push_reply(reply(request, "HLAinteger64Time"));
+        let joined = join(&h.rti, request).unwrap_or_else(|error| panic!("{request}: {error}"));
+        assert_eq!(joined.time_kind, TimeKind::Integer64, "{request}");
+        assert_eq!(h.rti.time_kind().unwrap(), TimeKind::Integer64, "{request}");
+    }
 }
 
 #[test]
