@@ -543,6 +543,9 @@ fn by_default_what_cannot_be_read_has_its_exception() {
         assert_fails(host.name(), join(&directory), ErrorReadingFOM, &directory, "not a regular file");
         assert_fails(host.name(), join("Extension.xml"), CouldNotOpenFOM, "Extension.xml", NOT_A_URL);
     }
+    // At most five redirections were followed: six requests for `/loop` by each RTI.
+    let looped = web.requests().iter().filter(|target| *target == "/loop").count();
+    assert_eq!(looped, 2 * 6, "{:?}", web.requests());
     // Nothing went to the plain server from the https redirection.
     let downgraded = web.requests().iter().filter(|target| *target == "/Restaurant.xml").count();
     assert_eq!(downgraded, 0, "{:?}", web.requests());
@@ -579,10 +582,11 @@ fn by_default_a_download_stops_at_the_largest_module() {
     let web = WebServer::start(None);
     let url = web.url("/huge-streamed");
     let setup = Setup { urls: FomUrls::All, timeout: Duration::from_secs(60), roots: None };
-    let host = Host::server(&setup, Rti::new(RtiConfig::default()));
-    let federate = host.federate();
-    let result = federate.rti.create_federation_execution(&unique(), &FomModule::url(&url));
-    assert_fails("server", result, ExceptionKind::ErrorReadingFOM, &url, "larger than 67108864 bytes");
+    for host in Host::both(&setup) {
+        let federate = host.federate();
+        let result = federate.rti.create_federation_execution(&unique(), &FomModule::url(&url));
+        assert_fails(host.name(), result, ExceptionKind::ErrorReadingFOM, &url, "larger than 67108864 bytes");
+    }
 }
 
 /// An https server is verified: against the trust store of the system unless the RTI is given
