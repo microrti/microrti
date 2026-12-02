@@ -1054,6 +1054,48 @@ fn the_save_time_is_closed_exactly_in_floating_point_time() {
     assert_eq!(b.events(), ["saved", late.as_str(), "grant @30"]);
 }
 
+/// 4.19 with 8.2 and 8.1.1 at the final time: a save at the final time cannot be closed beyond it. `x`,
+/// with zero lookahead, starts at the final time and may send with it (8.2); `b`, instructed there, was
+/// promised that nothing more comes in timestamp order, so it receives the message in receive order
+/// after the save (E.8.1.1), as it would after a grant at the final time.
+#[test]
+fn a_save_at_the_final_time_turns_a_later_message_with_that_time_into_receive_order() {
+    let last = i64::MAX;
+    let [a, b, c, x] = integer();
+    let fire = interaction("Fire", &[&x], &[&b]);
+    a.regulate(1);
+    b.constrain();
+    c.constrain();
+    a.tar(20);
+    c.tar(10);
+    b.call_ok(proto::TimeAdvanceRequestRequest { time: Some(time_i64(last)) });
+    assert_eq!(a.events(), ["regulating @0", "grant @20"]);
+    assert_eq!(b.events(), ["constrained @0"]);
+    assert_eq!(c.events(), ["constrained @0", "grant @10"]);
+    a.call_ok(proto::RequestFederationSaveWithTimeRequest {
+        label: "S".to_owned(),
+        time: Some(time_i64(last)),
+    });
+    a.call_ok(proto::DisableTimeRegulationRequest {});
+    assert_eq!(b.events(), [format!("initiate save S @{last}")]);
+    x.regulate(0);
+    assert_eq!(x.events(), [format!("regulating @{last}")]);
+    x.call_ok(proto::SendInteractionWithTimeRequest {
+        interaction_class: Some(fire.to_proto()),
+        parameter_values: Some(parameter_values::<&str>([])),
+        user_supplied_tag: bytes("last"),
+        time: Some(time_i64(last)),
+    });
+    // x can send nothing more once granted the final time: c has everything and is instructed.
+    x.call_ok(proto::TimeAdvanceRequestRequest { time: Some(time_i64(last)) });
+    c.call_ok(proto::TimeAdvanceRequestRequest { time: Some(time_i64(last)) });
+    for federate in [&a, &b, &c, &x] {
+        federate.save_own_state();
+    }
+    let received = format!("receive last @{last} TSO>RO");
+    assert_eq!(b.events(), ["saved", received.as_str(), &format!("grant @{last}")]);
+}
+
 /// 4.19 with 8.2 and the zero lookahead rule of 8.1.5: with zero lookahead the federate starts at 26,
 /// beyond the save, and may send at 26 (8.2: no additional restriction when time regulation is first
 /// enabled). A time-constrained `f` has to start there too: its implicit Time Advance Request
@@ -1117,17 +1159,34 @@ fn a_constrained_federate_whose_request_to_become_time_regulating_waits_is_instr
     );
 }
 
-/// 4.19, 4.23, 4.24 with 8.2: `f`, time-constrained with zero lookahead, has to start at 26, beyond the
-/// save, and the message at 21 queued for it comes only with that implicit grant (8.2 with Table 1):
-/// it can neither be instructed nor granted while the save runs. The save ends without success, by
-/// Abort Federation Save or because `b` resigns, and `f` is granted: at 26 after the abort, since
-/// what `b` was told at its instruction still holds; at 11, the floor of `c`, once `b` is gone.
+/// How a save at 25 ends once everybody who can be instructed is.
+#[derive(Clone, Copy, Debug)]
+enum Ending {
+    /// Everybody saves: Federation Saved †.
+    Saved,
+    /// `b` invokes Abort Federation Save (4.24).
+    Aborted,
+    /// `b`, instructed, resigns: the save fails (4.23).
+    Resigned,
+}
+
+/// 4.19, 4.23, 4.24 with 8.2 and Table 1 (8.1.2): `f`, time-constrained with zero lookahead, asks to
+/// become time-regulating after `b` was instructed to save at 25, with a message at 21 queued for it.
+/// It has to start beyond 25, which the save holds back. Its implicit Time Advance Request Available
+/// (8.2) gets the messages up to the save that are final while it waits, and is never granted below
+/// them; with them `f` has received everything up to 25, and its pending request is in the Time
+/// Advancing state: it is instructed, and every federate can save. (Before this, it got nothing while
+/// it waited and could be neither instructed nor granted: the save waited for ever.) Time Regulation
+/// Enabled † comes after the save, beyond 25: at 31 behind the grants of `b` and `c`, at 26 after an
+/// abort, at 25 when `b`, which held it there, is gone, and never below what `f` was told at its own
+/// instruction.
 #[test]
-fn a_save_that_ends_without_success_releases_the_implicit_advance_it_held() {
-    for aborts in [true, false] {
-        let case = if aborts { "b aborts" } else { "b resigns" };
+fn a_federate_whose_implicit_advance_waits_for_the_save_receives_the_messages_up_to_it_and_saves() {
+    for ending in [Ending::Saved, Ending::Aborted, Ending::Resigned] {
+        let case = format!("{ending:?}");
         let [a, b, c, f, x] = integer();
         let fire = interaction("Fire", &[&a], &[&f]);
+        let salvo = interaction("Fire.Salvo", &[&f], &[&b]);
         f.constrain();
         assert_eq!(f.events(), ["constrained @0"]);
         save_requested_at_25(&a, &b, &c);
@@ -1135,20 +1194,73 @@ fn a_save_that_ends_without_success_releases_the_implicit_advance_it_held() {
         a.call_ok(proto::DisableTimeRegulationRequest {});
         assert_eq!(b.events(), ["initiate save S @25"]);
         f.regulate(0);
+        assert_eq!(f.events(), ["receive m21 @21 TSO>TSO", "initiate save S @25"], "{case}");
         x.regulate(1);
         assert_eq!(x.events(), ["regulating @25"], "{case}");
-        f.expect_no_callbacks();
-        if aborts {
-            b.call_ok(proto::AbortFederationSaveRequest {});
-            assert_eq!(b.events(), ["not saved"]);
-        } else {
-            b.resign(proto::ResignAction::NoAction);
+        match ending {
+            Ending::Saved => {
+                x.tar(40);
+                c.tar(30);
+                for federate in [&a, &b, &c, &f, &x] {
+                    federate.save_own_state();
+                }
+                assert_eq!(b.events(), ["saved", "grant @30"], "{case}");
+                assert_eq!(f.events(), ["saved", "regulating @31"], "{case}");
+                // From 31 on, nothing up to the save reaches b in timestamp order.
+                f.expect_exception(f.send_request(salvo, "early", 25), InvalidLogicalTime);
+                assert!(f.send_at(salvo, "late", 31).is_some());
+                x.tar(50);
+                f.tar(45);
+                assert_eq!(f.events(), ["grant @45"], "{case}");
+                b.tar(40);
+                assert_eq!(b.events(), ["receive late @31 TSO>TSO", "grant @40"], "{case}");
+            }
+            Ending::Aborted => {
+                b.call_ok(proto::AbortFederationSaveRequest {});
+                assert_eq!(b.events(), ["not saved"], "{case}");
+                assert_eq!(f.events(), ["not saved", "regulating @26"], "{case}");
+            }
+            Ending::Resigned => {
+                // The save cannot succeed any more; it ends when f, instructed, has reported (4.23).
+                b.resign(proto::ResignAction::NoAction);
+                f.expect_no_callbacks();
+                f.save_own_state();
+                assert_eq!(f.events(), ["not saved", "regulating @25"], "{case}");
+            }
         }
-        assert_eq!(a.events(), ["not saved"], "{case}");
-        let granted: &[&str] =
-            if aborts { &["receive m21 @21 TSO>TSO", "regulating @26"] } else { &["regulating @11"] };
-        assert_eq!(f.events(), granted, "{case}");
+        let requester = if matches!(ending, Ending::Saved) { "saved" } else { "not saved" };
+        let expected: &[&str] =
+            if matches!(ending, Ending::Saved) { &["initiate save S @25", requester] } else { &[requester] };
+        assert_eq!(a.events(), expected, "{case}");
     }
+}
+
+/// The same with the Non-Regulated Grant switch enabled and no other federate becoming time-regulating
+/// (8.1.6: with an undefined GALT nothing holds `f` back but the save): `f` receives the message at 21,
+/// is instructed, and starts at 31 after the save. (Before this, the save waited for ever.)
+#[test]
+fn with_an_undefined_galt_the_federate_whose_implicit_advance_waits_for_the_save_saves_too() {
+    let (_, [a, b, c, f]) = world::<4>(TimeKind::Integer64, true);
+    let fire = interaction("Fire", &[&a], &[&f]);
+    let salvo = interaction("Fire.Salvo", &[&f], &[&b]);
+    f.constrain();
+    assert_eq!(f.events(), ["constrained @0"]);
+    save_requested_at_25(&a, &b, &c);
+    assert!(a.send_at(fire, "m21", 21).is_some());
+    a.call_ok(proto::DisableTimeRegulationRequest {});
+    assert_eq!(b.events(), ["initiate save S @25"]);
+    f.regulate(0);
+    assert_eq!(f.events(), ["receive m21 @21 TSO>TSO", "initiate save S @25"]);
+    c.tar(30);
+    assert_eq!(c.events(), ["initiate save S @25"]);
+    for federate in [&a, &b, &c, &f] {
+        federate.save_own_state();
+    }
+    assert_eq!(a.events(), ["initiate save S @25", "saved"]);
+    assert_eq!(b.events(), ["saved", "grant @30"]);
+    assert_eq!(c.events(), ["saved", "grant @30"]);
+    assert_eq!(f.events(), ["saved", "regulating @31"]);
+    f.expect_exception(f.send_request(salvo, "early", 25), InvalidLogicalTime);
 }
 
 /// 4.19 with 8.2 and 4.27 to 4.32: what `b` was told when it was instructed to save at 25 still holds

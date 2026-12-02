@@ -136,7 +136,7 @@
 //!   explicit Time Advance Request Available, whose time is fixed, delivers them and waits for its grant
 //!   (`the_implicit_advance_of_enable_time_regulation_delivers_timestamp_order_messages_with_its_grant`
 //!   in `tests/audit_c8.rs`). It matters only when a federate that has left regulation left messages
-//!   behind.
+//!   behind. A save with timestamp that holds the implicit advance is the exception (see below).
 //! * Messages that are final are delivered while Time Advance Request (Available) still waits for its
 //!   grant. A message stamped GALT is not final: the federate GALT comes from can still send with that
 //!   timestamp, and a message that goes behind the others of its timestamp would be delivered before
@@ -170,14 +170,20 @@
 //!   instruction, and 8.2 (the smallest time that keeps every constraint of timestamp-order delivery)
 //!   starts every later time-regulating federate where it cannot send up to t, until the instructed
 //!   federate's own grants carry its floor further. This holds after Federation Saved †, after a save
-//!   that failed or was aborted, and after a restore of that save. A constrained federate whose
-//!   implicit Time Advance Request Available (8.2) must therefore go beyond t is held by the save
-//!   barrier; its pending request counts as the Time Advancing state of 4.19 and 4.20
-//!   (`implicit_advance`), so it is instructed once it has received everything up to t, and Time
-//!   Regulation Enabled † follows the save. One whose queue still holds a message up to t, which only
-//!   that implicit grant delivers, can be neither instructed nor granted: Abort Federation Save or a
-//!   failure of the save (4.23, 4.24) releases it (`tests/audit_c8.rs`, section "8.2 and 8.3 with
-//!   4.19").
+//!   that failed or was aborted, and after a restore of that save (not of a save written by a version
+//!   without this rule). A constrained federate whose implicit Time Advance Request Available (8.2)
+//!   must therefore go beyond t is held by the save barrier. While it is held it receives the
+//!   timestamp-order messages up to t that are final, as an explicit request held by the save does (8.2
+//!   lets it receive them before Time Regulation Enabled †); each closes its timestamp in the floor of
+//!   the federate, and the time of the implicit advance never goes below what that floor closes, so
+//!   Table 1 holds although that time may still go down. Its pending request counts as the Time
+//!   Advancing state of 4.19 and 4.20 (`implicit_advance`); this is a reading, since 8.2 says the case is
+//!   not shown in Figure 17 and the standard says nothing more. So it is instructed once it has received
+//!   everything up to t, and Time Regulation Enabled † follows the save (`tests/audit_c8.rs`, section
+//!   "8.2 and 8.3 with 4.19"). A save at the final time cannot be closed: the time after it is
+//!   `Horizon::Never`, `regulation_time` takes the final time, a federate with zero lookahead starts
+//!   there and may send with the final timestamp, and the instructed federate receives that message in
+//!   receive order, as after a grant at the final time (E.8.1.1).
 //!
 //! # Invariants
 //!

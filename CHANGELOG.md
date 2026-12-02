@@ -12,9 +12,11 @@ for what counts as a breaking change.
 - A federate that becomes time-regulating after a time-constrained federate was instructed to save at a
   time t now starts where it cannot send that federate anything at or before t, during the save and
   afterwards until that federate is granted beyond t, and a time-constrained federate whose Enable Time
-  Regulation is pending is instructed to save instead of holding the save back for ever (IEEE
-  1516.1-2025, 4.19, 4.20 and 8.2): before, the late time-regulating federate could send messages at or
-  before t that the instructed federate received after Federation Saved.
+  Regulation is pending receives its messages up to t and is instructed to save instead of holding the
+  save back for ever (IEEE 1516.1-2025, 4.19, 4.20 and 8.2): before, the late time-regulating federate
+  could send messages at or before t that the instructed federate received after Federation Saved. A
+  save written by 0.4.0 does not carry this protection: after its restore, the old behaviour is
+  possible until the federates it instructed are granted beyond its time.
 
 ## [0.4.0] - 2026-12-02
 

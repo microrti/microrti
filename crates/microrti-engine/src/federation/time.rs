@@ -406,7 +406,8 @@ impl Federation {
     /// whose advance is held for the save is in the Time Advancing state, and so is a constrained
     /// federate whose request to enable time regulation is pending: the request is an implicit Time
     /// Advance Request Available (8.2, footnote 17 of 8.1.2), which it could not leave by any request of
-    /// its own (8.8.3 g) while the save waited for it.
+    /// its own (8.8.3 g) while the save waited for it. That it is the Time Advancing state of 4.20 is a
+    /// reading of this RTI: 8.2 says this case is not shown in Figure 17, and the standard says no more.
     pub(crate) fn time_facts(&self, federate: FederateHandle) -> TimeFacts {
         let manager = &self.time.manager;
         let explicit = manager

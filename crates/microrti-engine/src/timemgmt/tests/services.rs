@@ -950,6 +950,28 @@ fn an_instruction_to_save_closes_its_time_for_a_constrained_federate() {
 }
 
 #[test]
+fn an_implicit_advance_held_by_a_save_gets_the_messages_up_to_it_and_is_never_granted_below_them() {
+    let mut tm = federation(4);
+    regulating(&mut tm, 1, 1);
+    constrained(&mut tm, 2);
+    constrained(&mut tm, 3);
+    tso(&mut tm, 1, &[3], 1, 4);
+    tm.time_advance_request(f(1), t(10)).unwrap();
+    assert_eq!(ev(&mut tm), ["1 regulating @0", "2 constrained @0", "3 constrained @0", "1 grant @10"]);
+    // Federate 2 is instructed to save at 5: federate 3, with zero lookahead, has to start at 6.
+    tm.set_save_barrier(Some(t(5)));
+    tm.close_through(f(2), t(5));
+    regulating(&mut tm, 3, 0);
+    // The save holds the implicit advance; the message at 4 is final (GALT 11) and delivered.
+    assert_eq!(ev(&mut tm), ["3 msg 1 @4 TSO>TSO"]);
+    assert_eq!(tm.implicit_advance(f(3)), Some(t(6)));
+    assert!(tm.has_received_through(f(3), t(5)));
+    // Federate 2 leaves: the time of the implicit advance goes down, but not below 4 (Table 1).
+    tm.remove_federate(f(2)).unwrap();
+    assert_eq!(ev(&mut tm), ["3 regulating @4"]);
+}
+
+#[test]
 fn non_regulated_grant_switch() {
     // 8.1.6: GALT undefined. Disabled: no grant beyond the current logical time.
     let mut tm = federation_with(TimeKind::Integer64, false, 2);
