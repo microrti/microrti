@@ -11,18 +11,20 @@
 //! the RTI chooses when the federate gives none (4.11); after Request Federation Restore, why the restore
 //! failed, which no callback tells (4.28, 4.32).
 //!
-//! The FOM modules and MIMs a Create or Join Federation Execution names by URL are read by the service,
-//! never by the engine, and without the engine lock: a download may take as long as `fom_url_timeout`,
-//! and only the federate that asked for it waits (see [`EngineService::call`]).
+//! The FOM modules and MIMs a Create or Join Federation Execution names by URL are read by the
+//! [`FomUrlReader`], never by the engine nor by a thread of the server: the session awaits them without a
+//! thread ([`CallOutcome::Pending`]), the engine lock is free meanwhile, and the limits of the reader
+//! (calls reading at once, URLs and bytes per call, one time limit per call) bound what federates can
+//! make the RTI do. A federate that sends its modules by content never waits for a download.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Instant;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::time::{Duration, Instant};
 
 use microrti_engine::{ConnId, Rti, meta};
-use microrti_fedpro::{CallbackSender, CloseReason, RtiService, SessionId};
-use microrti_fom::FomUrlReader;
+use microrti_fedpro::{CallOutcome, CallbackSender, CloseReason, RtiService, SessionId};
+use microrti_fom::{FomUrlContents, FomUrlRead, FomUrlReader, mask_credentials};
 use microrti_proto::call_request::CallRequest as Request;
 use microrti_proto::call_response::CallResponse as Response;
 use microrti_proto::callback_request::CallbackRequest as Callback;
@@ -287,19 +289,22 @@ pub(crate) struct EngineService {
     /// `Registry::awaited` is not empty. Callback responses outnumber the calls by far and the engine
     /// wants very few of them: this spares the others both locks.
     outcomes_awaited: AtomicBool,
-    /// Reads the FOM modules and MIMs that federates name by URL.
+    /// Reads the FOM modules and MIMs that federates name by URL, on threads of its own.
     fom_urls: FomUrlReader,
+    /// The service itself, for the calls that finish after their thread was given back.
+    me: Weak<EngineService>,
 }
 
 impl EngineService {
-    pub(crate) fn new(rti: Rti, fom_urls: FomUrlReader) -> Self {
-        EngineService {
+    pub(crate) fn start(rti: Rti, fom_urls: FomUrlReader) -> Arc<Self> {
+        Arc::new_cyclic(|me| EngineService {
             rti: Arc::new(Mutex::new(rti)),
             registry: Mutex::new(Registry::default()),
             outbox: Outbox::new(),
             outcomes_awaited: AtomicBool::new(false),
             fom_urls,
-        }
+            me: me.clone(),
+        })
     }
 
     pub(crate) fn engine(&self) -> Arc<Mutex<Rti>> {
@@ -380,6 +385,148 @@ impl EngineService {
     }
 }
 
+/// How long a session waits beyond the time limit of the reader before it gives the reading up.
+const READER_GRACE: Duration = Duration::from_secs(1);
+
+/// A call, as [`EngineService::begin`] leaves it for [`EngineService::complete`].
+struct Call {
+    session: SessionId,
+    conn: ConnId,
+    observed: Observed,
+    service: &'static str,
+    request: CallRequest,
+}
+
+/// What [`EngineService::begin`] did with a call.
+enum Begun {
+    /// Executed.
+    Done(CallResponse),
+    /// It needs the FOM modules it names by URL, which the reader is reading.
+    Reading(Pending),
+}
+
+struct Pending {
+    call: Call,
+    read: FomUrlRead,
+}
+
+/// Marks a call abandoned when dropped, unless disarmed.
+struct Abandon(Arc<AtomicBool>);
+
+impl Abandon {
+    fn disarm(self) {
+        self.0.store(false, Ordering::Release);
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for Abandon {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+impl EngineService {
+    /// Executes a call, or, when it needs FOM modules named by URL and goes as far as them, starts reading
+    /// them and leaves it pending. Under one lock of the engine: the URLs the call needs (none when it
+    /// fails before its modules: not connected, unauthorized...) and, when there is none, the call itself.
+    fn begin(&self, session: SessionId, request: CallRequest) -> Begun {
+        let Some(conn) = self.lock_registry().sessions.get(&session).map(|entry| entry.conn) else {
+            return Begun::Done(internal_error("the session is not known to the RTI"));
+        };
+        let (observed, service) = match &request.call_request {
+            Some(request) => (observe(request), meta::meta_of(request).name),
+            None => (Observed::Other, "(no service)"),
+        };
+        let call = Call { session, conn, observed, service, request };
+        let rti = self.lock_rti();
+        let urls = rti.fom_urls_to_read(conn, &call.request);
+        if urls.is_empty() {
+            return Begun::Done(self.execute(rti, call, None));
+        }
+        drop(rti);
+        // Read by the threads of the reader, never by those of the server; the engine then judges the
+        // call on its state at that time.
+        info!(
+            %session, service, urls = %urls.iter().map(|url| mask_credentials(url)).collect::<Vec<_>>().join(" "),
+            "reading the FOM modules named by URL"
+        );
+        Begun::Reading(Pending { call, read: self.fom_urls.start(urls) })
+    }
+
+    /// Executes a call with what was read for it, unless it was abandoned meanwhile.
+    fn complete(&self, call: Call, contents: FomUrlContents, abandoned: &AtomicBool) -> CallResponse {
+        let rti = self.lock_rti();
+        if abandoned.load(Ordering::Acquire) || !self.lock_registry().sessions.contains_key(&call.session) {
+            return internal_error("the call was abandoned: the session ends before it could be executed");
+        }
+        self.execute(rti, call, Some(contents))
+    }
+
+    /// Executes a call under the engine lock `rti`, then books, delivers and logs what it did.
+    fn execute(
+        &self,
+        mut rti: MutexGuard<'_, Rti>,
+        call: Call,
+        contents: Option<FomUrlContents>,
+    ) -> CallResponse {
+        let Call { session, conn, mut observed, service, request } = call;
+        let mut events = Vec::new();
+        let (response, detail) = {
+            let response = match contents {
+                None => rti.call(conn, request),
+                Some(contents) => rti.call_with_fom_urls(conn, request, contents),
+            };
+            // The full message of an exception about a module read by URL, which the federate got
+            // without a quote of the module: for the log only.
+            let detail = rti.fom_url_detail().map(str::to_owned);
+            let succeeded = !matches!(response.call_response, Some(Response::ExceptionData(_)) | None);
+            if succeeded {
+                match &mut observed {
+                    Observed::Join { federate, .. } => {
+                        if let Some(name) = rti.federate_name(conn) {
+                            name.clone_into(federate);
+                        }
+                    }
+                    // The callbacks of a failed restore carry no reason: the log tells it.
+                    Observed::Restore { error, .. } => *error = rti.restore_error(conn).map(str::to_owned),
+                    _ => {}
+                }
+            }
+            let mut registry = self.lock_registry();
+            registry.calls += 1;
+            if succeeded {
+                registry.apply(session, observed, &mut events);
+            }
+            self.collect(&mut rti, &mut registry, &mut events);
+            drop(registry);
+            drop(rti);
+            (response, detail)
+        };
+        self.finish(events);
+        if let Some(Response::ExceptionData(exception)) = &response.call_response {
+            if is_authorization_refusal(&exception.exception_name) {
+                // 4.1.7: Connect, Create, Join or Destroy refused for the credentials of the federate.
+                let peer =
+                    self.peer_of(session).map_or_else(|| "unknown".to_owned(), |peer| peer.to_string());
+                warn!(
+                    %session, %peer, service, exception = %exception.exception_name,
+                    details = %exception.details, "authorization refused"
+                );
+            } else {
+                debug!(
+                    %session, service, exception = %exception.exception_name, details = %exception.details,
+                    "service raised an exception"
+                );
+            }
+            if let Some(detail) = detail {
+                debug!(%session, service, %detail, "the module named by URL in full");
+            }
+        }
+        response
+    }
+}
+
 impl RtiService for EngineService {
     fn session_opened(&self, session: SessionId, callbacks: CallbackSender) {
         let conn = {
@@ -403,68 +550,41 @@ impl RtiService for EngineService {
     }
 
     fn call(&self, session: SessionId, request: CallRequest) -> CallResponse {
-        let Some(conn) = self.lock_registry().sessions.get(&session).map(|entry| entry.conn) else {
-            return internal_error("the session is not known to the RTI");
-        };
-        let (mut observed, service) = match &request.call_request {
-            Some(request) => (observe(request), meta::meta_of(request).name),
-            None => (Observed::Other, "(no service)"),
-        };
-        let mut events = Vec::new();
-        let response = {
-            let mut rti = self.lock_rti();
-            // The FOM modules named by URL that the service needs, if it goes as far as its modules. Read
-            // without the engine lock, so that a slow download stalls this federate only; the engine then
-            // judges the request on its state at that time. Without any, the call follows under the
-            // same lock, so that nothing can change in between.
-            let urls = rti.fom_urls_to_read(conn, &request);
-            let response = if urls.is_empty() {
-                rti.call(conn, request)
-            } else {
-                drop(rti);
-                let contents = self.fom_urls.read_all(urls);
-                rti = self.lock_rti();
-                rti.call_with_fom_urls(conn, request, contents)
-            };
-            let succeeded = !matches!(response.call_response, Some(Response::ExceptionData(_)) | None);
-            if succeeded {
-                match &mut observed {
-                    Observed::Join { federate, .. } => {
-                        if let Some(name) = rti.federate_name(conn) {
-                            name.clone_into(federate);
-                        }
-                    }
-                    // The callbacks of a failed restore carry no reason: the log tells it.
-                    Observed::Restore { error, .. } => *error = rti.restore_error(conn).map(str::to_owned),
-                    _ => {}
-                }
-            }
-            let mut registry = self.lock_registry();
-            registry.calls += 1;
-            if succeeded {
-                registry.apply(session, observed, &mut events);
-            }
-            self.collect(&mut rti, &mut registry, &mut events);
-            response
-        };
-        self.finish(events);
-        if let Some(Response::ExceptionData(exception)) = &response.call_response {
-            if is_authorization_refusal(&exception.exception_name) {
-                // 4.1.7: Connect, Create, Join or Destroy refused for the credentials of the federate.
-                let peer =
-                    self.peer_of(session).map_or_else(|| "unknown".to_owned(), |peer| peer.to_string());
-                warn!(
-                    %session, %peer, service, exception = %exception.exception_name,
-                    details = %exception.details, "authorization refused"
-                );
-            } else {
-                debug!(
-                    %session, service, exception = %exception.exception_name, details = %exception.details,
-                    "service raised an exception"
-                );
+        match self.begin(session, request) {
+            Begun::Done(response) => response,
+            Begun::Reading(reading) => {
+                let contents = reading.read.wait();
+                self.complete(reading.call, contents, &AtomicBool::new(false))
             }
         }
-        response
+    }
+
+    fn begin_call(&self, session: SessionId, request: CallRequest) -> CallOutcome {
+        let reading = match self.begin(session, request) {
+            Begun::Done(response) => return CallOutcome::Ready(response),
+            Begun::Reading(reading) => reading,
+        };
+        let Some(service) = self.me.upgrade() else {
+            return CallOutcome::Ready(internal_error("the RTI is stopping"));
+        };
+        CallOutcome::Pending(Box::pin(async move {
+            // Dropped before the end (the session ended, or its federate terminates it): the call is
+            // abandoned, and the engine must not execute it any more.
+            let abandoned = Arc::new(AtomicBool::new(false));
+            let guard = Abandon(Arc::clone(&abandoned));
+            let Pending { call, mut read } = reading;
+            // The reader gives up at its time limit; a reader stuck where nothing interrupts it is given
+            // up a second later.
+            let limit = tokio::time::Instant::from_std(read.deadline() + READER_GRACE);
+            let contents = match tokio::time::timeout_at(limit, &mut read).await {
+                Ok(contents) => contents,
+                Err(_) => read.give_up(),
+            };
+            let flag = Arc::clone(&abandoned);
+            let finished = tokio::task::spawn_blocking(move || service.complete(call, contents, &flag)).await;
+            guard.disarm();
+            finished.unwrap_or_else(|_| internal_error("the RTI failed to execute the service"))
+        }))
     }
 
     fn callback_response(&self, session: SessionId, callback: u64, response: CallbackResponse) {

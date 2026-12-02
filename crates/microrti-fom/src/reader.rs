@@ -5,11 +5,15 @@
 //! (4.5.5, 4.11.5). The standard leaves open which URLs an RTI reads (12.13.3.3 a) 1)): everything here is
 //! a choice of this crate.
 
+use std::collections::VecDeque;
 use std::fmt;
+use std::future::Future;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
+use std::pin::Pin;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::task::{Context, Poll, Waker};
+use std::time::{Duration, Instant};
 
 use ureq::tls::{Certificate, PemItem, RootCerts, TlsConfig, TlsProvider};
 
@@ -176,35 +180,56 @@ fn lexically_inside(path: &Path, canonical: &Path, given: Option<&Path>) -> Opti
 /// * the schemes `file`, `http` and `https` only, in any letter case. A designator without a scheme (a
 ///   path such as `fom.xml`, `/srv/fom.xml` or `C:\fom.xml`) is not a URL and is refused;
 /// * a `file:` URL names a path of the host of the RTI: no host or the host `localhost`, `%XX` escapes
-///   decoded. Only a regular file is read: a directory, a named pipe or a device is refused without being
-///   opened (opening a pipe waits for a writer, a device need not end);
-/// * an `http:` or `https:` URL is downloaded directly, without a proxy, within one time limit for the
-///   connection and the whole download ([`FomUrlReader::DEFAULT_TIMEOUT`] by default), following at most
-///   [`FomUrlReader::MAX_REDIRECTS`] redirections, never from `https:` to `http:`. An `https:` server is
-///   verified against the trust store of the system, or against the certificates given to
-///   [`FomUrlReader::with_root_certificates`]. Nothing is decompressed;
-/// * at most [`MAX_MODULE_SIZE`] bytes; more is an error, also when the server announces it.
+///   decoded, never a network path (`//host/share`, `\\host\share`). Only a regular file is read: a
+///   directory, a named pipe or a device is refused without being read (a named pipe is opened without
+///   waiting for a writer);
+/// * an `http:` or `https:` URL is downloaded directly: the proxy settings of the environment
+///   (`http_proxy`, `HTTPS_PROXY`, `ALL_PROXY`...) are not followed. At most
+///   [`FomUrlReader::MAX_REDIRECTS`] redirections are followed, never from `https:` to `http:`. An `https:`
+///   server is verified against the trust store of the system, or against the certificates given to
+///   [`FomUrlReader::with_root_certificates`]. Nothing is decompressed.
+///
+/// Limits, so that the federates of an RTI cannot exhaust it:
+///
+/// * one service invocation ([`FomUrlReader::start`]) reads at most [`FomUrlReader::MAX_URLS`] distinct
+///   URLs (the others are not read: `CouldNotOpen`), at most [`FomUrlReader::MAX_CALL_SIZE`] bytes for all
+///   of them together (beyond: `ErrorReading`), within ONE time limit for all of them
+///   ([`FomUrlReader::timeout`], [`FomUrlReader::DEFAULT_TIMEOUT`] by default, at most
+///   [`FomUrlReader::MAX_TIMEOUT`]), the wait for a reader and the reading of files included;
+/// * a reader and its clones (one RTI) read for at most [`FomUrlReader::MAX_READING_CALLS`] service
+///   invocations at once, each on a thread of the reader that does nothing else; the others wait in turn,
+///   without a thread, within their own time limit.
 ///
 /// Exceptions: whatever fails before there is content to read (a refused, malformed or unsupported URL, a
 /// file that cannot be opened, a server that cannot be reached, answers with an error status or does not
-/// answer in time) is [`FomUrlError::CouldNotOpen`]; whatever fails while reading (not a regular file, too
-/// large, a read or a download that breaks or does not end in time) is [`FomUrlError::ErrorReading`]. No
-/// reason holds content of what was read.
+/// answer in time, a limit of the invocation) is [`FomUrlError::CouldNotOpen`]; whatever fails while
+/// reading (not a regular file, too large, a read or a download that breaks or does not end in time) is
+/// [`FomUrlError::ErrorReading`]. The reasons are fixed texts and numbers: nothing of what was read, not
+/// even a header of an answer or a name in a certificate, is quoted in them.
 ///
 /// ```
 /// use microrti_fom::{FomUrlError, FomUrlPolicy, FomUrlReader};
 ///
 /// let reader = FomUrlReader::new(FomUrlPolicy::unrestricted());
-/// let refused = reader.read("fom/Restaurant.xml").unwrap_err();
-/// assert!(matches!(refused, FomUrlError::CouldNotOpen(reason) if reason.contains("not a URL")));
+/// let read = reader.read_all(["fom/Restaurant.xml"]);
+/// let refused = read.get("fom/Restaurant.xml").unwrap();
+/// assert!(matches!(refused, Err(FomUrlError::CouldNotOpen(reason)) if reason.contains("not a URL")));
 /// let closed = FomUrlReader::new(FomUrlPolicy::refused());
 /// assert_eq!(
-///     closed.read("https://example.org/fom.xml"),
-///     Err(FomUrlError::CouldNotOpen(FomUrlPolicy::REFUSAL.to_owned()))
+///     closed.read_all(["https://example.org/fom.xml"]).get("https://example.org/fom.xml"),
+///     Some(&Err(FomUrlError::CouldNotOpen(FomUrlPolicy::REFUSAL.to_owned())))
 /// );
 /// ```
 #[derive(Clone)]
 pub struct FomUrlReader {
+    config: Arc<Config>,
+    /// The threads that read, shared by the clones of the reader.
+    pool: Arc<Pool>,
+}
+
+/// What a reader does: its policy, its time limit and its HTTP client.
+#[derive(Clone)]
+struct Config {
     policy: FomUrlPolicy,
     timeout: Duration,
     /// The certificates `https:` servers are verified against instead of the trust store of the system.
@@ -215,9 +240,9 @@ pub struct FomUrlReader {
 impl fmt::Debug for FomUrlReader {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FomUrlReader")
-            .field("policy", &self.policy)
-            .field("timeout", &self.timeout)
-            .field("root_certificates", &self.roots.as_ref().map(|roots| roots.len()))
+            .field("policy", &self.config.policy)
+            .field("timeout", &self.config.timeout)
+            .field("root_certificates", &self.config.roots.as_ref().map(|roots| roots.len()))
             .finish_non_exhaustive()
     }
 }
@@ -230,37 +255,51 @@ impl Default for FomUrlReader {
 }
 
 impl FomUrlReader {
-    /// How long one module named by an `http:` or `https:` URL may take by default, from the connection
-    /// to the end of its download.
+    /// How long the modules named by URL of one service invocation may take by default, from the wait for
+    /// a reader to the end of the last download.
     pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+
+    /// The longest time limit a reader accepts: one hour.
+    pub const MAX_TIMEOUT: Duration = Duration::from_secs(3600);
 
     /// How many redirections are followed for one module.
     pub const MAX_REDIRECTS: u32 = 5;
 
+    /// How many distinct URLs of one service invocation are read; the others are not.
+    pub const MAX_URLS: usize = 64;
+
+    /// How many bytes are read for one service invocation, all its modules named by URL together: 64 MiB,
+    /// the largest module.
+    pub const MAX_CALL_SIZE: u64 = MAX_MODULE_SIZE;
+
+    /// How many service invocations a reader and its clones read for at once.
+    pub const MAX_READING_CALLS: usize = 8;
+
     /// A reader with this policy, [`FomUrlReader::DEFAULT_TIMEOUT`] and the trust store of the system.
     pub fn new(policy: FomUrlPolicy) -> FomUrlReader {
-        let timeout = FomUrlReader::DEFAULT_TIMEOUT;
-        FomUrlReader { policy, timeout, roots: None, agent: agent(timeout, None) }
+        let config =
+            Config { policy, timeout: FomUrlReader::DEFAULT_TIMEOUT, roots: None, agent: agent(None) };
+        FomUrlReader { config: Arc::new(config), pool: Arc::new(Pool::default()) }
     }
 
-    /// The same reader with another policy.
-    pub fn with_policy(mut self, policy: FomUrlPolicy) -> FomUrlReader {
-        self.policy = policy;
-        self
+    /// The same reader with another policy; it shares the threads of this one.
+    pub fn with_policy(self, policy: FomUrlPolicy) -> FomUrlReader {
+        self.with_config(|config| config.policy = policy)
     }
 
-    /// The same reader with another time limit for one module named by an `http:` or `https:` URL,
-    /// connection and download included. A zero duration is taken as one millisecond.
-    pub fn with_timeout(mut self, timeout: Duration) -> FomUrlReader {
-        self.timeout = timeout.max(Duration::from_millis(1));
-        self.agent = agent(self.timeout, self.roots.as_ref());
-        self
+    /// The same reader with another time limit for the modules named by URL of one service invocation,
+    /// all of them together. A limit under a millisecond is taken as one millisecond, one beyond
+    /// [`FomUrlReader::MAX_TIMEOUT`] as that.
+    pub fn with_timeout(self, timeout: Duration) -> FomUrlReader {
+        let timeout = timeout.clamp(Duration::from_millis(1), FomUrlReader::MAX_TIMEOUT);
+        self.with_config(|config| config.timeout = timeout)
     }
 
     /// The same reader, verifying `https:` servers against the certificates of `pem` (one or more PEM
     /// `CERTIFICATE` blocks) instead of the trust store of the system: for a network with a certificate
-    /// authority of its own. An error when `pem` holds no certificate or one that cannot be used.
-    pub fn with_root_certificates(mut self, pem: &[u8]) -> std::io::Result<FomUrlReader> {
+    /// authority of its own, or a host without a trust store (a container image without certificates).
+    /// An error when `pem` holds no certificate or one that cannot be used.
+    pub fn with_root_certificates(self, pem: &[u8]) -> std::io::Result<FomUrlReader> {
         let invalid = |message: String| std::io::Error::new(std::io::ErrorKind::InvalidData, message);
         let mut certificates = Vec::new();
         let mut store = rustls::RootCertStore::empty();
@@ -280,92 +319,391 @@ impl FomUrlReader {
         if certificates.is_empty() {
             return Err(invalid("no PEM certificate".to_owned()));
         }
-        self.roots = Some(Arc::new(certificates));
-        self.agent = agent(self.timeout, self.roots.as_ref());
-        Ok(self)
+        let roots = Arc::new(certificates);
+        Ok(self.with_config(|config| {
+            config.agent = agent(Some(&roots));
+            config.roots = Some(roots);
+        }))
+    }
+
+    fn with_config(self, change: impl FnOnce(&mut Config)) -> FomUrlReader {
+        let mut config = Config::clone(&self.config);
+        change(&mut config);
+        FomUrlReader { config: Arc::new(config), pool: self.pool }
     }
 
     /// The policy of the reader.
     pub fn policy(&self) -> &FomUrlPolicy {
-        &self.policy
+        &self.config.policy
     }
 
-    /// The time limit for one module named by an `http:` or `https:` URL.
+    /// The time limit for the modules named by URL of one service invocation.
     pub fn timeout(&self) -> Duration {
-        self.timeout
+        self.config.timeout
     }
 
     /// True when `https:` servers are verified against certificates given to
     /// [`FomUrlReader::with_root_certificates`] instead of the trust store of the system.
     pub fn has_root_certificates(&self) -> bool {
-        self.roots.is_some()
+        self.config.roots.is_some()
     }
 
-    /// Reads the module named by `url`.
-    pub fn read(&self, url: &str) -> Result<Vec<u8>, FomUrlError> {
+    /// Starts reading the modules named by `urls` for one service invocation, each URL once, within the
+    /// limits of the reader; the time limit runs from now. The reading happens on a thread of the reader,
+    /// at once or when one is free: [`FomUrlRead`] waits for it, blocking ([`FomUrlRead::wait`]) or as a
+    /// future, and dropping it abandons the reading.
+    pub fn start(&self, urls: impl IntoIterator<Item = impl Into<String>>) -> FomUrlRead {
+        let mut unique = Vec::new();
+        for url in urls {
+            let url = url.into();
+            if !unique.contains(&url) {
+                unique.push(url);
+            }
+        }
+        let job = Arc::new(Job {
+            config: Arc::clone(&self.config),
+            urls: unique,
+            deadline: Instant::now() + self.config.timeout,
+            slot: Mutex::new(Slot::Waiting(None)),
+            done: Condvar::new(),
+        });
+        self.pool.submit(Arc::clone(&job));
+        FomUrlRead { job }
+    }
+
+    /// Reads the modules named by `urls` for one service invocation and waits for them:
+    /// [`FomUrlReader::start`], then [`FomUrlRead::wait`].
+    pub fn read_all(&self, urls: impl IntoIterator<Item = impl Into<String>>) -> FomUrlContents {
+        self.start(urls).wait()
+    }
+}
+
+/// How long a waiter waits beyond the time limit for a reader that is stuck where nothing can interrupt it
+/// (a file system that does not answer), before it gives up.
+const GRACE: Duration = Duration::from_secs(1);
+
+/// Under this much time left, a module is not even begun.
+const MIN_TIME: Duration = Duration::from_millis(10);
+
+/// The modules named by URL of one service invocation, being read: see [`FomUrlReader::start`]. Dropped
+/// before the end, the reading is abandoned: the modules not begun are not read, and nothing is kept.
+pub struct FomUrlRead {
+    job: Arc<Job>,
+}
+
+impl fmt::Debug for FomUrlRead {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FomUrlRead").field("urls", &self.job.urls).finish_non_exhaustive()
+    }
+}
+
+impl FomUrlRead {
+    /// When the time limit of the invocation ends.
+    pub fn deadline(&self) -> Instant {
+        self.job.deadline
+    }
+
+    /// The URLs being read, each once, in their order.
+    pub fn urls(&self) -> &[String] {
+        &self.job.urls
+    }
+
+    /// Waits for the reading, at most a second beyond the time limit (a reader stuck where nothing can
+    /// interrupt it is then given up, [`FomUrlRead::give_up`]).
+    pub fn wait(self) -> FomUrlContents {
+        let limit = self.job.deadline + GRACE;
+        let mut slot = lock(&self.job.slot);
+        loop {
+            if matches!(*slot, Slot::Done(_))
+                && let Slot::Done(contents) = std::mem::replace(&mut *slot, Slot::Taken)
+            {
+                return contents;
+            }
+            let now = Instant::now();
+            if now >= limit {
+                drop(slot);
+                return self.give_up();
+            }
+            slot = self.job.done.wait_timeout(slot, limit - now).unwrap_or_else(PoisonError::into_inner).0;
+        }
+    }
+
+    /// Abandons the reading: every URL is answered as a module that could not be opened within the time
+    /// limit.
+    pub fn give_up(self) -> FomUrlContents {
+        let reason = format!(
+            "the modules named by URL were not read within the time limit of the call ({:?})",
+            self.job.config.timeout
+        );
+        self.job
+            .urls
+            .iter()
+            .map(|url| (url.as_str(), Err(FomUrlError::CouldNotOpen(reason.clone()))))
+            .collect()
+    }
+}
+
+impl Future for FomUrlRead {
+    type Output = FomUrlContents;
+
+    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<FomUrlContents> {
+        let mut slot = lock(&self.job.slot);
+        match std::mem::replace(&mut *slot, Slot::Taken) {
+            Slot::Done(contents) => Poll::Ready(contents),
+            Slot::Waiting(_) => {
+                *slot = Slot::Waiting(Some(context.waker().clone()));
+                Poll::Pending
+            }
+            // Polled again after the end: nothing more to give.
+            Slot::Taken | Slot::Abandoned => Poll::Ready(FomUrlContents::new()),
+        }
+    }
+}
+
+impl Drop for FomUrlRead {
+    fn drop(&mut self) {
+        let mut slot = lock(&self.job.slot);
+        if matches!(*slot, Slot::Waiting(_)) {
+            *slot = Slot::Abandoned;
+        }
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// One service invocation to read for.
+struct Job {
+    config: Arc<Config>,
+    urls: Vec<String>,
+    deadline: Instant,
+    slot: Mutex<Slot>,
+    done: Condvar,
+}
+
+enum Slot {
+    /// Not read yet; the waker of the future that waits, if any.
+    Waiting(Option<Waker>),
+    Done(FomUrlContents),
+    /// The result was taken.
+    Taken,
+    /// Nobody waits any more.
+    Abandoned,
+}
+
+impl Job {
+    fn is_abandoned(&self) -> bool {
+        matches!(*lock(&self.slot), Slot::Abandoned)
+    }
+
+    fn run(&self) {
+        if self.is_abandoned() {
+            return;
+        }
+        let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.config.read_call(&self.urls, self.deadline, &|| self.is_abandoned())
+        }));
+        let contents = read.unwrap_or_else(|_| self.unread("the reader of the RTI failed"));
+        self.complete(contents);
+    }
+
+    /// Every URL answered with the same reason, without reading.
+    fn unread(&self, reason: &str) -> FomUrlContents {
+        self.urls
+            .iter()
+            .map(|url| (url.as_str(), Err(FomUrlError::CouldNotOpen(reason.to_owned()))))
+            .collect()
+    }
+
+    fn complete(&self, contents: FomUrlContents) {
+        let mut slot = lock(&self.slot);
+        if let Slot::Waiting(waker) = std::mem::replace(&mut *slot, Slot::Done(contents)) {
+            drop(slot);
+            self.done.notify_all();
+            if let Some(waker) = waker {
+                waker.wake();
+            }
+        } else {
+            // Abandoned meanwhile: what was read is dropped.
+            *slot = Slot::Abandoned;
+        }
+    }
+}
+
+/// The threads of a reader: at most [`FomUrlReader::MAX_READING_CALLS`], each reading for one service
+/// invocation after the other; the invocations beyond wait in a queue, without a thread.
+#[derive(Default)]
+struct Pool {
+    state: Mutex<PoolState>,
+}
+
+#[derive(Default)]
+struct PoolState {
+    /// Threads reading.
+    reading: usize,
+    waiting: VecDeque<Arc<Job>>,
+}
+
+impl Pool {
+    fn submit(self: &Arc<Pool>, job: Arc<Job>) {
+        let mut state = lock(&self.state);
+        if state.reading >= FomUrlReader::MAX_READING_CALLS {
+            state.waiting.push_back(job);
+            return;
+        }
+        state.reading += 1;
+        drop(state);
+        let pool = Arc::clone(self);
+        let first = Arc::clone(&job);
+        let spawned =
+            std::thread::Builder::new().name("microrti-fom-url".to_owned()).spawn(move || pool.work(first));
+        if spawned.is_err() {
+            job.complete(job.unread("the RTI cannot start a reader"));
+            lock(&self.state).reading -= 1;
+        }
+    }
+
+    fn work(&self, first: Arc<Job>) {
+        let mut next = Some(first);
+        while let Some(job) = next {
+            job.run();
+            next = self.next();
+        }
+    }
+
+    /// The next invocation that still waits; `None`, and one thread less, when there is none.
+    fn next(&self) -> Option<Arc<Job>> {
+        let mut state = lock(&self.state);
+        while let Some(job) = state.waiting.pop_front() {
+            if !job.is_abandoned() {
+                return Some(job);
+            }
+        }
+        state.reading -= 1;
+        None
+    }
+}
+
+impl Config {
+    /// Reads the URLs of one service invocation, in their order, within its limits.
+    fn read_call(&self, urls: &[String], deadline: Instant, abandoned: &dyn Fn() -> bool) -> FomUrlContents {
+        let mut contents = FomUrlContents::new();
+        let mut left = FomUrlReader::MAX_CALL_SIZE;
+        for (index, url) in urls.iter().enumerate() {
+            let time = deadline.saturating_duration_since(Instant::now());
+            let read = if index >= FomUrlReader::MAX_URLS {
+                Err(FomUrlError::CouldNotOpen(format!(
+                    "more than {} modules named by URL in one call: this one is not read",
+                    FomUrlReader::MAX_URLS
+                )))
+            } else if abandoned() {
+                Err(FomUrlError::CouldNotOpen("not read: the call was abandoned".to_owned()))
+            } else if time < MIN_TIME {
+                Err(FomUrlError::CouldNotOpen(format!(
+                    "not read: the time limit of the call ({:?}) ran out first",
+                    self.timeout
+                )))
+            } else if left == 0 {
+                Err(FomUrlError::ErrorReading(size_exceeded(left)))
+            } else {
+                self.read_one(url, deadline, time, left)
+            };
+            if let Ok(content) = &read {
+                left = left.saturating_sub(content.len() as u64);
+            }
+            contents.insert(url.clone(), read);
+        }
+        contents
+    }
+
+    /// Reads one module within `time` (until `deadline`) and `limit` bytes.
+    fn read_one(
+        &self,
+        url: &str,
+        deadline: Instant,
+        time: Duration,
+        limit: u64,
+    ) -> Result<Vec<u8>, FomUrlError> {
         if self.policy.is_refused() {
             return Err(FomUrlError::CouldNotOpen(FomUrlPolicy::REFUSAL.to_owned()));
         }
         match target(url).map_err(FomUrlError::CouldNotOpen)? {
             Target::File(path) => {
                 let path = self.policy.file_to_open(&path).map_err(FomUrlError::CouldNotOpen)?;
-                read_file(&path, self.policy.directory_path().is_some())
+                let confined = self.policy.directory_path().is_some();
+                read_file(&path, confined, limit, deadline, self.timeout)
             }
             Target::Http { url, secure } => {
                 if self.policy.directory_path().is_some() {
                     return Err(FomUrlError::CouldNotOpen(FomUrlPolicy::REFUSAL.to_owned()));
                 }
-                self.download(&url, secure)
+                self.download(&url, secure, time, limit)
             }
         }
     }
 
-    /// Reads every URL, one after the other, each once.
-    pub fn read_all(&self, urls: impl IntoIterator<Item = impl Into<String>>) -> FomUrlContents {
-        let mut contents = FomUrlContents::new();
-        for url in urls {
-            let url = url.into();
-            if contents.get(&url).is_none() {
-                let read = self.read(&url);
-                contents.insert(url, read);
-            }
-        }
-        contents
-    }
-
-    fn download(&self, url: &str, secure: bool) -> Result<Vec<u8>, FomUrlError> {
-        let timeout = self.timeout;
+    fn download(&self, url: &str, secure: bool, time: Duration, limit: u64) -> Result<Vec<u8>, FomUrlError> {
         // From an `https:` URL, no redirection to `http:`.
-        let request = self.agent.get(url).config().https_only(secure).build();
-        let mut response = request.call().map_err(|error| {
-            FomUrlError::CouldNotOpen(match error {
-                ureq::Error::StatusCode(status) => {
-                    format!("the server answered with the HTTP status {status}")
-                }
-                ureq::Error::Timeout(_) => format!("no answer within {timeout:?}"),
-                ureq::Error::TooManyRedirects => {
-                    format!("more than {} redirections", FomUrlReader::MAX_REDIRECTS)
-                }
-                ureq::Error::RequireHttpsOnly(_) => "a redirection leads from https to http".to_owned(),
-                error => error.to_string(),
-            })
-        })?;
-        if response.body().content_length().is_some_and(|length| length > MAX_MODULE_SIZE) {
-            return Err(FomUrlError::ErrorReading(too_large()));
+        let request = self.agent.get(url).config().https_only(secure).timeout_global(Some(time)).build();
+        let mut response = request
+            .call()
+            .map_err(|error| FomUrlError::CouldNotOpen(opening_failure(&error, self.timeout)))?;
+        if response.body().content_length().is_some_and(|length| length > limit) {
+            return Err(FomUrlError::ErrorReading(size_exceeded(limit)));
         }
-        response.body_mut().with_config().limit(MAX_MODULE_SIZE).read_to_vec().map_err(|error| {
+        response.body_mut().with_config().limit(limit).read_to_vec().map_err(|error| {
             FomUrlError::ErrorReading(match error {
-                ureq::Error::BodyExceedsLimit(_) => too_large(),
-                ureq::Error::Timeout(_) => format!("the download did not end within {timeout:?}"),
-                error => error.to_string(),
+                ureq::Error::BodyExceedsLimit(_) => size_exceeded(limit),
+                ureq::Error::Timeout(_) => {
+                    format!("the download did not end within the time limit of the call ({:?})", self.timeout)
+                }
+                ureq::Error::Io(error) => format!("the download failed: {}", error.kind()),
+                _ => "the download failed".to_owned(),
             })
         })
     }
 }
 
-/// The HTTP client of a reader: no proxy, no pooled connection, the time limit over the whole request,
-/// a bounded number of redirections, rustls with `ring` and the given roots or the system's.
-fn agent(timeout: Duration, roots: Option<&Arc<Vec<Certificate<'static>>>>) -> ureq::Agent {
+/// Why a request got no answer to read, in fixed words: never the text of the error, which may quote
+/// what the server sent (a header, a name in its certificate).
+fn opening_failure(error: &ureq::Error, timeout: Duration) -> String {
+    use ureq::Error as E;
+    match error {
+        E::StatusCode(status) => format!("the server answered with the HTTP status {status}"),
+        E::Timeout(_) => format!("no answer within the time limit of the call ({timeout:?})"),
+        E::TooManyRedirects => format!("more than {} redirections", FomUrlReader::MAX_REDIRECTS),
+        E::RequireHttpsOnly(_) => "a redirection leads from https to http".to_owned(),
+        E::HostNotFound => "the host of the URL is not found".to_owned(),
+        // The TLS layer reports its errors through the I/O of the connection.
+        E::Io(error) => match error.get_ref().and_then(|inner| inner.downcast_ref::<rustls::Error>()) {
+            Some(tls) => tls_failure(tls),
+            None => format!("the connection failed: {}", error.kind()),
+        },
+        E::ConnectionFailed => "the connection failed".to_owned(),
+        E::Rustls(tls) => tls_failure(tls),
+        E::Tls(_) | E::Pem(_) | E::TlsRequired => "the TLS connection with the server failed".to_owned(),
+        E::BadUri(_) | E::Http(_) => "the URL, or the location of a redirection, is malformed".to_owned(),
+        E::LargeResponseHeader(..) => "the head of the answer of the server is too large".to_owned(),
+        E::RedirectFailed => "a redirection cannot be followed".to_owned(),
+        _ => "the answer of the server cannot be used".to_owned(),
+    }
+}
+
+/// Why a TLS connection failed, in fixed words: a certificate error would quote the names the server
+/// presented.
+fn tls_failure(error: &rustls::Error) -> String {
+    match error {
+        rustls::Error::InvalidCertificate(_) => {
+            "the certificate of the server is not trusted, or not valid for its name".to_owned()
+        }
+        _ => "the TLS connection with the server failed".to_owned(),
+    }
+}
+
+/// The HTTP client of a reader: no proxy, no pooled connection, a bounded number of redirections, rustls
+/// with `ring` and the given roots or the system's. The time limit is given to each request.
+fn agent(roots: Option<&Arc<Vec<Certificate<'static>>>>) -> ureq::Agent {
     let roots = match roots {
         Some(roots) => RootCerts::Specific(Arc::clone(roots)),
         None => RootCerts::PlatformVerifier,
@@ -377,8 +715,8 @@ fn agent(timeout: Duration, roots: Option<&Arc<Vec<Certificate<'static>>>>) -> u
         .build();
     let config = ureq::Agent::config_builder()
         .tls_config(tls)
+        // The proxy settings of the environment are not followed.
         .proxy(None)
-        .timeout_global(Some(timeout))
         .max_redirects(FomUrlReader::MAX_REDIRECTS)
         .max_redirects_will_error(true)
         .max_idle_connections(0)
@@ -390,6 +728,18 @@ fn agent(timeout: Duration, roots: Option<&Arc<Vec<Certificate<'static>>>>) -> u
 
 fn too_large() -> String {
     format!("the module is larger than {MAX_MODULE_SIZE} bytes")
+}
+
+/// The reason for content beyond `limit` bytes: the limit of one module, or of the invocation.
+fn size_exceeded(limit: u64) -> String {
+    if limit >= MAX_MODULE_SIZE {
+        too_large()
+    } else {
+        format!(
+            "the modules named by URL in one call are larger than {} bytes together",
+            FomUrlReader::MAX_CALL_SIZE
+        )
+    }
 }
 
 /// What a URL names.
@@ -447,6 +797,12 @@ fn file_path(rest: &str) -> Result<PathBuf, String> {
         return Err("the file URL has no path".to_owned());
     }
     let decoded = percent_decode(path)?;
+    // A network path (`file:////host/share`, `file:\\host\share`, `\\?\UNC\...`) would have the host
+    // of the RTI reach another one, with its credentials on Windows.
+    let separator = |byte: u8| byte == b'/' || byte == b'\\';
+    if decoded.len() >= 2 && decoded.bytes().take(2).all(separator) {
+        return Err("the file URL names a network path, which the RTI does not read".to_owned());
+    }
     // On Windows the path of `file:///C:/foms/R.xml` is `C:/foms/R.xml` (RFC 8089, Appendix E.2).
     if cfg!(windows) {
         let bytes = decoded.as_bytes();
@@ -478,14 +834,23 @@ fn percent_decode(text: &str) -> Result<String, String> {
     String::from_utf8(decoded).map_err(|_| "the URL path is not UTF-8 after decoding".to_owned())
 }
 
-/// Reads a regular file. `confined`: the file was found through a directory policy, and everything that
-/// fails before a regular file of the directory is open is the refusal of the policy, so that an absolute
-/// path to the directory, a subdirectory or a file the RTI cannot open does not confirm a guessed path.
+/// Reads a regular file of at most `limit` bytes before `deadline`. `confined`: the file was found through
+/// a directory policy, and everything that fails before a regular file of the directory is open is the
+/// refusal of the policy, so that an absolute path to the directory, a subdirectory or a file the RTI
+/// cannot open does not confirm a guessed path.
 ///
 /// Only a regular file is read (*inferred*: 4.5.5 and 4.11.5 name the exceptions, not what a designator
-/// may name). A named pipe or a device is refused before it is opened, since opening a pipe waits for a
-/// writer and reading a device need not end.
-fn read_file(path: &Path, confined: bool) -> Result<Vec<u8>, FomUrlError> {
+/// may name). A named pipe or a device is refused: opening a pipe would wait for a writer (it is opened
+/// without waiting, in case the file was replaced by one after it was examined) and reading a device need
+/// not end. A file system that does not answer at all is beyond what a thread can interrupt: the waiter of
+/// the invocation gives the reading up at its time limit.
+fn read_file(
+    path: &Path,
+    confined: bool,
+    limit: u64,
+    deadline: Instant,
+    timeout: Duration,
+) -> Result<Vec<u8>, FomUrlError> {
     let refusal = || FomUrlError::CouldNotOpen(FomUrlPolicy::REFUSAL.to_owned());
     let cannot_open = |error: std::io::Error| {
         if confined { refusal() } else { FomUrlError::CouldNotOpen(error.to_string()) }
@@ -496,22 +861,41 @@ fn read_file(path: &Path, confined: bool) -> Result<Vec<u8>, FomUrlError> {
     if !metadata.is_file() {
         return Err(not_regular());
     }
-    let file = std::fs::File::open(path).map_err(cannot_open)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let mut file = options.open(path).map_err(cannot_open)?;
     // The path may have changed since it was examined: what was opened is examined again.
     let opened = match file.metadata() {
         Ok(metadata) if metadata.is_file() => metadata,
         _ => return Err(not_regular()),
     };
-    // Said without reading it, when the file says so; the read below holds in any case.
-    if opened.len() > MAX_MODULE_SIZE {
-        return Err(FomUrlError::ErrorReading(too_large()));
+    // Said without reading it, when the file says so; the reading below holds in any case.
+    if opened.len() > limit {
+        return Err(FomUrlError::ErrorReading(size_exceeded(limit)));
     }
     let mut content = Vec::new();
-    file.take(MAX_MODULE_SIZE + 1)
-        .read_to_end(&mut content)
-        .map_err(|error| FomUrlError::ErrorReading(error.to_string()))?;
-    if content.len() as u64 > MAX_MODULE_SIZE {
-        return Err(FomUrlError::ErrorReading(too_large()));
+    let mut chunk = vec![0_u8; 1024 * 1024];
+    loop {
+        if Instant::now() >= deadline {
+            return Err(FomUrlError::ErrorReading(format!(
+                "the reading did not end within the time limit of the call ({timeout:?})"
+            )));
+        }
+        let read = match file.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(FomUrlError::ErrorReading(error.to_string())),
+        };
+        if content.len() as u64 + read as u64 > limit {
+            return Err(FomUrlError::ErrorReading(size_exceeded(limit)));
+        }
+        content.extend_from_slice(&chunk[..read]);
     }
     Ok(content)
 }
@@ -624,8 +1008,8 @@ mod tests {
             String::new(),
         ] {
             assert_eq!(
-                refused.read(&url),
-                Err(FomUrlError::CouldNotOpen(FomUrlPolicy::REFUSAL.to_owned())),
+                refused.read_all([url.clone()]).get(&url),
+                Some(&Err(FomUrlError::CouldNotOpen(FomUrlPolicy::REFUSAL.to_owned()))),
                 "{url}"
             );
         }
@@ -664,5 +1048,164 @@ mod tests {
         let unusable = reader.with_root_certificates(garbage).unwrap_err();
         assert!(unusable.to_string().contains("certificate 1 cannot be used"), "{unusable}");
         assert_eq!(FomUrlReader::default().with_timeout(Duration::ZERO).timeout(), Duration::from_millis(1));
+        // Never beyond an hour: a larger limit would overflow the clock of the HTTP client.
+        assert_eq!(FomUrlReader::default().with_timeout(Duration::MAX).timeout(), FomUrlReader::MAX_TIMEOUT);
+    }
+
+    /// A network path is not read, whatever its spelling, also where the host is empty.
+    #[test]
+    fn network_paths_are_refused() {
+        for url in [
+            "file:////server/share/R.xml",
+            "file://///server/share/R.xml",
+            "file:\\\\server\\share\\R.xml",
+            "file:%5C%5Cserver%5Cshare%5CR.xml",
+            "file:/%2Fserver/share/R.xml",
+            "file:\\\\?\\UNC\\server\\share\\R.xml",
+            "file://localhost//server/share/R.xml",
+        ] {
+            assert_eq!(
+                file(url),
+                Err("the file URL names a network path, which the RTI does not read".to_owned()),
+                "{url}"
+            );
+        }
+        assert!(file("file://server/share/R.xml").unwrap_err().contains("names the host 'server'"));
+        assert_eq!(file("file:///srv/R.xml").as_deref(), Ok("/srv/R.xml"));
+    }
+
+    /// A directory of its own in the temporary directory of the system, removed on drop.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Scratch {
+            let path =
+                std::env::temp_dir().join(format!("microrti-fom-reader-{}-{name}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Scratch(path)
+        }
+
+        fn file(&self, name: &str, size: u64) -> String {
+            let path = self.0.join(name);
+            std::fs::File::create(&path).unwrap().set_len(size).unwrap();
+            format!("file://{}", path.display())
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// One invocation reads at most `MAX_URLS` distinct URLs and `MAX_CALL_SIZE` bytes in all: memory
+    /// stays bounded whatever the federate names. Here 70 spellings of the same file of 40 MiB.
+    #[cfg(unix)]
+    #[test]
+    fn one_call_reads_a_bounded_number_of_urls_and_bytes() {
+        let scratch = Scratch::new("limits");
+        let big = scratch.file("big.bin", 40 * 1024 * 1024);
+        let spellings: Vec<String> =
+            (0..70).map(|n| big.replacen("big.bin", &format!("{}big.bin", "./".repeat(n)), 1)).collect();
+        let read = FomUrlReader::default().read_all(spellings.clone());
+        assert_eq!(read.len(), 70, "each spelling once");
+        let outcome = |url: &str| read.get(url).unwrap().clone();
+        assert_eq!(outcome(&spellings[0]).map(|content| content.len()), Ok(40 * 1024 * 1024));
+        let together = format!(
+            "the modules named by URL in one call are larger than {} bytes together",
+            FomUrlReader::MAX_CALL_SIZE
+        );
+        for url in &spellings[1..FomUrlReader::MAX_URLS] {
+            assert_eq!(outcome(url), Err(FomUrlError::ErrorReading(together.clone())), "{url}");
+        }
+        let too_many = format!(
+            "more than {} modules named by URL in one call: this one is not read",
+            FomUrlReader::MAX_URLS
+        );
+        for url in &spellings[FomUrlReader::MAX_URLS..] {
+            assert_eq!(outcome(url), Err(FomUrlError::CouldNotOpen(too_many.clone())), "{url}");
+        }
+        let bytes: usize = read.iter().filter_map(|(_, read)| read.as_ref().ok()).map(Vec::len).sum();
+        assert!(bytes as u64 <= FomUrlReader::MAX_CALL_SIZE, "{bytes}");
+        // Two files that fit alone and not together.
+        let first = scratch.file("first.bin", 40 * 1024 * 1024);
+        let second = scratch.file("second.bin", 30 * 1024 * 1024);
+        let read = FomUrlReader::default().read_all([first.clone(), second.clone()]);
+        assert!(read.get(&first).unwrap().is_ok());
+        assert_eq!(read.get(&second), Some(&Err(FomUrlError::ErrorReading(together))));
+    }
+
+    /// The time limit is one for the whole invocation, the wait for a reader included: an invocation
+    /// that waited longer than its limit reads nothing.
+    #[test]
+    fn the_time_limit_is_one_for_the_invocation() {
+        let scratch = Scratch::new("deadline");
+        let small = scratch.file("small.xml", 10);
+        let reader = FomUrlReader::default().with_timeout(Duration::from_millis(20));
+        let pending = reader.start([small.clone()]);
+        assert!(pending.deadline() <= Instant::now() + Duration::from_millis(20));
+        assert_eq!(pending.urls(), std::slice::from_ref(&small));
+        let read = pending.wait();
+        // Read at once, or found past its limit by a busy machine: never anything else.
+        match read.get(&small).unwrap() {
+            Ok(content) => assert_eq!(content.len(), 10),
+            Err(FomUrlError::CouldNotOpen(reason)) => assert!(reason.contains("ran out"), "{reason}"),
+            Err(other) => panic!("{other:?}"),
+        }
+        // Given up: every URL could not be opened within the limit.
+        let given_up = reader.start([small.clone(), "http://127.0.0.1:9/R.xml".to_owned()]).give_up();
+        for (_, read) in given_up.iter() {
+            let reason = "the modules named by URL were not read within the time limit of the call (20ms)";
+            assert_eq!(read, &Err(FomUrlError::CouldNotOpen(reason.to_owned())));
+        }
+    }
+
+    /// Reading a file counts in the time limit of the invocation.
+    #[cfg(unix)]
+    #[test]
+    fn reading_a_file_ends_at_the_time_limit() {
+        let scratch = Scratch::new("file-deadline");
+        let url = scratch.file("module.xml", 10);
+        let path = PathBuf::from(url.trim_start_matches("file://"));
+        let late = read_file(&path, false, MAX_MODULE_SIZE, Instant::now(), Duration::from_millis(5));
+        let reason = "the reading did not end within the time limit of the call (5ms)";
+        assert_eq!(late, Err(FomUrlError::ErrorReading(reason.to_owned())));
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let read = read_file(&path, false, MAX_MODULE_SIZE, deadline, Duration::from_secs(60));
+        assert_eq!(read.map(|content| content.len()), Ok(10));
+    }
+
+    /// The reasons of a failed request are fixed words: never the text of the error.
+    #[test]
+    fn the_reasons_of_a_failed_request_quote_nothing() {
+        let timeout = Duration::from_secs(1);
+        let quoted = "http://exa mple.invalid/?token=SECRET";
+        for error in [
+            ureq::Error::BadUri(quoted.to_owned()),
+            ureq::Error::Tls("SECRET"),
+            ureq::Error::ConnectProxyFailed(quoted.to_owned()),
+            ureq::Error::RequireHttpsOnly(quoted.to_owned()),
+            ureq::Error::Other(Box::new(std::io::Error::other("SECRET"))),
+            ureq::Error::Io(std::io::Error::other("SECRET")),
+            ureq::Error::Rustls(rustls::Error::General("SECRET".to_owned())),
+            ureq::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                rustls::Error::General("SECRET".to_owned()),
+            )),
+        ] {
+            let reason = opening_failure(&error, timeout);
+            assert!(!reason.contains("SECRET") && !reason.contains("exa mple"), "{error:?}: {reason}");
+        }
+        assert_eq!(
+            opening_failure(&ureq::Error::StatusCode(404), timeout),
+            "the server answered with the HTTP status 404"
+        );
+        let name = rustls::Error::InvalidCertificate(rustls::CertificateError::NotValidForName);
+        let wrapped = ureq::Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, name));
+        assert_eq!(
+            opening_failure(&wrapped, timeout),
+            "the certificate of the server is not trusted, or not valid for its name"
+        );
     }
 }

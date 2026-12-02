@@ -80,4 +80,6 @@ pub use error::FedProError;
 pub use frame::{Frame, FrameError, Message, MessageType, NewSessionStatus, ResumeStatus};
 pub use history::{HistoryBuffer, HistoryError};
 pub use seq::{SequenceCounter, SequenceNumber};
-pub use server::{CallbackSender, CloseReason, LossCause, RtiService, Server, ServerHandle, SessionId};
+pub use server::{
+    CallOutcome, CallbackSender, CloseReason, LossCause, RtiService, Server, ServerHandle, SessionId,
+};

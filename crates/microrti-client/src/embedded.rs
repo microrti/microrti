@@ -23,8 +23,9 @@
 //! The FOM modules and MIMs that federates name by URL ([`FomModule::url`](crate::FomModule::url),
 //! 12.13.3.3 a) 1)) are read by a [`FomUrlReader`], as the `microrti` server reads them: by default every
 //! `file:`, `http:` and `https:` URL ([`FomUrlPolicy::unrestricted`]); [`EmbeddedRti::set_fom_url_policy`]
-//! restricts it to none or to the files of one directory. A module is read on the thread of the federate
-//! that names it, without the lock of the RTI: a slow download holds that federate only.
+//! restricts it to none or to the files of one directory. A module is read by a thread of the reader,
+//! with its limits (calls read for at once, URLs, bytes and one time limit per call), while the federate
+//! that names it waits without the lock of the RTI: the other federates go on.
 
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};

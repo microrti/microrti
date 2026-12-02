@@ -914,6 +914,7 @@ dependencies = [
 name = "microrti-fom"
 version = "0.4.1"
 dependencies = [
+ "libc",
  "microrti-core",
  "postcard",
  "roxmltree",

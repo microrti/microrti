@@ -112,8 +112,9 @@ struct Options {
     save_directory: Option<PathBuf>,
 
     /// Which FOM modules and MIMs that federates name by URL the RTI reads: all (every file:, http: and
-    /// https: URL, wherever it leads) or none (federates send their content). Restrict it when federates
-    /// outside a trusted network can reach the RTI [default: all]
+    /// https: URL, wherever it leads; the proxy settings of the environment are not followed) or none
+    /// (federates send their content). Restrict it when federates outside a trusted network can reach
+    /// the RTI [default: all]
     #[arg(long, global = true, value_name = "all|none", conflicts_with = "fom_url_directory")]
     fom_urls: Option<String>,
 
@@ -123,8 +124,8 @@ struct Options {
     #[arg(long, global = true, value_name = "DIRECTORY")]
     fom_url_directory: Option<PathBuf>,
 
-    /// Longest time one FOM module named by an http: or https: URL may take, connection and download
-    /// [default: 30]
+    /// Longest time the FOM modules one call names by URL may take, all of them together: the wait for
+    /// a reader, the files, the connections and the downloads; at most 3600 [default: 30]
     #[arg(long, global = true, value_name = "SECONDS")]
     fom_url_timeout: Option<f64>,
 

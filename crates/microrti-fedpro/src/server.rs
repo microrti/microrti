@@ -10,6 +10,12 @@
 //! with each other. The cost is one hand-over to a pool thread per call; callback responses that are
 //! waiting when a hand-over starts go with it instead of taking one each.
 //!
+//! A call that has to wait for something outside the RTI ([`RtiService::begin_call`] answers
+//! [`CallOutcome::Pending`]) gives its pool thread back: the session awaits the future, the events of the
+//! session that follow wait with it, and the federate keeps its heartbeats. When the session ends first,
+//! or its federate asks to terminate it, the future is dropped: the call is abandoned, answered with
+//! `RTIinternalError` when the federate still waits for the termination.
+//!
 //! # Ordering of what a session sends
 //!
 //! Callback requests pushed through a [`CallbackSender`] are sent in the order they were pushed. Callback
@@ -33,7 +39,9 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
+use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -160,12 +168,37 @@ impl CallbackSender {
     }
 }
 
+/// The response to a call, now or later: see [`RtiService::begin_call`].
+pub enum CallOutcome {
+    /// The response.
+    Ready(CallResponse),
+    /// The response is what the future gives. The session awaits it without holding a thread, and drops
+    /// it when the session ends first or its federate asks to terminate it: the call is then abandoned.
+    Pending(Pin<Box<dyn Future<Output = CallResponse> + Send>>),
+}
+
+impl fmt::Debug for CallOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CallOutcome::Ready(response) => f.debug_tuple("Ready").field(response).finish(),
+            CallOutcome::Pending(_) => f.write_str("Pending"),
+        }
+    }
+}
+
 /// What the RTI does with the sessions and their calls. Implemented by the server on top of the engine.
 pub trait RtiService: Send + Sync + 'static {
     /// A session was established; `callbacks` pushes callback requests to this federate at any time.
     fn session_opened(&self, session: SessionId, callbacks: CallbackSender);
     /// One HLA call. Calls of one session arrive in order, one at a time; different sessions concurrently.
     fn call(&self, session: SessionId, request: CallRequest) -> CallResponse;
+    /// One HLA call that may have to wait for something outside the RTI before it can be executed (the
+    /// server reads the FOM modules a call names by URL). It runs on the blocking pool like
+    /// [`RtiService::call`] and must not wait itself: it gives [`CallOutcome::Pending`] instead, which
+    /// the session awaits without a thread. The default executes [`RtiService::call`].
+    fn begin_call(&self, session: SessionId, request: CallRequest) -> CallOutcome {
+        CallOutcome::Ready(self.call(session, request))
+    }
     /// The federate answered a callback request. `callback` tells which one: the position of the request
     /// among all those pushed through the [`CallbackSender`] of the session, from zero, in the order
     /// they were pushed (a request that could not be sent keeps its position).
@@ -546,10 +579,12 @@ enum ServiceEvent {
     Closed(CloseReason),
 }
 
-/// What is running on the blocking pool.
+/// What is running on the blocking pool, or awaited.
 #[derive(Clone, Copy)]
 enum InFlight {
     Call(SequenceNumber),
+    /// A call whose response the session awaits ([`CallOutcome::Pending`]).
+    Waiting(SequenceNumber),
     Notification,
     Closed,
 }
@@ -557,6 +592,7 @@ enum InFlight {
 enum ServiceOutput {
     Done,
     CallResponse(CallResponse),
+    Pending(Pin<Box<dyn Future<Output = CallResponse> + Send>>),
 }
 
 /// The state machine of one session (Figures 31 to 33).
@@ -740,9 +776,10 @@ impl Session {
                     service.session_opened(id, callbacks);
                     ServiceOutput::Done
                 }
-                Some(ServiceEvent::Call { request, .. }) => {
-                    ServiceOutput::CallResponse(service.call(id, request))
-                }
+                Some(ServiceEvent::Call { request, .. }) => match service.begin_call(id, request) {
+                    CallOutcome::Ready(response) => ServiceOutput::CallResponse(response),
+                    CallOutcome::Pending(future) => ServiceOutput::Pending(future),
+                },
                 Some(ServiceEvent::Refused { response, .. }) => ServiceOutput::CallResponse(response),
                 Some(ServiceEvent::CallbackResponse(callback, response)) => {
                     service.callback_response(id, callback, response);
@@ -765,22 +802,42 @@ impl Session {
         match kind {
             InFlight::Closed => self.finished = true,
             InFlight::Notification => self.drain_callbacks(),
-            InFlight::Call(request_number) => {
+            InFlight::Call(request_number) | InFlight::Waiting(request_number) => {
                 let response = match result {
                     Ok(ServiceOutput::CallResponse(response)) => response,
+                    Ok(ServiceOutput::Pending(future)) => {
+                        if self.ended {
+                            return;
+                        }
+                        if self.terminating {
+                            self.answer(request_number, &abandoned());
+                            return;
+                        }
+                        // Awaited without a thread; the next events of the session wait for it.
+                        let task = tokio::spawn(async move { ServiceOutput::CallResponse(future.await) });
+                        self.in_flight = Some((InFlight::Waiting(request_number), task));
+                        return;
+                    }
+                    Err(error) if error.is_cancelled() => abandoned(),
                     Ok(ServiceOutput::Done) | Err(_) => {
                         internal_error("the RTI failed to execute the service")
                     }
                 };
-                if !self.ended {
-                    // 12.13.4.6 b) 3: the response names the sequence number of the request.
-                    if self.send_hla(Message::call_response(request_number, &response)).is_none() {
-                        let fallback = internal_error("the response is too large to be sent");
-                        self.send_hla(Message::call_response(request_number, &fallback));
-                    }
-                }
+                self.answer(request_number, &response);
                 self.drain_callbacks();
             }
+        }
+    }
+
+    /// Sends the response to a call, unless the session has ended.
+    fn answer(&mut self, request_number: SequenceNumber, response: &CallResponse) {
+        if self.ended {
+            return;
+        }
+        // 12.13.4.6 b) 3: the response names the sequence number of the request.
+        if self.send_hla(Message::call_response(request_number, response)).is_none() {
+            let fallback = internal_error("the response is too large to be sent");
+            self.send_hla(Message::call_response(request_number, &fallback));
         }
     }
 
@@ -904,8 +961,18 @@ impl Session {
             Message::Heartbeat => {
                 self.send_control(Message::HeartbeatResponse { in_response_to: sequence_number.get() });
             }
-            // Figure 31, TERMINATE: confirmed once the calls received before it are answered.
-            Message::TerminateSession => self.terminating = true,
+            // Figure 31, TERMINATE: confirmed once the calls received before it are answered; a call that
+            // waits for something outside the RTI is abandoned and answered at once.
+            Message::TerminateSession => {
+                self.terminating = true;
+                if let Some((InFlight::Waiting(request_number), _)) = &self.in_flight {
+                    let request_number = *request_number;
+                    if let Some((_, task)) = self.in_flight.take() {
+                        task.abort();
+                    }
+                    self.answer(request_number, &abandoned());
+                }
+            }
             _ => return Err(format!("{message_type} is not allowed in an established session")),
         }
         Ok(())
@@ -971,6 +1038,12 @@ impl Session {
         }
         self.context.shared.remove(self.id);
         self.ended = true;
+        // A call that waits for something outside the RTI is abandoned: the end does not wait for it.
+        if matches!(self.in_flight, Some((InFlight::Waiting(_), _)))
+            && let Some((_, task)) = self.in_flight.take()
+        {
+            task.abort();
+        }
         self.service_queue.clear();
         self.service_queue.push_back(ServiceEvent::Closed(reason));
     }
@@ -1055,6 +1128,11 @@ fn callback_failure(exception_name: &str, details: &str) -> CallbackResponse {
     use microrti_proto::callback_response::CallbackResponse as Alternative;
     let exception = ExceptionData { exception_name: exception_name.to_owned(), details: details.to_owned() };
     CallbackResponse { callback_response: Some(Alternative::CallbackFailed(exception)) }
+}
+
+/// The response to a call abandoned because its session ends.
+fn abandoned() -> CallResponse {
+    internal_error("the call was abandoned: the session ends before it could be executed")
 }
 
 fn internal_error(details: &str) -> CallResponse {

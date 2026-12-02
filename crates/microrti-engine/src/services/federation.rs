@@ -6,6 +6,8 @@
 use microrti_core::{ExceptionKind, RtiError, RtiResult, TimeKind};
 use microrti_fom::FomUrlContents;
 use microrti_fom::{Fdd, FomError, ModuleRole, STANDARD_MIM_DESIGNATOR, parse_module};
+
+use crate::federation::fom::ModuleFailure;
 use microrti_proto::call_request::CallRequest as Req;
 use microrti_proto::callback_request::CallbackRequest as Callback;
 use microrti_proto::*;
@@ -247,7 +249,10 @@ fn create(
     check_create(ctx.rti, ctx.conn_id(), name)?;
     let mut fdd = match mim {
         None => Fdd::with_standard_mim(),
-        Some(module) => user_mim(&module.unwrap_or_default(), ctx.rti.fom_url_contents())?,
+        Some(module) => {
+            let fdd = user_mim(&module.unwrap_or_default(), ctx.rti.fom_url_contents());
+            fdd.map_err(|failure| ctx.rti.module_failure(failure))?
+        }
     };
     if modules.is_empty() {
         return Err(RtiError::new(
@@ -255,8 +260,10 @@ fn create(
             "no FOM module was supplied: at least one is required to create a federation execution",
         ));
     }
-    let parsed = fom::load_fom_modules(&modules, ctx.rti.fom_url_contents())?;
-    fdd.merge(&parsed)?;
+    let parsed = fom::load_fom_modules(&modules, ctx.rti.fom_url_contents())
+        .map_err(|failure| ctx.rti.module_failure(failure))?;
+    // A conflict may quote a module read by URL: concealed whenever one of them takes part.
+    fdd.merge(&parsed).map_err(|error| merge_failure(ctx, error, &modules))?;
     // 4.5.1 d): without a logical time implementation the federation execution uses HLAfloat64Time.
     // The C++ API of the standard has no "not provided": its default argument is the empty string, and
     // a federate library sends it as it is. An empty name therefore means that none was provided.
@@ -285,16 +292,27 @@ fn create(
 /// Builds the FDD from a user-supplied MIM (4.5), with the precedence of 4.5.5 among the MIM
 /// exceptions: could not open, error reading, invalid, and last the designator that is reserved for the
 /// standard MIM. For that order a MIM with the reserved designator is validated under another one.
-fn user_mim(module: &FomModule, contents: &FomUrlContents) -> RtiResult<Fdd> {
-    let source = fom::resolve(module, ModuleRole::Mim, contents)?;
-    let reserved = source.designator == STANDARD_MIM_DESIGNATOR;
-    let designator = if reserved { "user-supplied MIM" } else { source.designator.as_str() };
-    let parsed = parse_module(designator, &source.content).map_err(FomError::into_mim)?;
-    let fdd = Fdd::with_mim(parsed)?;
+fn user_mim(module: &FomModule, contents: &FomUrlContents) -> Result<Fdd, ModuleFailure> {
+    let mut reserved = false;
+    let (parsed, from_url) = fom::load(module, ModuleRole::Mim, contents, |designator, content| {
+        reserved = designator == STANDARD_MIM_DESIGNATOR;
+        let designator = if reserved { "user-supplied MIM" } else { designator };
+        parse_module(designator, content).map_err(FomError::into_mim)
+    })?;
+    let fdd = Fdd::with_mim(parsed).map_err(|error| match from_url {
+        true => fom::conceal(error),
+        false => error.into(),
+    })?;
     if reserved {
         return Err(FomError::DesignatorIsHlaStandardMim.into());
     }
     Ok(fdd)
+}
+
+/// The error of a merge, concealed when a module of the invocation was read by URL.
+fn merge_failure(ctx: &mut Ctx<'_>, error: FomError, modules: &[FomModule]) -> RtiError {
+    let failure = if fom::names_a_url(modules) { fom::conceal(error) } else { error.into() };
+    ctx.rti.module_failure(failure)
 }
 
 /// The checks of Create Federation Execution that come before its MIM and its FOM modules, in the
@@ -565,7 +583,8 @@ fn join(
 ) -> RtiResult<JoinResult> {
     let federate_name = federate_name.filter(|name| !name.is_empty());
     check_join(ctx.rti, ctx.conn_id(), &federation_name, federate_name.as_deref(), &federate_type)?;
-    let parsed = fom::load_fom_modules(&modules, ctx.rti.fom_url_contents())?;
+    let parsed = fom::load_fom_modules(&modules, ctx.rti.fom_url_contents())
+        .map_err(|failure| ctx.rti.module_failure(failure))?;
     let conn = ctx.conn_id();
     let origin = ctx.connection()?.origin().clone();
     let Some(federation) = ctx.rti.federation_mut(&federation_name) else {
@@ -577,8 +596,10 @@ fn join(
         None
     } else {
         let mut fdd = federation.fdd().clone();
-        fdd.merge(&parsed)?;
-        Some(fdd)
+        match fdd.merge(&parsed) {
+            Ok(_) => Some(fdd),
+            Err(error) => return Err(merge_failure(ctx, error, &modules)),
+        }
     };
     if let Some(name) = &federate_name {
         federation.check_federate_name_free(name)?;

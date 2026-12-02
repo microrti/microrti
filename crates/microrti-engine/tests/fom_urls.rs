@@ -298,3 +298,129 @@ fn executions_of(conn: &TestConn) -> Vec<String> {
     let set = report.report.expect("the list of federation executions");
     set.federation_execution_information.into_iter().map(|info| info.federation_execution_name).collect()
 }
+
+// ---------------------------------------------------------------------------------------------------
+// what a module read by URL shows
+
+/// The UTF-16BE octets of a text, as an HLAunicodeString holds them.
+fn utf16(text: &str) -> Vec<u8> {
+    text.encode_utf16().flat_map(u16::to_be_bytes).collect()
+}
+
+fn holds(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|window| window == needle)
+}
+
+/// A module read by URL may be a file of the host of the RTI or the answer of a server of its network,
+/// which the federate cannot read itself: the exception says what is wrong and where, never with a name,
+/// a value or a text of the document; the full message is for the host (`Rti::fom_url_detail`). The same
+/// documents sent by content keep their detailed messages: they quote the federate's own text.
+#[test]
+fn a_module_read_by_url_is_quoted_in_no_exception() {
+    let rti = TestRti::new();
+    let conn = rti.connect();
+    let secret_value = VEHICLE_FOM.replacen(
+        "<transportation>HLAbestEffort</transportation>",
+        "<transportation>SECRET-TRANSPORT</transportation>",
+        1,
+    );
+    assert_ne!(secret_value, VEHICLE_FOM, "the module has the text replaced");
+    let conflicting = VEHICLE_FOM.replacen("HLAbestEffort", "HLAreliable", 1);
+    let cases: Vec<(&str, Vec<u8>, ExceptionKind, &str)> = vec![
+        (
+            "http://h/config.xml",
+            b"<secretConfig password=\"SECRET-PASS\"/>".to_vec(),
+            ExceptionKind::InvalidFOM,
+            "",
+        ),
+        (
+            "http://h/tag.xml",
+            b"<a>\n<SECRET-TAG></a>".to_vec(),
+            ExceptionKind::ErrorReadingFOM,
+            " at line 2, column",
+        ),
+        (
+            "http://h/encoding.xml",
+            b"<?xml version=\"1.0\" encoding=\"SECRET-ENCODING\"?><a/>".to_vec(),
+            ExceptionKind::ErrorReadingFOM,
+            "its characters cannot be decoded",
+        ),
+        (
+            "http://h/entity.xml",
+            b"<a>&SECRET-ENTITY;</a>".to_vec(),
+            ExceptionKind::ErrorReadingFOM,
+            " at line 1",
+        ),
+        ("http://h/bytes.xml", b"<a>SECRET\xff</a>".to_vec(), ExceptionKind::ErrorReadingFOM, " at byte 9"),
+        ("http://h/value.xml", secret_value.clone().into_bytes(), ExceptionKind::InconsistentFOM, ""),
+    ];
+    for (url, content, kind, position) in &cases {
+        let read: FomUrlContents = [(*url, Ok(content.clone()))].into_iter().collect();
+        let error = conn.call_with_urls(create("F", url_module(url)), read).unwrap_err();
+        assert_eq!(error.kind, *kind, "{url}: {error}");
+        assert!(!error.message.contains("SECRET") && !error.message.contains("secret"), "{url}: {error}");
+        assert!(error.message.contains(position), "{url}: {error}");
+        assert!(error.message.contains("the RTI quotes nothing of a module it read by URL"), "{error}");
+        let detail = rti.with_rti(|rti| rti.fom_url_detail().map(str::to_owned)).expect("the detail");
+        // Sent by content, the same document has the detailed message, which the host got.
+        let error = conn.call_err(create("F", file_module("own.xml", content)));
+        assert_eq!(error.kind, *kind);
+        assert_eq!(error.message, detail.replace(url, "own.xml"), "{url}");
+        assert_eq!(rti.with_rti(|rti| rti.fom_url_detail().map(str::to_owned)), None, "nothing concealed");
+    }
+
+    // A conflict between modules quotes nothing when one of them was read by URL, whichever is blamed.
+    let url = "http://h/conflicting.xml";
+    let conflict = || read(&[(url, Ok(conflicting.as_bytes()))]);
+    let error = conn.call_with_urls(create_set("F", [vehicle(), url_module(url)]), conflict()).unwrap_err();
+    assert_eq!(error.kind, ExceptionKind::InconsistentFOM);
+    assert!(!error.message.contains("Position") && !error.message.contains("HLAreliable"), "{error}");
+    let error = conn.call_err(create_set("F", [vehicle(), file_module("Conflicting.xml", &conflicting)]));
+    assert!(error.message.contains("Position"), "by content: {error}");
+    // The same with the current FDD, at Join.
+    conn.call_ok(create("Vehicles", vehicle()));
+    let guest = rti.connect();
+    let error = guest.call_with_urls(join_with("Vehicles", "G", [url_module(url)]), conflict()).unwrap_err();
+    assert_eq!(error.kind, ExceptionKind::InconsistentFOM);
+    assert!(!error.message.contains("Position") && !error.message.contains("HLAreliable"), "{error}");
+
+    // A MIM read by URL.
+    let mim = "http://h/mim.xml";
+    let contents = read(&[(mim, Ok(b"<secretConfig/>".as_slice()))]);
+    let error =
+        conn.call_with_urls(create_with_mim("M", [vehicle()], url_module(mim)), contents).unwrap_err();
+    assert_eq!(error.kind, ExceptionKind::InvalidMIM);
+    assert!(!error.message.contains("secretConfig"), "{error}");
+}
+
+/// The credentials a URL carries never show: neither in an exception nor in the designators the MOM
+/// gives every federate (the standard asks for the URL as supplied, 4.1.4.2, and is silent on
+/// credentials in it).
+#[test]
+fn the_credentials_of_a_url_show_nowhere() {
+    let rti = TestRti::new();
+    let conn = rti.connect();
+    let url = "https://user:SECRET-PASS@example.org/fom.xml";
+    let masked = "https://***@example.org/fom.xml";
+    let error = conn
+        .call_with_urls(create("F", url_module(url)), read(&[(url, cannot_open("refused"))]))
+        .unwrap_err();
+    assert_eq!(error.message, format!("could not open FOM module '{masked}': refused"));
+    let error = conn.expect_exception(create("F", url_module(url)), ExceptionKind::CouldNotOpenFOM);
+    assert!(!error.message.contains("SECRET") && error.message.contains(masked), "{error}");
+
+    conn.call_with_urls(create("F", url_module(url)), read(&[(url, Ok(VEHICLE_FOM.as_bytes()))])).unwrap();
+    let observer = rti.join("F", "Observer");
+    let class = observer.subscribe("HLAmanager.HLAfederation", &["HLAFOMmoduleDesignatorList"]);
+    let discovery: proto::DiscoverObjectInstance = observer.expect();
+    observer.call_ok(proto::RequestInstanceAttributeValueUpdateRequest {
+        object_instance: discovery.object_instance,
+        attributes: Some(observer.attribute_set(class, &["HLAFOMmoduleDesignatorList"])),
+        user_supplied_tag: Bytes::new(),
+    });
+    let update: proto::ReflectAttributeValues = observer.expect();
+    let values = attribute_values_of(update.attribute_values.as_ref().unwrap());
+    let list = values.values().next().expect("the designator list");
+    assert!(holds(list, &utf16(masked)), "{list:?}");
+    assert!(!holds(list, &utf16("SECRET")), "{list:?}");
+}

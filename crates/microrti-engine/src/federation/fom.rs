@@ -17,21 +17,97 @@
 //! Exceptions: no designator at all and a URL without content are `CouldNotOpen...`; an archive that is
 //! not a Zip archive or holds no file, and content beyond [`MAX_MODULE_SIZE`] are `ErrorReading...`.
 //! Everything about the document itself is decided by `microrti-fom`.
+//!
+//! A module read by URL may come from a file or a server the federate cannot read itself: its errors
+//! quote nothing of it ([`conceal`]): the exception says what is wrong and where (line and column), the
+//! full message goes to the host only (`Rti::fom_url_detail`). Its designator shows the URL without the
+//! credentials it may carry (`microrti_fom::mask_credentials`). A module sent by content keeps its
+//! detailed messages: they quote the federate's own text.
 
 use std::io::{Cursor, Read};
 
 use microrti_fom::{
-    FomError, FomModule, FomUrlContents, FomUrlError, MAX_MODULE_SIZE, ModuleRole, parse_module,
+    FomError, FomModule, FomUrlContents, FomUrlError, MAX_MODULE_SIZE, ModuleRole, mask_credentials,
+    parse_module,
 };
 use microrti_proto as proto;
 
 /// A module that was located: its designator and its raw content.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ModuleSource {
-    /// The designator: file name, name inside the archive, or URL as supplied.
+    /// The designator: file name, name inside the archive, or URL as supplied, without its credentials.
     pub(crate) designator: String,
     /// The document bytes.
     pub(crate) content: Vec<u8>,
+    /// The module was read by URL by the host: its errors quote nothing of it.
+    pub(crate) from_url: bool,
+}
+
+/// A module, or the modules of an invocation, that cannot be used: the error the federate gets, and the
+/// full message when that error was concealed.
+#[derive(Debug, PartialEq)]
+pub(crate) struct ModuleFailure {
+    pub(crate) error: FomError,
+    /// The message that quotes the module read by URL, for the host only.
+    pub(crate) detail: Option<String>,
+}
+
+impl From<FomError> for ModuleFailure {
+    fn from(error: FomError) -> ModuleFailure {
+        ModuleFailure { error, detail: None }
+    }
+}
+
+/// What the federate gets instead of an error about a module read by URL: the kind of the error and,
+/// for a document that cannot be read, where (line and column, or byte); never a name, a value or a text
+/// of the document, which may be a file of the host of the RTI or the answer of a server of its network.
+pub(crate) fn conceal(error: FomError) -> ModuleFailure {
+    const NOTE: &str = "the RTI quotes nothing of a module it read by URL";
+    let detail = Some(error.to_string());
+    let error = match error {
+        FomError::ErrorReading { role, designator, reason } => {
+            let nature = if reason.starts_with("not a well-formed XML document") {
+                "not a well-formed XML document"
+            } else if ["UTF", "encoding", "ASCII"].iter().any(|word| reason.contains(word)) {
+                "its characters cannot be decoded"
+            } else {
+                "it cannot be read as an XML document"
+            };
+            let reason = format!("{nature}{}; {NOTE}", position(&reason));
+            FomError::ErrorReading { role, designator, reason }
+        }
+        FomError::Invalid { role, designator, .. } => FomError::Invalid {
+            role,
+            designator,
+            path: "document".to_owned(),
+            reason: format!("not a compliant OMT module; {NOTE}"),
+        },
+        FomError::Inconsistent { designator, .. } => FomError::Inconsistent {
+            designator,
+            path: "module".to_owned(),
+            reason: format!(
+                "a definition conflicts with the current FDD or another module of the call; {NOTE}"
+            ),
+        },
+        other => return ModuleFailure { error: other, detail: None },
+    };
+    ModuleFailure { error, detail }
+}
+
+/// Where a reading error happened, from the end of its reason: ` at line L, column C` (`at L:C`), ` at
+/// byte N` (`at offset N`), or nothing.
+fn position(reason: &str) -> String {
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    let Some((_, tail)) = reason.rsplit_once(" at ") else { return String::new() };
+    if let Some(offset) = tail.strip_prefix("offset ")
+        && digits(offset)
+    {
+        return format!(" at byte {offset}");
+    }
+    match tail.split_once(':') {
+        Some((line, column)) if digits(line) && digits(column) => format!(" at line {line}, column {column}"),
+        _ => String::new(),
+    }
 }
 
 fn could_not_open(role: ModuleRole, designator: &str, reason: impl Into<String>) -> FomError {
@@ -57,16 +133,27 @@ pub(crate) fn resolve(
         None => {
             Err(could_not_open(role, "", "neither a file, nor a compressed module, nor a URL was supplied"))
         }
-        Some(Form::File(file)) => {
-            Ok(ModuleSource { designator: file.name.clone(), content: file.content.to_vec() })
-        }
+        Some(Form::File(file)) => Ok(ModuleSource {
+            designator: file.name.clone(),
+            content: file.content.to_vec(),
+            from_url: false,
+        }),
         Some(Form::CompressedModule(archive)) => unzip(archive, role),
-        Some(Form::Url(url)) => match contents.get(url) {
-            Some(Ok(content)) => Ok(ModuleSource { designator: url.clone(), content: content.clone() }),
-            Some(Err(FomUrlError::CouldNotOpen(reason))) => Err(could_not_open(role, url, reason.as_str())),
-            Some(Err(FomUrlError::ErrorReading(reason))) => Err(error_reading(role, url, reason.as_str())),
-            None => Err(could_not_open(role, url, NOT_READ)),
-        },
+        Some(Form::Url(url)) => {
+            let designator = mask_credentials(url).into_owned();
+            match contents.get(url) {
+                Some(Ok(content)) => {
+                    Ok(ModuleSource { designator, content: content.clone(), from_url: true })
+                }
+                Some(Err(FomUrlError::CouldNotOpen(reason))) => {
+                    Err(could_not_open(role, &designator, reason.as_str()))
+                }
+                Some(Err(FomUrlError::ErrorReading(reason))) => {
+                    Err(error_reading(role, &designator, reason.as_str()))
+                }
+                None => Err(could_not_open(role, &designator, NOT_READ)),
+            }
+        }
     }
 }
 
@@ -97,7 +184,7 @@ fn unzip(archive: &[u8], role: ModuleRole) -> Result<ModuleSource, FomError> {
         if content.len() as u64 > MAX_MODULE_SIZE {
             return Err(error_reading(role, &designator, too_large()));
         }
-        return Ok(ModuleSource { designator, content });
+        return Ok(ModuleSource { designator, content, from_url: false });
     }
     Err(error_reading(role, "", "the Zip archive holds no file"))
 }
@@ -117,23 +204,41 @@ fn rank(error: &FomError) -> u8 {
     }
 }
 
+/// Locates and parses one module: the parsed module, or the failure, concealed for a module read by URL.
+pub(crate) fn load(
+    module: &proto::FomModule,
+    role: ModuleRole,
+    contents: &FomUrlContents,
+    parse: impl FnOnce(&str, &[u8]) -> Result<FomModule, FomError>,
+) -> Result<(FomModule, bool), ModuleFailure> {
+    let source = resolve(module, role, contents)?;
+    match parse(&source.designator, &source.content) {
+        Ok(parsed) => Ok((parsed, source.from_url)),
+        Err(error) if source.from_url => Err(conceal(error)),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// True when one of the modules is named by URL.
+pub(crate) fn names_a_url<'a>(modules: impl IntoIterator<Item = &'a proto::FomModule>) -> bool {
+    modules.into_iter().any(|module| matches!(module.fom_module, Some(proto::fom_module::FomModule::Url(_))))
+}
+
 /// Locates and parses the FOM modules of one service invocation, in the order they were supplied. When
 /// several modules fail, the error with the highest precedence is reported, and among equals the first.
 /// `contents` is what the host read for the URLs of the service invocation.
 pub(crate) fn load_fom_modules(
     modules: &[proto::FomModule],
     contents: &FomUrlContents,
-) -> Result<Vec<FomModule>, FomError> {
+) -> Result<Vec<FomModule>, ModuleFailure> {
     let mut parsed = Vec::with_capacity(modules.len());
-    let mut worst: Option<FomError> = None;
+    let mut worst: Option<ModuleFailure> = None;
     for module in modules {
-        let result = resolve(module, ModuleRole::Fom, contents)
-            .and_then(|source| parse_module(&source.designator, &source.content));
-        match result {
-            Ok(module) => parsed.push(module),
-            Err(error) => {
-                if worst.as_ref().is_none_or(|worst| rank(&error) < rank(worst)) {
-                    worst = Some(error);
+        match load(module, ModuleRole::Fom, contents, parse_module) {
+            Ok((module, _)) => parsed.push(module),
+            Err(failure) => {
+                if worst.as_ref().is_none_or(|worst| rank(&failure.error) < rank(&worst.error)) {
+                    worst = Some(failure);
                 }
             }
         }
@@ -164,7 +269,10 @@ mod tests {
         .into_iter()
         .collect();
         let source = resolve(&url("file:///a.xml"), ModuleRole::Fom, &contents).unwrap();
-        assert_eq!(source, ModuleSource { designator: "file:///a.xml".into(), content: b"<a/>".to_vec() });
+        assert_eq!(
+            source,
+            ModuleSource { designator: "file:///a.xml".into(), content: b"<a/>".to_vec(), from_url: true }
+        );
         let error = |designator: &str, role| resolve(&url(designator), role, &contents).unwrap_err();
         use microrti_core::ExceptionKind as E;
         assert_eq!(error("http://h/b.xml", ModuleRole::Fom).kind(), E::CouldNotOpenFOM);
@@ -191,7 +299,7 @@ mod tests {
         let unreadable = file("unreadable.xml", "<objectModel");
         let missing = proto::FomModule { fom_module: None };
         let none = FomUrlContents::new();
-        let kind = |modules: &[proto::FomModule]| load_fom_modules(modules, &none).unwrap_err().kind();
+        let kind = |modules: &[proto::FomModule]| load_fom_modules(modules, &none).unwrap_err().error.kind();
         use microrti_core::ExceptionKind as E;
         assert_eq!(kind(std::slice::from_ref(&invalid)), E::InvalidFOM);
         assert_eq!(kind(&[invalid.clone(), unreadable.clone()]), E::ErrorReadingFOM);
@@ -199,7 +307,7 @@ mod tests {
         assert_eq!(kind(&[missing, unreadable, invalid]), E::CouldNotOpenFOM);
         // Among equals the first one is reported.
         let first = load_fom_modules(&[file("a.xml", "<x/>"), file("b.xml", "<y/>")], &none).unwrap_err();
-        assert_eq!(first.designator(), "a.xml");
+        assert_eq!(first.error.designator(), "a.xml");
         assert_eq!(load_fom_modules(&[], &none), Ok(Vec::new()));
     }
 }

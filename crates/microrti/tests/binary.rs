@@ -578,10 +578,16 @@ mod child_process {
     /// [`start`] for several listeners: the loopback TCP one first, then those `arguments` add with
     /// `--listen`, in that order.
     fn start_listening(arguments: &[&str]) -> (Running, Vec<String>) {
+        start_listening_with(arguments, &[])
+    }
+
+    /// [`start_listening`] with these environment variables set.
+    fn start_listening_with(arguments: &[&str], environment: &[(&str, &str)]) -> (Running, Vec<String>) {
         let listeners = 1 + arguments.iter().filter(|argument| **argument == "--listen").count();
         let child = Command::new(BINARY)
             .args(["--listen", "tcp://127.0.0.1:0"])
             .args(arguments)
+            .envs(environment.iter().copied())
             .env_remove("MICRORTI_CONFIG")
             .env_remove("RUST_LOG")
             .stdin(Stdio::null())
@@ -847,7 +853,9 @@ mod child_process {
         let restaurant = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fom/RestaurantFOMmodule-2025.xml");
         let url = format!("file://{}", std::fs::canonicalize(restaurant).unwrap().display());
         let lines_of = |log: &str| -> Vec<String> {
-            log.lines().filter(|line| line.contains("named by")).map(str::to_owned).collect()
+            // The lines of the start, not those of each call that reads.
+            let start = |line: &&str| line.contains("named by") && !line.contains("reading the FOM modules");
+            log.lines().filter(start).map(str::to_owned).collect()
         };
 
         let (child, address) = start(&[]);
@@ -883,6 +891,76 @@ mod child_process {
         let expected =
             ["INFO", "are read from this directory only", &format!("directory={}", resolved.display())];
         assert!(expected.iter().all(|word| lines[0].contains(word)), "{}", lines[0]);
+    }
+
+    /// A web server that answers every request with the Restaurant module, or 404 for `/missing.xml`.
+    fn serve_modules() -> std::net::SocketAddr {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let restaurant = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fom/RestaurantFOMmodule-2025.xml");
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().map_while(Result::ok) {
+                let mut head = Vec::new();
+                let mut byte = [0_u8; 1];
+                while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).is_ok_and(|read| read == 1) {
+                    head.push(byte[0]);
+                }
+                let body = if String::from_utf8_lossy(&head).contains("/missing.xml") {
+                    None
+                } else {
+                    Some(std::fs::read(restaurant).unwrap())
+                };
+                let _ = match body {
+                    Some(body) => write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len())
+                        .and_then(|()| stream.write_all(&body)),
+                    None => write!(stream, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"),
+                };
+            }
+        });
+        address
+    }
+
+    /// The proxy settings of the environment are not followed: the RTI asks the server of a module
+    /// directly. A listener stands for the proxy and counts the connections it gets. The URLs a call
+    /// reads are logged at `info`, without their credentials.
+    #[test]
+    fn the_proxy_settings_of_the_environment_are_not_followed() {
+        let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
+        let proxied = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&proxied);
+        std::thread::spawn(move || {
+            for connection in proxy.incoming().map_while(Result::ok) {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                drop(connection);
+            }
+        });
+        let web = serve_modules();
+        let names = ["http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"];
+        let environment: Vec<(&str, &str)> = names.iter().map(|name| (*name, proxy_url.as_str())).collect();
+        let (child, mut addresses) = start_listening_with(
+            &["--log-level", "info"],
+            &[&environment[..], &[("NO_PROXY", ""), ("no_proxy", "")]].concat(),
+        );
+        let federate = Federate::connect(&addresses.remove(0));
+        let module = FomModule::url(format!("http://{web}/Restaurant.xml"));
+        federate.rti.create_federation_execution("Direct", &module).expect("read directly");
+        federate.rti.destroy_federation_execution("Direct").unwrap();
+        let with_credentials = format!("http://user:SECRET-PASS@{web}/missing.xml");
+        let error = federate
+            .rti
+            .create_federation_execution("Missing", &FomModule::url(with_credentials))
+            .unwrap_err();
+        assert_eq!(error.kind, ExceptionKind::CouldNotOpenFOM, "{error}");
+        federate.disconnect();
+        let log = stop_and_read_log(child);
+        assert_eq!(proxied.load(std::sync::atomic::Ordering::SeqCst), 0, "a connection went to the proxy");
+        let reading: Vec<&str> =
+            log.lines().filter(|line| line.contains("reading the FOM modules named by URL")).collect();
+        assert_eq!(reading.len(), 2, "{log}");
+        assert!(reading[0].contains(" INFO ") && reading[0].contains("/Restaurant.xml"), "{}", reading[0]);
+        assert!(reading[1].contains(&format!("http://***@{web}/missing.xml")), "{}", reading[1]);
+        assert!(!log.contains("SECRET-PASS"), "{log}");
     }
 
     #[test]

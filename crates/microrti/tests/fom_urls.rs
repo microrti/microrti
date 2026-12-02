@@ -40,6 +40,19 @@ const MAX_MODULE_SIZE: u64 = 64 * 1024 * 1024;
 
 const NOT_A_URL: &str = "not a URL: write a file:, http: or https: URL, or send the content of the module";
 
+/// A small module.
+const TINY: &str = r#"<objectModel xmlns="http://standards.ieee.org/IEEE1516-2025">
+  <objects><objectClass><name>HLAobjectRoot</name>
+    <objectClass><name>Tiny</name><sharing>PublishSubscribe</sharing>
+      <attribute><name>Size</name><dataType>HLAinteger32BE</dataType>
+        <transportation>HLAreliable</transportation><order>Receive</order></attribute>
+    </objectClass>
+  </objectClass></objects>
+</objectModel>"#;
+
+/// How many calls the RTI reads for at once (`FomUrlReader::MAX_READING_CALLS`).
+const READING_CALLS: usize = 8;
+
 // ---------------------------------------------------------------------------------------------------
 // files, names, errors
 
@@ -143,27 +156,42 @@ struct Authority {
     /// The certificate of the authority, in PEM: what the RTI is told to trust.
     pem: String,
     tls: Arc<rustls::ServerConfig>,
+    issuer: Arc<rcgen::CertifiedIssuer<'static, rcgen::KeyPair>>,
 }
 
 impl Authority {
     fn new() -> Authority {
         let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
         params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-        let authority =
-            rcgen::CertifiedIssuer::self_signed(params, rcgen::KeyPair::generate().unwrap()).unwrap();
-        let key = rcgen::KeyPair::generate().unwrap();
-        let names = vec!["localhost".to_owned(), "127.0.0.1".to_owned()];
-        let leaf = rcgen::CertificateParams::new(names).unwrap().signed_by(&key, &authority).unwrap();
-        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der());
-        let tls =
-            rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-                .with_safe_default_protocol_versions()
-                .unwrap()
-                .with_no_client_auth()
-                .with_single_cert(vec![leaf.der().clone()], key.into())
-                .unwrap();
-        Authority { pem: authority.pem(), tls: Arc::new(tls) }
+        let issuer = Arc::new(
+            rcgen::CertifiedIssuer::self_signed(params, rcgen::KeyPair::generate().unwrap()).unwrap(),
+        );
+        let tls = issue(&issuer, &["localhost", "127.0.0.1"]);
+        Authority { pem: issuer.pem(), tls, issuer }
     }
+
+    /// A certificate of the same authority, for other names.
+    fn for_names(&self, names: &[&str]) -> Authority {
+        Authority { pem: self.pem.clone(), tls: issue(&self.issuer, names), issuer: Arc::clone(&self.issuer) }
+    }
+}
+
+/// The TLS settings of a server with a certificate of `issuer` for `names`.
+fn issue(
+    issuer: &rcgen::CertifiedIssuer<'static, rcgen::KeyPair>,
+    names: &[&str],
+) -> Arc<rustls::ServerConfig> {
+    let key = rcgen::KeyPair::generate().unwrap();
+    let names = names.iter().map(|name| (*name).to_owned()).collect::<Vec<_>>();
+    let leaf = rcgen::CertificateParams::new(names).unwrap().signed_by(&key, issuer).unwrap();
+    let key = rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der());
+    let tls = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![leaf.der().clone()], key.into())
+        .unwrap();
+    Arc::new(tls)
 }
 
 struct WebState {
@@ -183,7 +211,9 @@ struct WebState {
 ///   more than the largest module, without a length;
 /// * `/silent`: no answer at all; `/stall`: the head of an answer and ten bytes of its body;
 /// * `/slow`: the Restaurant module, once [`WebServer::release`] is called;
-/// * anything else: 404.
+/// * `/Tiny.xml`: a small module; `/location`: a redirection whose location is malformed and holds a
+///   secret; `/tag`: a document that is not well-formed, with a secret name;
+/// * anything else: 404. The query of a target only tells requests apart.
 struct WebServer {
     address: SocketAddr,
     secure: bool,
@@ -298,8 +328,25 @@ fn serve(stream: &mut (impl Read + Write), state: &WebState) {
         let mut buffer = [0_u8; 64];
         while matches!(stream.read(&mut buffer), Ok(read) if read > 0) {}
     };
-    match target.as_str() {
+    // The query only tells requests apart, except for `/go`.
+    let path =
+        if target.starts_with("/go?") { target.as_str() } else { target.split('?').next().unwrap_or("") };
+    match path {
         "/Restaurant.xml" => module(stream, RESTAURANT),
+        "/Tiny.xml" => {
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{TINY}", TINY.len());
+        }
+        "/location" => {
+            let _ = write!(
+                stream,
+                "HTTP/1.1 302 Found\r\nLocation: http://exa mple.invalid/?token=SECRET-TOKEN\r\n\
+                 Content-Length: 0\r\n\r\n"
+            );
+        }
+        "/tag" => {
+            let body = "<a>\n<SECRET-TAG></a>";
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+        }
         "/Extension.xml" => module(stream, EXTENSION),
         "/Mim.xml" => module(stream, MIM),
         "/redirect" => redirect(stream, "/Restaurant.xml"),
@@ -620,11 +667,178 @@ fn a_server_that_does_not_answer_in_time() {
         let federate = host.federate();
         let silent = web.url("/silent");
         let result = federate.rti.create_federation_execution(&unique(), &FomModule::url(&silent));
-        assert_fails(host.name(), result, ExceptionKind::CouldNotOpenFOM, &silent, "no answer within 300ms");
+        let reason = "no answer within the time limit of the call (300ms)";
+        assert_fails(host.name(), result, ExceptionKind::CouldNotOpenFOM, &silent, reason);
         let stall = web.url("/stall");
         let result = federate.rti.create_federation_execution(&unique(), &FomModule::url(&stall));
-        let reason = "the download did not end within 300ms";
+        let reason = "the download did not end within the time limit of the call (300ms)";
         assert_fails(host.name(), result, ExceptionKind::ErrorReadingFOM, &stall, reason);
+        // One time limit for the whole call: the first silent server takes all of it, and the second
+        // module is not even requested.
+        let (first, second) = (web.url(&format!("/silent?first-{}", host.name())), web.url("/silent?second"));
+        let modules = [FomModule::url(&first), FomModule::url(&second)];
+        let result = federate.rti.create_federation_execution_with_modules(&unique(), &modules);
+        assert_fails(host.name(), result, ExceptionKind::CouldNotOpenFOM, &first, "no answer within");
+        let asked = web.requests();
+        assert!(asked.contains(&format!("/silent?first-{}", host.name())), "{asked:?}");
+        assert!(!asked.contains(&"/silent?second".to_owned()), "{}: {asked:?}", host.name());
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------
+// the limits of one call and of the RTI
+
+/// One call reads at most 64 modules named by URL: the 65th is not read.
+#[test]
+fn one_call_reads_at_most_64_urls() {
+    let web = WebServer::start(None);
+    let setup = Setup { urls: FomUrls::All, timeout: Duration::from_secs(60), roots: None };
+    for host in Host::both(&setup) {
+        let federate = host.federate();
+        let urls: Vec<String> = (0..65).map(|n| web.url(&format!("/Tiny.xml?{}-{n}", host.name()))).collect();
+        let modules: Vec<FomModule> = urls.iter().map(FomModule::url).collect();
+        let result = federate.rti.create_federation_execution_with_modules(&unique(), &modules);
+        let reason = "more than 64 modules named by URL in one call: this one is not read";
+        assert_fails(host.name(), result, ExceptionKind::CouldNotOpenFOM, &urls[64], reason);
+        let asked = web.requests().iter().filter(|target| target.contains(host.name())).count();
+        assert_eq!(asked, 64, "{}", host.name());
+        federate.rti.create_federation_execution_with_modules(&unique(), &modules[..64]).expect("64 modules");
+    }
+}
+
+/// One call reads at most 64 MiB, all its modules together, whatever spellings of one file it uses: the
+/// memory the RTI gives one call stays bounded. Here 24 spellings of a valid module of 33 MiB: the first
+/// is read, the second already does not fit.
+#[test]
+fn one_call_reads_at_most_64_mib() {
+    let base = TempDir::new("memory");
+    let big = base.path.join("big.xml");
+    let padding = " ".repeat(33 * 1024 * 1024);
+    fs::write(&big, TINY.replacen("<objects>", &format!("<!--{padding}--><objects>"), 1)).unwrap();
+    let spellings: Vec<String> =
+        (0..24).map(|n| format!("file://{}/{}big.xml", text(&base.path), "./".repeat(n))).collect();
+    let modules: Vec<FomModule> = spellings.iter().map(FomModule::url).collect();
+    let setup = Setup { urls: FomUrls::All, timeout: Duration::from_secs(60), roots: None };
+    for host in Host::both(&setup) {
+        let federate = host.federate();
+        federate.rti.create_federation_execution(&unique(), &modules[0]).expect("one spelling fits");
+        let result = federate.rti.create_federation_execution_with_modules(&unique(), &modules);
+        let reason = "the modules named by URL in one call are larger than 67108864 bytes together";
+        assert_fails(host.name(), result, ExceptionKind::ErrorReadingFOM, &spellings[1], reason);
+    }
+}
+
+/// The RTI reads for at most 8 calls at once, on threads of its own; the calls beyond wait in turn,
+/// within their time limit, and are read when a reader is free. A federate that sends its modules by
+/// content is served meanwhile.
+#[test]
+fn the_rti_reads_for_eight_calls_at_once() {
+    let web = WebServer::start(None);
+    let setup = Setup { urls: FomUrls::All, timeout: Duration::from_secs(60), roots: None };
+    for host in Host::both(&setup) {
+        let slow = |target: &str| target.starts_with(&format!("/slow?{}", host.name()));
+        let federates: Vec<Federate> = (0..=READING_CALLS).map(|_| host.federate()).collect();
+        let (created, outcomes) = mpsc::channel();
+        for (n, federate) in federates.iter().enumerate() {
+            let (rti, url, created) =
+                (federate.rti.clone(), web.url(&format!("/slow?{}-{n}", host.name())), created.clone());
+            std::thread::spawn(move || {
+                let _ = created.send(rti.create_federation_execution(&unique(), &FomModule::url(&url)));
+            });
+        }
+        for _ in 0..READING_CALLS {
+            web.wait_for_slow();
+        }
+        // Eight are read; a federate that sends its module by content is served at once.
+        let content = host.federate();
+        content.rti.create_federation_execution(&unique(), &FomModule::file(RESTAURANT)).expect("served");
+        let reading = web.requests().iter().filter(|target| slow(target)).count();
+        assert_eq!(reading, READING_CALLS, "{}: {:?}", host.name(), web.requests());
+        // One reader frees: the ninth call is read, then all end.
+        web.release();
+        web.wait_for_slow();
+        for _ in 0..READING_CALLS {
+            web.release();
+        }
+        for _ in 0..=READING_CALLS {
+            outcomes.recv_timeout(WAIT).expect("every call ends").expect("its federation execution");
+        }
+    }
+}
+
+/// The reviewer's scenario at a smaller scale: many federates each name a module on a server that never
+/// answers. Eight are read, the others wait without a thread; a federate that sends its module by content
+/// is served at once, and the server shuts down without waiting for a download.
+#[test]
+fn silent_servers_hold_neither_the_rti_nor_its_shutdown() {
+    let web = WebServer::start(None);
+    let setup = Setup { urls: FomUrls::All, timeout: Duration::from_secs(30), roots: None };
+    let host = Host::server(&setup, Rti::new(RtiConfig::default()));
+    let federates: Vec<Federate> = (0..40).map(|_| host.federate()).collect();
+    for (n, federate) in federates.iter().enumerate() {
+        let (rti, url) = (federate.rti.clone(), web.url(&format!("/silent?many-{n}")));
+        std::thread::spawn(move || rti.create_federation_execution(&unique(), &FomModule::url(&url)));
+    }
+    let silent = || web.requests().iter().filter(|target| target.starts_with("/silent?many")).count();
+    common::wait_until("eight downloads", || silent() == READING_CALLS);
+    let content = host.federate();
+    content.rti.create_federation_execution(&unique(), &FomModule::file(RESTAURANT)).expect("served");
+    content.rti.join_federation_execution("test", &unique()).unwrap_err();
+    assert_eq!(silent(), READING_CALLS, "never more than eight downloads");
+    let Kind::Server(server) = host.kind else { unreachable!() };
+    let (stopped, shutdown) = mpsc::channel();
+    std::thread::spawn(move || {
+        server.shutdown();
+        let _ = stopped.send(());
+    });
+    shutdown.recv_timeout(WAIT).expect("the shutdown does not wait for the downloads");
+}
+
+// ---------------------------------------------------------------------------------------------------
+// nothing read by URL comes back to the federate
+
+/// A file of the host of the RTI or the answer of a server of its network is quoted in no exception:
+/// neither a header, nor a name in a certificate, nor a name or a value of a document; nor the
+/// credentials of a URL.
+#[test]
+fn nothing_read_by_url_is_quoted() {
+    let authority = Authority::new();
+    let web = WebServer::start(None);
+    let named_otherwise = authority.for_names(&["secret-name.invalid"]);
+    let secure = WebServer::start(Some(&named_otherwise));
+    // Names without the word the messages are searched for.
+    let base = TempDir::new("hidden");
+    let secret = base.path.join("hidden.xml");
+    fs::write(&secret, "<secretConfig password=\"SECRET-PASS\"/>").unwrap();
+    let secret_url = file_url(&secret);
+    let credentials = format!("http://user:SECRET-PASS@{}/missing.xml", web.address);
+    for host in Host::both(&Setup::trusting(&authority)) {
+        let federate = host.federate();
+        let rti = &federate.rti;
+        for (url, kind) in [
+            (secret_url.clone(), ExceptionKind::InvalidFOM),
+            (web.url("/location"), ExceptionKind::CouldNotOpenFOM),
+            (web.url("/tag"), ExceptionKind::ErrorReadingFOM),
+            (secure.url("/Restaurant.xml"), ExceptionKind::CouldNotOpenFOM),
+            (credentials.clone(), ExceptionKind::CouldNotOpenFOM),
+        ] {
+            let error = rti.create_federation_execution(&unique(), &FomModule::url(&url)).unwrap_err();
+            assert_eq!(error.kind, kind, "{}: {url}: {error}", host.name());
+            let message = error.message.to_lowercase();
+            assert!(!message.contains("secret"), "{}: {url}: {error}", host.name());
+        }
+        let error = rti
+            .create_federation_execution_with_mim(
+                &unique(),
+                &[FomModule::file(RESTAURANT)],
+                &FomModule::url(&secret_url),
+            )
+            .unwrap_err();
+        assert_eq!(error.kind, ExceptionKind::InvalidMIM);
+        assert!(!error.message.to_lowercase().contains("secret"), "{error}");
+        // The same document sent by content is the federate's own: its message is detailed.
+        let error = rti.create_federation_execution(&unique(), &FomModule::file(&secret)).unwrap_err();
+        assert!(error.message.contains("secretConfig"), "{error}");
     }
 }
 

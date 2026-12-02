@@ -10,9 +10,9 @@ for what counts as a breaking change.
 ### Added
 
 - FOM modules and MIMs named by `http:` and `https:` URL (IEEE 1516.1-2025, 12.13.3.3 a): the `microrti`
-  server and the RTI embedded in a process download them, directly (no proxy), within a time limit for the
-  connection and the whole download (`fom_url_timeout`, 30 s by default), following at most 5
-  redirections and never from https to http, up to 64 MiB; an https server is verified against the trust
+  server and the RTI embedded in a process download them, directly (no proxy), within the time limit of
+  the call (`fom_url_timeout`, 30 s by default), following at most 5 redirections and never from https to
+  http, up to 64 MiB; an https server is verified against the trust
   store of the system, or against the certificates of `fom_url_root_certificates`. A module that cannot be
   read is `CouldNotOpenFOM` (unreachable, refused, error status, no answer in time) or `ErrorReadingFOM`
   (too large, a download that breaks or does not end in time), the MIM exceptions for a MIM.
@@ -20,7 +20,10 @@ for what counts as a breaking change.
   send their content. `fom_url_timeout` (`--fom-url-timeout`) and `fom_url_root_certificates`
   (`--fom-url-root-certificates`) as above; `microrti check-config` checks all of them.
 - `microrti-fom`, feature `url-reader`: `FomUrlReader`, the reader the server and the embedded RTI share,
-  and `FomUrlPolicy`; without the feature, `FomUrlContents`, `FomUrlError` and `MAX_MODULE_SIZE`.
+  `FomUrlRead` (a reading under way, a future) and `FomUrlPolicy`; without the feature,
+  `FomUrlContents`, `FomUrlError`, `MAX_MODULE_SIZE` and `mask_credentials`. `RtiService::begin_call` and
+  `CallOutcome` (`microrti-fedpro`): a call answered later, which the session awaits without a thread.
+  `Rti::fom_url_detail` (engine).
   `Rti::fom_urls_to_read` and `Rti::call_with_fom_urls` (engine); `EmbeddedRti::set_fom_url_policy`,
   `EmbeddedRti::set_fom_url_reader` and `EmbeddedRti::fom_url_reader`; `LocalRti::prepare_call` and the
   types `OutsideWork` and `FinishCall` (`microrti_client::local`); `ServerSettings::fom_url_reader`, the
@@ -52,12 +55,25 @@ for what counts as a breaking change.
   `fom_url_root_certificates`. `RtiServer::start_with_rti` no longer changes the engine it is given. The
   feature `embedded` of `microrti-client` now depends on `microrti-fom` with an HTTP client (ureq, rustls,
   the trust store of the system through rustls-platform-verifier).
-- Reading a module named by URL no longer holds the RTI: a slow file or download makes the federate that
-  named it wait, and the RTI serves the others meanwhile. Nothing is read for a federate that is not
-  connected or not authorized, nor for a Create or Join Federation Execution that fails before its modules
-  (the federation execution exists, already joined, save or restore in progress); the exceptions keep the
-  precedence of 4.5.5 and 4.11.5. An authorization service (`Authorizer`) is asked twice for a Create or
-  Join that names modules by URL: before they are read, and when the service executes.
+- Reading modules named by URL is bounded and never holds the RTI: one Create or Join Federation Execution
+  reads at most 64 of them and 64 MiB in all, within one time limit for all of them (`fom_url_timeout`, at
+  most an hour); the RTI reads for at most 8 such calls at once, on threads of the reader, never on those
+  that serve the federates; the others wait in turn within their time limit. A federate that sends its
+  modules by content never waits for a download. A session that ends, or the shutdown of the server,
+  abandons a call whose modules are being read: it is not executed. Nothing is read for a federate that is
+  not connected or not authorized, nor for a Create or Join Federation Execution that fails before its
+  modules (the federation execution exists, already joined, save or restore in progress); the exceptions
+  keep the precedence of 4.5.5 and 4.11.5. An authorization service (`Authorizer`) is asked twice for a
+  Create or Join that names modules by URL: before they are read, and when the service executes.
+- No exception quotes what was read by URL: the reasons of a failed request are fixed words (never a
+  header of the answer or a name of a certificate), and an error of a document read by URL says what is
+  wrong and where (line and column), without its names or values; `Rti::fom_url_detail` gives the host the
+  full message, which the server logs at `debug`. A module sent by content keeps its detailed messages.
+  Credentials in a URL (`user:password@`) are masked in every designator (MOM, exceptions, log): the
+  standard asks for the URL as supplied (4.1.4.2) and says nothing of credentials. The proxy settings of
+  the environment are not followed. A `file:` URL that names a network path (`//host/share`,
+  `\\host\share`) is refused. The server warns at start when the reading is open and a listener accepts
+  other hosts, and logs at `info` the URLs each call reads.
 
 ## [0.4.1] - 2026-12-02
 

@@ -309,8 +309,8 @@ link of its own to the same engine, a service invocation is a function call unde
 a thread calls `Rti::tick` through the hub every 100 ms (`DEFAULT_TICK_PERIOD`). The federates share
 federation executions as they would through a server. The FOM modules named by URL are read as the server
 reads them, by a `FomUrlReader` (`EmbeddedRti::set_fom_url_policy`, `set_fom_url_reader`; by default every
-`file:`, `http:` and `https:` URL), on the thread of the calling federate and without the lock of the hub
-(`LocalRti::prepare_call`).
+`file:`, `http:` and `https:` URL), by the threads of the reader with the same limits, while the calling
+federate waits without the lock of the hub (`LocalRti::prepare_call`).
 
 ```mermaid
 flowchart TB
@@ -365,8 +365,12 @@ listeners and serves on its own threads; `RunningServer` gives `local_addrs()`, 
   connection. The same happens after every tick (default 100 ms, own thread) and every session end. A
   Create or Join Federation Execution that names modules by URL is the exception to "one lock per call":
   under the lock `Rti::fom_urls_to_read`; when it names nothing, the call follows under the same lock;
-  otherwise the lock is released while the `FomUrlReader` reads them (on the blocking thread of the
-  session: only this federate waits), then taken again for `Rti::call_with_fom_urls`.
+  otherwise the lock is released and the `FomUrlReader` reads them on threads of its own (at most 8 calls
+  at once; the others wait in turn, without a thread; per call at most 64 URLs, 64 MiB and one time
+  limit), while the service gives its pool thread back (`RtiService::begin_call` answers
+  `CallOutcome::Pending`, which the session awaits). The engine lock is taken again for
+  `Rti::call_with_fom_urls`. A session that ends, or whose federate terminates it, abandons the call:
+  the session layer drops the future and the engine never executes it.
   `session_closed(Terminated)` is `close_connection`; `session_closed(Lost)` is `connection_lost` then
   `close_connection`. Disconnect keeps the session. A callback response goes to the engine
   (`Rti::callback_response`) only while the engine waits for the outcome of a callback (MOM service

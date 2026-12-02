@@ -117,6 +117,15 @@ impl RtiServer {
                 directory = %directory.display(),
                 "FOM modules and MIMs named by file: URL are read from this directory only"
             );
+        } else if settings.listens_beyond_loopback() {
+            // Any federate that reaches a listener open to other hosts has the RTI read its files and
+            // request the hosts of its network.
+            warn!(
+                ?timeout,
+                "FOM modules and MIMs named by file:, http: or https: URL are read wherever they are, for \
+                 federates of other hosts too: set fom_urls = \"none\" or fom_url_directory unless every \
+                 host that reaches the RTI is trusted"
+            );
         } else {
             info!(
                 ?timeout,
@@ -158,7 +167,7 @@ impl RtiServer {
             .map(|(listener, bound)| ListenerSettings::new(listener.transport, bound))
             .collect();
         let handle = server.handle();
-        let service = Arc::new(EngineService::new(rti, fom_urls));
+        let service = EngineService::start(rti, fom_urls);
         let ticker = Ticker::start(Arc::clone(&service), settings.tick_period)?;
         let serving = runtime.spawn(server.serve(Arc::clone(&service) as Arc<dyn RtiService>));
         for listener in &listeners {

@@ -658,7 +658,7 @@ impl Rid {
             save_directory: self.save_directory,
             fom_urls,
             fom_url_timeout: match self.fom_url_timeout {
-                Some(seconds) => timeout("fom_url_timeout", seconds)?,
+                Some(seconds) => fom_url_timeout(seconds)?,
                 None => FomUrlReader::DEFAULT_TIMEOUT,
             },
             fom_url_root_certificates: self.fom_url_root_certificates,
@@ -823,6 +823,30 @@ fn timeout(key: &str, seconds: f64) -> Result<Duration, SettingsError> {
     Duration::try_from_secs_f64(seconds).map_err(|_| invalid(key, format!("{seconds} seconds is too long")))
 }
 
+/// `fom_url_timeout`: a time greater than zero and at most [`FomUrlReader::MAX_TIMEOUT`].
+fn fom_url_timeout(seconds: f64) -> Result<Duration, SettingsError> {
+    let time = timeout("fom_url_timeout", seconds)?;
+    check_fom_url_timeout(time)?;
+    Ok(time)
+}
+
+fn check_fom_url_timeout(time: Duration) -> Result<(), SettingsError> {
+    if time.is_zero() {
+        return Err(invalid("fom_url_timeout", "the time must be greater than zero"));
+    }
+    if time > FomUrlReader::MAX_TIMEOUT {
+        return Err(invalid(
+            "fom_url_timeout",
+            format!(
+                "{} seconds is beyond the limit of {} seconds",
+                time.as_secs_f64(),
+                FomUrlReader::MAX_TIMEOUT.as_secs()
+            ),
+        ));
+    }
+    Ok(())
+}
+
 fn password_from_env(variable: &str) -> Result<String, SettingsError> {
     let key = "authorization.password_env";
     match std::env::var(variable) {
@@ -882,8 +906,9 @@ pub struct ServerSettings {
     /// trusted network can reach the RTI. A module named by a path without scheme is never read. Modules
     /// sent by content or as a Zip archive are not concerned.
     pub fom_urls: FomUrls,
-    /// How long one module named by an `http:` or `https:` URL may take, from the connection to the end
-    /// of its download. Default 30 s ([`FomUrlReader::DEFAULT_TIMEOUT`]).
+    /// How long the FOM modules and MIMs one Create or Join Federation Execution names by URL may take,
+    /// all of them together: the wait for a reader, the files, the connections and the downloads. Default
+    /// 30 s ([`FomUrlReader::DEFAULT_TIMEOUT`]), at most an hour ([`FomUrlReader::MAX_TIMEOUT`]).
     pub fom_url_timeout: Duration,
     /// A PEM file of the certificates `https:` servers are verified against, instead of the trust store
     /// of the system (a network with a certificate authority of its own). Default: none.
@@ -986,9 +1011,7 @@ impl ServerSettings {
     /// policy that cannot be used, a time that is not greater than zero, and a certificate file that
     /// cannot be read or holds no usable certificate.
     pub fn fom_url_reader(&self) -> Result<FomUrlReader, SettingsError> {
-        if self.fom_url_timeout.is_zero() {
-            return Err(invalid("fom_url_timeout", "the time must be greater than zero"));
-        }
+        check_fom_url_timeout(self.fom_url_timeout)?;
         let mut reader = FomUrlReader::new(self.fom_url_policy()?).with_timeout(self.fom_url_timeout);
         if let Some(file) = &self.fom_url_root_certificates {
             let pem = std::fs::read(file)
@@ -1008,6 +1031,12 @@ impl ServerSettings {
         let Some(directory) = &self.save_directory else { return Ok(()) };
         crate::FileSnapshotStore::check(directory)
             .map_err(|error| invalid("save_directory", error.to_string()))
+    }
+
+    /// True when a listener accepts connections from other hosts than this one: an address that is not a
+    /// loopback address, the unspecified one included.
+    pub(crate) fn listens_beyond_loopback(&self) -> bool {
+        self.listeners.iter().any(|listener| !listener.address.ip().is_loopback())
     }
 
     /// The settings of the Federate Protocol server, validated.
@@ -1735,6 +1764,17 @@ mod tests {
         for bad in ["0", "-1", "nan", "inf"] {
             assert_invalid(&format!("fom_url_timeout = {bad}"), "fom_url_timeout", "greater than zero");
         }
+        // At most an hour: never a time the clock of the HTTP client cannot add.
+        assert_eq!(
+            ServerSettings::from_toml("fom_url_timeout = 3600").unwrap().fom_url_timeout.as_secs(),
+            3600
+        );
+        for beyond in ["3600.5", "1.8e19"] {
+            let text = format!("fom_url_timeout = {beyond}");
+            assert_invalid(&text, "fom_url_timeout", "beyond the limit of 3600 seconds");
+        }
+        let long = ServerSettings { fom_url_timeout: Duration::MAX, ..ServerSettings::default() };
+        assert!(long.validate().is_err());
         let zero = ServerSettings { fom_url_timeout: Duration::ZERO, ..ServerSettings::default() };
         assert_eq!(zero.validate(), Err(invalid("fom_url_timeout", "the time must be greater than zero")));
         assert!(!ServerSettings::default().fom_url_reader().unwrap().has_root_certificates());
@@ -1753,6 +1793,21 @@ mod tests {
         let key = TempFile::new("key.pem", &generated.signing_key.serialize_pem());
         let text = format!("fom_url_root_certificates = {}", quoted(&key.0.display().to_string()));
         assert_invalid(&text, "fom_url_root_certificates", "no PEM certificate");
+    }
+
+    #[test]
+    fn listeners_beyond_the_loopback_interface() {
+        assert!(ServerSettings::default().listens_beyond_loopback(), "0.0.0.0 by default");
+        let loopback = ServerSettings::loopback(&[TransportKind::Tcp, TransportKind::WebSocket]);
+        assert!(!loopback.listens_beyond_loopback());
+        for address in ["192.0.2.1:0", "[::]:0", "0.0.0.0:0"] {
+            let mut settings = loopback.clone();
+            settings.listeners.push(ListenerSettings::parse("tcp", address).unwrap());
+            assert!(settings.listens_beyond_loopback(), "{address}");
+        }
+        let mut settings = loopback;
+        settings.listeners.push(ListenerSettings::parse("tcp", "[::1]:0").unwrap());
+        assert!(!settings.listens_beyond_loopback());
     }
 
     #[test]

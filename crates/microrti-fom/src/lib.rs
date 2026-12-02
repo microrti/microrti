@@ -210,6 +210,6 @@ pub use model::{
     TransportationDef, UpdateRateDef, UpdateType, VariantRecordData,
 };
 #[cfg(feature = "url-reader")]
-pub use reader::{FomUrlPolicy, FomUrlReader};
-pub use url::{FomUrlContents, FomUrlError, MAX_MODULE_SIZE};
+pub use reader::{FomUrlPolicy, FomUrlRead, FomUrlReader};
+pub use url::{FomUrlContents, FomUrlError, MAX_MODULE_SIZE, mask_credentials};
 pub use xml::{parse_mim, parse_module, read_module_file};

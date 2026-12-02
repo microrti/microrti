@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
-use microrti_core::RtiResult;
+use microrti_core::{RtiError, RtiResult};
 use microrti_proto::callback_request::CallbackRequest as Callback;
 use microrti_proto::{
     CallRequest, CallResponse, CallbackRequest, CallbackResponse, ConnectionLost, Credentials,
@@ -118,6 +118,9 @@ pub struct Rti {
     /// What the host read for the FOM modules and MIMs the service being executed names by URL; empty
     /// between two calls.
     fom_url_contents: FomUrlContents,
+    /// The full message of the last exception about a module read by URL, which the federate got without
+    /// a quote of the module: for the log of the host.
+    fom_url_detail: Option<String>,
 }
 
 impl std::fmt::Debug for Rti {
@@ -167,6 +170,7 @@ impl Rti {
             snapshots: Box::new(MemorySnapshotStore::new()),
             report_log: Box::new(mom::MemoryServiceReportLog::new()),
             fom_url_contents: FomUrlContents::new(),
+            fom_url_detail: None,
         }
     }
 
@@ -515,6 +519,7 @@ impl Rti {
         contents: FomUrlContents,
     ) -> CallResponse {
         self.fom_url_contents = contents;
+        self.fom_url_detail = None;
         let response = dispatch::dispatch(self, conn, request);
         self.fom_url_contents = FomUrlContents::new();
         response
@@ -523,6 +528,22 @@ impl Rti {
     /// What the host read for the URLs of the service being executed.
     pub(crate) fn fom_url_contents(&self) -> &FomUrlContents {
         &self.fom_url_contents
+    }
+
+    /// After a call: the full message of the exception about a FOM module or MIM read by URL that the
+    /// federate got without a quote of the module (the error said what is wrong and where, not with which
+    /// names or values: the module may be a file or an answer the federate cannot read itself). `None`
+    /// when the last call raised no such exception. For the log of the host, never for a federate.
+    pub fn fom_url_detail(&self) -> Option<&str> {
+        self.fom_url_detail.as_deref()
+    }
+
+    /// The exception of a module failure; keeps its full message when it was concealed.
+    pub(crate) fn module_failure(&mut self, failure: crate::federation::fom::ModuleFailure) -> RtiError {
+        if failure.detail.is_some() {
+            self.fom_url_detail = failure.detail;
+        }
+        failure.error.into()
     }
 }
 
