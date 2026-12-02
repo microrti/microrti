@@ -237,7 +237,8 @@ State of a federate, for the other service groups (all on `Federation`):
 * `is_time_advancing(f)`, `is_time_regulating(f)`, `is_time_constrained(f)`, `logical_time(f)`,
   `any_time_managed()`, `time_status(f)` (everything MOM reports about a federate);
 * `last_known_time_position(f)` (4.1.6; ask before the federate is resigned);
-* `set_non_regulated_grant(enabled)` (MOM; 10.56 reads `switches.non_regulated_grant`);
+* `set_non_regulated_grant(enabled)` (no service calls it: the switch comes from the FDD, 10.56 reads
+  `switches.non_regulated_grant`);
 * `deletion_scheduled(instance)`: the instance is still in the object table, known to the federates that
   have not received its removal yet, and nobody discovers it any more;
 * federation save: `time_facts(f)`, `is_valid_tso_timestamp(f, t)` and `has_received_tso_through(f, t)`,
@@ -250,7 +251,17 @@ timed save must be strictly later than every constrained member's current time p
 save still has members left to instruct, its timestamp holds strict grants at or beyond it and available
 or flush grants beyond it. A flush that can be granted at or before the save still drains its whole
 queue, including future messages (8.12). A save without timestamp holds the advance of constrained
-federates, so that one that requests an advance is instructed in the Time Advancing state.
+federates, so that one that requests an advance is instructed in the Time Advancing state. A
+constrained federate with a pending Enable Time Regulation is in the Time Advancing state of its
+implicit Time Advance Request Available (8.2). Initiate Federate Save † with a timestamp tells the time
+manager (`time_save_initiated`): a constrained federate instructed at t receives nothing up to t any
+more, and a federate that becomes time-regulating later starts where it cannot send up to t (see the
+decisions in `src/timemgmt/mod.rs`). Degenerate state (8.1.6): with no time-regulating federate and the
+Non-Regulated Grant switch disabled, a constrained federate that asks to become time-regulating after
+such an instruction, with a lookahead that puts its start (t plus one step minus the lookahead) beyond
+its logical time, can be neither granted nor instructed, and the save waits for it until a federate
+becomes time-regulating or that federate disables time constrained or resigns. Aborting the save lets
+the others go on; the request of that federate still waits for a time-regulating federate.
 The commit calls `coordination_time_state_changed` after the time manager has settled. A federate that
 saves or restores gets its grants and messages from the hold layer (`hold.rs`), behind Federation Saved †
 or Federation Restored †; a snapshot has the time manager and the hold queues.

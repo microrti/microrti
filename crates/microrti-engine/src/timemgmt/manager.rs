@@ -903,6 +903,32 @@ impl<M> TimeManager<M> {
         if advance.kind.is_strict() { next_grant >= barrier } else { next_grant > barrier }
     }
 
+    /// Initiate Federate Save † with timestamp `time` goes to the federate (4.19, 4.20). A constrained
+    /// federate is instructed only once it has received every timestamp-order message up to `time` that
+    /// it will ever receive: for `time`, the instruction is the confirmation a grant of Time Advance
+    /// Request to `time` gives (8.1.2). Its floor goes beyond `time` and stays there whatever becomes
+    /// of the save, so that this remains true: nothing up to `time` is delivered to it in timestamp
+    /// order any more, and a federate that becomes time-regulating from now on starts where it cannot
+    /// send that low (8.2). Nothing changes for a federate that is not constrained, and nothing is
+    /// queued for it up to `time` when the instruction follows the rules of 4.19.
+    pub(crate) fn close_through(&mut self, federate: FederateHandle, time: LogicalTime) {
+        if let Some(fed) = self.federates.get_mut(&federate)
+            && fed.constrained
+        {
+            fed.floor = fed.floor.max(Horizon::after(time));
+        }
+    }
+
+    /// For a constrained federate whose request to enable time regulation is pending: the time it would
+    /// be given if the request were honoured now. The request is an implicit Time Advance Request
+    /// Available (8.2, footnote 17 of 8.1.2) and this the time of its grant as far as it is known now; it
+    /// follows the floors of the other constrained federates while the request waits.
+    pub(crate) fn implicit_advance(&self, federate: FederateHandle) -> Option<LogicalTime> {
+        let fed = self.federates.get(&federate)?;
+        let lookahead = fed.regulation_pending.filter(|_| fed.constrained)?;
+        Some(self.regulation_time(federate, fed, lookahead))
+    }
+
     /// Federate save or restore in progress at `federate` (or over): while suspended it gets no message
     /// and no grant; everything stays queued and pending.
     pub(crate) fn set_suspended(
@@ -1043,6 +1069,13 @@ impl<M> TimeManager<M> {
     /// Time Regulation Enabled † (8.2, 8.3): at the smallest time from which the federate cannot send
     /// below what a constrained federate has been promised. For a constrained federate this is an
     /// implicit Time Advance Request Available to that time.
+    ///
+    /// What a constrained federate has been promised includes what Initiate Federate Save † told it
+    /// (4.19): [`Self::close_through`] raised its floor beyond the time of the save, so a federate that
+    /// becomes time-regulating later, during the save or after it, cannot send it a message at or
+    /// before that time. The standard does not address a federate that becomes time-regulating while a
+    /// save with timestamp runs (8.2, 8.3 and 4.19 to 4.26 are silent on it); this is the reading of
+    /// 8.2 (all the constraints of timestamp-order delivery) together with 4.19 that this RTI takes.
     fn try_enable_regulation(
         &mut self,
         handle: FederateHandle,
@@ -1050,11 +1083,14 @@ impl<M> TimeManager<M> {
         lookahead: LogicalTimeInterval,
         hooks: &mut dyn TimeHooks<M>,
     ) {
-        let time = self.regulation_time(fed, lookahead);
+        let time = self.regulation_time(handle, fed, lookahead);
         if fed.constrained {
-            if !self.ceiling(handle, fed).allows_available(time)
-                || self.save_barrier.is_some_and(|barrier| time > barrier)
-            {
+            let ceiling = self.ceiling(handle, fed);
+            let held_by_save = self.save_barrier.filter(|barrier| time > *barrier);
+            if let Some(barrier) = held_by_save {
+                self.deliver_through_save(handle, fed, barrier, ceiling, hooks);
+            }
+            if held_by_save.is_some() || !ceiling.allows_available(time) {
                 return;
             }
             self.deliver_timestamp_order(handle, fed, Some(time), None, true, hooks);
@@ -1073,20 +1109,81 @@ impl<M> TimeManager<M> {
         self.events.push(TimeEvent::TimeRegulationEnabled { federate: handle, time });
     }
 
-    /// Smallest time, not before the logical time of `fed`, from which `fed` with `lookahead` cannot
-    /// send below the floor of any (other) constrained federate. `fed` is detached from the map.
-    fn regulation_time(&self, fed: &Federate<M>, lookahead: LogicalTimeInterval) -> LogicalTime {
-        let need = self.federates.values().filter(|other| other.constrained).map(|other| other.floor).max();
-        let Some(need) = need.map(|need| need.time_or_final(self.kind)) else { return fed.time };
-        if need <= fed.time {
-            return fed.time;
+    /// The implicit Time Advance Request Available of a constrained federate whose time-regulating
+    /// state the save barrier holds back: its time lies beyond the save (`time > barrier`), so it can
+    /// be neither granted nor, until it has received everything up to the save, instructed (4.19). It
+    /// gets the timestamp-order messages up to the save that are final already (below GALT), as an
+    /// explicit request held by the save does; 8.2 lets a constrained federate receive timestamp-order
+    /// messages before Time Regulation Enabled †. Table 1 lets a Time Advance Request Available deliver
+    /// nothing beyond the time it is granted at, and that time may still go down while the request
+    /// waits (8.2: it is chosen when the request is honoured): each delivered timestamp is closed in
+    /// the floor of the federate, and [`Self::regulation_time`] never goes below it. The standard says
+    /// nothing about a save that holds an implicit advance; this is the reading of this RTI.
+    fn deliver_through_save(
+        &mut self,
+        handle: FederateHandle,
+        fed: &mut Federate<M>,
+        barrier: LogicalTime,
+        ceiling: Ceiling,
+        hooks: &mut dyn TimeHooks<M>,
+    ) {
+        let mut limit = barrier;
+        let mut open = None;
+        if let Ceiling::Galt(galt) = ceiling {
+            limit = limit.min(galt);
+            if galt < self.kind.final_time() {
+                open = Some(galt);
+            }
+        }
+        let first = self.events.len();
+        self.deliver_timestamp_order(handle, fed, Some(limit), open, true, hooks);
+        let last = self.events[first..]
+            .iter()
+            .filter_map(|event| match event {
+                TimeEvent::Deliver(delivery)
+                    if delivery.receiver == handle && delivery.received_order == Order::Timestamp =>
+                {
+                    delivery.timestamp
+                }
+                _ => None,
+            })
+            .max();
+        if let Some(last) = last {
+            fed.floor = fed.floor.max(Horizon::after(last));
+        }
+    }
+
+    /// Smallest time, not before the logical time of `fed`, from which `fed` (the federate `handle`)
+    /// with `lookahead` cannot send below the floor of any other constrained federate. `fed` may be
+    /// detached from the map or not. For a constrained `fed` the time is not below the last time its
+    /// own floor closes either: the timestamps it received while its implicit advance waited for a
+    /// save ([`Self::deliver_through_save`]) and the time of a save it was instructed for
+    /// ([`Self::close_through`]). Otherwise the floor closes at most the logical time itself (after a
+    /// Time Advance Request or a Next Message Request), and nothing changes.
+    fn regulation_time(
+        &self,
+        handle: FederateHandle,
+        fed: &Federate<M>,
+        lookahead: LogicalTimeInterval,
+    ) -> LogicalTime {
+        let closed = match fed.floor {
+            _ if !fed.constrained => None,
+            Horizon::At(floor) => floor.checked_sub(self.kind.epsilon()).ok(),
+            Horizon::Never => Some(self.kind.final_time()),
+        };
+        let start = closed.map_or(fed.time, |closed| closed.max(fed.time));
+        let others = self.federates.iter().filter(|(other, _)| **other != handle).map(|(_, other)| other);
+        let need = others.filter(|other| other.constrained).map(|other| other.floor).max();
+        let Some(need) = need.map(|need| need.time_or_final(self.kind)) else { return start };
+        if need <= start {
+            return start;
         }
         if lookahead.is_zero() {
             return need;
         }
         let mut time = match need.checked_sub(lookahead) {
-            Ok(time) if time > fed.time => time,
-            _ => fed.time,
+            Ok(time) if time > start => time,
+            _ => start,
         };
         // Float rounding: move to the exact smallest value.
         for _ in 0..4 {
@@ -1100,7 +1197,7 @@ impl<M> TimeManager<M> {
         }
         for _ in 0..4 {
             match time.checked_sub(self.kind.epsilon()) {
-                Ok(previous) if previous >= fed.time && add(previous, lookahead) >= need => time = previous,
+                Ok(previous) if previous >= start && add(previous, lookahead) >= need => time = previous,
                 _ => break,
             }
         }

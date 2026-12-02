@@ -38,6 +38,20 @@ for what counts as a breaking change.
   federate when they are eligible for delivery, as those of a federate are (11.4.1 makes no exception):
   a time-constrained federate that subscribed after a MOM report or update was generated, and before it
   was delivered, never received it.
+- A federate that becomes time-regulating after a time-constrained federate was instructed to save at a
+  time t now starts where it cannot send that federate anything at or before t, during the save and
+  afterwards until that federate is granted beyond t, and a time-constrained federate whose Enable Time
+  Regulation is pending receives its messages up to t and is instructed to save instead of holding the
+  save back for ever (IEEE 1516.1-2025, 4.19, 4.20 and 8.2): before, the late time-regulating federate
+  could send messages at or before t that the instructed federate received after Federation Saved. A
+  save written by 0.4.0 does not carry this protection: after its restore, the old behaviour is
+  possible until the federates it instructed are granted beyond its time.
+- With no time-regulating federate and the Non-Regulated Grant switch disabled (a degenerate state of
+  8.1.6), a save with timestamp now waits for a time-constrained federate that asks to become
+  time-regulating after another federate was instructed, when its lookahead puts its start beyond its
+  logical time, instead of letting it send messages up to the save time. To go on, make another federate
+  time-regulating, or have that federate disable time constrained or resign; Abort Federation Save lets
+  the other federates go on, while the request of that federate waits for a time-regulating federate.
 
 ## [0.4.0] - 2026-12-02
 

@@ -19,7 +19,9 @@ pub(crate) enum Departure {
     Lost,
 }
 
-/// The time advance a federate is waiting for (it is in the Time Advancing state of 8.1.7).
+/// The time advance a federate is waiting for (it is in the Time Advancing state of 8.1.7). A
+/// time-constrained federate whose request to enable time regulation is pending waits for the implicit
+/// Time Advance Request Available of 8.2: not strict, granted by Time Regulation Enabled †.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct PendingAdvance {
     /// True for Time Advance Request and Next Message Request, false for the two Available variants and

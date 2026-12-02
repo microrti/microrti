@@ -110,6 +110,7 @@ impl Soak {
 
     fn check(&mut self) {
         let (barrier, hold) = (self.barrier, self.hold);
+        let mut implicit = BTreeMap::new();
         for event in self.tm.drain_events() {
             match event {
                 TimeEvent::Deliver(delivery) => {
@@ -129,6 +130,9 @@ impl Soak {
                             assert!(barrier.is_none_or(|barrier| timestamp <= barrier), "{delivery:?}");
                             seen.last_ordered = Some(timestamp);
                         }
+                        if seen.regulation_requested {
+                            implicit.insert(delivery.receiver.0, timestamp);
+                        }
                         let implicit = seen.regulation_requested;
                         self.count(if implicit { "message TSO>TSO, 8.2" } else { "message TSO>TSO" });
                     } else {
@@ -144,6 +148,9 @@ impl Soak {
                     // A new regulating federate is the one thing that may lower GALT.
                     self.galts.clear();
                     let moved = value(time) > seen.time;
+                    // Table 1 for the implicit Time Advance Request Available: nothing it delivered
+                    // lies beyond the time it is granted at.
+                    assert!(seen.last_ordered.is_none_or(|last| value(time) >= last), "federate {federate}");
                     seen.regulation_requested = false;
                     seen.time = value(time);
                     if seen.constrained {
@@ -211,6 +218,13 @@ impl Soak {
                     assert!(self.seen.contains_key(&federate.0));
                     self.count("Request Retraction");
                 }
+            }
+        }
+        // Delivered by an implicit Time Advance Request Available that a scheduled save holds back.
+        for n in implicit.keys() {
+            if self.seen[n].regulation_requested {
+                assert!(barrier.is_some(), "federate {n}");
+                self.count("message TSO>TSO, 8.2, held by the save");
             }
         }
         let (mut held, mut waiting) = (0, 0);
@@ -327,11 +341,28 @@ impl Soak {
                 }
             }
             23 => {
-                // Federate save begins or ends at this federate.
-                let seen = self.seen.get_mut(&n).unwrap();
-                if seen.suspended || self.random.below(3) == 0 {
-                    seen.suspended = !seen.suspended;
-                    self.tm.set_suspended(f(n), seen.suspended).unwrap();
+                // Federate save begins or ends at a federate. A constrained federate instructed for the
+                // scheduled save has received everything up to it, and never anything more (4.19).
+                let ready = (1..=FEDERATES).find(|m| {
+                    let seen = &self.seen[m];
+                    !seen.suspended && seen.constrained && self.tm.save_ready(f(*m))
+                });
+                match (self.barrier, ready) {
+                    (Some(barrier), Some(m)) if self.random.below(2) == 0 => {
+                        self.tm.close_through(f(m), t(barrier));
+                        let seen = self.seen.get_mut(&m).unwrap();
+                        Self::promise(seen, Horizon::after(t(barrier)));
+                        seen.suspended = true;
+                        self.tm.set_suspended(f(m), true).unwrap();
+                        self.count("instructed at the save time");
+                    }
+                    _ => {
+                        let seen = self.seen.get_mut(&n).unwrap();
+                        if seen.suspended || self.random.below(3) == 0 {
+                            seen.suspended = !seen.suspended;
+                            self.tm.set_suspended(f(n), seen.suspended).unwrap();
+                        }
+                    }
                 }
             }
             24 => {
