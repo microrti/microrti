@@ -69,9 +69,12 @@ microrti-client    federate side: RtiAmbassador + FederateAmbassador in Rust
 microrti-examples  example federates and command line tools
 ```
 
-Dependency direction (no cycles): `proto <- core <- {encoding, fom, fedpro} <- engine <- server`,
-`client` depends on `proto` and `core`, on `fedpro` with its default feature `fedpro`, and on `engine` with
-the optional feature `embedded`.
+Dependency direction (no cycles): `proto <- core <- {encoding, fom} <- engine <- server` and
+`core <- fedpro <- server`: the engine does not depend on the Federate Protocol crate. `client` depends on
+`proto` and `core`, on `fedpro` with its default feature `fedpro`, and on `engine` with the optional
+feature `embedded`. It does not depend on `encoding` or `fom` and re-exports neither (it re-exports
+`proto`): a federate that encodes values with them or reads FOM modules depends on them itself, as
+`microrti-examples` does.
 `encoding` depends on `fom` only with its optional feature `fom` (module `microrti_encoding::fom`: the
 FOM-driven codec `FomCodec` and its `Value` tree, used for MOM values and by tools).
 
