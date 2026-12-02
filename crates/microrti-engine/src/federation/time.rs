@@ -403,17 +403,31 @@ impl Federation {
     }
 
     /// The time management facts the federation save reads about a federate (4.19, 4.20). A federate
-    /// whose advance is held for the save is in the Time Advancing state.
+    /// whose advance is held for the save is in the Time Advancing state, and so is a constrained
+    /// federate whose request to enable time regulation is pending: the request is an implicit Time
+    /// Advance Request Available (8.2, footnote 17 of 8.1.2), which it could not leave by any request of
+    /// its own (8.8.3 g) while the save waited for it.
     pub(crate) fn time_facts(&self, federate: FederateHandle) -> TimeFacts {
         let manager = &self.time.manager;
+        let explicit = manager
+            .pending_advance(federate)
+            .map(|(kind, _, grant_time)| PendingAdvance { strict: kind.is_strict(), grant_time });
+        let implicit = || {
+            manager.implicit_advance(federate).map(|grant_time| PendingAdvance { strict: false, grant_time })
+        };
         TimeFacts {
             constrained: manager.is_time_constrained(federate),
             regulating: manager.is_time_regulating(federate),
             galt: manager.query_galt(federate).ok().flatten(),
-            advance: manager
-                .pending_advance(federate)
-                .map(|(kind, _, grant_time)| PendingAdvance { strict: kind.is_strict(), grant_time }),
+            advance: explicit.or_else(implicit),
         }
+    }
+
+    /// Initiate Federate Save † with timestamp `time` goes to the federate (4.19, 4.20): a constrained
+    /// federate has received everything up to `time` that it will ever receive in timestamp order, and
+    /// time management keeps it so (`TimeManager::close_through`).
+    pub(crate) fn time_save_initiated(&mut self, federate: FederateHandle, time: LogicalTime) {
+        self.time.manager.close_through(federate, time);
     }
 
     /// May the federate put `time` on a timestamp-order message now (8.1.5)? Only a time-regulating

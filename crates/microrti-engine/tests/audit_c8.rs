@@ -931,15 +931,11 @@ fn value(time: LogicalTime) -> i32 {
     }
 }
 
-/// A save at 25 that has instructed `b` only. `a`, time-regulating with lookahead 1 and at 20,
-/// requests it; `b`, time-constrained at 0, waits in a Time Advance Request to 30; `c`,
-/// time-constrained, was granted 10 and is not in the Time Advancing state, so the save waits for it
-/// and nobody else is instructed (4.19, 4.20). `a` then stops being time-regulating: GALT of `b` is
-/// undefined, `b` has received every timestamp-order message up to 25 and its next grant is beyond
-/// 25, so it is instructed. With the Non-Regulated Grant switch disabled, nothing is granted beyond
-/// the current logical time any more (8.1.6).
+/// A save at 25: `a`, time-regulating with lookahead 1 and at 20, requests it; `b`, time-constrained
+/// at 0, waits in a Time Advance Request to 30; `c`, time-constrained, was granted 10 and is not in
+/// the Time Advancing state, so the save waits for it and nobody else is instructed (4.19, 4.20).
 #[track_caller]
-fn instructed_at_25(a: &Fed, b: &Fed, c: &Fed) {
+fn save_requested_at_25(a: &Fed, b: &Fed, c: &Fed) {
     a.regulate(1);
     b.constrain();
     c.constrain();
@@ -950,6 +946,15 @@ fn instructed_at_25(a: &Fed, b: &Fed, c: &Fed) {
     assert_eq!(b.events(), ["constrained @0"]);
     assert_eq!(c.events(), ["constrained @0", "grant @10"]);
     a.call_ok(proto::RequestFederationSaveWithTimeRequest { label: "S".to_owned(), time: Some(a.time(25)) });
+}
+
+/// The save of [`save_requested_at_25`], which instructs `b` only: `a` stops being time-regulating,
+/// GALT of `b` is undefined, `b` has received every timestamp-order message up to 25 and its next grant
+/// is beyond 25. With the Non-Regulated Grant switch disabled, nothing is granted beyond the current
+/// logical time any more (8.1.6).
+#[track_caller]
+fn instructed_at_25(a: &Fed, b: &Fed, c: &Fed) {
+    save_requested_at_25(a, b, c);
     a.call_ok(proto::DisableTimeRegulationRequest {});
     assert_eq!(b.events(), ["initiate save S @25"]);
     a.expect_no_callbacks();
@@ -988,10 +993,10 @@ fn a_federate_that_becomes_time_regulating_after_an_instruction_to_save_sends_be
 /// 4.19 with 8.2 and 8.7: `f`, time-constrained, asks to become time-regulating after `b` was
 /// instructed to save at 25. Its implicit Time Advance Request Available (8.2) cannot be granted
 /// beyond its logical time 0 with an undefined GALT (8.1.6), and `c`, granted 10, makes it start
-/// later than that. `c` then resigns, or stops being time-constrained (the reexamination of R6): `f`
-/// still has to start where it cannot send up to 25, and waits until `x` becomes time-regulating and
-/// defines its GALT. (Before the correction, `f` started at 0 as soon as `c` left, and its message
-/// at 1 reached `b` after Federation Saved †.)
+/// later than that. `c` then resigns, or stops being time-constrained, and the request is looked at
+/// again: `f` still has to start where it cannot send up to 25, and waits until `x` becomes
+/// time-regulating and defines its GALT. (Before the correction, `f` started at 0 as soon as `c` left,
+/// and its message at 1 reached `b` after Federation Saved †.)
 #[test]
 fn a_pending_request_honoured_when_a_constrained_federate_leaves_sends_beyond_the_save_time() {
     for resigns in [true, false] {
@@ -1025,6 +1030,178 @@ fn a_pending_request_honoured_when_a_constrained_federate_leaves_sends_beyond_th
         assert_eq!(f_enabled, ["regulating @25"], "{case}");
         assert_eq!(f.events(), ["initiate save S @25", "saved", "grant @30"], "{case}");
     }
+}
+
+/// 4.19 with 8.2 in floating-point time: the time after the save is the next representable value, and
+/// the federate starts at the smallest time from which it cannot send at 25 or before.
+#[test]
+fn the_save_time_is_closed_exactly_in_floating_point_time() {
+    let (_, [a, b, c, x]) = world::<4>(TimeKind::Float64, false);
+    let fire = interaction("Fire", &[&x], &[&b]);
+    instructed_at_25(&a, &b, &c);
+    x.regulate(1);
+    let start = 24f64.next_up();
+    assert_eq!(x.events(), [format!("regulating @{start}")]);
+    assert_eq!(x.now(), LogicalTime::Float64(start));
+    x.expect_exception(x.send_request(fire, "early", 25), InvalidLogicalTime);
+    assert!(x.send_at(fire, "late", 25f64.next_up()).is_some());
+    x.tar(40);
+    c.tar(30);
+    for federate in [&a, &b, &c, &x] {
+        federate.save_own_state();
+    }
+    let late = format!("receive late @{} TSO>TSO", 25f64.next_up());
+    assert_eq!(b.events(), ["saved", late.as_str(), "grant @30"]);
+}
+
+/// 4.19 with 8.2 and the zero lookahead rule of 8.1.5: with zero lookahead the federate starts at 26,
+/// beyond the save, and may send at 26 (8.2: no additional restriction when time regulation is first
+/// enabled). A time-constrained `f` has to start there too: its implicit Time Advance Request
+/// Available (8.2, footnote 17 of 8.1.2) goes beyond the save, so it counts as the Time Advancing
+/// state of 4.20 and `f` is instructed with it, once it has received everything up to 25 (4.19). Time
+/// Regulation Enabled † follows the save (8.3.3 d), at the time the others were granted meanwhile.
+#[test]
+fn with_zero_lookahead_a_federate_that_becomes_time_regulating_starts_beyond_the_save_time() {
+    let [a, b, c, f, x] = integer();
+    let fire = interaction("Fire", &[&x], &[&b]);
+    f.constrain();
+    assert_eq!(f.events(), ["constrained @0"]);
+    instructed_at_25(&a, &b, &c);
+    x.regulate(0);
+    assert_eq!(x.events(), ["regulating @26"]);
+    assert!(x.send_at(fire, "zero", 26).is_some());
+    f.regulate(0);
+    assert_eq!(f.events(), ["initiate save S @25"]);
+    x.tar(40);
+    c.tar(30);
+    for federate in [&a, &b, &c, &f, &x] {
+        federate.save_own_state();
+    }
+    assert_eq!(b.events(), ["saved", "receive zero @26 TSO>TSO", "grant @30"]);
+    assert_eq!(c.events(), ["initiate save S @25", "saved", "grant @30"]);
+    assert_eq!(f.events(), ["saved", "regulating @31"]);
+}
+
+/// 4.20 with 8.2: in a save without timestamp, a time-constrained federate whose request to enable
+/// time regulation waits is in the Time Advancing state of its implicit Time Advance Request
+/// Available, so it is instructed. (Before, it was never instructed: it could not ask to advance while
+/// the request was pending (8.8.3 g), and the request waited for a GALT that only a time-regulating
+/// federate could define: the save waited for ever.)
+#[test]
+fn a_constrained_federate_whose_request_to_become_time_regulating_waits_is_instructed_to_save() {
+    let [r, c, f] = integer();
+    r.regulate(1);
+    c.constrain();
+    f.constrain();
+    r.tar(20);
+    c.tar(10);
+    assert_eq!(c.events(), ["constrained @0", "grant @10"]);
+    assert_eq!(f.events(), ["constrained @0"]);
+    r.call_ok(proto::DisableTimeRegulationRequest {});
+    // f has to start at 10, beyond its logical time: with an undefined GALT it waits (8.1.6).
+    f.regulate(1);
+    f.expect_no_callbacks();
+    r.call_ok(proto::RequestFederationSaveRequest { label: "U".to_owned() });
+    assert_eq!(r.events(), ["regulating @0", "grant @20", "initiate save U"]);
+    assert_eq!(f.events(), ["initiate save U"]);
+    c.expect_no_callbacks();
+    c.tar(30);
+    assert_eq!(c.events(), ["initiate save U"]);
+    for federate in [&r, &c, &f] {
+        federate.save_own_state();
+    }
+    assert_eq!(f.events(), ["saved"]);
+    f.expect_exception(
+        proto::EnableTimeRegulationRequest { lookahead: Some(interval_i64(1)) },
+        RequestForTimeRegulationPending,
+    );
+}
+
+/// 4.19, 4.23, 4.24 with 8.2: `f`, time-constrained with zero lookahead, has to start at 26, beyond the
+/// save, and the message at 21 queued for it comes only with that implicit grant (8.2 with Table 1):
+/// it can neither be instructed nor granted while the save runs. The save ends without success, by
+/// Abort Federation Save or because `b` resigns, and `f` is granted: at 26 after the abort, since
+/// what `b` was told at its instruction still holds; at 11, the floor of `c`, once `b` is gone.
+#[test]
+fn a_save_that_ends_without_success_releases_the_implicit_advance_it_held() {
+    for aborts in [true, false] {
+        let case = if aborts { "b aborts" } else { "b resigns" };
+        let [a, b, c, f, x] = integer();
+        let fire = interaction("Fire", &[&a], &[&f]);
+        f.constrain();
+        assert_eq!(f.events(), ["constrained @0"]);
+        save_requested_at_25(&a, &b, &c);
+        assert!(a.send_at(fire, "m21", 21).is_some());
+        a.call_ok(proto::DisableTimeRegulationRequest {});
+        assert_eq!(b.events(), ["initiate save S @25"]);
+        f.regulate(0);
+        x.regulate(1);
+        assert_eq!(x.events(), ["regulating @25"], "{case}");
+        f.expect_no_callbacks();
+        if aborts {
+            b.call_ok(proto::AbortFederationSaveRequest {});
+            assert_eq!(b.events(), ["not saved"]);
+        } else {
+            b.resign(proto::ResignAction::NoAction);
+        }
+        assert_eq!(a.events(), ["not saved"], "{case}");
+        let granted: &[&str] =
+            if aborts { &["receive m21 @21 TSO>TSO", "regulating @26"] } else { &["regulating @11"] };
+        assert_eq!(f.events(), granted, "{case}");
+    }
+}
+
+/// 4.19 with 8.2 and 4.27 to 4.32: what `b` was told when it was instructed to save at 25 still holds
+/// after Federation Saved †, while `b` waits for a grant beyond 25, and after a restore of that save,
+/// whose state was captured after the instruction. Once `b` has been granted beyond 25, a federate that
+/// becomes time-regulating starts where that grant puts it, as it always did.
+#[test]
+fn what_an_instruction_to_save_promised_holds_after_the_save_and_its_restore() {
+    let [a, b, x, y] = integer();
+    let fire = interaction("Fire", &[&x], &[&b]);
+    a.regulate(1);
+    b.constrain();
+    a.tar(20);
+    b.tar(30);
+    assert_eq!(a.events(), ["regulating @0", "grant @20"]);
+    assert_eq!(b.events(), ["constrained @0"]);
+    a.call_ok(proto::RequestFederationSaveWithTimeRequest { label: "S".to_owned(), time: Some(a.time(25)) });
+    // a moves beyond the save: b has everything up to 25 and is instructed, then the others.
+    a.tar(26);
+    assert_eq!(a.events(), ["grant @26", "initiate save S @25"]);
+    assert_eq!(b.events(), ["initiate save S @25"]);
+    for federate in [&a, &b, &x, &y] {
+        federate.save_own_state();
+    }
+    assert_eq!((a.events(), b.events()), (vec!["saved".to_owned()], vec!["saved".to_owned()]));
+    assert_eq!(x.events(), ["initiate save S @25", "saved"]);
+    assert_eq!(y.events(), ["initiate save S @25", "saved"]);
+
+    // After the save: b still waits for a in its request to 30.
+    x.regulate(1);
+    assert_eq!(x.events(), ["regulating @25"]);
+    x.expect_exception(x.send_request(fire, "early", 25), InvalidLogicalTime);
+    assert!(x.send_at(fire, "late", 26).is_some());
+
+    // The restore goes back to before x was time-regulating; the floor of b comes back with it.
+    b.call_ok(proto::RequestFederationRestoreRequest { label: "S".to_owned() });
+    for federate in [&a, &b, &x, &y] {
+        federate.call_ok(proto::FederateRestoreCompleteRequest {});
+    }
+    assert_eq!(b.events(), ["restore accepted", "restore begun", "initiate restore", "restored"]);
+    for federate in [&a, &x, &y] {
+        assert_eq!(federate.events(), ["restore begun", "initiate restore", "restored"]);
+    }
+    x.expect_exception(proto::QueryLookaheadRequest {}, TimeRegulationIsNotEnabled);
+    x.regulate(1);
+    assert_eq!(x.events(), ["regulating @25"]);
+
+    // b is granted 30: from then on its grant decides, as before.
+    a.tar(40);
+    x.tar(40);
+    assert_eq!(b.events(), ["grant @30"]);
+    y.regulate(1);
+    assert_eq!(y.events(), ["regulating @30"]);
 }
 
 // ---------------------------------------------------------------------------------------------------

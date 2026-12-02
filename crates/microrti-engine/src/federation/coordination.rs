@@ -41,7 +41,8 @@ use super::Federation;
 use super::delivery::DeliveryClass;
 use crate::conn::{ConnId, Connection, Membership};
 use crate::coordination::{
-    Coordination, Departure, FederationPort, Host, RestoreAssignment, TimeFacts, TimeView,
+    Coordination, CoordinationCallback, Departure, FederationPort, Host, RestoreAssignment, TimeFacts,
+    TimeView,
 };
 use crate::handles::FederateHandle;
 use crate::rti::Rti;
@@ -228,9 +229,13 @@ impl Federation {
         result
     }
 
-    /// Turns the events of the state machines into callbacks, in their order.
+    /// Turns the events of the state machines into callbacks, in their order. Time management learns
+    /// which federates are instructed to save at a time (`Federation::time_save_initiated`).
     fn deliver_coordination_events(&mut self) {
         for event in self.coordination.take_events() {
+            if let CoordinationCallback::InitiateFederateSave { time: Some(time), .. } = &event.callback {
+                self.time_save_initiated(event.federate, *time); // TIME SEAM: 4.19
+            }
             self.deliver(event.federate, event.callback.to_proto(), DeliveryClass::Callback);
         }
     }

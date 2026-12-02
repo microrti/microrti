@@ -228,7 +228,12 @@ timed save must be strictly later than every constrained member's current time p
 save still has members left to instruct, its timestamp holds strict grants at or beyond it and available
 or flush grants beyond it. A flush that can be granted at or before the save still drains its whole
 queue, including future messages (8.12). A save without timestamp holds the advance of constrained
-federates, so that one that requests an advance is instructed in the Time Advancing state.
+federates, so that one that requests an advance is instructed in the Time Advancing state. A
+constrained federate with a pending Enable Time Regulation is in the Time Advancing state of its
+implicit Time Advance Request Available (8.2). Initiate Federate Save † with a timestamp tells the time
+manager (`time_save_initiated`): a constrained federate instructed at t receives nothing up to t any
+more, and a federate that becomes time-regulating later starts where it cannot send up to t (see the
+decisions in `src/timemgmt/mod.rs`).
 The commit calls `coordination_time_state_changed` after the time manager has settled. A federate that
 saves or restores gets its grants and messages from the hold layer (`hold.rs`), behind Federation Saved †
 or Federation Restored †; a snapshot has the time manager and the hold queues.

@@ -912,6 +912,44 @@ fn a_scheduled_save_and_the_other_requests() {
 }
 
 #[test]
+fn an_instruction_to_save_closes_its_time_for_a_constrained_federate() {
+    // 4.19: federate 2, constrained at 0, is instructed to save at 5; federate 3 is not constrained.
+    let mut tm = federation(6);
+    constrained(&mut tm, 2);
+    assert_eq!(ev(&mut tm), ["2 constrained @0"]);
+    tm.set_save_barrier(Some(t(5)));
+    tm.close_through(f(2), t(5));
+    tm.close_through(f(3), t(9));
+    quiet(&mut tm);
+    // 8.2: a federate that becomes regulating starts where it cannot send up to 5 (federate 2), and
+    // not later (federate 3 was promised nothing).
+    regulating(&mut tm, 1, 2);
+    regulating(&mut tm, 3, 0);
+    assert_eq!(ev(&mut tm), ["1 regulating @4", "3 regulating @6"]);
+    assert!(!may_send(&tm, 1, 5) && may_send(&tm, 1, 6));
+    // It stays so once the save is over.
+    tm.set_save_barrier(None);
+    regulating(&mut tm, 5, 1);
+    assert_eq!(ev(&mut tm), ["5 regulating @5"]);
+
+    // A constrained federate has to go beyond the save time too. While a barrier is set (here at 5
+    // again) its implicit Time Advance Request Available waits, and tells where it goes.
+    constrained(&mut tm, 4);
+    assert_eq!(ev(&mut tm), ["4 constrained @0"]);
+    tm.set_save_barrier(Some(t(5)));
+    assert_eq!(tm.implicit_advance(f(4)), None, "no request");
+    regulating(&mut tm, 4, 0);
+    quiet(&mut tm);
+    assert_eq!(tm.implicit_advance(f(4)), Some(t(6)));
+    assert_eq!((tm.implicit_advance(f(2)), tm.implicit_advance(f(1))), (None, None));
+    regulating(&mut tm, 6, 0);
+    assert_eq!(ev(&mut tm), ["6 regulating @6"]);
+    assert_eq!(tm.implicit_advance(f(6)), None, "not constrained: honoured at once");
+    tm.set_save_barrier(None);
+    assert_eq!(ev(&mut tm), ["4 regulating @6"]);
+}
+
+#[test]
 fn non_regulated_grant_switch() {
     // 8.1.6: GALT undefined. Disabled: no grant beyond the current logical time.
     let mut tm = federation_with(TimeKind::Integer64, false, 2);
