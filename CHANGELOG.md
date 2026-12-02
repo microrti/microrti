@@ -7,6 +7,8 @@ for what counts as a breaking change.
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-02
+
 ### Changed
 
 - The Exceptions column of `docs/COMPLIANCE.md` also counts an exception that the federate library
