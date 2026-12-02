@@ -10,6 +10,10 @@
 //! services concerned. The engine is asked two things only: after a join, the name of the federate, which
 //! the RTI chooses when the federate gives none (4.11); after Request Federation Restore, why the restore
 //! failed, which no callback tells (4.28, 4.32).
+//!
+//! The FOM modules and MIMs a Create or Join Federation Execution names by URL are read by the service,
+//! never by the engine, and without the engine lock: a download may take as long as `fom_url_timeout`,
+//! and only the federate that asked for it waits (see [`EngineService::call`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,6 +22,7 @@ use std::time::Instant;
 
 use microrti_engine::{ConnId, Rti, meta};
 use microrti_fedpro::{CallbackSender, CloseReason, RtiService, SessionId};
+use microrti_fom::FomUrlReader;
 use microrti_proto::call_request::CallRequest as Request;
 use microrti_proto::call_response::CallResponse as Response;
 use microrti_proto::callback_request::CallbackRequest as Callback;
@@ -282,15 +287,18 @@ pub(crate) struct EngineService {
     /// `Registry::awaited` is not empty. Callback responses outnumber the calls by far and the engine
     /// wants very few of them: this spares the others both locks.
     outcomes_awaited: AtomicBool,
+    /// Reads the FOM modules and MIMs that federates name by URL.
+    fom_urls: FomUrlReader,
 }
 
 impl EngineService {
-    pub(crate) fn new(rti: Rti) -> Self {
+    pub(crate) fn new(rti: Rti, fom_urls: FomUrlReader) -> Self {
         EngineService {
             rti: Arc::new(Mutex::new(rti)),
             registry: Mutex::new(Registry::default()),
             outbox: Outbox::new(),
             outcomes_awaited: AtomicBool::new(false),
+            fom_urls,
         }
     }
 
@@ -405,7 +413,19 @@ impl RtiService for EngineService {
         let mut events = Vec::new();
         let response = {
             let mut rti = self.lock_rti();
-            let response = rti.call(conn, request);
+            // The FOM modules named by URL that the service needs, if it goes as far as its modules. Read
+            // without the engine lock, so that a slow download stalls this federate only; the engine then
+            // judges the request on its state at that time. Without any, the call follows under the
+            // same lock, so that nothing can change in between.
+            let urls = rti.fom_urls_to_read(conn, &request);
+            let response = if urls.is_empty() {
+                rti.call(conn, request)
+            } else {
+                drop(rti);
+                let contents = self.fom_urls.read_all(urls);
+                rti = self.lock_rti();
+                rti.call_with_fom_urls(conn, request, contents)
+            };
             let succeeded = !matches!(response.call_response, Some(Response::ExceptionData(_)) | None);
             if succeeded {
                 match &mut observed {

@@ -1,27 +1,47 @@
-//! End-to-end: FOM modules and MIMs named by URL (12.13.3.3 a) 1)), which the RTI would read on its own
-//! host. Without `fom_url_directory` the server reads none; with it, only the regular files inside that
-//! directory. Every refusal is `CouldNotOpenFOM` / `CouldNotOpenMIM` (4.5.5, 4.11.5) with one message,
-//! the same whether the file exists, cannot be read or does not exist, whatever the path names, and
-//! without the directory in it. The server imposes this on an engine the application built itself.
+//! End-to-end: FOM modules and MIMs named by URL (12.13.3.3 a) 1)), read by the `microrti` server and by
+//! the embedded RTI of `microrti-client`, which share the reader (`FomUrlReader`) and its settings: every
+//! scenario runs against both. By default every `file:`, `http:` and `https:` URL is read; with
+//! `fom_urls = "none"` none; with `fom_url_directory` only the files of that directory. A module that
+//! cannot be read is `CouldNotOpenFOM` / `ErrorReadingFOM` (the MIM exceptions for a MIM, 4.5.5, 4.11.5),
+//! raised where the module ranks among the exceptions of the service; nothing is read for a service that
+//! fails before its modules; a slow download holds the federate that asked for it, never the others.
 //!
-//! The command line, `check-config` and the log of the binary are in `binary.rs`.
+//! HTTP and HTTPS come from a small server of this file on the loopback interface (port 0), whose
+//! certificate a certificate authority of the test issued; the RTI trusts it through
+//! `fom_url_root_certificates`. The command line, `check-config` and the log are in `binary.rs`, what the
+//! engine does with what was read in `crates/microrti-engine/tests/fom_urls.rs`.
 #![cfg(unix)]
 
 mod common;
 
 use std::fs;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
 
-use common::{Federate, TestRti};
-use microrti::{FomUrlPolicy, Rti, RtiConfig, RtiServer, ServerSettings, TransportKind};
-use microrti_client::{ExceptionKind, FomModule, RtiError};
+use common::{Connect, Federate, TempFile, WAIT};
+use microrti::{
+    FomUrlPolicy, FomUrls, Rti, RtiConfig, RtiServer, RunningServer, ServerSettings, TransportKind,
+};
+use microrti_client::embedded::EmbeddedRti;
+use microrti_client::{ExceptionKind, FomModule, ResignAction, RtiError, RtiResult};
 
 const RESTAURANT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fom/RestaurantFOMmodule-2025.xml");
 const EXTENSION: &str =
     concat!(env!("CARGO_MANIFEST_DIR"), "/../../fom/RestaurantExtensionFOMmodule-2025.xml");
 const MIM: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fom/HLAstandardMIM-2025.xml");
+
+/// The largest module, in bytes (`microrti_fom::MAX_MODULE_SIZE`).
+const MAX_MODULE_SIZE: u64 = 64 * 1024 * 1024;
+
+const NOT_A_URL: &str = "not a URL: write a file:, http: or https: URL, or send the content of the module";
+
+// ---------------------------------------------------------------------------------------------------
+// files, names, errors
 
 /// A directory of its own in the temporary directory of the system (behind a symbolic link on macOS:
 /// `/var` is `/private/var`), removed with its content on drop.
@@ -43,7 +63,7 @@ impl TempDir {
 impl Drop for TempDir {
     fn drop(&mut self) {
         // Permissions a test took away would stop the removal.
-        for file in ["outside/Secret.xml", "Secret.xml"] {
+        for file in ["outside/Secret.xml", "foms/Locked.xml"] {
             let _ = fs::set_permissions(self.path.join(file), fs::Permissions::from_mode(0o644));
         }
         let _ = fs::remove_dir_all(&self.path);
@@ -58,14 +78,613 @@ fn copy(from: &str, to: &Path) {
     fs::copy(from, to).unwrap_or_else(|error| panic!("copy {from} to {}: {error}", to.display()));
 }
 
-/// The message of a refusal of `url` as `role` ("FOM module" or "MIM").
-fn refusal(role: &str, url: &str) -> String {
-    format!("could not open {role} '{url}': {}", FomUrlPolicy::REFUSAL)
+/// The `file:` URL of an absolute path.
+fn file_url(path: &Path) -> String {
+    format!("file://{}", text(path).replace('%', "%25").replace(' ', "%20"))
 }
+
+/// A federation execution name nobody used yet.
+fn unique() -> String {
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+    format!("F{}", COUNTER.fetch_add(1, Ordering::Relaxed))
+}
+
+/// The message of an exception about `url` as `role` ("FOM module" or "MIM").
+fn message(kind: ExceptionKind, role: &str, url: &str, reason: &str) -> String {
+    let verb = match kind {
+        ExceptionKind::CouldNotOpenFOM | ExceptionKind::CouldNotOpenMIM => "could not open",
+        _ => "error reading",
+    };
+    format!("{verb} {role} '{url}': {reason}")
+}
+
+/// The service failed with `kind`, and its message, about `url`, holds `reason`.
+#[track_caller]
+fn assert_fails(
+    context: &str,
+    result: RtiResult<()>,
+    kind: ExceptionKind,
+    url: &str,
+    reason: &str,
+) -> RtiError {
+    let error = match result {
+        Ok(()) => panic!("{context}: {url} was accepted"),
+        Err(error) => error,
+    };
+    assert_eq!(error.kind, kind, "{context}: {url}: {error}");
+    let role = if matches!(kind, ExceptionKind::CouldNotOpenMIM | ExceptionKind::ErrorReadingMIM) {
+        "MIM"
+    } else {
+        "FOM module"
+    };
+    let start = message(kind, role, url, "");
+    assert!(
+        error.message.starts_with(&start),
+        "{context}: `{}` does not begin with `{start}`",
+        error.message
+    );
+    assert!(error.message.contains(reason), "{context}: `{}` lacks `{reason}`", error.message);
+    error
+}
+
+/// The refusal of a policy, exactly.
+#[track_caller]
+fn assert_refused(context: &str, result: RtiResult<()>, kind: ExceptionKind, url: &str) {
+    let error = assert_fails(context, result, kind, url, FomUrlPolicy::REFUSAL);
+    let role = if kind == ExceptionKind::CouldNotOpenMIM { "MIM" } else { "FOM module" };
+    assert_eq!(error.message, message(kind, role, url, FomUrlPolicy::REFUSAL), "{context}");
+}
+
+// ---------------------------------------------------------------------------------------------------
+// a web server for FOM modules
+
+/// A certificate authority of the test and the certificate it issued for `localhost` and `127.0.0.1`.
+struct Authority {
+    /// The certificate of the authority, in PEM: what the RTI is told to trust.
+    pem: String,
+    tls: Arc<rustls::ServerConfig>,
+}
+
+impl Authority {
+    fn new() -> Authority {
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let authority =
+            rcgen::CertifiedIssuer::self_signed(params, rcgen::KeyPair::generate().unwrap()).unwrap();
+        let key = rcgen::KeyPair::generate().unwrap();
+        let names = vec!["localhost".to_owned(), "127.0.0.1".to_owned()];
+        let leaf = rcgen::CertificateParams::new(names).unwrap().signed_by(&key, &authority).unwrap();
+        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der());
+        let tls =
+            rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![leaf.der().clone()], key.into())
+                .unwrap();
+        Authority { pem: authority.pem(), tls: Arc::new(tls) }
+    }
+}
+
+struct WebState {
+    /// The request targets received, in order.
+    requests: Mutex<Vec<String>>,
+    stopped: AtomicBool,
+    /// Told when a request for `/slow` arrives; its answer waits for `release`.
+    arrived: Mutex<mpsc::Sender<()>>,
+    release: Mutex<mpsc::Receiver<()>>,
+}
+
+/// A small HTTP/1.1 server on the loopback interface, plain or over TLS, one request per connection:
+///
+/// * `/Restaurant.xml`, `/Extension.xml`, `/Mim.xml`: the modules of the repository;
+/// * `/redirect`: to `/Restaurant.xml`; `/loop`: to itself; `/go?<url>`: to `<url>`;
+/// * `/huge-announced`: a `Content-Length` beyond the largest module, and nothing more; `/huge-streamed`:
+///   more than the largest module, without a length;
+/// * `/silent`: no answer at all; `/stall`: the head of an answer and ten bytes of its body;
+/// * `/slow`: the Restaurant module, once [`WebServer::release`] is called;
+/// * anything else: 404.
+struct WebServer {
+    address: SocketAddr,
+    secure: bool,
+    state: Arc<WebState>,
+    arrived: Mutex<mpsc::Receiver<()>>,
+    release: mpsc::Sender<()>,
+}
+
+impl WebServer {
+    fn start(tls: Option<&Authority>) -> WebServer {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind the web server");
+        let address = listener.local_addr().unwrap();
+        let (arrived_sender, arrived) = mpsc::channel();
+        let (release, release_receiver) = mpsc::channel();
+        let state = Arc::new(WebState {
+            requests: Mutex::new(Vec::new()),
+            stopped: AtomicBool::new(false),
+            arrived: Mutex::new(arrived_sender),
+            release: Mutex::new(release_receiver),
+        });
+        let config = tls.map(|authority| Arc::clone(&authority.tls));
+        let shared = Arc::clone(&state);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                if shared.stopped.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Ok(stream) = stream else { continue };
+                let (state, config) = (Arc::clone(&shared), config.clone());
+                std::thread::spawn(move || handle(stream, config, &state));
+            }
+        });
+        WebServer { address, secure: tls.is_some(), state, arrived: Mutex::new(arrived), release }
+    }
+
+    fn url(&self, target: &str) -> String {
+        let scheme = if self.secure { "https" } else { "http" };
+        format!("{scheme}://{}{target}", self.address)
+    }
+
+    /// The URL with `localhost` as host, which the certificate names too.
+    fn url_by_name(&self, target: &str) -> String {
+        let scheme = if self.secure { "https" } else { "http" };
+        format!("{scheme}://localhost:{}{target}", self.address.port())
+    }
+
+    fn requests(&self) -> Vec<String> {
+        self.state.requests.lock().unwrap().clone()
+    }
+
+    /// Waits until a request for `/slow` has arrived; panics after [`WAIT`].
+    fn wait_for_slow(&self) {
+        self.arrived.lock().unwrap().recv_timeout(WAIT).expect("the request for /slow arrives");
+    }
+
+    /// Lets one request for `/slow` be answered.
+    fn release(&self) {
+        let _ = self.release.send(());
+    }
+}
+
+impl Drop for WebServer {
+    fn drop(&mut self) {
+        self.state.stopped.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(self.address);
+    }
+}
+
+fn handle(stream: TcpStream, tls: Option<Arc<rustls::ServerConfig>>, state: &WebState) {
+    let _ = stream.set_read_timeout(Some(WAIT));
+    match tls {
+        None => {
+            let mut stream = stream;
+            serve(&mut stream, state);
+        }
+        Some(config) => {
+            let Ok(connection) = rustls::ServerConnection::new(config) else { return };
+            let mut stream = rustls::StreamOwned::new(connection, stream);
+            serve(&mut stream, state);
+            stream.conn.send_close_notify();
+            let _ = stream.flush();
+        }
+    }
+}
+
+fn serve(stream: &mut (impl Read + Write), state: &WebState) {
+    let mut head = Vec::new();
+    let mut byte = [0_u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        match stream.read(&mut byte) {
+            Ok(1) if head.len() < 16 * 1024 => head.push(byte[0]),
+            _ => return,
+        }
+    }
+    let head = String::from_utf8_lossy(&head).into_owned();
+    let target = head.split_whitespace().nth(1).unwrap_or_default().to_owned();
+    state.requests.lock().unwrap().push(target.clone());
+    let module = |stream: &mut dyn Write, path: &str| {
+        let body = fs::read(path).unwrap();
+        let _ =
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+        let _ = stream.write_all(&body);
+    };
+    let redirect = |stream: &mut dyn Write, to: &str| {
+        let _ = write!(
+            stream,
+            "HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+    };
+    // Waits until the client goes away.
+    let hold = |stream: &mut dyn Read| {
+        let mut buffer = [0_u8; 64];
+        while matches!(stream.read(&mut buffer), Ok(read) if read > 0) {}
+    };
+    match target.as_str() {
+        "/Restaurant.xml" => module(stream, RESTAURANT),
+        "/Extension.xml" => module(stream, EXTENSION),
+        "/Mim.xml" => module(stream, MIM),
+        "/redirect" => redirect(stream, "/Restaurant.xml"),
+        "/loop" => redirect(stream, "/loop"),
+        go if go.starts_with("/go?") => redirect(stream, &go[4..]),
+        "/huge-announced" => {
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", MAX_MODULE_SIZE + 1);
+        }
+        "/huge-streamed" => {
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n");
+            let chunk = vec![b'<'; 1024 * 1024];
+            let mut sent = 0;
+            while sent <= MAX_MODULE_SIZE && stream.write_all(&chunk).is_ok() {
+                sent += chunk.len() as u64;
+            }
+        }
+        "/silent" => hold(stream),
+        "/stall" => {
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n<objectMod");
+            let _ = stream.flush();
+            hold(stream);
+        }
+        "/slow" => {
+            let _ = state.arrived.lock().unwrap().send(());
+            if state.release.lock().unwrap().recv_timeout(WAIT).is_ok() {
+                module(stream, RESTAURANT);
+            }
+        }
+        _ => {
+            let _ =
+                write!(stream, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        }
+    }
+    let _ = stream.flush();
+}
+
+// ---------------------------------------------------------------------------------------------------
+// the two RTIs
+
+/// What the RTI is told about the modules named by URL, the same for the server and the embedded RTI.
+#[derive(Clone)]
+struct Setup {
+    urls: FomUrls,
+    timeout: Duration,
+    /// The certificates https servers are verified against, in PEM.
+    roots: Option<String>,
+}
+
+impl Setup {
+    /// The defaults, with the authority of the test trusted.
+    fn trusting(authority: &Authority) -> Setup {
+        Setup { urls: FomUrls::All, timeout: Duration::from_secs(30), roots: Some(authority.pem.clone()) }
+    }
+
+    fn with_urls(mut self, urls: FomUrls) -> Setup {
+        self.urls = urls;
+        self
+    }
+
+    fn settings(&self, roots: Option<&TempFile>) -> ServerSettings {
+        let mut settings = ServerSettings::loopback(&[TransportKind::Tcp]);
+        settings.fom_urls = self.urls.clone();
+        settings.fom_url_timeout = self.timeout;
+        settings.fom_url_root_certificates = roots.map(|file| file.path.clone());
+        settings
+    }
+}
+
+enum Kind {
+    Server(RunningServer),
+    Embedded(EmbeddedRti),
+}
+
+/// The server or the embedded RTI, set up from a [`Setup`]: the server reads its settings, the embedded
+/// RTI gets the reader the same settings give.
+struct Host {
+    kind: Kind,
+    _roots: Option<TempFile>,
+}
+
+impl Host {
+    fn both(setup: &Setup) -> [Host; 2] {
+        Host::both_with(setup, || Rti::new(RtiConfig::default()))
+    }
+
+    fn both_with(setup: &Setup, engine: impl Fn() -> Rti) -> [Host; 2] {
+        [Host::server(setup, engine()), Host::embedded(setup, engine())]
+    }
+
+    fn server(setup: &Setup, engine: Rti) -> Host {
+        let roots = setup.roots.as_deref().map(|pem| TempFile::new("roots.pem", pem));
+        let server =
+            RtiServer::start_with_rti(setup.settings(roots.as_ref()), engine).expect("start the RTI server");
+        Host { kind: Kind::Server(server), _roots: roots }
+    }
+
+    fn embedded(setup: &Setup, engine: Rti) -> Host {
+        let roots = setup.roots.as_deref().map(|pem| TempFile::new("roots.pem", pem));
+        let reader = setup.settings(roots.as_ref()).fom_url_reader().expect("the reader of the settings");
+        let embedded = EmbeddedRti::from_rti(engine, Duration::from_millis(50));
+        embedded.set_fom_url_reader(reader);
+        Host { kind: Kind::Embedded(embedded), _roots: roots }
+    }
+
+    fn name(&self) -> &'static str {
+        match self.kind {
+            Kind::Server(_) => "server",
+            Kind::Embedded(_) => "embedded",
+        }
+    }
+
+    fn federate(&self) -> Federate {
+        match &self.kind {
+            Kind::Server(server) => Federate::connect(&server.local_endpoint(TransportKind::Tcp).unwrap()),
+            Kind::Embedded(embedded) => {
+                Connect::to("embedded:").connect_with(embedded.ambassador()).expect("connect")
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------
+// by default
+
+#[test]
+fn by_default_file_http_and_https_urls_are_read() {
+    let authority = Authority::new();
+    let web = WebServer::start(None);
+    let secure = WebServer::start(Some(&authority));
+    // A file outside any directory the RTI was told about.
+    let anywhere = TempDir::new("anywhere");
+    let module = anywhere.path.join("Lunch module.xml");
+    copy(RESTAURANT, &module);
+    let restaurant = fs::canonicalize(RESTAURANT).unwrap();
+    for host in Host::both(&Setup::trusting(&authority)) {
+        let federate = host.federate();
+        let rti = &federate.rti;
+        for url in [
+            file_url(&module),
+            format!("file://localhost{}", text(&restaurant)),
+            format!("FILE:{}", text(&restaurant)),
+            web.url("/Restaurant.xml"),
+            web.url("/redirect"),
+            secure.url("/Restaurant.xml"),
+            secure.url_by_name("/Restaurant.xml"),
+            secure.url(&format!("/go?{}", secure.url("/Restaurant.xml"))),
+            web.url(&format!("/go?{}", secure.url("/Restaurant.xml"))),
+        ] {
+            let created = rti.create_federation_execution(&unique(), &FomModule::url(&url));
+            created.unwrap_or_else(|error| panic!("{}: {url}: {error}", host.name()));
+        }
+        // The MIM by https, a FOM module by http; then Join with a module by https.
+        let lunch = unique();
+        let modules = [FomModule::url(web.url("/Restaurant.xml"))];
+        rti.create_federation_execution_with_mim(&lunch, &modules, &FomModule::url(secure.url("/Mim.xml")))
+            .unwrap();
+        let guest = host.federate();
+        let extension = [FomModule::url(secure.url("/Extension.xml"))];
+        guest.rti.join_federation_execution_with_modules("guest", &lunch, &extension).unwrap();
+        guest
+            .rti
+            .get_object_class_handle("HLAobjectRoot.Food.Drink.Soda")
+            .expect("the class of the extension");
+        guest.rti.resign_federation_execution(ResignAction::NoAction).unwrap();
+    }
+    // Each RTI asked for them, the redirection followed.
+    let asked = web.requests();
+    assert_eq!(asked.iter().filter(|target| *target == "/redirect").count(), 2, "{asked:?}");
+    assert_eq!(asked.iter().filter(|target| *target == "/Restaurant.xml").count(), 6, "{asked:?}");
+    let asked = secure.requests();
+    assert_eq!(asked.iter().filter(|target| *target == "/Mim.xml").count(), 2, "{asked:?}");
+    assert_eq!(asked.iter().filter(|target| *target == "/Restaurant.xml").count(), 8, "{asked:?}");
+}
+
+#[test]
+fn by_default_what_cannot_be_read_has_its_exception() {
+    let authority = Authority::new();
+    let web = WebServer::start(None);
+    let secure = WebServer::start(Some(&authority));
+    let base = TempDir::new("unreadable");
+    fs::create_dir(base.path.join("sub")).unwrap();
+    let huge = fs::File::create(base.path.join("huge.xml")).unwrap();
+    huge.set_len(MAX_MODULE_SIZE + 1).unwrap();
+    let closed = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    let restaurant = fs::canonicalize(RESTAURANT).unwrap();
+    use ExceptionKind::{CouldNotOpenFOM, CouldNotOpenMIM, ErrorReadingFOM, ErrorReadingMIM};
+    let cases: Vec<(String, ExceptionKind, &str)> = vec![
+        (text(&restaurant), CouldNotOpenFOM, NOT_A_URL),
+        ("fom/RestaurantFOMmodule-2025.xml".to_owned(), CouldNotOpenFOM, NOT_A_URL),
+        ("C:\\fom\\Restaurant.xml".to_owned(), CouldNotOpenFOM, NOT_A_URL),
+        (String::new(), CouldNotOpenFOM, "the URL is empty"),
+        (
+            "ftp://127.0.0.1/Restaurant.xml".to_owned(),
+            CouldNotOpenFOM,
+            "the URL scheme 'ftp' is not supported",
+        ),
+        ("file:RestaurantFOMmodule-2025.xml".to_owned(), CouldNotOpenFOM, "names a relative path"),
+        ("file://elsewhere/Restaurant.xml".to_owned(), CouldNotOpenFOM, "names the host 'elsewhere'"),
+        (file_url(&base.path.join("missing.xml")), CouldNotOpenFOM, "No such file or directory"),
+        (file_url(&base.path.join("sub")), ErrorReadingFOM, "not a regular file"),
+        ("file:///dev/null".to_owned(), ErrorReadingFOM, "not a regular file"),
+        ("file:///dev/zero".to_owned(), ErrorReadingFOM, "not a regular file"),
+        (file_url(&base.path.join("huge.xml")), ErrorReadingFOM, "larger than 67108864 bytes"),
+        (web.url("/missing.xml"), CouldNotOpenFOM, "the server answered with the HTTP status 404"),
+        (web.url("/loop"), CouldNotOpenFOM, "more than 5 redirections"),
+        (web.url("/huge-announced"), ErrorReadingFOM, "larger than 67108864 bytes"),
+        (format!("http://{closed}/Restaurant.xml"), CouldNotOpenFOM, "refused"),
+        // A redirection never reads a file of the host of the RTI (the HTTP client takes a `file:` location
+        // for a path of the same server), and never leads from https to http.
+        (web.url(&format!("/go?{}", file_url(&restaurant))), CouldNotOpenFOM, ""),
+        (secure.url(&format!("/go?{}", web.url("/Restaurant.xml"))), CouldNotOpenFOM, "from https to http"),
+    ];
+    for host in Host::both(&Setup::trusting(&authority)) {
+        let federate = host.federate();
+        let rti = &federate.rti;
+        for (url, kind, reason) in &cases {
+            let result = rti.create_federation_execution(&unique(), &FomModule::url(url));
+            assert_fails(host.name(), result, *kind, url, reason);
+        }
+        // The MIM, and the modules of a Join.
+        let restaurant = [FomModule::file(RESTAURANT)];
+        let with_mim = |url: &str| {
+            rti.create_federation_execution_with_mim(&unique(), &restaurant, &FomModule::url(url))
+        };
+        let missing = file_url(&base.path.join("missing.xml"));
+        assert_fails(host.name(), with_mim(&missing), CouldNotOpenMIM, &missing, "No such file or directory");
+        let directory = file_url(&base.path.join("sub"));
+        assert_fails(host.name(), with_mim(&directory), ErrorReadingMIM, &directory, "not a regular file");
+        let gone = web.url("/Mim.xml.gone");
+        assert_fails(host.name(), with_mim(&gone), CouldNotOpenMIM, &gone, "HTTP status 404");
+        let lunch = unique();
+        rti.create_federation_execution(&lunch, &restaurant[0]).unwrap();
+        let guest = host.federate();
+        let join = |url: &str| {
+            guest
+                .rti
+                .join_federation_execution_with_modules("guest", &lunch, &[FomModule::url(url)])
+                .map(drop)
+        };
+        assert_fails(host.name(), join(&gone), CouldNotOpenFOM, &gone, "HTTP status 404");
+        assert_fails(host.name(), join(&directory), ErrorReadingFOM, &directory, "not a regular file");
+        assert_fails(host.name(), join("Extension.xml"), CouldNotOpenFOM, "Extension.xml", NOT_A_URL);
+    }
+    // Nothing went to the plain server from the https redirection.
+    let downgraded = web.requests().iter().filter(|target| *target == "/Restaurant.xml").count();
+    assert_eq!(downgraded, 0, "{:?}", web.requests());
+}
+
+/// A named pipe is refused without being opened: opening it would wait for a writer.
+#[test]
+fn by_default_a_named_pipe_is_refused_without_waiting() {
+    let base = TempDir::new("pipe");
+    let pipe = base.path.join("module.xml");
+    let made = std::process::Command::new("mkfifo").arg(&pipe).status().expect("run mkfifo");
+    assert!(made.success(), "mkfifo failed");
+    let url = file_url(&pipe);
+    for host in Host::both(&Setup { urls: FomUrls::All, timeout: Duration::from_secs(30), roots: None }) {
+        let federate = host.federate();
+        let (done, outcome) = mpsc::channel();
+        let attempt = url.clone();
+        let rti = federate.rti.clone();
+        std::thread::spawn(move || {
+            let _ = done.send(rti.create_federation_execution(&unique(), &FomModule::url(&attempt)));
+        });
+        let Ok(result) = outcome.recv_timeout(WAIT) else {
+            // Free the thread that waits in the pipe before failing.
+            let _ = fs::OpenOptions::new().write(true).open(&pipe);
+            panic!("{}: the RTI waits on a named pipe", host.name());
+        };
+        assert_fails(host.name(), result, ExceptionKind::ErrorReadingFOM, &url, "not a regular file");
+    }
+}
+
+/// More than the largest module, without announcing it: the download stops at the limit.
+#[test]
+fn by_default_a_download_stops_at_the_largest_module() {
+    let web = WebServer::start(None);
+    let url = web.url("/huge-streamed");
+    let setup = Setup { urls: FomUrls::All, timeout: Duration::from_secs(60), roots: None };
+    let host = Host::server(&setup, Rti::new(RtiConfig::default()));
+    let federate = host.federate();
+    let result = federate.rti.create_federation_execution(&unique(), &FomModule::url(&url));
+    assert_fails("server", result, ExceptionKind::ErrorReadingFOM, &url, "larger than 67108864 bytes");
+}
+
+/// An https server is verified: against the trust store of the system unless the RTI is given
+/// certificates, and then against them only.
+#[test]
+fn an_https_server_the_rti_does_not_trust_is_refused() {
+    let authority = Authority::new();
+    let secure = WebServer::start(Some(&authority));
+    let url = secure.url("/Restaurant.xml");
+    let other = Authority::new();
+    for setup in
+        [Setup { urls: FomUrls::All, timeout: Duration::from_secs(30), roots: None }, Setup::trusting(&other)]
+    {
+        for host in Host::both(&setup) {
+            let federate = host.federate();
+            let result = federate.rti.create_federation_execution(&unique(), &FomModule::url(&url));
+            let error = assert_fails(host.name(), result, ExceptionKind::CouldNotOpenFOM, &url, "");
+            assert!(error.message.to_lowercase().contains("certificate"), "{}: {error}", host.name());
+        }
+    }
+    assert!(secure.requests().is_empty(), "no request without a trusted server: {:?}", secure.requests());
+}
+
+/// A server that does not answer, or stops in the middle of its answer: the RTI gives up after
+/// `fom_url_timeout`. The servers never answer, so the time limit only bounds the wait.
+#[test]
+fn a_server_that_does_not_answer_in_time() {
+    let web = WebServer::start(None);
+    let setup = Setup { urls: FomUrls::All, timeout: Duration::from_millis(300), roots: None };
+    for host in Host::both(&setup) {
+        let federate = host.federate();
+        let silent = web.url("/silent");
+        let result = federate.rti.create_federation_execution(&unique(), &FomModule::url(&silent));
+        assert_fails(host.name(), result, ExceptionKind::CouldNotOpenFOM, &silent, "no answer within 300ms");
+        let stall = web.url("/stall");
+        let result = federate.rti.create_federation_execution(&unique(), &FomModule::url(&stall));
+        let reason = "the download did not end within 300ms";
+        assert_fails(host.name(), result, ExceptionKind::ErrorReadingFOM, &stall, reason);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------
+// fom_urls = "none"
+
+#[test]
+fn with_fom_urls_none_nothing_is_read() {
+    let authority = Authority::new();
+    let web = WebServer::start(None);
+    let secure = WebServer::start(Some(&authority));
+    let restaurant = fs::canonicalize(RESTAURANT).unwrap();
+    let setup = Setup::trusting(&authority).with_urls(FomUrls::None);
+    for host in Host::both(&setup) {
+        let federate = host.federate();
+        let rti = &federate.rti;
+        for url in [
+            file_url(&restaurant),
+            text(&restaurant),
+            "RestaurantFOMmodule-2025.xml".to_owned(),
+            "file:///dev/zero".to_owned(),
+            "ftp://127.0.0.1/Restaurant.xml".to_owned(),
+            web.url("/Restaurant.xml"),
+            secure.url("/Restaurant.xml"),
+            String::new(),
+        ] {
+            let result = rti.create_federation_execution(&unique(), &FomModule::url(&url));
+            assert_refused(host.name(), result, ExceptionKind::CouldNotOpenFOM, &url);
+        }
+        let mim = web.url("/Mim.xml");
+        let result = rti.create_federation_execution_with_mim(
+            &unique(),
+            &[FomModule::file(RESTAURANT)],
+            &FomModule::url(&mim),
+        );
+        assert_refused(host.name(), result, ExceptionKind::CouldNotOpenMIM, &mim);
+        let lunch = unique();
+        rti.create_federation_execution(&lunch, &FomModule::file(RESTAURANT)).unwrap();
+        let guest = host.federate();
+        let extension = secure.url("/Extension.xml");
+        let result =
+            guest.rti.join_federation_execution_with_modules("guest", &lunch, &[FomModule::url(&extension)]);
+        assert_refused(host.name(), result.map(drop), ExceptionKind::CouldNotOpenFOM, &extension);
+        // The same modules sent by content are not concerned.
+        guest
+            .rti
+            .join_federation_execution_with_modules("guest", &lunch, &[FomModule::file(EXTENSION)])
+            .unwrap();
+        rti.create_federation_execution_with_mim(
+            &unique(),
+            &[FomModule::file(RESTAURANT)],
+            &FomModule::file(MIM),
+        )
+        .unwrap();
+    }
+    assert!(web.requests().is_empty() && secure.requests().is_empty(), "nothing was downloaded");
+}
+
+// ---------------------------------------------------------------------------------------------------
+// fom_url_directory
 
 /// A file in three states, one after the other: a valid module, a module nobody may read, no file.
 /// Returns what `attempt` gave in each.
-fn in_three_states(file: &Path, content: &str, attempt: impl Fn() -> RtiError) -> [RtiError; 3] {
+fn in_three_states(file: &Path, content: &str, attempt: impl Fn() -> RtiResult<()>) -> [RtiResult<()>; 3] {
     copy(content, file);
     let readable = attempt();
     fs::set_permissions(file, fs::Permissions::from_mode(0o000)).unwrap();
@@ -76,78 +695,10 @@ fn in_three_states(file: &Path, content: &str, attempt: impl Fn() -> RtiError) -
     [readable, unreadable, missing]
 }
 
-#[test]
-fn without_fom_url_directory_the_server_reads_no_url_and_answers_alike() {
-    let server = TestRti::start();
-    let federate = Federate::connect(&server.address(TransportKind::Tcp));
-    let rti = &federate.rti;
-    let base = TempDir::new("refused");
-    let module = base.path.join("Secret.xml");
-    let path = text(&module);
-    let create = |url: &str| rti.create_federation_execution("Refused", &FomModule::url(url)).unwrap_err();
-
-    for url in [path.clone(), format!("file://{path}")] {
-        for (state, error) in ["readable", "unreadable", "missing"].into_iter().zip(in_three_states(
-            &module,
-            RESTAURANT,
-            || create(&url),
-        )) {
-            assert_eq!(error.kind, ExceptionKind::CouldNotOpenFOM, "{url} ({state}): {error}");
-            assert_eq!(error.message, refusal("FOM module", &url), "{url} ({state})");
-        }
-    }
-    // A directory, a device, a relative path, another scheme: the same.
-    for url in [text(&base.path), "/dev/zero".to_owned(), "fom/RestaurantFOMmodule-2025.xml".to_owned()] {
-        let error = create(&url);
-        assert_eq!(
-            (error.kind, error.message),
-            (ExceptionKind::CouldNotOpenFOM, refusal("FOM module", &url))
-        );
-    }
-
-    // The MIM of Create Federation Execution.
-    let restaurant = FomModule::file(RESTAURANT);
-    let mim = base.path.join("Mim.xml");
-    let mim_url = text(&mim);
-    let with_mim = || {
-        rti.create_federation_execution_with_mim(
-            "Refused",
-            std::slice::from_ref(&restaurant),
-            &FomModule::url(&mim_url),
-        )
-        .unwrap_err()
-    };
-    for error in in_three_states(&mim, MIM, with_mim) {
-        assert_eq!((error.kind, error.message), (ExceptionKind::CouldNotOpenMIM, refusal("MIM", &mim_url)));
-    }
-
-    // Join Federation Execution with an additional module.
-    rti.create_federation_execution("Open", &restaurant).unwrap();
-    let guest = Federate::connect(&server.address(TransportKind::WebSocket));
-    let extension = base.path.join("Extension.xml");
-    let extension_url = text(&extension);
-    let join = || {
-        guest
-            .rti
-            .join_federation_execution_with_modules("guest", "Open", &[FomModule::url(&extension_url)])
-            .unwrap_err()
-    };
-    for error in in_three_states(&extension, EXTENSION, join) {
-        assert_eq!(
-            (error.kind, error.message),
-            (ExceptionKind::CouldNotOpenFOM, refusal("FOM module", &extension_url))
-        );
-    }
-    // The same modules sent by content are not concerned: the client reads its own files.
-    guest.rti.join_federation_execution_with_modules("guest", "Open", &[FomModule::file(EXTENSION)]).unwrap();
-    rti.create_federation_execution_with_mim("WithMim", &[restaurant], &FomModule::file(MIM)).unwrap();
-    server.shutdown();
-}
-
 /// The layout of the directory tests: `foms` is offered, `outside` is not.
 struct Layout {
     base: TempDir,
-    /// `foms` as the server is given it: under the temporary directory, through its symbolic links.
+    /// `foms` as the RTI is given it: under the temporary directory, through its symbolic links.
     given: PathBuf,
     /// `foms` with every symbolic link resolved.
     canonical: PathBuf,
@@ -184,189 +735,349 @@ impl Layout {
         Layout { base, given, canonical }
     }
 
-    fn start(&self) -> TestRti {
-        let given = self.given.clone();
-        TestRti::with(move |settings| settings.fom_url_directory = Some(given))
+    fn setup(&self) -> Setup {
+        Setup { urls: FomUrls::Directory(self.given.clone()), timeout: Duration::from_secs(30), roots: None }
     }
 }
 
 #[test]
-fn with_fom_url_directory_the_server_reads_the_files_inside_it_only() {
+fn with_fom_url_directory_only_its_files_are_read() {
     let layout = Layout::new();
-    let server = layout.start();
-    let federate = Federate::connect(&server.address(TransportKind::Tcp));
-    let rti = &federate.rti;
+    let web = WebServer::start(None);
     let (given, canonical, base) = (text(&layout.given), text(&layout.canonical), text(&layout.base.path));
-    let counter = AtomicU32::new(0);
-    let create = |url: &str| {
-        let name = format!("F{}", counter.fetch_add(1, Ordering::Relaxed));
-        rti.create_federation_execution(&name, &FomModule::url(url))
-    };
+    for host in Host::both(&layout.setup()) {
+        let federate = host.federate();
+        let rti = &federate.rti;
+        let create = |url: &str| rti.create_federation_execution(&unique(), &FomModule::url(url));
+        let context = host.name();
 
-    // Inside: relative to the directory, absolute as given or resolved, file URLs, percent escapes, a
-    // link that stays inside.
-    for url in [
-        "Restaurant.xml".to_owned(),
-        "./Restaurant.xml".to_owned(),
-        "file:Restaurant.xml".to_owned(),
-        "file:Restaurant%20module.xml".to_owned(),
-        "inside-link.xml".to_owned(),
-        format!("{given}/Restaurant.xml"),
-        format!("{canonical}/Restaurant.xml"),
-        format!("file://{canonical}/Restaurant%20module.xml"),
-        format!("file://localhost{given}/./Restaurant.xml"),
-    ] {
-        create(&url).unwrap_or_else(|error| panic!("{url} is inside: {error}"));
-    }
-    rti.create_federation_execution_with_modules(
-        "Two",
-        &[FomModule::url("Restaurant.xml"), FomModule::url("sub/Extension.xml")],
-    )
-    .unwrap();
+        // Inside: relative to the directory, absolute as given or resolved, percent escapes, a link that
+        // stays inside.
+        for url in [
+            "file:Restaurant.xml".to_owned(),
+            "file:./Restaurant.xml".to_owned(),
+            "file:Restaurant%20module.xml".to_owned(),
+            "file:inside-link.xml".to_owned(),
+            "file:sub/Extension.xml".to_owned(),
+            format!("file://{given}/Restaurant.xml"),
+            format!("file://{canonical}/Restaurant.xml"),
+            format!("file://{canonical}/Restaurant%20module.xml"),
+            format!("file://localhost{given}/./Restaurant.xml"),
+        ] {
+            if url.ends_with("Extension.xml") {
+                let modules = [FomModule::url("file:Restaurant.xml"), FomModule::url(&url)];
+                rti.create_federation_execution_with_modules(&unique(), &modules)
+                    .unwrap_or_else(|error| panic!("{context}: {url} is inside: {error}"));
+            } else {
+                create(&url).unwrap_or_else(|error| panic!("{context}: {url} is inside: {error}"));
+            }
+        }
 
-    // Outside, or written with `..`: refused, also where the path would lead back inside.
-    let mut refused = vec![
-        "../outside/Restaurant.xml".to_owned(),
-        "sub/../Restaurant.xml".to_owned(),
-        "./sub/../../outside/Restaurant.xml".to_owned(),
-        "file:%2E%2E/outside/Restaurant.xml".to_owned(),
-        "file:sub%2F..%2FRestaurant.xml".to_owned(),
-        format!("file://{canonical}/%2e%2e/outside/Restaurant.xml"),
-        format!("{canonical}/../outside/Restaurant.xml"),
-        format!("{base}/outside/Restaurant.xml"),
-        format!("{base}/outside/to-inside.xml"),
-        format!("{base}/foms-evil/Restaurant.xml"),
-        format!("{base}/FOMS/Restaurant.xml"),
-        "/etc/hosts".to_owned(),
-        // Symbolic links inside that lead out.
-        "escape.xml".to_owned(),
-        "escape-dir/Restaurant.xml".to_owned(),
-        "root/etc/hosts".to_owned(),
-        "evil-link.xml".to_owned(),
-        "evil-dir/Restaurant.xml".to_owned(),
-        format!("{given}/escape.xml"),
-        format!("{canonical}/evil-link.xml"),
-        // Not in the directory at all.
-        "Missing.xml".to_owned(),
-    ];
-    refused.push(format!("{base}/foms/../foms/Restaurant.xml"));
-    for url in &refused {
-        let error = create(url).expect_err(url);
-        assert_eq!(
-            (error.kind, &error.message),
-            (ExceptionKind::CouldNotOpenFOM, &refusal("FOM module", url))
-        );
-        if !url.starts_with('/') && !url.starts_with("file://") {
-            // The federate did not name the directory: the message does not either.
-            assert!(!error.message.contains(&base) && !error.message.contains(&canonical), "{error}");
+        // Outside, written with `..`, or another scheme than file: refused, also where the path would
+        // lead back inside.
+        let refused = [
+            "file:../outside/Restaurant.xml".to_owned(),
+            "file:sub/../Restaurant.xml".to_owned(),
+            "file:./sub/../../outside/Restaurant.xml".to_owned(),
+            "file:%2E%2E/outside/Restaurant.xml".to_owned(),
+            "file:sub%2F..%2FRestaurant.xml".to_owned(),
+            format!("file://{canonical}/%2e%2e/outside/Restaurant.xml"),
+            format!("file://{canonical}/../outside/Restaurant.xml"),
+            format!("file://{base}/outside/Restaurant.xml"),
+            format!("file://{base}/outside/to-inside.xml"),
+            format!("file://{base}/foms-evil/Restaurant.xml"),
+            format!("file://{base}/FOMS/Restaurant.xml"),
+            format!("file://{base}/foms/../foms/Restaurant.xml"),
+            "file:///etc/hosts".to_owned(),
+            // Symbolic links inside that lead out.
+            "file:escape.xml".to_owned(),
+            "file:escape-dir/Restaurant.xml".to_owned(),
+            "file:root/etc/hosts".to_owned(),
+            "file:evil-link.xml".to_owned(),
+            "file:evil-dir/Restaurant.xml".to_owned(),
+            format!("file://{given}/escape.xml"),
+            format!("file://{canonical}/evil-link.xml"),
+            // Not in the directory at all.
+            "file:Missing.xml".to_owned(),
+            // http and https are not files of the directory.
+            web.url("/Restaurant.xml"),
+            "https://127.0.0.1:9/Restaurant.xml".to_owned(),
+        ];
+        for url in &refused {
+            assert_refused(context, create(url), ExceptionKind::CouldNotOpenFOM, url);
+            if url.starts_with("file:") && !url.starts_with("file://") {
+                // The federate did not name the directory: the message does not either.
+                let error = create(url).unwrap_err();
+                assert!(!error.message.contains(&base) && !error.message.contains(&canonical), "{error}");
+            }
+        }
+        // A path without a scheme is not a URL, as without a directory: not a refusal of the policy.
+        for url in ["Restaurant.xml", given.as_str()] {
+            assert_fails(context, create(url), ExceptionKind::CouldNotOpenFOM, url, NOT_A_URL);
+        }
+        // What is inside but not a regular file the RTI can open is refused alike: an absolute path to
+        // the directory or a subdirectory, or to a file that cannot be read, would confirm a guessed path.
+        let locked = layout.given.join("Locked.xml");
+        copy(RESTAURANT, &locked);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let mut not_offered = vec![
+            "file:sub".to_owned(),
+            "file:.".to_owned(),
+            "file:sub/".to_owned(),
+            format!("file://{given}"),
+            format!("file://{given}/"),
+            format!("file://{canonical}/sub"),
+            format!("file://{canonical}/sub/"),
+        ];
+        if fs::read(&locked).is_err() {
+            not_offered.extend(["file:Locked.xml".to_owned(), format!("file://{canonical}/Locked.xml")]);
+        } else {
+            eprintln!("skipped the unreadable file: this user reads a file without read permission (root)");
+        }
+        for url in &not_offered {
+            assert_refused(context, create(url), ExceptionKind::CouldNotOpenFOM, url);
+        }
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o644)).unwrap();
+        create("file:Locked.xml").expect("the same file, readable");
+        fs::remove_file(&locked).unwrap();
+        // A file outside, through a link, answers alike whether it exists, cannot be read or is missing.
+        let secret = layout.base.path.join("outside/Secret.xml");
+        for url in ["file:escape-secret.xml", "file:../outside/Secret.xml"] {
+            for result in in_three_states(&secret, RESTAURANT, || create(url)) {
+                assert_refused(context, result, ExceptionKind::CouldNotOpenFOM, url);
+            }
         }
     }
-    // What is inside but not a regular file the RTI can open is refused alike: an absolute path to the
-    // directory or a subdirectory, or to a file that cannot be read, would confirm a guessed path.
-    let locked = layout.given.join("Locked.xml");
-    copy(RESTAURANT, &locked);
-    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
-    let mut not_offered = vec![
-        "sub".to_owned(),
-        ".".to_owned(),
-        "sub/".to_owned(),
-        given.clone(),
-        format!("{given}/"),
-        format!("{canonical}/sub"),
-        format!("file://{canonical}/sub/"),
-    ];
-    if fs::read(&locked).is_err() {
-        not_offered.extend(["Locked.xml".to_owned(), format!("{canonical}/Locked.xml")]);
-    } else {
-        eprintln!("skipped the unreadable file: this user reads a file without read permission (root)");
-    }
-    for url in &not_offered {
-        let error = create(url).expect_err(url);
-        assert_eq!(
-            (error.kind, &error.message),
-            (ExceptionKind::CouldNotOpenFOM, &refusal("FOM module", url))
-        );
-    }
-    fs::set_permissions(&locked, fs::Permissions::from_mode(0o644)).unwrap();
-    create("Locked.xml").expect("the same file, readable");
-    // A file outside, through a link, answers alike whether it exists, cannot be read or is missing.
-    let secret = layout.base.path.join("outside/Secret.xml");
-    for url in ["escape-secret.xml", "../outside/Secret.xml"] {
-        for error in in_three_states(&secret, RESTAURANT, || create(url).unwrap_err()) {
-            assert_eq!(
-                (error.kind, error.message),
-                (ExceptionKind::CouldNotOpenFOM, refusal("FOM module", url))
-            );
-        }
-    }
-    server.shutdown();
+    assert!(web.requests().is_empty(), "nothing was downloaded: {:?}", web.requests());
 }
 
 #[test]
 fn with_fom_url_directory_the_mim_and_the_modules_of_a_join_follow_the_same_rule() {
     let layout = Layout::new();
-    let server = layout.start();
-    let creator = Federate::connect(&server.address(TransportKind::Tcp));
-    let restaurant = [FomModule::url("Restaurant.xml")];
-    creator.rti.create_federation_execution_with_mim("Mim", &restaurant, &FomModule::url("Mim.xml")).unwrap();
-    for url in ["../outside/Mim.xml", "escape-mim.xml", "Missing.xml"] {
-        let error = creator
+    for host in Host::both(&layout.setup()) {
+        let context = host.name();
+        let creator = host.federate();
+        let restaurant = [FomModule::url("file:Restaurant.xml")];
+        let lunch = unique();
+        creator
             .rti
-            .create_federation_execution_with_mim("Other", &restaurant, &FomModule::url(url))
-            .unwrap_err();
-        assert_eq!((error.kind, error.message), (ExceptionKind::CouldNotOpenMIM, refusal("MIM", url)));
+            .create_federation_execution_with_mim(&lunch, &restaurant, &FomModule::url("file:Mim.xml"))
+            .unwrap();
+        for url in ["file:../outside/Mim.xml", "file:escape-mim.xml", "file:Missing.xml"] {
+            let result = creator.rti.create_federation_execution_with_mim(
+                &unique(),
+                &restaurant,
+                &FomModule::url(url),
+            );
+            assert_refused(context, result, ExceptionKind::CouldNotOpenMIM, url);
+        }
+        let guest = host.federate();
+        for url in ["file:escape.xml", "file:../outside/Restaurant.xml"] {
+            let result =
+                guest.rti.join_federation_execution_with_modules("guest", &lunch, &[FomModule::url(url)]);
+            assert_refused(context, result.map(drop), ExceptionKind::CouldNotOpenFOM, url);
+        }
+        let extension = [FomModule::url("file:sub/Extension.xml")];
+        guest.rti.join_federation_execution_with_modules("guest", &lunch, &extension).unwrap();
+        // The extension was merged: its class is known.
+        guest.rti.get_object_class_handle("HLAobjectRoot.Food.Drink.Soda").unwrap();
     }
-
-    let guest = Federate::connect(&server.address(TransportKind::WebSocket));
-    for url in ["escape.xml", "../outside/Restaurant.xml"] {
-        let error = guest
-            .rti
-            .join_federation_execution_with_modules("guest", "Mim", &[FomModule::url(url)])
-            .unwrap_err();
-        assert_eq!((error.kind, error.message), (ExceptionKind::CouldNotOpenFOM, refusal("FOM module", url)));
-    }
-    guest
-        .rti
-        .join_federation_execution_with_modules("guest", "Mim", &[FomModule::url("sub/Extension.xml")])
-        .unwrap();
-    // The extension was merged: its class is known.
-    guest.rti.get_object_class_handle("HLAobjectRoot.Food.Drink.Soda").unwrap();
-    server.shutdown();
 }
 
-/// An engine the application built itself, set to read every URL: the server imposes its own policy,
-/// the refusal by default and the directory when `fom_url_directory` names one.
-#[test]
-fn the_server_imposes_its_policy_on_an_engine_the_application_built() {
-    let layout = Layout::new();
-    let outside = text(&layout.base.path.join("outside/Restaurant.xml"));
-    for directory in [None, Some(layout.given.clone())] {
-        let mut engine = Rti::new(RtiConfig::default());
-        engine.set_fom_url_policy(FomUrlPolicy::unrestricted());
-        let mut settings = ServerSettings::loopback(&[TransportKind::Tcp]);
-        settings.fom_url_directory = directory.clone();
-        let server = RtiServer::start_with_rti(settings, engine).expect("start the RTI server");
-        let policy = server.engine().lock().unwrap().fom_url_policy().clone();
-        let federate = Federate::connect(&server.local_endpoint(TransportKind::Tcp).unwrap());
-        let error =
-            federate.rti.create_federation_execution("Outside", &FomModule::url(&outside)).unwrap_err();
-        assert_eq!(
-            (error.kind, error.message),
-            (ExceptionKind::CouldNotOpenFOM, refusal("FOM module", &outside))
-        );
-        let inside = federate.rti.create_federation_execution("Inside", &FomModule::url("Restaurant.xml"));
-        match directory {
-            None => {
-                assert!(policy.is_refused(), "{policy}");
-                let error = inside.unwrap_err();
-                assert_eq!(error.message, refusal("FOM module", "Restaurant.xml"));
-            }
-            Some(_) => {
-                assert_eq!(policy.directory_path(), Some(layout.canonical.as_path()));
-                inside.expect("a file of the directory");
-            }
-        }
-        federate.disconnect();
-        server.shutdown();
+// ---------------------------------------------------------------------------------------------------
+// the order of the exceptions
+
+/// Authorizes Create and Join for the federation executions whose name begins with `Open`.
+struct OpenOnly;
+
+impl microrti_engine::auth::Authorizer for OpenOnly {
+    fn name(&self) -> &str {
+        "OpenOnly"
     }
+
+    fn authorize_rti_operation(
+        &self,
+        _: &microrti_proto::Credentials,
+    ) -> microrti_engine::auth::AuthorizationResult {
+        microrti_engine::auth::AuthorizationResult::authorized()
+    }
+
+    fn authorize_federation_operation(
+        &self,
+        _: &microrti_proto::Credentials,
+        name: &str,
+    ) -> microrti_engine::auth::AuthorizationResult {
+        if name.starts_with("Open") {
+            microrti_engine::auth::AuthorizationResult::authorized()
+        } else {
+            microrti_engine::auth::AuthorizationResult::unauthorized("not this one")
+        }
+    }
+
+    fn authorize_federate_operation(
+        &self,
+        credentials: &microrti_proto::Credentials,
+        federation: &str,
+        _: Option<&str>,
+        _: &str,
+    ) -> microrti_engine::auth::AuthorizationResult {
+        self.authorize_federation_operation(credentials, federation)
+    }
+}
+
+/// The exceptions keep the order of 4.5.5 and 4.11.5 with modules named by URL, and nothing is read for a
+/// service that raises an exception before its modules: the web server counts what was asked of it.
+#[test]
+fn the_exceptions_keep_their_order_and_nothing_is_read_before_the_modules() {
+    let web = WebServer::start(None);
+    let setup = Setup { urls: FomUrls::All, timeout: Duration::from_secs(30), roots: None };
+    let engine = || Rti::with_authorizer(RtiConfig::default(), Box::new(OpenOnly));
+    let base = TempDir::new("order");
+    let directory = file_url(&base.path);
+    let invalid = || FomModule::content("Invalid.xml", "<notAnObjectModel/>");
+    use ExceptionKind as E;
+    for host in Host::both_with(&setup, engine) {
+        let context = host.name();
+        let federate = host.federate();
+        let rti = &federate.rti;
+        let count = |target: &str| web.requests().iter().filter(|asked| *asked == target).count();
+        let gone = web.url("/gone.xml");
+        let good = web.url("/Restaurant.xml");
+
+        // Before the modules: nothing is asked of the web server.
+        let before = count("/gone.xml");
+        let error = rti.create_federation_execution("Closed", &FomModule::url(&gone)).unwrap_err();
+        assert_eq!(error.kind, E::Unauthorized, "{context}: {error}");
+        let open = format!("Open{}", unique());
+        rti.create_federation_execution(&open, &FomModule::file(RESTAURANT)).unwrap();
+        let error = rti.create_federation_execution(&open, &FomModule::url(&gone)).unwrap_err();
+        assert_eq!(error.kind, E::FederationExecutionAlreadyExists, "{context}: {error}");
+        let error = rti
+            .create_federation_execution_with_mim(&open, &[FomModule::url(&gone)], &FomModule::url(&gone))
+            .unwrap_err();
+        assert_eq!(error.kind, E::FederationExecutionAlreadyExists, "{context}: {error}");
+        rti.join_federation_execution_with_name("A", "test", &open).unwrap();
+        let error =
+            rti.join_federation_execution_with_modules("test", &open, &[FomModule::url(&gone)]).unwrap_err();
+        assert_eq!(error.kind, E::FederateAlreadyExecutionMember, "{context}: {error}");
+        let guest = host.federate();
+        let error =
+            guest.rti.join_federation_execution_with_modules("test", "Closed", &[FomModule::url(&gone)]);
+        assert_eq!(error.unwrap_err().kind, E::Unauthorized, "{context}");
+        rti.request_federation_save("S").unwrap();
+        let error = guest.rti.join_federation_execution_with_modules("test", &open, &[FomModule::url(&gone)]);
+        assert_eq!(error.unwrap_err().kind, E::SaveInProgress, "{context}");
+        assert_eq!(count("/gone.xml"), before, "{context}: nothing read before the modules");
+        // The same requests where they go as far as their modules: read, and raised.
+        let fresh = format!("Open{}", unique());
+        let result = rti.create_federation_execution(&fresh, &FomModule::url(&gone));
+        assert_fails(context, result, E::CouldNotOpenFOM, &gone, "HTTP status 404");
+        assert_eq!(count("/gone.xml"), before + 1, "{context}");
+
+        // Among the modules: could not open, then error reading, then invalid, over all of them; the MIM
+        // before the FOM modules.
+        let result = rti.create_federation_execution_with_modules(
+            &fresh,
+            &[invalid(), FomModule::url(&directory), FomModule::url(&gone)],
+        );
+        assert_fails(context, result, E::CouldNotOpenFOM, &gone, "HTTP status 404");
+        let result =
+            rti.create_federation_execution_with_modules(&fresh, &[invalid(), FomModule::url(&directory)]);
+        assert_fails(context, result, E::ErrorReadingFOM, &directory, "not a regular file");
+        let result =
+            rti.create_federation_execution_with_modules(&fresh, &[FomModule::url(&good), invalid()]);
+        assert_eq!(result.unwrap_err().kind, E::InvalidFOM, "{context}");
+        let result = rti.create_federation_execution_with_mim(
+            &fresh,
+            &[FomModule::url(&gone)],
+            &FomModule::url(&directory),
+        );
+        assert_fails(context, result, E::ErrorReadingMIM, &directory, "not a regular file");
+
+        // Join: the modules before whether the federation execution exists (4.11.5).
+        let other = host.federate();
+        let result =
+            other.rti.join_federation_execution_with_modules("test", "OpenNowhere", &[FomModule::url(&gone)]);
+        assert_fails(context, result.map(drop), E::CouldNotOpenFOM, &gone, "HTTP status 404");
+        let result =
+            other.rti.join_federation_execution_with_modules("test", "OpenNowhere", &[FomModule::url(&good)]);
+        assert_eq!(result.unwrap_err().kind, E::FederationExecutionDoesNotExist, "{context}");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------
+// a slow download
+
+/// While the RTI waits for the module of one federate, it serves another: the positive witness is the
+/// answer the other federate gets before the download ends. Then the download ends and the first
+/// federate gets its federation execution.
+#[test]
+fn a_slow_download_holds_only_the_federate_that_asked_for_it() {
+    let web = WebServer::start(None);
+    let setup = Setup { urls: FomUrls::All, timeout: Duration::from_secs(60), roots: None };
+    for host in Host::both(&setup) {
+        let context = host.name();
+        let slow = host.federate();
+        let other = host.federate();
+        let name = unique();
+        let (created, outcome) = mpsc::channel();
+        let (rti, url, federation) = (slow.rti.clone(), web.url("/slow"), name.clone());
+        std::thread::spawn(move || {
+            let _ = created.send(rti.create_federation_execution(&federation, &FomModule::url(&url)));
+        });
+        web.wait_for_slow();
+        // The download is under way: another federate is served meanwhile.
+        let (served, answer) = mpsc::channel();
+        let rti = other.rti.clone();
+        std::thread::spawn(move || {
+            let _ = served.send(rti.create_federation_execution(&unique(), &FomModule::file(RESTAURANT)));
+        });
+        let served = answer.recv_timeout(WAIT);
+        web.release();
+        served
+            .unwrap_or_else(|_| panic!("{context}: the other federate waits for the download"))
+            .expect("the other federation execution");
+        outcome.recv_timeout(WAIT).expect("the slow call ends").expect("the slow federation execution");
+        other.rti.join_federation_execution("test", &name).expect("it exists");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------
+// the policy in the library
+
+/// The server reads what its settings say, also with an engine the application built; the embedded RTI
+/// changes its policy for the calls that follow.
+#[test]
+fn the_policy_follows_the_settings_of_each_rti() {
+    let layout = Layout::new();
+    let outside = file_url(&layout.base.path.join("outside/Restaurant.xml"));
+    for (urls, read) in [
+        // A relative file: URL has a meaning only with a directory.
+        (FomUrls::All, [true, false]),
+        (FomUrls::None, [false, false]),
+        (FomUrls::Directory(layout.given.clone()), [false, true]),
+    ] {
+        let setup = Setup { urls: urls.clone(), timeout: Duration::from_secs(30), roots: None };
+        let host = Host::server(&setup, Rti::new(RtiConfig::default()));
+        let federate = host.federate();
+        for (url, expected) in [outside.as_str(), "file:Restaurant.xml"].into_iter().zip(read) {
+            let result = federate.rti.create_federation_execution(&unique(), &FomModule::url(url));
+            assert_eq!(result.is_ok(), expected, "{urls:?}: {url}: {result:?}");
+        }
+    }
+
+    let embedded = EmbeddedRti::new(RtiConfig::default());
+    assert!(embedded.fom_url_reader().policy().is_unrestricted(), "the default of the embedded RTI");
+    let federate = Connect::to("embedded:").connect_with(embedded.ambassador()).unwrap();
+    let create = |url: &str| federate.rti.create_federation_execution(&unique(), &FomModule::url(url));
+    create(&outside).expect("read by default");
+    embedded.set_fom_url_policy(FomUrlPolicy::refused());
+    assert_refused("embedded", create(&outside), ExceptionKind::CouldNotOpenFOM, &outside);
+    embedded.set_fom_url_policy(FomUrlPolicy::directory(&layout.given).unwrap());
+    assert_refused("embedded", create(&outside), ExceptionKind::CouldNotOpenFOM, &outside);
+    create("file:Restaurant.xml").expect("a file of the directory");
+    let timeout = embedded.fom_url_reader().timeout();
+    assert_eq!(timeout, microrti::FomUrlReader::DEFAULT_TIMEOUT, "the policy alone changed");
+    embedded.set_fom_url_reader(microrti::FomUrlReader::default());
+    create(&outside).expect("read again");
 }

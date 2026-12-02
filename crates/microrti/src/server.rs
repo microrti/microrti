@@ -90,36 +90,41 @@ impl RtiServer {
     /// own authorization service; the engine settings in `settings` are then only validated and shown,
     /// and the engine keeps the service report log and the snapshot store the application gave it (in
     /// memory by default): `save_directory` is not applied; give the engine a [`FileSnapshotStore`] for
-    /// that. The policy for FOM modules named by URL is applied as by [`RtiServer::start`]: whatever the
-    /// engine had, a server reads no file its federates name unless `fom_url_directory` offers it (to
-    /// choose another [`FomUrlPolicy`](microrti_engine::FomUrlPolicy), lock
-    /// [`RunningServer::engine`] once started).
+    /// that. The FOM modules and MIMs named by URL are read as by [`RtiServer::start`], under the
+    /// settings `fom_urls`, `fom_url_directory`, `fom_url_timeout` and `fom_url_root_certificates`: the
+    /// server reads them, the engine never does.
     pub fn start_with_rti(settings: ServerSettings, rti: Rti) -> Result<RunningServer, ServerError> {
         RtiServer::serve(settings, rti, false)
     }
 
-    /// Validates the settings, gives the engine the policy for FOM modules named by URL and, when
-    /// `apply_save_directory`, the store of the federation saves the settings name, binds the listeners
-    /// and serves.
+    /// Validates the settings, builds the reader of the FOM modules named by URL and, when
+    /// `apply_save_directory`, gives the engine the store of the federation saves the settings name, binds
+    /// the listeners and serves.
     fn serve(
         settings: ServerSettings,
         mut rti: Rti,
         apply_save_directory: bool,
     ) -> Result<RunningServer, ServerError> {
         let config = settings.fedpro_config()?;
-        // Federates of other hosts must not have the RTI read the files of its host (12.13.3.3 a) 1)).
-        let fom_urls = settings.fom_url_policy()?;
-        match fom_urls.directory_path() {
-            Some(directory) => info!(
+        // FOM modules and MIMs named by URL (12.13.3.3 a) 1)): read by the server, outside the engine.
+        let fom_urls = settings.fom_url_reader()?;
+        let policy = fom_urls.policy();
+        let timeout = fom_urls.timeout();
+        if policy.is_refused() {
+            info!("FOM modules and MIMs named by URL are refused, federates send their content");
+        } else if let Some(directory) = policy.directory_path() {
+            info!(
                 directory = %directory.display(),
-                "FOM modules and MIMs named by URL are read from this directory only"
-            ),
-            None => info!(
-                "FOM modules and MIMs named by URL are refused, federates send their content: set \
-                 fom_url_directory to offer the files of a directory"
-            ),
+                "FOM modules and MIMs named by file: URL are read from this directory only"
+            );
+        } else {
+            info!(
+                ?timeout,
+                "FOM modules and MIMs named by file:, http: or https: URL are read wherever they are: set \
+                 fom_urls = \"none\" or fom_url_directory to restrict this when federates outside a trusted \
+                 network can reach the RTI"
+            );
         }
-        rti.set_fom_url_policy(fom_urls);
         if apply_save_directory {
             // Federation saves on a persistent medium (4.1.2), when the RID names one.
             match &settings.save_directory {
@@ -153,7 +158,7 @@ impl RtiServer {
             .map(|(listener, bound)| ListenerSettings::new(listener.transport, bound))
             .collect();
         let handle = server.handle();
-        let service = Arc::new(EngineService::new(rti));
+        let service = Arc::new(EngineService::new(rti, fom_urls));
         let ticker = Ticker::start(Arc::clone(&service), settings.tick_period)?;
         let serving = runtime.spawn(server.serve(Arc::clone(&service) as Arc<dyn RtiService>));
         for listener in &listeners {

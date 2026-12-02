@@ -1,0 +1,98 @@
+//! FOM modules and MIMs named by URL (IEEE 1516.1-2025, 12.13.3.3 a) 1)): what the host of an RTI read
+//! for them, handed to the RTI, which reads nothing itself.
+//!
+//! The RTI decides where a module that could not be read ranks among the exceptions of the service
+//! (4.5.5, 4.11.5); the host only says, for each URL, the content it read or why there is none
+//! ([`FomUrlError`]). With the feature `url-reader`, [`FomUrlReader`](crate::FomUrlReader) is such a
+//! host-side reader.
+
+use std::collections::BTreeMap;
+
+/// Upper limit for the content of one module in bytes, also after decompression: 64 MiB.
+pub const MAX_MODULE_SIZE: u64 = 64 * 1024 * 1024;
+
+/// Why a module named by URL has no content. The RTI raises it with the exception of the role of the
+/// module: `CouldNotOpenFOM` or `ErrorReadingFOM` for a FOM module, `CouldNotOpenMIM` or
+/// `ErrorReadingMIM` for a MIM. The reason never holds content of the module.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum FomUrlError {
+    /// The module cannot be located or opened: the URL is refused, malformed or of another scheme, the
+    /// file does not exist, the server cannot be reached or does not answer with the module.
+    #[error("{0}")]
+    CouldNotOpen(String),
+    /// The module was located, but its content cannot be read: not a regular file, larger than
+    /// [`MAX_MODULE_SIZE`], a read or a download that fails or does not end in time.
+    #[error("{0}")]
+    ErrorReading(String),
+}
+
+/// What the host read for the FOM modules and MIMs one service invocation names by URL, by URL as
+/// supplied: the content, or why there is none.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FomUrlContents {
+    read: BTreeMap<String, Result<Vec<u8>, FomUrlError>>,
+}
+
+impl FomUrlContents {
+    /// Nothing read.
+    pub fn new() -> FomUrlContents {
+        FomUrlContents::default()
+    }
+
+    /// Records what was read for `url`, replacing what was recorded before.
+    pub fn insert(&mut self, url: impl Into<String>, read: Result<Vec<u8>, FomUrlError>) {
+        self.read.insert(url.into(), read);
+    }
+
+    /// What was read for `url`; `None` when it was not read.
+    pub fn get(&self, url: &str) -> Option<&Result<Vec<u8>, FomUrlError>> {
+        self.read.get(url)
+    }
+
+    /// The number of URLs recorded.
+    pub fn len(&self) -> usize {
+        self.read.len()
+    }
+
+    /// True when no URL is recorded.
+    pub fn is_empty(&self) -> bool {
+        self.read.is_empty()
+    }
+
+    /// The URLs recorded and what was read for each, in the order of the URLs.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &Result<Vec<u8>, FomUrlError>)> {
+        self.read.iter().map(|(url, read)| (url.as_str(), read))
+    }
+}
+
+impl<U: Into<String>> FromIterator<(U, Result<Vec<u8>, FomUrlError>)> for FomUrlContents {
+    fn from_iter<I: IntoIterator<Item = (U, Result<Vec<u8>, FomUrlError>)>>(iter: I) -> Self {
+        let mut contents = FomUrlContents::new();
+        for (url, read) in iter {
+            contents.insert(url, read);
+        }
+        contents
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn contents_by_url() {
+        let mut contents = FomUrlContents::new();
+        assert!(contents.is_empty());
+        contents.insert("file:///a.xml", Ok(b"<a/>".to_vec()));
+        contents.insert("http://h/b.xml", Err(FomUrlError::CouldNotOpen("refused".into())));
+        contents.insert("file:///a.xml", Ok(b"<b/>".to_vec()));
+        assert_eq!(contents.len(), 2);
+        assert_eq!(contents.get("file:///a.xml"), Some(&Ok(b"<b/>".to_vec())));
+        assert_eq!(contents.get("file:///c.xml"), None);
+        let urls: Vec<&str> = contents.iter().map(|(url, _)| url).collect();
+        assert_eq!(urls, ["file:///a.xml", "http://h/b.xml"]);
+        let collected: FomUrlContents = contents.iter().map(|(url, read)| (url, read.clone())).collect();
+        assert_eq!(collected, contents);
+        assert_eq!(FomUrlError::ErrorReading("too large".into()).to_string(), "too large");
+    }
+}

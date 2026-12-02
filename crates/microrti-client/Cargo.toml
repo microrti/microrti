@@ -15,8 +15,9 @@ default = ["fedpro"]
 # The Federate Protocol link (`microrti_client::fedpro`) and the built-in connectors for the address
 # schemes `tcp`, `tls`, `ws`, `wss` and for bare `host[:port]` addresses.
 fedpro = ["dep:microrti-fedpro"]
-# The in-process RTI (`microrti_client::embedded`); adds the dependency on the engine.
-embedded = ["dep:microrti-engine"]
+# The in-process RTI (`microrti_client::embedded`); adds the dependency on the engine, and on the reader
+# of the FOM modules named by URL (`microrti-fom`, feature `url-reader`: an HTTP client).
+embedded = ["dep:microrti-engine", "dep:microrti-fom", "microrti-fom/url-reader"]
 # Exports `microrti_client::testing`: the scripted in-memory `RtiLink` used by this crate's own tests.
 test-util = []
 
@@ -29,6 +30,7 @@ bytes.workspace = true
 microrti-core.workspace = true
 microrti-engine = { workspace = true, optional = true }
 microrti-fedpro = { workspace = true, optional = true }
+microrti-fom = { workspace = true, optional = true }
 microrti-proto.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

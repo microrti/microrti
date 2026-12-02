@@ -13,9 +13,9 @@ use serde::{Deserialize, Serialize};
 use crate::auth::{self, Authorizer, UnavailableAuthorizer};
 use crate::conn::{ConnId, Connection};
 use crate::coordination::{MemorySnapshotStore, SnapshotStore};
-use crate::federation::fom::FomUrlPolicy;
 use crate::federation::{self, Federation};
-use crate::{dispatch, mom};
+use crate::{dispatch, mom, services};
+use microrti_fom::FomUrlContents;
 
 /// Settings of an [`Rti`]; the part of the RID that concerns the engine.
 ///
@@ -115,8 +115,9 @@ pub struct Rti {
     snapshots: Box<dyn SnapshotStore>,
     /// Where service reports are logged (11.5.2): in memory unless the host provides a log.
     report_log: Box<dyn mom::ServiceReportLog>,
-    /// Which FOM modules and MIMs named by URL are read on the host: all unless the host restricts it.
-    fom_urls: FomUrlPolicy,
+    /// What the host read for the FOM modules and MIMs the service being executed names by URL; empty
+    /// between two calls.
+    fom_url_contents: FomUrlContents,
 }
 
 impl std::fmt::Debug for Rti {
@@ -165,7 +166,7 @@ impl Rti {
             now: None,
             snapshots: Box::new(MemorySnapshotStore::new()),
             report_log: Box::new(mom::MemoryServiceReportLog::new()),
-            fom_urls: FomUrlPolicy::unrestricted(),
+            fom_url_contents: FomUrlContents::new(),
         }
     }
 
@@ -240,8 +241,11 @@ impl Rti {
 
     /// Executes one federate-initiated service. Never panics on bad input: errors become `ExceptionData`
     /// (`RTIinternalError` for a request without service alternative or an unknown connection).
+    ///
+    /// The engine reads no FOM module or MIM named by URL: such a module is answered as one that cannot
+    /// be opened, unless the host reads it and calls [`Rti::call_with_fom_urls`] instead.
     pub fn call(&mut self, conn: ConnId, request: CallRequest) -> CallResponse {
-        dispatch::dispatch(self, conn, request)
+        self.call_with_fom_urls(conn, request, FomUrlContents::new())
     }
 
     /// Callbacks queued for this connection, in delivery order. Draining is the only way they leave.
@@ -476,18 +480,49 @@ impl Rti {
     }
 }
 
-// FOM modules and MIMs named by URL (12.13.3.3 a): which files of its host the RTI reads.
+// FOM modules and MIMs named by URL (12.13.3.3 a) 1)): the engine reads none, its host does.
 impl Rti {
-    /// Sets which FOM modules and MIMs named by URL the RTI reads on its host. A new RTI reads every
-    /// `file:` URL and path ([`FomUrlPolicy::unrestricted`]), which suits an RTI in the process of its
-    /// federates; a host that serves federates of other machines restricts it before they connect.
-    pub fn set_fom_url_policy(&mut self, policy: FomUrlPolicy) {
-        self.fom_urls = policy;
+    /// The URLs of the MIM and the FOM modules that `request`, a Create or Join Federation Execution
+    /// request, names and that its host is to read before it calls [`Rti::call_with_fom_urls`]: the MIM
+    /// first, then the modules in their order, each URL once. Reading may take long (a download): the host
+    /// does it without holding the engine, so that the other federates are served meanwhile.
+    ///
+    /// Empty for every other request, for a request that names no module by URL, and when the service
+    /// would raise an exception before it uses its modules: not connected, unauthorized, the federation
+    /// execution exists already (Create), the federate is joined already or a save or a restore is in
+    /// progress in the federation execution to join (Join), in the precedence of 4.5.5 and 4.11.5. Nothing
+    /// is then read, and the host calls [`Rti::call`] at once, without letting the engine go in between.
+    /// Join reads its modules also when the federation execution does not exist: that exception ranks
+    /// below those of the modules (4.11.5). An authorization service is asked here and again when the
+    /// service executes; it decides without side effects.
+    pub fn fom_urls_to_read(&self, conn: ConnId, request: &CallRequest) -> Vec<String> {
+        match &request.call_request {
+            Some(request) => services::federation::fom_urls_to_read(self, conn, request),
+            None => Vec::new(),
+        }
     }
 
-    /// Which FOM modules and MIMs named by URL the RTI reads on its host.
-    pub fn fom_url_policy(&self) -> &FomUrlPolicy {
-        &self.fom_urls
+    /// [`Rti::call`] with what the host read for the FOM modules and MIMs the request names by URL
+    /// (keyed by the URL as supplied): a URL with content is the module of that designator (4.1.4.2), a
+    /// [`FomUrlError`](microrti_fom::FomUrlError) is raised as `CouldNotOpenFOM` / `ErrorReadingFOM` (or
+    /// the MIM exceptions) where the module ranks among the exceptions of the service, and a URL that is
+    /// not in `contents` cannot be opened. The service is judged on the state of the RTI now, which may
+    /// differ from the one [`Rti::fom_urls_to_read`] saw.
+    pub fn call_with_fom_urls(
+        &mut self,
+        conn: ConnId,
+        request: CallRequest,
+        contents: FomUrlContents,
+    ) -> CallResponse {
+        self.fom_url_contents = contents;
+        let response = dispatch::dispatch(self, conn, request);
+        self.fom_url_contents = FomUrlContents::new();
+        response
+    }
+
+    /// What the host read for the URLs of the service being executed.
+    pub(crate) fn fom_url_contents(&self) -> &FomUrlContents {
+        &self.fom_url_contents
     }
 }
 

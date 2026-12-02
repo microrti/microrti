@@ -36,7 +36,8 @@ Examples:
   microrti -l wss://[::]:8443 --tls-self-signed
   microrti --authorization true --password-env RTI_PASSWORD
   microrti --save-directory saves            federation saves kept in files, across restarts
-  microrti --fom-url-directory /srv/foms     FOM modules named by URL read from this directory only
+  microrti --fom-urls none                   no FOM module named by URL is read: federates send the content
+  microrti --fom-url-directory /srv/foms     FOM modules named by file: URL read from this directory only
   microrti check-config microrti.toml        validate a RID and print the effective settings
 
 A federate reaches the RTI with the RTI address tcp://HOST:15164 (or tls://, ws://, wss://).";
@@ -110,11 +111,27 @@ struct Options {
     #[arg(long, global = true, value_name = "DIRECTORY")]
     save_directory: Option<PathBuf>,
 
-    /// Read the FOM modules and MIMs that federates name by URL or path from this directory only (a
-    /// relative one is relative to it; nothing outside it is read, also through .. or a symbolic link);
-    /// without it they are all refused, and federates send their modules by content
+    /// Which FOM modules and MIMs that federates name by URL the RTI reads: all (every file:, http: and
+    /// https: URL, wherever it leads) or none (federates send their content). Restrict it when federates
+    /// outside a trusted network can reach the RTI [default: all]
+    #[arg(long, global = true, value_name = "all|none", conflicts_with = "fom_url_directory")]
+    fom_urls: Option<String>,
+
+    /// Read the FOM modules and MIMs that federates name by file: URL from this directory only (a
+    /// relative URL is relative to it; nothing outside it is read, also through .. or a symbolic link);
+    /// http: and https: URLs are then refused
     #[arg(long, global = true, value_name = "DIRECTORY")]
     fom_url_directory: Option<PathBuf>,
+
+    /// Longest time one FOM module named by an http: or https: URL may take, connection and download
+    /// [default: 30]
+    #[arg(long, global = true, value_name = "SECONDS")]
+    fom_url_timeout: Option<f64>,
+
+    /// PEM file of the certificates that https: servers of FOM modules are verified against, instead of
+    /// the trust store of the system
+    #[arg(long, global = true, value_name = "FILE")]
+    fom_url_root_certificates: Option<PathBuf>,
 
     /// Require authorization (the HLAauthorizer with a global password) or switch it off
     #[arg(long, global = true, value_name = "true|false")]
@@ -150,7 +167,10 @@ impl Options {
             max_message_size: self.max_message_size,
             tick_period_ms: self.tick_period_ms,
             save_directory: self.save_directory,
+            fom_urls: self.fom_urls,
             fom_url_directory: self.fom_url_directory,
+            fom_url_timeout: self.fom_url_timeout,
+            fom_url_root_certificates: self.fom_url_root_certificates,
             log_level: self.log_level,
             authorization: RidAuthorization {
                 enabled: self.authorization,
@@ -198,7 +218,7 @@ fn main() -> ExitCode {
                 && let Some(directory) = policy.directory_path()
             {
                 println!(
-                    "# FOM modules and MIMs named by URL: only the regular files in {} are read",
+                    "# FOM modules and MIMs named by file: URL: only the regular files in {} are read",
                     directory.display()
                 );
             }

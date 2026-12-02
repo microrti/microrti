@@ -36,7 +36,28 @@ pub trait LocalRti: Send {
 
     /// The federate session ended.
     fn close_connection(&mut self, connection: u64);
+
+    /// Called with the lock of the hub held, before a call is executed. `None`, the default, executes it
+    /// at once with [`LocalRti::call`]. `Some(work)` asks for work that may take long to be done first,
+    /// without the lock, so that the other federates of the hub are served meanwhile (the embedded RTI
+    /// reads the FOM modules the request names by URL): the hub releases the lock, runs `work` on the
+    /// calling thread, takes the lock again and executes the call with the [`FinishCall`] that `work`
+    /// returned, instead of [`LocalRti::call`]. The RTI may have changed in between.
+    fn prepare_call(&mut self, connection: u64, request: &CallRequest) -> Option<OutsideWork<Self>>
+    where
+        Self: Sized,
+    {
+        let _ = (connection, request);
+        None
+    }
 }
+
+/// Work a [`LocalRti`] has done without the lock of its hub before a call: see [`LocalRti::prepare_call`].
+pub type OutsideWork<R> = Box<dyn FnOnce() -> FinishCall<R> + Send>;
+
+/// How a [`LocalRti`] executes a call after its [`OutsideWork`], with the lock of the hub held: the RTI,
+/// the connection, the request.
+pub type FinishCall<R> = Box<dyn FnOnce(&mut R, u64, CallRequest) -> CallResponse + Send>;
 
 struct Session {
     queue: VecDeque<CallbackRequest>,
@@ -130,7 +151,18 @@ impl<R: LocalRti> RtiLink for LocalLink<R> {
         if !hub.sessions.contains_key(&self.connection) {
             return Err(LinkError::Closed);
         }
-        let response = hub.rti.call(self.connection, request);
+        let response = match hub.rti.prepare_call(self.connection, &request) {
+            None => hub.rti.call(self.connection, request),
+            Some(work) => {
+                drop(hub);
+                let finish = work();
+                hub = self.inner.lock();
+                if !hub.sessions.contains_key(&self.connection) {
+                    return Err(LinkError::Closed);
+                }
+                finish(&mut hub.rti, self.connection, request)
+            }
+        };
         // Any call may have produced callbacks for any federate.
         self.inner.wake.notify_all();
         Ok(response)

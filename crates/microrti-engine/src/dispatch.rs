@@ -130,7 +130,7 @@ pub(crate) struct CallerState {
 
 impl CallerState {
     /// State of a connection; `None` for an unknown connection.
-    fn of(rti: &Rti, conn: ConnId) -> Option<Self> {
+    pub(crate) fn of(rti: &Rti, conn: ConnId) -> Option<Self> {
         let connection = rti.connection(conn)?;
         let mut state = CallerState { connected: connection.is_connected(), ..CallerState::default() };
         if let Some(membership) = connection.membership() {

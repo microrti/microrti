@@ -19,17 +19,24 @@
 //!
 //! An [`EmbeddedRti`] is also a connector: register it for an address scheme and
 //! [`RtiAmbassador::new`] reaches it through the RTI address (see [`EmbeddedRti::register`]).
+//!
+//! The FOM modules and MIMs that federates name by URL ([`FomModule::url`](crate::FomModule::url),
+//! 12.13.3.3 a) 1)) are read by a [`FomUrlReader`], as the `microrti` server reads them: by default every
+//! `file:`, `http:` and `https:` URL ([`FomUrlPolicy::unrestricted`]); [`EmbeddedRti::set_fom_url_policy`]
+//! restricts it to none or to the files of one directory. A module is read on the thread of the federate
+//! that names it, without the lock of the RTI: a slow download holds that federate only.
 
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 pub use microrti_engine::{AuthorizationConfig, Rti, RtiConfig};
+pub use microrti_fom::{FomUrlPolicy, FomUrlReader};
 use microrti_proto::{CallRequest, CallResponse, CallbackRequest, CallbackResponse};
 
 use crate::ambassador::RtiAmbassador;
 use crate::link::{LinkError, LinkFactory, RtiLink};
-use crate::local::{LocalRti, LocalRtiHub};
+use crate::local::{LocalRti, LocalRtiHub, OutsideWork};
 use crate::types::RtiConfiguration;
 
 /// Default period of the background thread that calls [`Rti::tick`].
@@ -60,6 +67,50 @@ impl LocalRti for Rti {
     }
 }
 
+/// The RTI of an [`EmbeddedRti`] with the reader of the FOM modules its federates name by URL.
+struct Engine {
+    rti: Rti,
+    fom_urls: Arc<FomUrlReader>,
+}
+
+impl LocalRti for Engine {
+    fn open_connection(&mut self) -> u64 {
+        LocalRti::open_connection(&mut self.rti)
+    }
+
+    fn callback_response(&mut self, connection: u64, callback: u64, response: CallbackResponse) {
+        self.rti.callback_response(connection, callback, response);
+    }
+
+    fn call(&mut self, connection: u64, request: CallRequest) -> CallResponse {
+        self.rti.call(connection, request)
+    }
+
+    fn take_callbacks(&mut self, connection: u64) -> Vec<CallbackRequest> {
+        self.rti.take_callbacks(connection)
+    }
+
+    fn close_connection(&mut self, connection: u64) {
+        self.rti.close_connection(connection);
+    }
+
+    /// The FOM modules named by URL that the request needs, if it goes as far as its modules, are read
+    /// without the lock; the engine then judges the request on its state at that time.
+    fn prepare_call(&mut self, connection: u64, request: &CallRequest) -> Option<OutsideWork<Self>> {
+        let urls = self.rti.fom_urls_to_read(connection, request);
+        if urls.is_empty() {
+            return None;
+        }
+        let reader = Arc::clone(&self.fom_urls);
+        Some(Box::new(move || {
+            let contents = reader.read_all(urls);
+            Box::new(move |engine: &mut Engine, connection, request| {
+                engine.rti.call_with_fom_urls(connection, request, contents)
+            })
+        }))
+    }
+}
+
 /// Tells the tick thread to end.
 struct StopSignal {
     stopped: Mutex<bool>,
@@ -67,7 +118,7 @@ struct StopSignal {
 }
 
 struct Inner {
-    hub: LocalRtiHub<Rti>,
+    hub: LocalRtiHub<Engine>,
     stop: Arc<StopSignal>,
     ticker: Mutex<Option<JoinHandle<()>>>,
 }
@@ -116,7 +167,7 @@ impl EmbeddedRti {
     /// If the tick thread cannot be started the RTI still works, without its wall-clock driven work; the
     /// failure is logged.
     pub fn from_rti(rti: Rti, tick_period: Duration) -> Self {
-        let hub = LocalRtiHub::new(rti);
+        let hub = LocalRtiHub::new(Engine { rti, fom_urls: Arc::new(FomUrlReader::default()) });
         let stop = Arc::new(StopSignal { stopped: Mutex::new(false), wake: Condvar::new() });
         let period = tick_period.max(Duration::from_millis(1));
         let ticker = {
@@ -128,7 +179,7 @@ impl EmbeddedRti {
                     stopped =
                         stop.wake.wait_timeout(stopped, period).unwrap_or_else(PoisonError::into_inner).0;
                     if !*stopped {
-                        hub.with_rti(|rti| rti.tick(Instant::now()));
+                        hub.with_rti(|engine| engine.rti.tick(Instant::now()));
                     }
                 }
             })
@@ -164,7 +215,29 @@ impl EmbeddedRti {
 
     /// Runs `action` on the RTI, then wakes the links since it may have produced callbacks.
     pub fn with_rti<T>(&self, action: impl FnOnce(&mut Rti) -> T) -> T {
-        self.inner.hub.with_rti(action)
+        self.inner.hub.with_rti(|engine| action(&mut engine.rti))
+    }
+
+    /// Sets which FOM modules and MIMs that federates name by URL the RTI reads, keeping the other
+    /// settings of its reader: every `file:`, `http:` and `https:` URL ([`FomUrlPolicy::unrestricted`],
+    /// the default), none ([`FomUrlPolicy::refused`]), or the files of one directory
+    /// ([`FomUrlPolicy::directory`]). Applies to the calls that begin afterwards.
+    pub fn set_fom_url_policy(&self, policy: FomUrlPolicy) {
+        self.inner.hub.with_rti(|engine| {
+            engine.fom_urls = Arc::new(engine.fom_urls.as_ref().clone().with_policy(policy));
+        });
+    }
+
+    /// Replaces the reader of the FOM modules and MIMs that federates name by URL: its policy, its time
+    /// limit for a download, the certificates `https:` servers are verified against. Applies to the calls
+    /// that begin afterwards.
+    pub fn set_fom_url_reader(&self, reader: FomUrlReader) {
+        self.inner.hub.with_rti(|engine| engine.fom_urls = Arc::new(reader));
+    }
+
+    /// The reader of the FOM modules and MIMs that federates name by URL.
+    pub fn fom_url_reader(&self) -> FomUrlReader {
+        self.inner.hub.with_rti(|engine| engine.fom_urls.as_ref().clone())
     }
 }
 

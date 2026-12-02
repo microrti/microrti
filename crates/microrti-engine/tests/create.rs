@@ -198,34 +198,49 @@ fn create_with_a_set_of_modules_merges_them() {
     a.interaction_class("CustomerTransactions.OrderTaken.FromCatchOfTheDay");
 }
 
+/// A module named by URL is the content its host read for that URL (`Rti::call_with_fom_urls`), under
+/// the URL as designator: the engine reads none itself.
 #[test]
-fn modules_as_zip_archive_url_and_path() {
+fn modules_as_zip_archive_and_url() {
     let rti = TestRti::new();
     let conn = rti.connect();
     conn.call_ok(create("zip", zip_module("RestaurantFOMmodule.xml", RESTAURANT_FOM)));
-    let path = repository_file("fom/RestaurantFOMmodule-2025.xml");
-    conn.call_ok(create("path", url_module(&path)));
-    conn.call_ok(create("url", url_module(&format!("file://{path}"))));
-    conn.call_ok(create("localhost", url_module(&format!("file://localhost{path}"))));
-    // All four have the same FDD, and with it the same handles (12.2).
-    let handles: Vec<ObjectClassHandle> = ["zip", "path", "url", "localhost"]
+    let url = "https://example.org/fom/RestaurantFOMmodule.xml";
+    let read: FomUrlContents = [(url, Ok(RESTAURANT_FOM.to_vec()))].into_iter().collect();
+    conn.call_with_urls(create("url", url_module(url)), read).expect("the content the host read");
+    // Both have the same FDD, and with it the same handles (12.2).
+    let handles: Vec<ObjectClassHandle> = ["zip", "url"]
         .into_iter()
         .map(|federation| rti.join(federation, "A").object_class("Food.Drink.Soda"))
         .collect();
-    assert!(handles.windows(2).all(|pair| pair[0] == pair[1]), "{handles:?}");
+    assert_eq!(handles[0], handles[1]);
 }
 
+/// The engine reads no URL: one its host did not read cannot be opened, whatever it names, and the
+/// message names it. What the host could not open is raised as it says.
 #[test]
 fn module_that_cannot_be_opened() {
     let rti = TestRti::new();
     let conn = rti.connect();
     let kind = ExceptionKind::CouldNotOpenFOM;
-    let missing = repository_file("fom/NoSuchModule.xml");
-    for url in ["http://example.org/fom.xml", "https://example.org/fom.xml", missing.as_str(), ""] {
+    let readable = repository_file("fom/RestaurantFOMmodule-2025.xml");
+    for url in [
+        "http://example.org/fom.xml",
+        "https://example.org/fom.xml",
+        readable.as_str(),
+        &format!("file://{readable}"),
+        "",
+    ] {
         let e = conn.expect_exception(create("F", url_module(url)), kind);
-        assert!(e.message.contains(url), "{}", e.message);
+        assert!(e.message.contains(&format!("'{url}'")), "{}", e.message);
+        assert!(e.message.contains("the host of the RTI did not read this URL"), "{}", e.message);
     }
-    conn.expect_exception(create("F", url_module("file://fileserver/share/fom.xml")), kind);
+    let missing = "file:///no/such/fom.xml";
+    let read: FomUrlContents =
+        [(missing, Err(FomUrlError::CouldNotOpen("No such file or directory".into())))].into_iter().collect();
+    let e = conn.call_with_urls(create("F", url_module(missing)), read).unwrap_err();
+    assert_eq!(e.kind, kind);
+    assert_eq!(e.message, format!("could not open FOM module '{missing}': No such file or directory"));
     // No module at all: the field is missing, the oneof is empty, the set is empty.
     let no_field = proto::CreateFederationExecutionRequest { federation_name: "F".into(), fom_module: None };
     conn.expect_exception(no_field, kind);
@@ -251,49 +266,25 @@ fn module_that_cannot_be_read() {
     let empty = proto::fom_module::FomModule::CompressedModule(Bytes::from(empty));
     let e = conn.expect_exception(create("F", proto::FomModule { fom_module: Some(empty) }), kind);
     assert!(e.message.contains("no file"), "{}", e.message);
-    // A directory is opened but cannot be read.
-    conn.expect_exception(create("F", url_module(&repository_file("fom"))), kind);
+    // What the host could open but not read (a directory, for instance), and a URL whose content does
+    // not parse.
+    let directory = "file:///srv/fom/";
+    let broken = "http://example.org/broken.xml";
+    let read: FomUrlContents = [
+        (directory, Err(FomUrlError::ErrorReading("not a regular file".into()))),
+        (broken, Ok(b"<objectModel".to_vec())),
+    ]
+    .into_iter()
+    .collect();
+    let e = conn.call_with_urls(create("F", url_module(directory)), read.clone()).unwrap_err();
+    assert_eq!(
+        (e.kind, e.message),
+        (kind, format!("error reading FOM module '{directory}': not a regular file"))
+    );
+    let e = conn.call_with_urls(create("F", url_module(broken)), read).unwrap_err();
+    assert_eq!(e.kind, kind);
+    assert!(e.message.contains(broken), "{}", e.message);
     conn.expect_exception(create("F", zip_module("broken.xml", "<objectModel")), kind);
-}
-
-/// A URL or path that names a named pipe or a device is refused without being opened: opening a named
-/// pipe waits for a writer and reading a device may never end, and the engine would wait with every
-/// federate of the RTI behind it.
-#[cfg(unix)]
-#[test]
-fn a_module_that_is_not_a_regular_file_is_refused_without_waiting() {
-    use std::sync::mpsc;
-    use std::time::Duration;
-
-    let directory = std::env::temp_dir().join(format!("microrti-fifo-{}", std::process::id()));
-    std::fs::create_dir_all(&directory).unwrap();
-    let pipe = directory.join("module.xml");
-    let _ = std::fs::remove_file(&pipe);
-    let made = std::process::Command::new("mkfifo").arg(&pipe).status().expect("run mkfifo");
-    assert!(made.success(), "mkfifo failed");
-    let pipe_text = pipe.display().to_string();
-    let (done, outcome) = mpsc::channel();
-    let urls =
-        [pipe_text.clone(), format!("file://{pipe_text}"), "/dev/null".to_owned(), "/dev/zero".to_owned()];
-    std::thread::spawn(move || {
-        let rti = TestRti::new();
-        let conn = rti.connect();
-        for url in urls {
-            let error = conn.call_err(create("F", url_module(&url)));
-            let _ = done.send((url, error));
-        }
-    });
-    for _ in 0..4 {
-        let Ok((url, error)) = outcome.recv_timeout(Duration::from_secs(10)) else {
-            // Free the thread that waits in the pipe before failing.
-            let _ = std::fs::OpenOptions::new().write(true).open(&pipe);
-            let _ = std::fs::remove_dir_all(&directory);
-            panic!("the RTI waits on a module that is not a regular file");
-        };
-        assert_eq!(error.kind, ExceptionKind::ErrorReadingFOM, "{url}: {}", error.message);
-        assert!(error.message.contains("not a regular file"), "{url}: {}", error.message);
-    }
-    let _ = std::fs::remove_dir_all(&directory);
 }
 
 #[test]
