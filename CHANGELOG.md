@@ -7,6 +7,8 @@ for what counts as a breaking change.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-02
+
 ### Added
 
 - A GitHub workflow `Interoperability` (`.github/workflows/interop.yml`), run every week and by hand,
