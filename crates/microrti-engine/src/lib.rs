@@ -32,6 +32,8 @@
 //! * [`ServiceReportLog`], [`MemoryServiceReportLog`]: where the MOM service reports of a federate are
 //!   recorded while its Send Service Reports To File Switch is enabled (11.5.2); a host provides a log
 //!   that writes files with [`Rti::set_service_report_log`].
+//! * [`FomUrlPolicy`]: which FOM modules and MIMs named by URL the RTI reads on its host (all by default,
+//!   none, or the files of one directory); a host sets it with [`Rti::set_fom_url_policy`].
 #![warn(missing_docs)]
 
 pub mod auth;
@@ -51,6 +53,7 @@ mod timemgmt;
 
 pub use conn::ConnId;
 pub use coordination::{MemorySnapshotStore, SnapshotError, SnapshotStore};
+pub use federation::fom::FomUrlPolicy;
 pub use meta::{ServiceGroup, ServiceMeta, ServiceRequest};
 pub use mom::{MemoryServiceReportLog, ServiceReportLog};
 pub use rti::{AuthorizationConfig, ConfigError, Rti, RtiConfig};

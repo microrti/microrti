@@ -12,7 +12,8 @@ use crate::auth;
 use crate::conn::Membership;
 use crate::convert;
 use crate::dispatch::Ctx;
-use crate::federation::{Federation, fom, resign};
+use crate::federation::fom::{self, FomUrlPolicy};
+use crate::federation::{Federation, resign};
 use crate::handles::FederateHandle;
 
 /// Connect (4.2).
@@ -247,7 +248,7 @@ fn create(
     }
     let mut fdd = match mim {
         None => Fdd::with_standard_mim(),
-        Some(module) => user_mim(&module.unwrap_or_default())?,
+        Some(module) => user_mim(&module.unwrap_or_default(), ctx.rti.fom_url_policy())?,
     };
     if modules.is_empty() {
         return Err(RtiError::new(
@@ -255,7 +256,7 @@ fn create(
             "no FOM module was supplied: at least one is required to create a federation execution",
         ));
     }
-    let parsed = fom::load_fom_modules(&modules)?;
+    let parsed = fom::load_fom_modules(&modules, ctx.rti.fom_url_policy())?;
     fdd.merge(&parsed)?;
     // 4.5.1 d): without a logical time implementation the federation execution uses HLAfloat64Time.
     // The C++ API of the standard has no "not provided": its default argument is the empty string, and
@@ -285,8 +286,8 @@ fn create(
 /// Builds the FDD from a user-supplied MIM (4.5), with the precedence of 4.5.5 among the MIM
 /// exceptions: could not open, error reading, invalid, and last the designator that is reserved for the
 /// standard MIM. For that order a MIM with the reserved designator is validated under another one.
-fn user_mim(module: &FomModule) -> RtiResult<Fdd> {
-    let source = fom::resolve(module, ModuleRole::Mim)?;
+fn user_mim(module: &FomModule, policy: &FomUrlPolicy) -> RtiResult<Fdd> {
+    let source = fom::resolve(module, ModuleRole::Mim, policy)?;
     let reserved = source.designator == STANDARD_MIM_DESIGNATOR;
     let designator = if reserved { "user-supplied MIM" } else { source.designator.as_str() };
     let parsed = parse_module(designator, &source.content).map_err(FomError::into_mim)?;
@@ -461,7 +462,7 @@ fn join(
             return Err(RtiError::new(ExceptionKind::SaveInProgress, "a federation save is in progress"));
         }
     }
-    let parsed = fom::load_fom_modules(&modules)?;
+    let parsed = fom::load_fom_modules(&modules, ctx.rti.fom_url_policy())?;
     let conn = ctx.conn_id();
     let origin = ctx.connection()?.origin().clone();
     let Some(federation) = ctx.rti.federation_mut(&federation_name) else {

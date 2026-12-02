@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::auth::{self, Authorizer, UnavailableAuthorizer};
 use crate::conn::{ConnId, Connection};
 use crate::coordination::{MemorySnapshotStore, SnapshotStore};
+use crate::federation::fom::FomUrlPolicy;
 use crate::federation::{self, Federation};
 use crate::{dispatch, mom};
 
@@ -114,6 +115,8 @@ pub struct Rti {
     snapshots: Box<dyn SnapshotStore>,
     /// Where service reports are logged (11.5.2): in memory unless the host provides a log.
     report_log: Box<dyn mom::ServiceReportLog>,
+    /// Which FOM modules and MIMs named by URL are read on the host: all unless the host restricts it.
+    fom_urls: FomUrlPolicy,
 }
 
 impl std::fmt::Debug for Rti {
@@ -162,6 +165,7 @@ impl Rti {
             now: None,
             snapshots: Box::new(MemorySnapshotStore::new()),
             report_log: Box::new(mom::MemoryServiceReportLog::new()),
+            fom_urls: FomUrlPolicy::unrestricted(),
         }
     }
 
@@ -469,6 +473,21 @@ impl Rti {
     /// log that writes them, before federates connect.
     pub fn set_service_report_log(&mut self, log: Box<dyn mom::ServiceReportLog>) {
         self.report_log = log;
+    }
+}
+
+// FOM modules and MIMs named by URL (12.13.3.3 a): which files of its host the RTI reads.
+impl Rti {
+    /// Sets which FOM modules and MIMs named by URL the RTI reads on its host. A new RTI reads every
+    /// `file:` URL and path ([`FomUrlPolicy::unrestricted`]), which suits an RTI in the process of its
+    /// federates; a host that serves federates of other machines restricts it before they connect.
+    pub fn set_fom_url_policy(&mut self, policy: FomUrlPolicy) {
+        self.fom_urls = policy;
+    }
+
+    /// Which FOM modules and MIMs named by URL the RTI reads on its host.
+    pub fn fom_url_policy(&self) -> &FomUrlPolicy {
+        &self.fom_urls
     }
 }
 
