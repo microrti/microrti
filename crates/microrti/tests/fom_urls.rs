@@ -786,12 +786,17 @@ fn silent_servers_hold_neither_the_rti_nor_its_shutdown() {
     content.rti.join_federation_execution("test", &unique()).unwrap_err();
     assert_eq!(silent(), READING_CALLS, "never more than eight downloads");
     let Kind::Server(server) = host.kind else { unreachable!() };
+    let status = server.status();
     let (stopped, shutdown) = mpsc::channel();
     std::thread::spawn(move || {
         server.shutdown();
         let _ = stopped.send(());
     });
     shutdown.recv_timeout(WAIT).expect("the shutdown does not wait for the downloads");
+    // Every session ended in order, those that waited for a download included: none was left behind
+    // when the shutdown gave up waiting.
+    let left = status.snapshot();
+    assert_eq!((left.sessions, left.connected, left.federates), (0, 0, 0), "{left:?}");
 }
 
 // ---------------------------------------------------------------------------------------------------
