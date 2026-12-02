@@ -282,7 +282,12 @@ def gen_services(services):
         for rep, ty, field in s.fields:
             arg = ARGUMENT_NAMES.get(field, field)
             args.append("%s: %s" % (arg, argument_type(rep, ty)))
-            inits.append("%s: %s" % (field, "Mim(%s)" % arg if field == "mim_module" else arg))
+            if field == "mim_module":
+                # Encoded first (the fields of a struct literal are evaluated in the order written): the
+                # exceptions of the MIM rank above those of the FOM modules (4.5.5, 1.6).
+                inits.insert(0, "%s: Mim(%s)" % (field, arg))
+            else:
+                inits.append("%s: %s" % (field, arg))
         ret = owned_type(*s.result[:2]) if s.result else "()"
         tail = " => %s%s" % (s.response_variant, "." + s.result[2] if s.result else "")
         body += ["", "    service! {", "        /// " + s.doc()]
@@ -301,6 +306,9 @@ def gen_services(services):
     out.append("//! Connect, Disconnect, Join Federation Execution and Resign Federation Execution are in")
     out.append("//! `ambassador.rs`; Evoke Callback, Evoke Multiple Callbacks, Enable Callbacks and Disable")
     out.append("//! Callbacks have no message (12.13.3.2) and are there too.")
+    out.append("//!")
+    out.append("//! The arguments are encoded in the order of the request fields, but a MIM first: when both the MIM")
+    out.append("//! and a FOM module cannot be read, 4.5.5 ranks `CouldNotOpenMIM` above `CouldNotOpenFOM` (1.6).")
     out.append("")
     if "BTreeSet" in text:
         out.append("use std::collections::BTreeSet;")

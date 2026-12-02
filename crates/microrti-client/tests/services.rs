@@ -96,6 +96,18 @@ fn not_connected_outranks_a_module_file_that_cannot_be_read() {
     }
     let error = rti.join_federation_execution_with_modules("Chef", "Lunch", &modules).unwrap_err();
     assert_eq!(error.kind, ExceptionKind::CouldNotOpenFOM);
+
+    // Neither the FOM module nor the MIM can be read: 4.5.5 ranks the MIM (i) above the FOM module (e).
+    let mim = FomModule::file(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/no-such-mim.xml"));
+    let errors = [
+        rti.create_federation_execution_with_mim("Lunch", &modules, &mim).unwrap_err(),
+        rti.create_federation_execution_with_mim_and_time("Lunch", &modules, &mim, "HLAfloat64Time")
+            .unwrap_err(),
+    ];
+    for error in errors {
+        assert_eq!(error.kind, ExceptionKind::CouldNotOpenMIM, "{error}");
+        assert!(error.message.contains("no-such-mim.xml"), "{error}");
+    }
     assert_eq!(link.requests().iter().map(request_name).collect::<Vec<_>>(), ["ConnectRequest"]);
 }
 

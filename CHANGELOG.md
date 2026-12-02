@@ -56,6 +56,9 @@ for what counts as a breaking change.
 
 ### Fixed
 
+- `microrti-client`: Create Federation Execution with a MIM whose MIM and a FOM module both cannot be read
+  answers `CouldNotOpenMIM`, which 4.5.5 ranks above `CouldNotOpenFOM` (1.6); it answered
+  `CouldNotOpenFOM`. The generated services encode the MIM first.
 - `microrti-client`: Evoke Callback and Evoke Multiple Callbacks given a duration too long to be added to
   the current instant (`Duration::MAX`) panicked; they wait without end, until a callback comes or the
   connection is released. The same for `next_callback` of the in-process link and of `MockLink`, and for
