@@ -7,6 +7,16 @@ for what counts as a breaking change.
 
 ## [Unreleased]
 
+### Added
+
+- `microrti-client`: every enumeration of the API (`CallbackModel`, `ResignAction`, `OrderType`,
+  `ServiceGroup`, `AdditionalSettingsResultCode`, `SynchronizationPointFailureReason`,
+  `SaveFailureReason`, `RestoreFailureReason`, `SaveStatus`, `RestoreStatus`) has a public
+  `const fn to_i32` and implements `TryFrom<i32>`: the number of the value in `datatypes.proto`
+  (Annex D), for bindings to other languages. Another number is refused with the exception the standard
+  has for such an argument (`UnsupportedCallbackModel` as before, `InvalidResignAction`,
+  `InvalidOrderType`, `InvalidServiceGroup`), `CouldNotDecode` for the enumerations the RTI alone sends.
+
 ### Changed
 
 - **Incompatible for users of `microrti-core` and `microrti-client`**: `LogicalTime` and

@@ -20,7 +20,9 @@
 //! Handles are opaque byte strings ([`ObjectClassHandle`] and friends), sets and maps are standard
 //! collections, logical times are [`LogicalTime`] / [`LogicalTimeInterval`] values in the representation
 //! of the joined federation execution ([`RtiAmbassador::time_kind`]). Every service returns
-//! [`RtiResult`]; the error names the standard exception ([`ExceptionKind`]).
+//! [`RtiResult`]; the error names the standard exception ([`ExceptionKind`]). The enumerations
+//! ([`ResignAction`], [`OrderType`] and the others) convert to and from the numbers the Federate Protocol
+//! carries (`to_i32`, `TryFrom<i32>`), for bindings to other languages and for values read from files.
 //!
 //! Both callback models are implemented here, as 12.13.3.2 requires of a Federate Protocol client:
 //! with [`CallbackModel::Evoked`] callbacks wait for [`RtiAmbassador::evoke_callback`] or

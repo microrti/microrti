@@ -243,6 +243,152 @@ fn callback_model_values_outside_the_standard_are_unsupported() {
     assert_eq!(CallbackModel::ALL, [CallbackModel::Evoked, CallbackModel::Immediate]);
 }
 
+/// Checks the conversions of one enumeration against the protobuf numbers, written independently of
+/// the code under test, and the exception that refuses any other number.
+fn check_numbers<E>(expected: &[(E, i32)], all: &[E], to_i32: fn(E) -> i32, invalid: ExceptionKind)
+where
+    E: Copy + PartialEq + std::fmt::Debug + TryFrom<i32, Error = RtiError>,
+{
+    assert_eq!(all, expected.iter().map(|(value, _)| *value).collect::<Vec<_>>());
+    for (position, (value, number)) in expected.iter().enumerate() {
+        assert_eq!(to_i32(*value), *number, "{value:?}");
+        assert_eq!(*number, position as i32, "{value:?}: the number is the position in ALL");
+        assert_eq!(E::try_from(*number), Ok(*value));
+    }
+    let name = std::any::type_name::<E>().rsplit("::").next().unwrap();
+    for number in [-1, expected.len() as i32, i32::MAX, i32::MIN] {
+        let error = E::try_from(number).unwrap_err();
+        assert_eq!(error.kind, invalid, "{name} {number}");
+        assert_eq!(error.message, format!("no value of {name} has the number {number}"));
+    }
+}
+
+#[test]
+fn every_enumeration_converts_to_and_from_its_protocol_number() {
+    use ExceptionKind::{
+        CouldNotDecode, InvalidOrderType, InvalidResignAction, InvalidServiceGroup, UnsupportedCallbackModel,
+    };
+    use proto::{
+        AdditionalSettingsResultCode as PA, CallbackModel as PC, OrderType as PO, ResignAction as PR,
+        RestoreFailureReason as PRF, RestoreStatus as PRS, SaveFailureReason as PSF, SaveStatus as PSS,
+        ServiceGroup as PG, SynchronizationPointFailureReason as PY,
+    };
+    // The number usable in a constant expression, as a binding to another language may need.
+    const IMMEDIATE: i32 = CallbackModel::Immediate.to_i32();
+    assert_eq!(IMMEDIATE, 1);
+
+    use CallbackModel as C;
+    let expected = [(C::Evoked, PC::Evoked as i32), (C::Immediate, PC::Immediate as i32)];
+    check_numbers(&expected, C::ALL, C::to_i32, UnsupportedCallbackModel);
+
+    use AdditionalSettingsResultCode as A;
+    let expected = [
+        (A::SettingsIgnored, PA::SettingsIgnored as i32),
+        (A::SettingsFailedToParse, PA::SettingsFailedToParse as i32),
+        (A::SettingsApplied, PA::SettingsApplied as i32),
+    ];
+    check_numbers(&expected, A::ALL, A::to_i32, CouldNotDecode);
+
+    use ResignAction as R;
+    let expected = [
+        (R::UnconditionallyDivestAttributes, PR::UnconditionallyDivestAttributes as i32),
+        (R::DeleteObjects, PR::DeleteObjects as i32),
+        (R::CancelPendingOwnershipAcquisitions, PR::CancelPendingOwnershipAcquisitions as i32),
+        (R::DeleteObjectsThenDivest, PR::DeleteObjectsThenDivest as i32),
+        (R::CancelThenDeleteThenDivest, PR::CancelThenDeleteThenDivest as i32),
+        (R::NoAction, PR::NoAction as i32),
+    ];
+    check_numbers(&expected, R::ALL, R::to_i32, InvalidResignAction);
+
+    use SynchronizationPointFailureReason as Y;
+    let expected = [
+        (Y::SynchronizationPointLabelNotUnique, PY::SynchronizationPointLabelNotUnique as i32),
+        (Y::SynchronizationSetMemberNotJoined, PY::SynchronizationSetMemberNotJoined as i32),
+    ];
+    check_numbers(&expected, Y::ALL, Y::to_i32, CouldNotDecode);
+
+    use SaveFailureReason as SF;
+    let expected = [
+        (SF::RtiUnableToSave, PSF::RtiUnableToSave as i32),
+        (SF::FederateReportedFailureDuringSave, PSF::FederateReportedFailureDuringSave as i32),
+        (SF::FederateResignedDuringSave, PSF::FederateResignedDuringSave as i32),
+        (SF::RtiDetectedFailureDuringSave, PSF::RtiDetectedFailureDuringSave as i32),
+        (SF::SaveTimeCannotBeHonored, PSF::SaveTimeCannotBeHonored as i32),
+        (SF::SaveAborted, PSF::SaveAborted as i32),
+    ];
+    check_numbers(&expected, SF::ALL, SF::to_i32, CouldNotDecode);
+
+    use RestoreFailureReason as RF;
+    let expected = [
+        (RF::RtiUnableToRestore, PRF::RtiUnableToRestore as i32),
+        (RF::FederateReportedFailureDuringRestore, PRF::FederateReportedFailureDuringRestore as i32),
+        (RF::FederateResignedDuringRestore, PRF::FederateResignedDuringRestore as i32),
+        (RF::RtiDetectedFailureDuringRestore, PRF::RtiDetectedFailureDuringRestore as i32),
+        (RF::RestoreAborted, PRF::RestoreAborted as i32),
+    ];
+    check_numbers(&expected, RF::ALL, RF::to_i32, CouldNotDecode);
+
+    use SaveStatus as SS;
+    let expected = [
+        (SS::NoSaveInProgress, PSS::NoSaveInProgress as i32),
+        (SS::FederateInstructedToSave, PSS::FederateInstructedToSave as i32),
+        (SS::FederateSaving, PSS::FederateSaving as i32),
+        (SS::FederateWaitingForFederationToSave, PSS::FederateWaitingForFederationToSave as i32),
+    ];
+    check_numbers(&expected, SS::ALL, SS::to_i32, CouldNotDecode);
+
+    use RestoreStatus as RS;
+    let expected = [
+        (RS::NoRestoreInProgress, PRS::NoRestoreInProgress as i32),
+        (RS::FederateRestoreRequestPending, PRS::FederateRestoreRequestPending as i32),
+        (RS::FederateWaitingForRestoreToBegin, PRS::FederateWaitingForRestoreToBegin as i32),
+        (RS::FederatePreparedToRestore, PRS::FederatePreparedToRestore as i32),
+        (RS::FederateRestoring, PRS::FederateRestoring as i32),
+        (RS::FederateWaitingForFederationToRestore, PRS::FederateWaitingForFederationToRestore as i32),
+    ];
+    check_numbers(&expected, RS::ALL, RS::to_i32, CouldNotDecode);
+
+    use OrderType as O;
+    let expected = [(O::Receive, PO::Receive as i32), (O::Timestamp, PO::Timestamp as i32)];
+    check_numbers(&expected, O::ALL, O::to_i32, InvalidOrderType);
+
+    use ServiceGroup as G;
+    let expected = [
+        (G::FederationManagement, PG::FederationManagement as i32),
+        (G::DeclarationManagement, PG::DeclarationManagement as i32),
+        (G::ObjectManagement, PG::ObjectManagement as i32),
+        (G::OwnershipManagement, PG::OwnershipManagement as i32),
+        (G::TimeManagement, PG::TimeManagement as i32),
+        (G::DataDistributionManagement, PG::DataDistributionManagement as i32),
+        (G::SupportServices, PG::SupportServices as i32),
+    ];
+    check_numbers(&expected, G::ALL, G::to_i32, InvalidServiceGroup);
+}
+
+#[test]
+fn an_unknown_enumeration_number_from_the_rti_is_a_malformed_message() {
+    // A number the RTI sends is not an argument of the federate: the fault is the RTI's, whatever the
+    // exception `try_from` raises for the same number taken from elsewhere.
+    let h = Harness::joined();
+    h.link.push_reply(Reply::GetAutomaticResignDirectiveResponse(
+        proto::GetAutomaticResignDirectiveResponse { result: 6 },
+    ));
+    let error = h.rti.get_automatic_resign_directive().unwrap_err();
+    assert_eq!(error.kind, ExceptionKind::RTIinternalError);
+    assert_eq!(error.message, "malformed message from the RTI: no value of ResignAction has the number 6");
+    h.link.push_reply(Reply::GetOrderTypeResponse(proto::GetOrderTypeResponse { result: -1 }));
+    let error = h.rti.get_order_type("HLAreliable").unwrap_err();
+    assert_eq!(
+        (error.kind, error.message.as_str()),
+        (
+            ExceptionKind::RTIinternalError,
+            "malformed message from the RTI: no value of OrderType has the number -1"
+        )
+    );
+    h.link.push_reply(Reply::GetOrderTypeResponse(proto::GetOrderTypeResponse { result: 1 }));
+    assert_eq!(h.rti.get_order_type("HLAtimestamp"), Ok(OrderType::Timestamp));
+}
+
 #[test]
 fn connectors_select_the_link_factory_by_address_scheme() {
     let opened: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
