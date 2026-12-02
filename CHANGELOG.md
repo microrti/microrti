@@ -7,7 +7,7 @@ for what counts as a breaking change.
 
 ## [Unreleased]
 
-## [0.5.0] - 2026-12-03
+## [0.5.0] - 2026-12-02
 
 ### Added
 
