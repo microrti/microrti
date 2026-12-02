@@ -23,9 +23,18 @@ for what counts as a breaking change.
   connection was refused or not carried out, for the log of the host (no callback carries a reason).
 - `FileSnapshotStore::check` and `ServerSettings::check_save_directory`: what the start of the RTI
   would refuse about `save_directory`, found without creating any directory.
+- `FomUrlPolicy` and `Rti::set_fom_url_policy` (engine): which FOM modules and MIMs named by URL the RTI
+  reads on its host, all (the default, unchanged for an RTI embedded in a process), none, or the files
+  of one directory; `ServerSettings::fom_url_directory` and `ServerSettings::fom_url_policy` (server).
 
 ### Changed
 
+- **Incompatible for federates that name their FOM modules by URL**: the `microrti` server no longer
+  reads the FOM modules and MIMs that a federate names by URL or path on the host of the RTI: they are
+  refused with `CouldNotOpenFOM` / `CouldNotOpenMIM`, unless the new key `fom_url_directory` (option
+  `--fom-url-directory`) names a directory, from which alone they are then read; modules sent by content,
+  as the client libraries send a local file, are not affected. For users of the `microrti` library,
+  `ServerSettings` and `Rid` have a new public field `fom_url_directory` (`None` by default).
 - `microrti check-config` refuses (exit status 2) a `save_directory` that cannot be created or in which
   no file can be written, with the message the start of the RTI gives: it used to accept it, and only the
   start failed. It creates no directory; as the start does, it writes a hidden probe file and removes it.
