@@ -342,6 +342,79 @@ mod tests {
         assert!(corrupt(&trailing));
     }
 
+    const CHECKSUM_MISMATCH: &str = "the checksum does not match the content, the snapshot is damaged (";
+
+    /// Every change of one byte, wherever it is and whatever its new value, is refused, by the check that
+    /// guards that place: the magic, the format version, or the checksum, before anything is decoded.
+    /// Without the checksum, a change inside the federation state or in most names still decodes.
+    #[test]
+    fn every_change_of_one_byte_is_refused() {
+        let good = sample().encode().unwrap();
+        for at in 0..good.len() {
+            let expected = match at {
+                0..8 => "the magic bytes are missing",
+                8 => "format version ",
+                _ => CHECKSUM_MISMATCH,
+            };
+            for value in (0..=u8::MAX).filter(|value| *value != good[at]) {
+                let mut bytes = good.clone();
+                bytes[at] = value;
+                let Err(SnapshotError::Corrupt(reason)) = Snapshot::decode(&bytes) else {
+                    panic!("byte {at} of {} changed to {value:#04x} was accepted", good.len());
+                };
+                assert!(reason.starts_with(expected), "byte {at} changed to {value:#04x}: {reason}");
+            }
+        }
+    }
+
+    /// A snapshot cut short anywhere, with bytes added at its end or inserted or removed in its middle is
+    /// refused.
+    #[test]
+    fn a_snapshot_cut_short_or_with_bytes_added_or_removed_is_refused() {
+        let good = sample().encode().unwrap();
+        for len in 0..good.len() {
+            let expected = match len {
+                0..8 => "the magic bytes are missing",
+                8 => "the format version is missing",
+                9..13 => "the checksum is missing",
+                _ => CHECKSUM_MISMATCH,
+            };
+            let Err(SnapshotError::Corrupt(reason)) = Snapshot::decode(&good[..len]) else {
+                panic!("cut to {len} bytes and accepted");
+            };
+            assert!(reason.starts_with(expected), "cut to {len} bytes: {reason}");
+        }
+        let added: [&[u8]; 6] = [&[0], &[0xFF], &[0; 4], &[0xFF; 4], &[1, 2, 3, 4, 5, 6, 7, 8], &good];
+        for added in added {
+            let mut bytes = good.clone();
+            bytes.extend_from_slice(added);
+            let Err(SnapshotError::Corrupt(reason)) = Snapshot::decode(&bytes) else {
+                panic!("{} bytes added and accepted", added.len());
+            };
+            assert!(reason.starts_with(CHECKSUM_MISMATCH), "{} bytes added: {reason}", added.len());
+        }
+        for at in [9, 10, good.len() / 2, good.len() - 5, good.len() - 4, good.len() - 1] {
+            let mut inserted = good.clone();
+            inserted.insert(at, 0);
+            let mut removed = good.clone();
+            removed.remove(at);
+            for (what, bytes) in [("inserted", inserted), ("removed", removed)] {
+                let Err(SnapshotError::Corrupt(reason)) = Snapshot::decode(&bytes) else {
+                    panic!("a byte {what} at {at} and accepted");
+                };
+                assert!(reason.starts_with(CHECKSUM_MISMATCH), "a byte {what} at {at}: {reason}");
+            }
+        }
+        // A CRC leaves a constant residue: a snapshot followed by its own checksum ends with a checksum
+        // that matches again. What follows the body still refuses it.
+        let mut sealed_twice = good.clone();
+        sealed_twice.extend_from_slice(&crc32fast::hash(&good).to_le_bytes());
+        assert_eq!(
+            Snapshot::decode(&sealed_twice),
+            Err(SnapshotError::Corrupt("4 bytes after the snapshot".into()))
+        );
+    }
+
     #[test]
     fn incompatible_snapshot_versions_are_rejected_before_decoding() {
         let old_body = postcard::to_stdvec(&sample()).unwrap();

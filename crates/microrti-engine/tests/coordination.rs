@@ -1153,6 +1153,64 @@ fn a_save_whose_state_holds_another_fdd_is_refused() {
     assert_eq!(restore_status(&a), [(1, None, NO_RESTORE)]);
 }
 
+/// A save in which one byte changed after it was written is refused at once (4.28), wherever the byte is
+/// and whatever its new value, and the reason the host logs names the check that found it: a draw with a
+/// fixed seed over a real save, plus the first and last bytes. Without the checksum that ends a save
+/// (snapshot format 8), part of these saves was accepted, and some restored with what the change left.
+#[test]
+fn a_save_with_one_byte_changed_is_refused_wherever_the_byte_is() {
+    let rti = TestRti::new();
+    let [a, b] = rti.restaurant("F");
+    let water = a.publish("Food.Drink.Water", &["NumberCups"]);
+    let cups = a.attribute(water, "NumberCups");
+    b.subscribe("Food.Drink", &["NumberCups"]);
+    let glass = a.register_named("Food.Drink.Water", "glass");
+    a.update(glass, &[(cups, "3")], "poured");
+    a.call_ok(point("P"));
+    drain(&[&a, &b]);
+    save_all(&[&a, &b], "S");
+    let load = |rti: &mut Rti| rti.snapshot_store().load("F", "S");
+    let good = rti.with_rti(load).expect("the store answers").expect("the save");
+    let reason = || rti.with_rti(|rti| rti.restore_error(a.id()).map(str::to_owned)).expect("a reason");
+
+    // splitmix64 with a fixed seed.
+    let mut state = 0x5EED_0008_u64;
+    let mut next = || {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    };
+    let len = good.len();
+    let mut places: Vec<usize> = (0..16).chain(len - 8..len).collect();
+    places.extend((0..400).map(|_| usize::try_from(next() % len as u64).expect("an index")));
+    for at in places {
+        let flip = u8::try_from(next() % 255).expect("a byte") + 1;
+        let mut bytes = good.clone();
+        bytes[at] ^= flip;
+        rti.with_rti(|rti| rti.snapshot_store_mut().store("F", "S", &bytes)).expect("stored");
+        a.call_ok(restore("S"));
+        let what = format!("byte {at} of {len} changed to {:#04x}", bytes[at]);
+        assert_eq!(seen(&a), ["restore refused S"], "{what}");
+        let expected = match at {
+            0..8 => "not a readable snapshot: the magic bytes are missing",
+            8 => "not a readable snapshot: format version ",
+            _ => "not a readable snapshot: the checksum does not match the content, the snapshot is damaged",
+        };
+        let reason = reason();
+        assert!(reason.starts_with(expected), "{what}: {reason}");
+    }
+    b.expect_no_callbacks();
+
+    // The intact save is restored.
+    rti.with_rti(|rti| rti.snapshot_store_mut().store("F", "S", &good)).expect("stored");
+    a.call_ok(restore("S"));
+    assert_eq!(seen(&a), ["restore accepted S", "restore begun", "initiate restore S as A (1)"]);
+    drain(&[&b]);
+    restore_own_states(&[&a, &b]);
+}
+
 /// The callbacks of a failed restore carry no reason (4.28, 4.32): the host asks the engine for it, to
 /// log it, until a restore is carried out.
 #[test]
