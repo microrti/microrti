@@ -17,12 +17,13 @@
 //! | `embedded` | `embedded` | an RTI inside the federate's process, shared by any number of ambassadors |
 //! | `test-util` | `testing` | a scripted in-memory link for tests |
 //!
-//! Handles are opaque byte strings ([`ObjectClassHandle`] and friends), sets and maps are standard
-//! collections, logical times are [`LogicalTime`] / [`LogicalTimeInterval`] values in the representation
-//! of the joined federation execution ([`RtiAmbassador::time_kind`]). Every service returns
-//! [`RtiResult`]; the error names the standard exception ([`ExceptionKind`]). The enumerations
-//! ([`ResignAction`], [`OrderType`] and the others) convert to and from the numbers the Federate Protocol
-//! carries (`to_i32`, `TryFrom<i32>`), for bindings to other languages and for values read from files.
+//! Handles are opaque byte strings ([`ObjectClassHandle`] and friends, with the common trait [`Handle`]),
+//! sets and maps are standard collections, logical times are [`LogicalTime`] / [`LogicalTimeInterval`]
+//! values in the representation of the joined federation execution ([`RtiAmbassador::time_kind`]). Every
+//! service returns [`RtiResult`]; the error names the standard exception ([`ExceptionKind`]). The
+//! enumerations ([`ResignAction`], [`OrderType`] and the others) convert to and from the numbers the
+//! Federate Protocol carries (`to_i32`, `TryFrom<i32>`), for bindings to other languages and for values
+//! read from files.
 //!
 //! Both callback models are implemented here, as 12.13.3.2 requires of a Federate Protocol client:
 //! with [`CallbackModel::Evoked`] callbacks wait for [`RtiAmbassador::evoke_callback`] or
@@ -135,8 +136,9 @@ pub use bytes::Bytes;
 pub use callback::{Callback, FederateAmbassador};
 pub use federate::{CallbackFn, CallbackResult, FederateInternalError, NullFederateAmbassador};
 pub use handles::{
-    AttributeHandle, DimensionHandle, FederateHandle, InteractionClassHandle, MessageRetractionHandle,
-    ObjectClassHandle, ObjectInstanceHandle, ParameterHandle, RegionHandle, TransportationTypeHandle,
+    AttributeHandle, DimensionHandle, FederateHandle, Handle, InteractionClassHandle,
+    MessageRetractionHandle, ObjectClassHandle, ObjectInstanceHandle, ParameterHandle, RegionHandle,
+    TransportationTypeHandle,
 };
 pub use link::{
     ConfigurationUsage, Connectors, LinkCallback, LinkError, LinkFactory, LinkState, RtiLink,

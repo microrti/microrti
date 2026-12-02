@@ -895,6 +895,44 @@ fn link_failures_map_to_rti_internal_error_or_not_connected() {
     assert!(!h.rti.is_connected());
 }
 
+/// Everything a handle does, through the trait alone.
+fn check_handle<H: Handle>(type_name: &str) -> H {
+    assert_eq!(H::TYPE_NAME, type_name);
+    let handle = H::from_encoded(vec![0x0a, 0xff]);
+    assert_eq!(Handle::encode(&handle), Bytes::from_static(&[0x0a, 0xff]));
+    assert_eq!(Handle::as_bytes(&handle), [0x0a, 0xff]);
+    assert_eq!(handle.as_ref(), [0x0a, 0xff]);
+    assert_eq!(Handle::encoded_length(&handle), 2);
+    assert_eq!(handle.to_string(), "0aff");
+    assert_eq!(format!("{handle:?}"), format!("{type_name}(0aff)"));
+    assert_eq!(<H as Handle>::decode(&[0x0a, 0xff]), Ok(handle.clone()));
+    let empty = <H as Handle>::decode(&[]).unwrap_err();
+    assert_eq!(empty.kind, ExceptionKind::CouldNotDecode, "{type_name}");
+    assert!(empty.message.contains(type_name), "{empty}");
+    assert!(H::from_encoded(vec![0x0a]) < handle && handle < H::from_encoded(vec![0x0b]));
+    handle
+}
+
+#[test]
+fn the_ten_handle_types_share_the_handle_trait() {
+    check_handle::<FederateHandle>("FederateHandle");
+    check_handle::<ObjectClassHandle>("ObjectClassHandle");
+    check_handle::<AttributeHandle>("AttributeHandle");
+    check_handle::<InteractionClassHandle>("InteractionClassHandle");
+    check_handle::<ParameterHandle>("ParameterHandle");
+    check_handle::<ObjectInstanceHandle>("ObjectInstanceHandle");
+    check_handle::<DimensionHandle>("DimensionHandle");
+    check_handle::<RegionHandle>("RegionHandle");
+    check_handle::<TransportationTypeHandle>("TransportationTypeHandle");
+    let retraction = check_handle::<MessageRetractionHandle>("MessageRetractionHandle");
+    // The trait and the methods of the type are the same operations.
+    assert_eq!(retraction.encode(), Handle::encode(&retraction));
+    fn thread_safe<H: Handle>(handle: H) -> H {
+        std::thread::spawn(move || handle).join().unwrap()
+    }
+    assert_eq!(thread_safe(retraction.clone()), retraction);
+}
+
 #[test]
 fn handles_are_opaque_bytes() {
     let handle = ObjectInstanceHandle::from_encoded(vec![0x00, 0x2a, 0xff]);
