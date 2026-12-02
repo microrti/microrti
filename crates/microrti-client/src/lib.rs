@@ -28,6 +28,28 @@
 //! ambassador delivers them as they arrive. Callbacks of one federate never run concurrently, and they may
 //! invoke any service except the six listed in 12.8.
 //!
+//! # Exceptions raised by the library itself
+//!
+//! Seen from the federate, the library is part of the RTI. No RTI can raise these exceptions of clause 4
+//! through the Federate Protocol, so the library raises them:
+//!
+//! * `ConnectionFailed` (4.2): any alternative of Connect when the RTI cannot be reached: no connector for
+//!   the address, a transport or a session that cannot be established, a link lost during the exchange.
+//! * `CallNotAllowedFromWithinCallback` (12.8 and the API mappings): Connect, Disconnect, Join Federation
+//!   Execution, Resign Federation Execution, Evoke Callback and Evoke Multiple Callbacks invoked by a
+//!   callback of the same ambassador, any alternative. They are refused before their arguments are
+//!   encoded, so a FOM module file is not read and nothing reaches the RTI. The RTI cannot tell: calls and
+//!   callbacks travel independently on a session.
+//! * `CouldNotCreateLogicalTimeFactory` (4.11): any alternative of Join when the RTI names a logical time
+//!   implementation other than `HLAinteger64Time` and `HLAfloat64Time` ([`TimeKind`]); the federate is
+//!   resigned again at once. The `microrti` RTI never does: its Create refuses other names.
+//! * `UnsupportedCallbackModel` (4.2): never at Connect, which takes a [`CallbackModel`] with only the two
+//!   standard values (the model is not part of the Connect messages, 12.13.3.2). `CallbackModel::try_from`
+//!   raises it for any other value taken from outside, such as a configuration file.
+//!
+//! A service needs a connection before its arguments are encoded: without one, `NotConnected` comes
+//! before the `CouldNotOpenFOM` or `CouldNotOpenMIM` of a module file that cannot be read (1.6).
+//!
 //! # Generated code
 //!
 //! `src/services.rs`, `src/callback.rs`, `src/testing/replies.rs` and the two `tests/generated_*.rs` files

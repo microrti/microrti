@@ -57,6 +57,24 @@ pub(crate) fn publish_object_class_attributes(
   `every_service_is_routed_for_a_joined_federate` in `src/rti.rs` checks that no service of clauses 4 to
   10 answers that way.
 
+### Exceptions of clause 4 that no handler raises
+
+`meta.rs` takes the exception lists from the official APIs. Four exceptions of Connect (4.2), Disconnect
+(4.3), Join Federation Execution (4.11) and Resign Federation Execution (4.12) cannot come from the engine,
+by construction; the federate's library raises them (`microrti-client`, see its crate documentation), and
+its tests and the end-to-end tests prove them, not the tests of this crate:
+
+| Exception | Alternatives | Why the engine cannot raise it | Proof |
+| --- | --- | --- | --- |
+| `ConnectionFailed` (4.2.5 c) | the four of Connect | the engine sees a Connect only through a session that exists | client `services.rs`; end-to-end `federates.rs`, `connect.rs` |
+| `UnsupportedCallbackModel` (4.2.5 d) | the four of Connect | the callback model is not part of the Connect messages (12.13.3.2); `microrti-client` cannot even express another model at Connect, its `CallbackModel` has the two standard values and `CallbackModel::try_from` raises the exception for any other | client `services.rs` (the conversion) |
+| `CallNotAllowedFromWithinCallback` (12.8, the API mappings; not in the lists of clause 4) | the four of Connect, Disconnect, the four of Join, Resign | callbacks are delivered by the federate's library (12.13.3.2), and calls and callbacks travel independently on a session: a call does not tell whether a callback made it | client `callback_models.rs`; end-to-end `audit_c4.rs` |
+| `CouldNotCreateLogicalTimeFactory` (4.11.5 a) | the four of Join | the library creates the time factory from the name in the Join result (12.11.5.3, 12.12.5.3); the engine names only `HLAinteger64Time` or `HLAfloat64Time`, since Create refuses any other name with this exception (4.5.5 a, `tests/create.rs`) | client `services.rs` |
+
+The Exceptions column of `docs/COMPLIANCE.md` counts them as tested when a test of the client or an
+end-to-end test calls the client method of the alternative and names the exception; the conversion test of
+`UnsupportedCallbackModel` calls no Connect, so those four cells stay open there.
+
 ## Kernel guide for service engineers
 
 All 178 Federate Protocol request alternatives for clauses 4 to 10 have handlers. A handler is not a
