@@ -47,14 +47,19 @@
 
 # Directory of the FOM modules and MIMs that federates name by URL. A federate gives a FOM module to
 # Create Federation Execution and Join Federation Execution, and a MIM to Create Federation Execution,
-# by content or as a URL (12.13.3.3 a); the client libraries send the content of a local file. A URL,
-# a `file:` URL or a path, is read by the RTI on its own host. Without this key the RTI reads none:
-# such a module is refused with CouldNotOpenFOM (CouldNotOpenMIM for the MIM), so that a federate
-# cannot have the RTI read the files of its host. With it, only the regular files inside this
-# directory are read: a relative path is relative to the directory, an absolute one must begin with
-# it; a path with `..`, and a file that a symbolic link takes out of the directory, are refused. Every
-# refusal has the same message, which does not say whether the file exists and does not name the
-# directory. The directory must exist; the RTI says in its log at start which of the two applies.
+# by content or as a URL (12.13.3.3 a); the client libraries of MicroRTI (Rust, Python) send the
+# content of a local file. A URL, a `file:` URL or a path, is read by the RTI on its own host. Without
+# this key the RTI reads none: such a module is refused with CouldNotOpenFOM (CouldNotOpenMIM for the
+# MIM), so that a federate cannot have the RTI read the files of its host. With it, only the regular
+# files inside this directory are read. A relative path is relative to this directory (no longer to the
+# working directory of the RTI). An absolute path must begin with the directory as written here or
+# with its canonical path (every symbolic link resolved); any other spelling is refused. A path with
+# `..`, a file that a symbolic link takes out of the directory, the directory itself, a subdirectory
+# and a file the RTI cannot read are refused too. Every refusal has the same message, which does not
+# say whether the file exists and does not name the directory. A hard link in this directory is read
+# like any of its files: keep it for FOM modules, and keep save_directory and service_report_directory
+# out of it. The directory must exist and the value cannot be empty; the RTI says in its log at start
+# which of the two policies applies.
 # fom_url_directory = "fom"
 
 # Largest Federate Protocol message accepted from a federate, in bytes, header included

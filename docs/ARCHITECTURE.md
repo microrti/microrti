@@ -337,8 +337,9 @@ listeners and serves on its own threads; `RunningServer` gives `local_addrs()`, 
   report log file per federate, 11.5.2), `save_directory` (federation saves as files, 4.1.2:
   `FileSnapshotStore`, given to the engine by `RtiServer::start`; without it they stay in memory),
   `fom_url_directory` (the only directory from which FOM modules and MIMs named by URL are read:
-  `FomUrlPolicy::directory`, relative designators relative to it, `..` and symbolic links that lead out
-  refused; without it every one is refused, `FomUrlPolicy::refused`; applied by `RtiServer::start` and
+  `FomUrlPolicy::directory`, relative designators relative to it, `..`, symbolic links that lead out and
+  what is not a regular file the RTI can open refused alike; without it every one is refused,
+  `FomUrlPolicy::refused`; an empty value is an error; applied by `RtiServer::start` and
   `RtiServer::start_with_rti`, logged once at start, shown by `check-config`),
   `log_level`, `[authorization]` (`enabled`,
   `authorizer`, `password` or `password_env` or `password_file`). Every other key the engine's

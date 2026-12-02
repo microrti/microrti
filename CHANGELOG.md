@@ -32,9 +32,15 @@ for what counts as a breaking change.
 - **Incompatible for federates that name their FOM modules by URL**: the `microrti` server no longer
   reads the FOM modules and MIMs that a federate names by URL or path on the host of the RTI: they are
   refused with `CouldNotOpenFOM` / `CouldNotOpenMIM`, unless the new key `fom_url_directory` (option
-  `--fom-url-directory`) names a directory, from which alone they are then read; modules sent by content,
-  as the client libraries send a local file, are not affected. For users of the `microrti` library,
-  `ServerSettings` and `Rid` have a new public field `fom_url_directory` (`None` by default).
+  `--fom-url-directory`) names a directory, from which alone they are then read. A relative designator,
+  resolved before against the working directory of the server, is now relative to that directory; an
+  absolute one is read only when it begins with the directory as written in the settings or with its
+  canonical path. A hard link in the directory is read like its files: keep `save_directory` and
+  `service_report_directory` out of it. Modules sent by content are not affected: the client libraries
+  of MicroRTI (Rust, Python) send the content of a local file. For users of the `microrti` library,
+  `ServerSettings` and `Rid` have a new public field `fom_url_directory` (`None` by default), and
+  `RtiServer::start_with_rti` now imposes this policy on the engine it is given, whatever that engine
+  had.
 - `microrti check-config` refuses (exit status 2) a `save_directory` that cannot be created or in which
   no file can be written, with the message the start of the RTI gives: it used to accept it, and only the
   start failed. It creates no directory; as the start does, it writes a hidden probe file and removes it.
