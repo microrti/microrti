@@ -4,15 +4,20 @@
 //! * the life of a federation execution with its listings (4.5 to 4.12),
 //! * synchronization points (4.14 to 4.18),
 //! * federation save with its status and abort (4.19 to 4.26),
-//! * federation restore with its status and abort (4.27 to 4.35).
+//! * federation restore with its status and abort (4.27 to 4.35),
+//! * the services that cannot be invoked from within a callback (12.8).
 
 mod common;
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use common::{Connect, Federate, TestRti, wait_until};
 use microrti::TransportKind;
 use microrti_client::{
-    Callback, Credentials, ExceptionKind, FederateHandleSet, FomModule, ResignAction, RestoreFailureReason,
-    RestoreStatus, SaveFailureReason, SaveStatus, SynchronizationPointFailureReason,
+    Callback, CallbackFn, CallbackModel, Credentials, ExceptionKind, FederateHandleSet, FomModule,
+    NullFederateAmbassador, ResignAction, RestoreFailureReason, RestoreStatus, RtiAmbassador,
+    RtiConfiguration, RtiResult, SaveFailureReason, SaveStatus, SynchronizationPointFailureReason,
 };
 
 fn restaurant() -> FomModule {
@@ -461,4 +466,115 @@ fn a_federation_is_restored_and_a_restore_is_aborted() {
         });
     }
     leave(server, name, a, b);
+}
+
+/// 12.8 against a real RTI, in both callback models: inside a callback of the federate, every alternative
+/// of Connect and of Join Federation Execution, Disconnect and Resign Federation Execution is refused with
+/// `CallNotAllowedFromWithinCallback` (the exception the API mappings add, 12.11.5 and 12.12.5.3, .14,
+/// .33, .34) and never reaches the RTI, while a service of the allowed subset invoked in the same callback
+/// does. The federate is still connected and joined afterwards. The engine cannot raise the exception
+/// itself: the callbacks are delivered by the federate's library (12.13.3.2).
+#[test]
+fn services_forbidden_inside_a_callback_never_reach_the_rti() {
+    type Outcome = (&'static str, Result<(), ExceptionKind>);
+    let server = TestRti::start();
+    let address = server.address(TransportKind::Tcp);
+    for model in [CallbackModel::Immediate, CallbackModel::Evoked] {
+        let rti = RtiAmbassador::new();
+        let weak = rti.downgrade();
+        let outcomes: Arc<Mutex<Vec<Outcome>>> = Arc::default();
+        let sink = Arc::clone(&outcomes);
+        let configuration = RtiConfiguration::new().with_rti_address(address.clone());
+        let inside = configuration.clone();
+        let federate = CallbackFn::new(move |callback: Callback| {
+            let Callback::ReportFederationExecutions { .. } = callback else {
+                return Ok(());
+            };
+            let rti = weak.upgrade().ok_or("the RTI ambassador is gone")?;
+            let credentials = Credentials::no_credentials();
+            let modules = [restaurant()];
+            let fresh = || NullFederateAmbassador;
+            let results: [(&'static str, RtiResult<()>); 11] = [
+                ("connect", rti.connect(fresh(), CallbackModel::Evoked).map(drop)),
+                (
+                    "connect_with_credentials",
+                    rti.connect_with_credentials(fresh(), CallbackModel::Evoked, &credentials).map(drop),
+                ),
+                (
+                    "connect_with_configuration",
+                    rti.connect_with_configuration(fresh(), CallbackModel::Immediate, &inside).map(drop),
+                ),
+                (
+                    "connect_with_configuration_and_credentials",
+                    rti.connect_with_configuration_and_credentials(
+                        fresh(),
+                        CallbackModel::Immediate,
+                        &inside,
+                        &credentials,
+                    )
+                    .map(drop),
+                ),
+                ("disconnect", rti.disconnect()),
+                ("join_federation_execution", rti.join_federation_execution("test", "Forbidden").map(drop)),
+                (
+                    "join_federation_execution_with_modules",
+                    rti.join_federation_execution_with_modules("test", "Forbidden", &modules).map(drop),
+                ),
+                (
+                    "join_federation_execution_with_name",
+                    rti.join_federation_execution_with_name("B", "test", "Forbidden").map(drop),
+                ),
+                (
+                    "join_federation_execution_with_name_and_modules",
+                    rti.join_federation_execution_with_name_and_modules("B", "test", "Forbidden", &modules)
+                        .map(drop),
+                ),
+                ("resign_federation_execution", rti.resign_federation_execution(ResignAction::NoAction)),
+                ("get_object_class_handle", rti.get_object_class_handle("HLAobjectRoot").map(drop)),
+            ];
+            let mut sink = sink.lock().unwrap();
+            sink.extend(results.into_iter().map(|(name, result)| (name, result.map_err(|error| error.kind))));
+            Ok(())
+        });
+        rti.connect_with_configuration(federate, model, &configuration).unwrap();
+        rti.create_federation_execution("Forbidden", &restaurant()).unwrap();
+        rti.join_federation_execution_with_name("A", "test", "Forbidden").unwrap();
+        let before = server.snapshot();
+        assert_eq!((before.connected, before.federates), (1, 1), "{model:?}");
+
+        rti.list_federation_executions().unwrap();
+        wait_until("the callback that invokes the services", || {
+            if model == CallbackModel::Evoked {
+                let _ = rti.evoke_callback(Duration::from_millis(10));
+            }
+            outcomes.lock().unwrap().len() == 11
+        });
+        let forbidden = [
+            "connect",
+            "connect_with_credentials",
+            "connect_with_configuration",
+            "connect_with_configuration_and_credentials",
+            "disconnect",
+            "join_federation_execution",
+            "join_federation_execution_with_modules",
+            "join_federation_execution_with_name",
+            "join_federation_execution_with_name_and_modules",
+            "resign_federation_execution",
+        ];
+        let expected: Vec<Outcome> = forbidden
+            .into_iter()
+            .map(|name| (name, Err(ExceptionKind::CallNotAllowedFromWithinCallback)))
+            .chain([("get_object_class_handle", Ok(()))])
+            .collect();
+        assert_eq!(*outcomes.lock().unwrap(), expected, "{model:?}");
+        // The RTI executed List Federation Executions and the allowed service, nothing else.
+        let after = server.snapshot();
+        assert_eq!(after.calls - before.calls, 2, "{model:?}");
+        assert_eq!((after.connected, after.federates), (1, 1), "{model:?}");
+
+        rti.resign_federation_execution(ResignAction::NoAction).unwrap();
+        rti.destroy_federation_execution("Forbidden").unwrap();
+        rti.disconnect().unwrap();
+    }
+    server.shutdown();
 }

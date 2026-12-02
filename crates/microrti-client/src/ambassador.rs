@@ -35,7 +35,7 @@ macro_rules! service {
     ) => {
         $(#[$doc])*
         pub fn $name(&self, $($arg: $ty),*) -> $crate::RtiResult<$ret> {
-            let cx = self.wire_cx();
+            let cx = self.connected_wire_cx()?;
             let request = $crate::proto::$request { $($field: $crate::wire::ToWire::to_wire($value, &cx)?),* };
             match self.invoke($crate::ambassador::Call::$request(request))? {
                 $crate::ambassador::Reply::$response(response) => {
@@ -645,6 +645,17 @@ impl RtiAmbassador {
         WireCx { time: self.shared().lock().time_kind }
     }
 
+    /// [`RtiAmbassador::wire_cx`] for a service that needs a connection: `NotConnected` comes before any
+    /// exception the encoding of the arguments can raise, such as `CouldNotOpenFOM` for a module file that
+    /// cannot be read (1.6, 4.5.5, 4.11.5), and nothing is read then.
+    pub(crate) fn connected_wire_cx(&self) -> RtiResult<WireCx> {
+        let state = self.shared().lock();
+        if state.link.is_none() {
+            return Err(RtiError::new(ExceptionKind::NotConnected, "not connected to an RTI"));
+        }
+        Ok(WireCx { time: state.time_kind })
+    }
+
     /// Exchanges one request over the link. Exceptions raised by the RTI and link failures become errors;
     /// anything else is the response alternative for the caller to check.
     pub(crate) fn invoke(&self, request: Call) -> RtiResult<Reply> {
@@ -893,11 +904,12 @@ impl RtiAmbassador {
         federate_type: &str,
         federation_name: &str,
     ) -> RtiResult<JoinResult> {
-        let cx = self.wire_cx();
-        self.join(Call::JoinFederationExecutionRequest(proto::JoinFederationExecutionRequest {
-            federate_type: federate_type.to_wire(&cx)?,
-            federation_name: federation_name.to_wire(&cx)?,
-        }))
+        self.join(|cx| {
+            Ok(Call::JoinFederationExecutionRequest(proto::JoinFederationExecutionRequest {
+                federate_type: federate_type.to_wire(cx)?,
+                federation_name: federation_name.to_wire(cx)?,
+            }))
+        })
     }
 
     /// Join Federation Execution service (4.11) with additional FOM modules; wire message
@@ -908,14 +920,15 @@ impl RtiAmbassador {
         federation_name: &str,
         additional_fom_modules: &[FomModule],
     ) -> RtiResult<JoinResult> {
-        let cx = self.wire_cx();
-        self.join(Call::JoinFederationExecutionWithModulesRequest(
-            proto::JoinFederationExecutionWithModulesRequest {
-                federate_type: federate_type.to_wire(&cx)?,
-                federation_name: federation_name.to_wire(&cx)?,
-                additional_fom_modules: additional_fom_modules.to_wire(&cx)?,
-            },
-        ))
+        self.join(|cx| {
+            Ok(Call::JoinFederationExecutionWithModulesRequest(
+                proto::JoinFederationExecutionWithModulesRequest {
+                    federate_type: federate_type.to_wire(cx)?,
+                    federation_name: federation_name.to_wire(cx)?,
+                    additional_fom_modules: additional_fom_modules.to_wire(cx)?,
+                },
+            ))
+        })
     }
 
     /// Join Federation Execution service (4.11) with a federate name; wire message
@@ -926,14 +939,13 @@ impl RtiAmbassador {
         federate_type: &str,
         federation_name: &str,
     ) -> RtiResult<JoinResult> {
-        let cx = self.wire_cx();
-        self.join(Call::JoinFederationExecutionWithNameRequest(
-            proto::JoinFederationExecutionWithNameRequest {
-                federate_name: federate_name.to_wire(&cx)?,
-                federate_type: federate_type.to_wire(&cx)?,
-                federation_name: federation_name.to_wire(&cx)?,
-            },
-        ))
+        self.join(|cx| {
+            Ok(Call::JoinFederationExecutionWithNameRequest(proto::JoinFederationExecutionWithNameRequest {
+                federate_name: federate_name.to_wire(cx)?,
+                federate_type: federate_type.to_wire(cx)?,
+                federation_name: federation_name.to_wire(cx)?,
+            }))
+        })
     }
 
     /// Join Federation Execution service (4.11) with a federate name and additional FOM modules; wire
@@ -945,19 +957,23 @@ impl RtiAmbassador {
         federation_name: &str,
         additional_fom_modules: &[FomModule],
     ) -> RtiResult<JoinResult> {
-        let cx = self.wire_cx();
-        self.join(Call::JoinFederationExecutionWithNameAndModulesRequest(
-            proto::JoinFederationExecutionWithNameAndModulesRequest {
-                federate_name: federate_name.to_wire(&cx)?,
-                federate_type: federate_type.to_wire(&cx)?,
-                federation_name: federation_name.to_wire(&cx)?,
-                additional_fom_modules: additional_fom_modules.to_wire(&cx)?,
-            },
-        ))
+        self.join(|cx| {
+            Ok(Call::JoinFederationExecutionWithNameAndModulesRequest(
+                proto::JoinFederationExecutionWithNameAndModulesRequest {
+                    federate_name: federate_name.to_wire(cx)?,
+                    federate_type: federate_type.to_wire(cx)?,
+                    federation_name: federation_name.to_wire(cx)?,
+                    additional_fom_modules: additional_fom_modules.to_wire(cx)?,
+                },
+            ))
+        })
     }
 
-    fn join(&self, request: Call) -> RtiResult<JoinResult> {
+    /// Join Federation Execution with the request `build` encodes. Inside a callback it is refused before
+    /// the arguments are encoded (12.8): a module file is not even read.
+    fn join(&self, build: impl FnOnce(&WireCx) -> RtiResult<Call>) -> RtiResult<JoinResult> {
         self.forbid_within_callback("Join Federation Execution")?;
+        let request = build(&self.connected_wire_cx()?)?;
         let shared = self.shared();
         // Callbacks pulled while the join is in flight wait for its outcome, see `deliver_request`.
         shared.lock().joining += 1;

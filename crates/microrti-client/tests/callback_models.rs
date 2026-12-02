@@ -422,6 +422,122 @@ fn services_may_be_invoked_from_inside_an_immediate_callback() {
     services_invoked_from_inside_a_callback(CallbackModel::Immediate);
 }
 
+/// 12.8, with the exceptions the API mappings add (12.11.5, 12.12.5.3, 12.12.5.14, 12.12.5.33,
+/// 12.12.5.34): every alternative of Connect and of Join Federation Execution, Disconnect and Resign
+/// Federation Execution is refused inside a callback of the same federate, in both callback models, before
+/// its arguments are encoded (an unreadable module file is not read) and before anything reaches the RTI.
+/// A service of the allowed subset invoked in the same callback reaches it.
+#[test]
+fn every_alternative_of_the_services_forbidden_in_a_callback_is_refused_there() {
+    type Outcome = (&'static str, Result<(), ExceptionKind>);
+    let unreadable = FomModule::file(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/no-such-module.xml"));
+    for &model in CallbackModel::ALL {
+        let link = MockLink::new();
+        let rti = RtiAmbassador::with_link(link.clone());
+        let weak = rti.downgrade();
+        let outcomes: Arc<Mutex<Vec<Outcome>>> = Arc::default();
+        let sink = outcomes.clone();
+        let module = unreadable.clone();
+        let federate = CallbackFn::new(move |callback: Callback| {
+            let Callback::DiscoverObjectInstance { .. } = callback else {
+                return Ok(());
+            };
+            let rti = weak.upgrade().ok_or("the RTI ambassador is gone")?;
+            let configuration = RtiConfiguration::new().with_rti_address("mock://elsewhere");
+            let credentials = Credentials::plain_text_password("secret");
+            let modules = [module.clone()];
+            let fresh = || NullFederateAmbassador;
+            let results: [(&'static str, RtiResult<()>); 11] = [
+                ("connect", rti.connect(fresh(), CallbackModel::Evoked).map(drop)),
+                (
+                    "connect_with_credentials",
+                    rti.connect_with_credentials(fresh(), CallbackModel::Evoked, &credentials).map(drop),
+                ),
+                (
+                    "connect_with_configuration",
+                    rti.connect_with_configuration(fresh(), CallbackModel::Immediate, &configuration)
+                        .map(drop),
+                ),
+                (
+                    "connect_with_configuration_and_credentials",
+                    rti.connect_with_configuration_and_credentials(
+                        fresh(),
+                        CallbackModel::Immediate,
+                        &configuration,
+                        &credentials,
+                    )
+                    .map(drop),
+                ),
+                ("disconnect", rti.disconnect()),
+                ("join_federation_execution", rti.join_federation_execution("Chef", "Lunch").map(drop)),
+                (
+                    "join_federation_execution_with_modules",
+                    rti.join_federation_execution_with_modules("Chef", "Lunch", &modules).map(drop),
+                ),
+                (
+                    "join_federation_execution_with_name",
+                    rti.join_federation_execution_with_name("chef-2", "Chef", "Lunch").map(drop),
+                ),
+                (
+                    "join_federation_execution_with_name_and_modules",
+                    rti.join_federation_execution_with_name_and_modules("chef-2", "Chef", "Lunch", &modules)
+                        .map(drop),
+                ),
+                ("resign_federation_execution", rti.resign_federation_execution(ResignAction::NoAction)),
+                ("query_lookahead", rti.query_lookahead().map(drop)),
+            ];
+            let mut sink = sink.lock().unwrap();
+            sink.extend(results.into_iter().map(|(name, result)| (name, result.map_err(|error| error.kind))));
+            Ok(())
+        });
+        rti.connect(federate, model).unwrap();
+        link.push_reply(join_reply("HLAfloat64Time"));
+        rti.join_federation_execution("Chef", "Lunch").unwrap();
+        link.take_requests();
+
+        link.push_callback(discover(1));
+        if model == CallbackModel::Evoked {
+            rti.evoke_callback(LONG).unwrap();
+        }
+        assert!(link.wait_for_callback_responses(1, LONG), "{model:?}");
+        assert_eq!(link.callback_responses(), [(1, succeeded())], "{model:?}");
+
+        let forbidden = [
+            "connect",
+            "connect_with_credentials",
+            "connect_with_configuration",
+            "connect_with_configuration_and_credentials",
+            "disconnect",
+            "join_federation_execution",
+            "join_federation_execution_with_modules",
+            "join_federation_execution_with_name",
+            "join_federation_execution_with_name_and_modules",
+            "resign_federation_execution",
+        ];
+        let expected: Vec<Outcome> = forbidden
+            .into_iter()
+            .map(|name| (name, Err(ExceptionKind::CallNotAllowedFromWithinCallback)))
+            .chain([("query_lookahead", Ok(()))])
+            .collect();
+        assert_eq!(*outcomes.lock().unwrap(), expected, "{model:?}");
+        // Only the allowed service left the ambassador.
+        let sent: Vec<&str> = link.requests().iter().map(request_name).collect();
+        assert_eq!(sent, ["QueryLookaheadRequest"], "{model:?}");
+
+        // Outside the callback the module is read, and refused, before the request is sent: inside it the
+        // refusal came first. The ambassador is still connected and joined.
+        let error =
+            rti.join_federation_execution_with_modules("Chef", "Lunch", std::slice::from_ref(&unreadable));
+        assert_eq!(error.unwrap_err().kind, ExceptionKind::CouldNotOpenFOM, "{model:?}");
+        assert_eq!(link.requests().len(), 1, "{model:?}");
+        assert!(rti.is_connected());
+        assert_eq!(rti.time_kind().unwrap(), TimeKind::Float64);
+        rti.resign_federation_execution(ResignAction::NoAction).unwrap();
+        rti.disconnect().unwrap();
+        assert!(link.is_closed());
+    }
+}
+
 #[test]
 fn failed_callbacks_are_reported_to_the_rti() {
     let federate = CallbackFn::new(|callback: Callback| match callback {
