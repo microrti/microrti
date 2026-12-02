@@ -1,0 +1,34 @@
+[package]
+name = "microrti-cli"
+description = "microrti-cli, an operator tool for any HLA 4 RTI that serves the Federate Protocol (IEEE 1516.1-2025): list federation executions and members, watch the traffic decoded with the FOM, send an interaction, ping."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+readme = "README.md"
+keywords.workspace = true
+categories.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "microrti-cli"
+path = "src/main.rs"
+# The library is documented on its own; the binary page would take the same place.
+doc = false
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+ctrlc.workspace = true
+microrti-client.workspace = true
+# `fom`: the FOM-driven codec that decodes and encodes values by their FOM data type.
+microrti-encoding = { workspace = true, features = ["fom"] }
+microrti-fom.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+# The tests start a real RTI server.
+microrti.workspace = true
+
+[lints]
+workspace = true

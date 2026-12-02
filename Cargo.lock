@@ -825,6 +825,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "microrti-cli"
+version = "0.5.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "ctrlc",
+ "microrti",
+ "microrti-client",
+ "microrti-encoding",
+ "microrti-fom",
+ "serde_json",
+]
+
+[[package]]
 name = "microrti-client"
 version = "0.5.0"
 dependencies = [
@@ -888,6 +902,7 @@ dependencies = [
  "clap",
  "ctrlc",
  "microrti",
+ "microrti-cli",
  "microrti-client",
  "microrti-encoding",
  "microrti-fom",

@@ -1,14 +1,17 @@
-//! Example federates and command line tools for MicroRTI, an RTI for IEEE Std 1516.1-2025 (HLA 4).
+//! Example federates for MicroRTI, an RTI for IEEE Std 1516.1-2025 (HLA 4).
 //!
-//! The crate builds three binaries:
+//! The crate builds two binaries:
 //!
 //! | Binary | What it shows |
 //! | --- | --- |
 //! | `chat` | the smallest useful federate: one object class, one interaction class, both callback models |
 //! | `restaurant` | the Restaurant sample FOM: a `waiter` that publishes, a `guest` that subscribes, and a self-checking `demo` |
-//! | `microrti-cli` | an operator tool: `list`, `members`, `destroy`, `monitor`, `send`, `ping` |
 //!
-//! This library holds what the binaries share:
+//! and two examples, `minimal_federate` and `interop_scenario`. The operator tool `microrti-cli` is in the
+//! crate of the same name.
+//!
+//! This library holds what the binaries share. Three of its modules come from the library of
+//! `microrti-cli` and are re-exported here:
 //!
 //! * [`session`]: the command line options every tool has in common, the connection to the RTI with its
 //!   queue of callbacks, signal handling and exit codes;
@@ -22,10 +25,8 @@
 //! place where a time-managed variant plugs in is [`restaurant::Pacing`].
 #![warn(missing_docs)]
 
-pub mod model;
-pub mod observer;
+pub use microrti_cli::{model, observer, session};
 pub mod restaurant;
-pub mod session;
 
 /// The FOM module of the chat example (`fom/Chat.xml`).
 pub const CHAT_FOM: &str = include_str!("../fom/Chat.xml");

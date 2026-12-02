@@ -1,14 +1,17 @@
 [package]
 name = "microrti-examples"
-description = "Example federates (chat, restaurant) and the operator tool microrti-cli for the MicroRTI HLA 4 RTI."
+description = "Example HLA 4 federates for MicroRTI (IEEE 1516.1-2025): a chat room, the Restaurant sample FOM, and the self-checking interoperability scenario."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-publish = false
+readme = "README.md"
+keywords.workspace = true
+categories.workspace = true
 license.workspace = true
 repository.workspace = true
 
-# The binaries are the files of src/bin: `chat`, `restaurant` and `microrti-cli`.
+# The binaries are the files of src/bin: `chat` and `restaurant`. The operator tool `microrti-cli` has a
+# crate of its own; the examples use its library (connection options, FOM codec, observer).
 
 [dependencies]
 anyhow.workspace = true
@@ -19,6 +22,8 @@ microrti-client = { workspace = true, features = ["embedded"] }
 # `fom`: the FOM-driven codec that decodes and encodes values by their FOM data type.
 microrti-encoding = { workspace = true, features = ["fom"] }
 microrti-fom.workspace = true
+# The library of the operator tool: `session`, `model` and `observer`, re-exported by this crate.
+microrti-cli.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]

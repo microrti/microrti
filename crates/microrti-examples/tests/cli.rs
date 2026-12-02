@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use common::{CLI, Process, RESTAURANT, RESTAURANT_FOM_FILE, TestRti, WAIT, json, run};
+use common::{Process, RESTAURANT, RESTAURANT_FOM_FILE, TestRti, WAIT, cli, json, run};
 use microrti::TransportKind;
 use microrti_examples::restaurant::{
     BY_CASH, COFFEE, CUSTOMER_LEAVES, CUSTOMER_SEATED, CUSTOMER_TRANSACTIONS, DRINK, MAIN_COURSE_SERVED,
@@ -110,10 +110,10 @@ fn the_operator_tool_lists_monitors_sends_and_destroys() {
     let anchor = rti.anchor();
 
     // An RTI without federation executions; it answers on every transport.
-    assert!(run(CLI, &["list", "--rti", &tcp, "--json"]).success().stdout.is_empty());
+    assert!(run(cli(), &["list", "--rti", &tcp, "--json"]).success().stdout.is_empty());
     for address in [&tcp, &tls, &ws, &wss] {
         let ping =
-            run(CLI, &["ping", "--rti", address, "--tls-trust-anchors", &anchor, "--json", "--count", "2"])
+            run(cli(), &["ping", "--rti", address, "--tls-trust-anchors", &anchor, "--json", "--count", "2"])
                 .success();
         let answers = ping.json();
         assert_eq!(answers.len(), 2, "{:?}", ping.stdout);
@@ -125,22 +125,22 @@ fn the_operator_tool_lists_monitors_sends_and_destroys() {
             assert!(time("total_ms") + 0.01 >= time("connect_ms") + time("round_trip_ms"), "{answer}");
         }
     }
-    let ping = run(CLI, &["ping", "--rti", &tcp]).success();
+    let ping = run(cli(), &["ping", "--rti", &tcp]).success();
     assert!(ping.stdout[0].starts_with(&format!("{tcp}: connected in ")), "{:?}", ping.stdout);
 
     let waiter = waiter(&tcp, "Restaurant");
 
     // list and members, as JSON and as text, each over another transport.
-    let listed = run(CLI, &["--rti", &ws, "--json", "list"]).success();
+    let listed = run(cli(), &["--rti", &ws, "--json", "list"]).success();
     assert_eq!(listed.json(), [json!({ "federation": "Restaurant", "time": "HLAfloat64Time" })]);
-    let listed = run(CLI, &["list", "--rti", &tls, "--tls-trust-anchors", &anchor]).success();
+    let listed = run(cli(), &["list", "--rti", &tls, "--tls-trust-anchors", &anchor]).success();
     assert_eq!(listed.stdout, ["Restaurant\tHLAfloat64Time"]);
-    let members = run(CLI, &["members", "Restaurant", "--rti", &tcp]).success();
+    let members = run(cli(), &["members", "Restaurant", "--rti", &tcp]).success();
     assert_eq!(members.stdout, ["Waiter\twaiter"]);
 
     // The monitor joins over a secure WebSocket and subscribes to every class of the FOM.
     let mut monitor = Process::spawn(
-        CLI,
+        cli(),
         &[
             "monitor",
             "Restaurant",
@@ -161,7 +161,7 @@ fn the_operator_tool_lists_monitors_sends_and_destroys() {
     let subscribed = |key: &str| monitoring[key].as_u64().unwrap_or_default();
     assert_eq!((subscribed("object_classes"), subscribed("interaction_classes")), (40, 16), "{monitoring}");
     let members =
-        run(CLI, &["members", "Restaurant", "--rti", &wss, "--tls-trust-anchors", &anchor, "--json"])
+        run(cli(), &["members", "Restaurant", "--rti", &wss, "--tls-trust-anchors", &anchor, "--json"])
             .success();
     let expected = [
         json!({ "federation": "Restaurant", "federate": "Waiter", "type": "waiter" }),
@@ -208,7 +208,7 @@ fn the_operator_tool_lists_monitors_sends_and_destroys() {
 
     // send: an interaction with a boolean and two records (fields in any order), over TLS.
     let sent = run(
-        CLI,
+        cli(),
         &[
             "send",
             "Restaurant",
@@ -244,15 +244,16 @@ fn the_operator_tool_lists_monitors_sends_and_destroys() {
     assert_eq!(event["parameters"], expected, "{event}");
     assert_ne!(event["federate"], "Waiter", "{event}");
     // An interaction without parameters needs no FOM.
-    let sent = run(CLI, &["send", "Restaurant", CUSTOMER_SEATED, "--rti", &ws, "--tag", "walk-in", "--json"])
-        .success();
+    let sent =
+        run(cli(), &["send", "Restaurant", CUSTOMER_SEATED, "--rti", &ws, "--tag", "walk-in", "--json"])
+            .success();
     assert_eq!(sent.json(), [json!({ "sent": CUSTOMER_SEATED, "parameters": 0 })]);
     let seen = monitor.read_until("the second interaction of the operator", |line| line.contains("walk-in"));
     let event = json(seen.last().expect("a line"));
     assert_eq!((&event["class"], &event["parameters"]), (&json!(CUSTOMER_SEATED), &json!({})), "{event}");
 
     // destroy is refused while federates are joined.
-    let refused = run(CLI, &["destroy", "Restaurant", "--rti", &tcp]);
+    let refused = run(cli(), &["destroy", "Restaurant", "--rti", &tcp]);
     assert_eq!(refused.code(), Some(1));
     assert!(
         refused.stderr.contains("federation execution Restaurant still has joined federates"),
@@ -280,10 +281,10 @@ fn the_operator_tool_lists_monitors_sends_and_destroys() {
     monitor.terminate();
     let monitor = monitor.finish().success();
     assert_eq!(monitor.stderr, "");
-    assert!(run(CLI, &["members", "Restaurant", "--rti", &tcp, "--json"]).success().stdout.is_empty());
-    let destroyed = run(CLI, &["destroy", "Restaurant", "--rti", &ws]).success();
+    assert!(run(cli(), &["members", "Restaurant", "--rti", &tcp, "--json"]).success().stdout.is_empty());
+    let destroyed = run(cli(), &["destroy", "Restaurant", "--rti", &ws]).success();
     assert_eq!(destroyed.stdout, ["federation execution Restaurant destroyed"]);
-    assert!(run(CLI, &["list", "--rti", &tcp, "--json"]).success().stdout.is_empty());
+    assert!(run(cli(), &["list", "--rti", &tcp, "--json"]).success().stdout.is_empty());
     let end = rti.wait_until("every session is closed", |status| status.sessions == 0);
     assert_eq!((end.federates, end.federations.len(), end.sessions_lost), (0, 0, 0), "{end:?}");
 }
@@ -297,7 +298,7 @@ fn the_monitor_selects_classes_and_prints_text() {
     // Subscribed at Food.Drink and CustomerTransactions only: the soda, the water and the coffee are
     // discovered as drinks, the server is not discovered, every interaction arrives as the superclass.
     let monitor = run(
-        CLI,
+        cli(),
         &[
             "monitor",
             "Diner",
@@ -339,7 +340,7 @@ fn the_monitor_selects_classes_and_prints_text() {
 
     // A time limit ends the monitor as well; the MOM classes can be asked for.
     let timed =
-        run(CLI, &["monitor", "Diner", "--rti", &tcp, "--fom", FOM, "--mom", "--seconds", "0.3", "--json"])
+        run(cli(), &["monitor", "Diner", "--rti", &tcp, "--fom", FOM, "--mom", "--seconds", "0.3", "--json"])
             .success();
     let first = &timed.json()[0];
     // The 40 classes of the FOM module plus the root, HLAmanager and its two subclasses.
@@ -348,12 +349,12 @@ fn the_monitor_selects_classes_and_prints_text() {
     // The counts agree with their nouns.
     let two = ["--class", "Food.Drink", "--class", "Employee.Server", "--events", "1"];
     let counted =
-        run(CLI, &[&["monitor", "Diner", "--rti", &tcp, "--fom", FOM][..], &two].concat()).success();
+        run(cli(), &[&["monitor", "Diner", "--rti", &tcp, "--fom", FOM][..], &two].concat()).success();
     assert_eq!(counted.stdout[0], "monitoring Diner: 2 object classes, 0 interaction classes");
 
     waiter.terminate();
     waiter.finish().success();
-    run(CLI, &["destroy", "Diner", "--rti", &tcp]).success();
+    run(cli(), &["destroy", "Diner", "--rti", &tcp]).success();
 }
 
 #[test]
@@ -438,7 +439,7 @@ fn wrong_use_of_the_operator_tool_is_explained_without_a_panic() {
         (vec!["send", "Nowhere", served, "--rti", &tcp], 1, "cannot join federation execution Nowhere"),
     ];
     for (arguments, code, expected) in cases {
-        let refused = run(CLI, &arguments);
+        let refused = run(cli(), &arguments);
         assert_eq!(refused.code(), Some(code), "{arguments:?}: {}", refused.stderr);
         assert!(
             refused.stderr.contains(expected),
@@ -451,14 +452,14 @@ fn wrong_use_of_the_operator_tool_is_explained_without_a_panic() {
 
     // An interaction class the federation execution does not have: joined, refused, resigned.
     let waiter = waiter(&tcp, "Bistro");
-    let unknown = run(CLI, &["send", "Bistro", "Pizza.Delivered", "--rti", &tcp]);
+    let unknown = run(cli(), &["send", "Bistro", "Pizza.Delivered", "--rti", &tcp]);
     assert_eq!(unknown.code(), Some(1));
     assert!(unknown.stderr.contains("interaction class Pizza.Delivered: NameNotFound"), "{}", unknown.stderr);
-    assert_eq!(run(CLI, &["members", "Bistro", "--rti", &tcp]).success().stdout, ["Waiter\twaiter"]);
+    assert_eq!(run(cli(), &["members", "Bistro", "--rti", &tcp]).success().stdout, ["Waiter\twaiter"]);
     waiter.terminate();
     waiter.finish().success();
 
-    let help = run(CLI, &["--help"]).success().stdout.join("\n");
+    let help = run(cli(), &["--help"]).success().stdout.join("\n");
     for expected in [
         "list",
         "members",
@@ -481,7 +482,7 @@ fn wrong_use_of_the_operator_tool_is_explained_without_a_panic() {
         assert!(help.contains(expected), "`{expected}` is missing in the help:\n{help}");
     }
     assert!(!help.contains("when the RTI provides the MOM"), "{help}");
-    let monitor_help = run(CLI, &["monitor", "--help"]).success().stdout.join("\n");
+    let monitor_help = run(cli(), &["monitor", "--help"]).success().stdout.join("\n");
     for expected in [
         "--fom <FILE>",
         "[default: the current FDD, read from the RTI]",
@@ -493,7 +494,7 @@ fn wrong_use_of_the_operator_tool_is_explained_without_a_panic() {
     ] {
         assert!(monitor_help.contains(expected), "`{expected}` is missing in the help:\n{monitor_help}");
     }
-    let send_help = run(CLI, &["send", "--help"]).success().stdout.join("\n");
+    let send_help = run(cli(), &["send", "--help"]).success().stdout.join("\n");
     assert!(send_help.contains("[default: the current FDD, read from the RTI]"), "{send_help}");
 }
 
@@ -507,7 +508,7 @@ fn without_fom_modules_the_tools_read_the_current_fdd_from_the_rti() {
 
     // The whole FDD: the same classes as with the FOM module file, every value decoded.
     let mut monitor =
-        Process::spawn(CLI, &["monitor", "Brasserie", "--rti", &ws, "--json", "--name", "Reader"]);
+        Process::spawn(cli(), &["monitor", "Brasserie", "--rti", &ws, "--json", "--name", "Reader"]);
     let monitoring =
         json(&monitor.expect_line("the monitor being subscribed", |line| line.contains("\"monitoring\"")));
     let subscribed = |key: &str| monitoring[key].as_u64().unwrap_or_default();
@@ -536,7 +537,7 @@ fn without_fom_modules_the_tools_read_the_current_fdd_from_the_rti() {
     // send encodes with the FDD too; the monitor decodes what was sent.
     let served = "CustomerTransactions.FoodServed.MainCourseServed";
     let sent = run(
-        CLI,
+        cli(),
         &[
             "send",
             "Brasserie",
@@ -562,7 +563,7 @@ fn without_fom_modules_the_tools_read_the_current_fdd_from_the_rti() {
     });
     assert_eq!((&event["class"], &event["parameters"]), (&json!(MAIN_COURSE_SERVED), &expected), "{event}");
 
-    let one = run(CLI, &["send", "Brasserie", served, "--rti", &tcp, "TimelinessOk=true"]).success();
+    let one = run(cli(), &["send", "Brasserie", served, "--rti", &tcp, "TimelinessOk=true"]).success();
     assert_eq!(one.stdout, [format!("sent {MAIN_COURSE_SERVED} with 1 parameter")]);
 
     // What the FDD does not have is refused after joining, and the tool resigns all the same.
@@ -590,20 +591,20 @@ fn without_fom_modules_the_tools_read_the_current_fdd_from_the_rti() {
                 .to_owned(),
         ),
     ] {
-        let refused = run(CLI, &arguments);
+        let refused = run(cli(), &arguments);
         assert_eq!(refused.code(), Some(1), "{arguments:?}: {}", refused.stderr);
         let message = refused.stderr.strip_suffix('\n').unwrap_or_default();
         assert!(message.starts_with(&format!("microrti-cli: {expected}")), "{arguments:?}: {message}");
         assert!(!message.contains('\n'), "one line only: {message}");
         assert!(refused.stdout.is_empty(), "{arguments:?}: {:?}", refused.stdout);
     }
-    let members = run(CLI, &["members", "Brasserie", "--rti", &tcp]).success();
+    let members = run(cli(), &["members", "Brasserie", "--rti", &tcp]).success();
     assert_eq!(members.stdout, ["Reader\tmicrorti-cli", "Waiter\twaiter"]);
 
     // Reading the FDD leaves no trace: asked for, the HLAfederation object is discovered like any other.
     let federation = "HLAobjectRoot.HLAmanager.HLAfederation";
     let mom = run(
-        CLI,
+        cli(),
         &[
             "monitor",
             "Brasserie",
@@ -633,7 +634,7 @@ fn without_fom_modules_the_tools_read_the_current_fdd_from_the_rti() {
     assert_eq!(monitor.finish().success().stderr, "");
     waiter.terminate();
     waiter.finish().success();
-    run(CLI, &["destroy", "Brasserie", "--rti", &tcp]).success();
+    run(cli(), &["destroy", "Brasserie", "--rti", &tcp]).success();
 }
 
 /// `tool 2>&1 | head -1`: nobody reads either output any more. The tools end with exit status 1, the
@@ -641,7 +642,7 @@ fn without_fom_modules_the_tools_read_the_current_fdd_from_the_rti() {
 #[test]
 fn a_tool_whose_output_nobody_reads_ends_without_a_panic() {
     let unreachable = ["list", "--rti", "tcp://127.0.0.1:1", "--setting", "FED_TIMEOUT_CONNECT=2"];
-    for (program, arguments) in [(RESTAURANT, &["demo", "--seconds", "0.2"][..]), (CLI, &unreachable[..])] {
+    for (program, arguments) in [(RESTAURANT, &["demo", "--seconds", "0.2"][..]), (cli(), &unreachable[..])] {
         let mut child = Command::new(program)
             .args(arguments)
             .env_remove("MICRORTI_PASSWORD")

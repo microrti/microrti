@@ -21,7 +21,8 @@ that speaks the protocol.
 | `microrti-engine` | the RTI itself: a synchronous, deterministic state machine without I/O |
 | `microrti` | the binary `microrti`: the engine behind Federate Protocol listeners |
 | `microrti-client` | the federate side: `RtiAmbassador` and `FederateAmbassador` in Rust; the feature `embedded` adds an RTI inside the federate's process |
-| `microrti-examples` | example federates (`chat`, `restaurant`), the operator tool `microrti-cli` and the interoperability scenario |
+| `microrti-cli` | the operator tool `microrti-cli` (`cargo install microrti-cli`) and the library it is made of, for any RTI that serves the Federate Protocol |
+| `microrti-examples` | example federates (`chat`, `restaurant`) and the interoperability scenario |
 
 `docs/ARCHITECTURE.md` describes how they fit together, `docs/CONTRIBUTING.md` the rules of the
 repository.
@@ -39,7 +40,7 @@ cargo run -p microrti-examples --bin chat -- --name alice
 cargo run -p microrti-examples --bin chat -- --name bob
 
 # 4. the monitor: who joins and leaves, and every line said, decoded with the FOM the RTI gives out
-cargo run -p microrti-examples --bin microrti-cli -- monitor Chat
+cargo run -p microrti-cli -- monitor Chat
 ```
 
 The chat federates create the federation execution with the FOM module
@@ -50,11 +51,11 @@ More to try, each with `--help`:
 
 ```sh
 cargo run -p microrti-examples --bin restaurant -- demo         # self-checking run of the Restaurant sample FOM
-cargo run -p microrti-examples --bin microrti-cli -- list       # federation executions of the RTI
-cargo run -p microrti-examples --bin microrti-cli -- members Chat
-cargo run -p microrti-examples --bin microrti-cli -- send Chat Communication \
+cargo run -p microrti-cli -- list                              # federation executions of the RTI
+cargo run -p microrti-cli -- members Chat
+cargo run -p microrti-cli -- send Chat Communication \
     Sender=operator 'Message=lunch is ready'
-cargo run -p microrti-examples --bin microrti-cli -- ping && echo the RTI is up
+cargo run -p microrti-cli -- ping && echo the RTI is up
 ```
 
 The RTI address of every tool is `--rti`: `tcp://host[:port]` (default `tcp://localhost:15164`),

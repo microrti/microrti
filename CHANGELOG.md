@@ -7,6 +7,17 @@ for what counts as a breaking change.
 
 ## [Unreleased]
 
+### Changed
+
+- The operator tool `microrti-cli` has a crate of its own, `microrti-cli`, published on crates.io:
+  `cargo install microrti-cli` installs it on any platform Rust supports (it was a binary of
+  `microrti-examples`, found only in the Linux archives of the releases or built from a clone). The crate
+  also holds the library the tool is made of (`session`, `model`, `observer`), which `microrti-examples`
+  re-exports, so `microrti_examples::session` and the like still work. In a clone, the tool runs with
+  `cargo run -p microrti-cli -- <command>` instead of `cargo run -p microrti-examples --bin microrti-cli`.
+- `microrti-examples` (`chat`, `restaurant`, the examples `minimal_federate` and `interop_scenario`) is
+  published on crates.io too: `cargo install microrti-examples` installs `chat` and `restaurant`.
+
 ## [0.5.0] - 2026-12-02
 
 ### Added

@@ -7,16 +7,16 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, Parser, Subcommand};
+use microrti_cli::model::{FomModel, split_assignment};
+use microrti_cli::observer::Observer;
+use microrti_cli::session::{
+    ANSWER_TIMEOUT, ConnectOptions, LEAVE_GRACE, Session, counted, finish, print_error, print_line,
+    shutdown_flag,
+};
 use microrti_client::{
     AttributeHandleSet, Bytes, Callback, CallbackModel, ExceptionKind, ParameterHandleValueMap, ResignAction,
 };
 use microrti_encoding::{HLAunicodeString, decode_from_slice_strict};
-use microrti_examples::model::{FomModel, split_assignment};
-use microrti_examples::observer::Observer;
-use microrti_examples::session::{
-    ANSWER_TIMEOUT, ConnectOptions, LEAVE_GRACE, Session, counted, finish, print_error, print_line,
-    shutdown_flag,
-};
 use serde_json::json;
 
 const ABOUT: &str = "Operator tool for an HLA 4 RTI: list, inspect, monitor and poke federation executions";
