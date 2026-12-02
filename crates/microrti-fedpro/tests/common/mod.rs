@@ -44,6 +44,46 @@ pub async fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
     }
 }
 
+/// How late the runtime runs a task: a ticker sleeps a few milliseconds again and again and keeps the
+/// longest interval between two of its wake-ups. A test whose subject is a time limit of the code, such
+/// as heartbeats that must keep a session alive, tells with it a fault of the code from a stall of the
+/// whole runtime on a loaded machine, during which no time limit can be held.
+pub struct StallWatch {
+    longest: Arc<Mutex<Duration>>,
+    ticker: JoinHandle<()>,
+}
+
+impl StallWatch {
+    pub fn start() -> StallWatch {
+        let longest = Arc::new(Mutex::new(Duration::ZERO));
+        let ticker = tokio::spawn({
+            let longest = longest.clone();
+            async move {
+                let mut last = Instant::now();
+                loop {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    let now = Instant::now();
+                    let mut longest = longest.lock().unwrap();
+                    *longest = (*longest).max(now - last);
+                    last = now;
+                }
+            }
+        });
+        StallWatch { longest, ticker }
+    }
+
+    /// The longest interval between two wake-ups of the ticker so far.
+    pub fn longest(&self) -> Duration {
+        *self.longest.lock().unwrap()
+    }
+}
+
+impl Drop for StallWatch {
+    fn drop(&mut self) {
+        self.ticker.abort();
+    }
+}
+
 /// A call the test service answers by echoing `name`.
 pub fn echo_request(name: &str) -> CallRequest {
     let request = GetObjectClassHandleRequest { object_class_name: name.to_owned() };

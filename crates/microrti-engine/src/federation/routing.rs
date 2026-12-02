@@ -148,7 +148,8 @@ impl Federation {
     /// whose regions overlap. Attributes the sender does not own are never routed. Recipients come in
     /// the order of their federate handles. With delayed subscription evaluation (8.1.8), keep the
     /// full passel for every other joined federate: discovery and subscriptions can change before
-    /// the reflection is eligible. Ownership is still checked at the time of update.
+    /// the reflection is eligible. This holds for the updates of the RTI (`None`, MOM object
+    /// instances) too: 11.4.1 makes no exception. Ownership is still checked at the time of update.
     pub(crate) fn route_update(
         &self,
         sender: Option<FederateHandle>,
@@ -157,7 +158,7 @@ impl Federation {
     ) -> Vec<UpdateRecipient> {
         let Some(object) = self.objects.get(instance) else { return Vec::new() };
         let mut recipients = Vec::new();
-        let defer = sender.is_some() && self.switches.delay_subscription_evaluation;
+        let defer = self.switches.delay_subscription_evaluation;
         for federate in self.federates.values() {
             if Some(federate.handle()) == sender {
                 continue;

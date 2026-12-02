@@ -191,10 +191,14 @@ joined federate as a candidate, with every attribute the sender may update, or w
 all the parameters, and the subscriptions are evaluated only when the message leaves the time manager:
 a federate that subscribes between the two receives it. With the switch disabled, routing at send time
 leaves out for good a federate that does not subscribe then, and a message that waits is still checked
-at delivery. Tests: `tests/audit_c8.rs`
+at delivery. The updates of the MOM object instances (`route_update` without sender) and the MOM
+interactions (`send_mom_interaction`) follow the switch the same way: 11.4.1 makes no exception for the
+RTI. Tests: `tests/audit_c8.rs`
 (`a_queued_interaction_has_the_received_class_of_the_moment_of_receipt`,
 `directed_interactions_follow_the_delay_subscription_evaluation_switch`, both with the switch enabled
-and disabled) and the tests of `tests/time_ddm.rs` whose names contain `delayed`.
+and disabled), the tests of `tests/time_ddm.rs` whose names contain `delayed`, and for the MOM
+`a_queued_mom_report_follows_the_delay_subscription_evaluation_switch` (`tests/mom_service.rs`) and
+`a_queued_mom_reflection_follows_the_delay_subscription_evaluation_switch` (`tests/mom_objects.rs`).
 
 Next Message Request and Next Message Request Available skip a queued timestamp whose messages are all
 filtered out at delivery and grant at the first timestamp that delivers something, or at the requested

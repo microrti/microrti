@@ -710,9 +710,16 @@ async fn a_federate_survives_a_hostile_rti() {
     let started = std::time::Instant::now();
     for number in campaign.numbers() {
         let mut rng = campaign.rng(number);
-        let ended =
-            tokio::time::timeout(std::time::Duration::from_secs(20), hostile_rti_case(&mut rng, &samples))
-                .await;
+        let case = hostile_rti_case(&mut rng, &samples);
+        let bounded = tokio::time::timeout(std::time::Duration::from_secs(20), case);
+        // A step that does not end panics in the case: the case is named all the same.
+        let ended = match futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(bounded)).await {
+            Ok(ended) => ended,
+            Err(panic) => {
+                eprintln!("{}", campaign.replay_hint(number));
+                std::panic::resume_unwind(panic);
+            }
+        };
         assert!(ended.is_ok(), "the session did not end; {}", campaign.replay_hint(number));
         assert_eq!(fuzz::panics(), before, "a task panicked; {}", campaign.replay_hint(number));
     }

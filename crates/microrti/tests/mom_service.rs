@@ -5,9 +5,11 @@ mod common;
 
 use std::collections::BTreeMap;
 
-use common::{Federate, TestRti};
+use common::{Federate, TestRti, wait_until};
 use microrti::TransportKind;
-use microrti_client::{Bytes, Callback, FomModule, ResignAction};
+use microrti_client::{
+    AttributeHandleSet, AttributeHandleValueMap, Bytes, Callback, ExceptionKind, FomModule, ResignAction,
+};
 
 /// `HLAvariableArray` of `HLAbyte`: the handles and times of the MIM.
 fn octets(value: &[u8]) -> Bytes {
@@ -161,4 +163,73 @@ fn the_rti_answers_that_it_owns_the_mom_attributes_over_tcp() {
 #[test]
 fn the_rti_answers_that_it_owns_the_mom_attributes_over_websocket() {
     rti_owned(TransportKind::WebSocket);
+}
+
+/// What a federate gets when it acts on the attributes of a MOM object, which the RTI owns, keeps and
+/// never divests (11.4.1 k 1), through the stack: it cannot update them (6.10) nor divest them (7.2),
+/// cannot delete the object (6.16, the RTI holds the privilege to delete, 7.1.3), and every acquisition,
+/// with or without "if available", is answered Attribute Ownership Unavailable † (7.8, 7.9, 7.10). The
+/// RTI still owns them afterwards (7.17, 7.18) and the federate is not left acquiring (4.12).
+#[test]
+fn a_federate_can_neither_update_nor_take_the_mom_attributes_the_rti_owns() {
+    let server = TestRti::start();
+    let federate = Federate::connect(&server.address(TransportKind::Tcp));
+    let name = "MomKeptByRti";
+    let fom = FomModule::file(concat!(env!("CARGO_MANIFEST_DIR"), "/../../fom/RestaurantFOMmodule-2025.xml"));
+    federate.rti.create_federation_execution(name, &fom).unwrap();
+    federate.rti.join_federation_execution_with_name("Taker", "Monitor", name).unwrap();
+    let class = federate.rti.get_object_class_handle("HLAmanager.HLAfederation").unwrap();
+    let wanted: AttributeHandleSet = ["HLAfederationName", "HLAautoProvide"]
+        .iter()
+        .map(|name| federate.rti.get_attribute_handle(&class, name).unwrap())
+        .collect();
+    federate.rti.publish_object_class_attributes(&class, &wanted).unwrap();
+    federate.rti.subscribe_object_class_attributes(&class, &wanted).unwrap();
+    let discovery = federate.wait_for("the HLAfederation object", |callback| {
+        matches!(callback, Callback::DiscoverObjectInstance { object_class, .. } if object_class == &class)
+    });
+    let Callback::DiscoverObjectInstance { object_instance, .. } = discovery else {
+        unreachable!("matched a DiscoverObjectInstance callback");
+    };
+
+    let values: AttributeHandleValueMap =
+        wanted.iter().map(|attribute| (attribute.clone(), Bytes::from_static(b"\0\0\0\0"))).collect();
+    let refused = federate.rti.update_attribute_values(&object_instance, &values, b"mine").unwrap_err();
+    assert_eq!(refused.kind, ExceptionKind::AttributeNotOwned, "{refused}");
+    let refused = federate
+        .rti
+        .unconditional_attribute_ownership_divestiture(&object_instance, &wanted, b"")
+        .unwrap_err();
+    assert_eq!(refused.kind, ExceptionKind::AttributeNotOwned, "{refused}");
+    let refused = federate.rti.delete_object_instance(&object_instance, b"gone").unwrap_err();
+    assert_eq!(refused.kind, ExceptionKind::DeletePrivilegeNotHeld, "{refused}");
+
+    let unavailable = |callback: &Callback| {
+        matches!(callback, Callback::AttributeOwnershipUnavailable { object_instance: instance, attributes, .. }
+            if instance == &object_instance && attributes == &wanted)
+    };
+    federate.rti.attribute_ownership_acquisition(&object_instance, &wanted, b"take").unwrap();
+    federate.wait_for("the refusal of the acquisition", unavailable);
+    federate.rti.attribute_ownership_acquisition_if_available(&object_instance, &wanted, b"if").unwrap();
+    wait_until("the refusal of the acquisition if available", || {
+        federate.callbacks().iter().filter(|callback| unavailable(callback)).count() == 2
+    });
+    assert!(
+        !federate
+            .saw(|callback| matches!(callback, Callback::AttributeOwnershipAcquisitionNotification { .. }))
+    );
+
+    for attribute in &wanted {
+        assert!(!federate.rti.is_attribute_owned_by_federate(&object_instance, attribute).unwrap());
+    }
+    federate.rti.query_attribute_ownership(&object_instance, &wanted).unwrap();
+    federate.wait_for("Attribute Is Owned By RTI", |callback| {
+        matches!(callback, Callback::AttributeIsOwnedByRti { object_instance: instance, attributes }
+            if instance == &object_instance && attributes == &wanted)
+    });
+    // No acquisition is pending: the plainest resignation is accepted (4.12, OwnershipAcquisitionPending).
+    federate.rti.resign_federation_execution(ResignAction::NoAction).unwrap();
+    federate.rti.destroy_federation_execution(name).unwrap();
+    federate.disconnect();
+    server.shutdown();
 }

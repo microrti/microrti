@@ -82,6 +82,59 @@ fn subscribing_discovers_one_rti_owned_federation_instance() {
     assert_eq!(ownership.attributes, Some(attributes([name.0])));
 }
 
+/// The Delay Subscription Evaluation switch (8.1.8) holds for the updates of the MOM object instances
+/// too: 11.4.1 makes no exception for the RTI. Two time-constrained federates queue the receive-order
+/// reflection (8.1.6); one subscribes and discovers the instance only after the update is generated.
+#[test]
+fn a_queued_mom_reflection_follows_the_delay_subscription_evaluation_switch() {
+    for enabled in [false, true] {
+        let fom = format!(
+            r#"<objectModel xmlns="http://standards.ieee.org/IEEE1516-2025"><switches><delaySubscriptionEvaluation isEnabled="{enabled}"/></switches></objectModel>"#
+        );
+        let rti = TestRti::new();
+        rti.create_federation("MOM", [file_module("Switch.xml", fom)]);
+        let (requester, early, late) = (rti.join("MOM", "R"), rti.join("MOM", "E"), rti.join("MOM", "L"));
+        for observer in [&early, &late] {
+            observer.call_ok(proto::EnableTimeConstrainedRequest {});
+            let _: proto::TimeConstrainedEnabled = observer.expect();
+        }
+        let class = requester.subscribe(FEDERATION, &["HLAfederationName"]);
+        let discovery: proto::DiscoverObjectInstance = requester.expect();
+        early.subscribe(FEDERATION, &["HLAfederationName"]);
+        assert_eq!(early.expect::<proto::DiscoverObjectInstance>(), discovery);
+        let name = requester.attribute(class, "HLAfederationName");
+
+        requester.call_ok(proto::RequestInstanceAttributeValueUpdateRequest {
+            object_instance: discovery.object_instance.clone(),
+            attributes: Some(attributes([name.0])),
+            user_supplied_tag: Bytes::new(),
+        });
+        let reflected = |update: proto::ReflectAttributeValues| {
+            assert_eq!(update.object_instance, discovery.object_instance);
+            let values = attribute_values_of(update.attribute_values.as_ref().unwrap());
+            assert_eq!(values.keys().copied().collect::<Vec<_>>(), [name]);
+        };
+        reflected(requester.expect());
+        early.expect_no_callbacks();
+        late.expect_no_callbacks();
+        late.subscribe(FEDERATION, &["HLAfederationName"]);
+        assert_eq!(late.expect::<proto::DiscoverObjectInstance>(), discovery);
+
+        // Asynchronous delivery hands over the queued receive-order messages (8.15).
+        for observer in [&early, &late] {
+            observer.call_ok(proto::EnableAsynchronousDeliveryRequest {});
+        }
+        // Subscribed when the update was generated: reflected whatever the switch.
+        reflected(early.expect());
+        // Subscribed only before delivery: the switch decides (8.1.8).
+        if enabled {
+            reflected(late.expect());
+        } else {
+            late.expect_no_callbacks();
+        }
+    }
+}
+
 #[test]
 fn restoring_a_federation_preserves_mom_objects_and_their_normalized_handles() {
     let rti = TestRti::new();

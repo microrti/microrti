@@ -607,9 +607,13 @@ impl Actor {
                 () = tokio::time::sleep_until(timer) => self.on_timer(),
             }
         }
-        // Whatever was queued while the session ended gets its answer.
+        // Whatever was queued while the session ended gets its answer. The channel is closed first: a
+        // command sent from now on is refused to its sender, and `recv` also waits for one that is being
+        // sent at this moment. Emptying it with `try_recv` and dropping it could miss that one, which
+        // then stayed in the channel with its reply, and its call never ended.
         let state = self.state.borrow().clone();
-        while let Ok(command) = self.commands.try_recv() {
+        self.commands.close();
+        while let Some(command) = self.commands.recv().await {
             match command {
                 Command::Call { reply, .. } => {
                     let _ = reply.send(Err(state.closing_error().unwrap_or(FedProError::Closed)));
