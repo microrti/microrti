@@ -22,6 +22,12 @@ for what counts as a breaking change.
   pending callback indicator. A federate can split a long wait into short ones without ever taking two
   callbacks where Evoke Callback takes one. An extension of the library; the services of the standard
   are unchanged.
+- `microrti-client`: `RtiAmbassador::close`, the end of a connection without Disconnect, whatever the
+  state of the federate: the link is closed (the Federate Protocol session terminated), and a federate
+  still joined is resigned by the RTI with its Automatic Resign Directive, as a lost federate (4.1.6).
+  It cannot fail, a second invocation does nothing, and unlike Disconnect it may be invoked inside a
+  callback: the connection ends at once and the federate ambassador is dropped when the callback
+  returns. Dropping the last clone of an ambassador does the same. An extension of the library.
 
 ### Changed
 

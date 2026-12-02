@@ -382,8 +382,19 @@ impl Shared {
     }
 
     /// Hands one item to the federate ambassador and answers the RTI. `take_deliverable` has already
-    /// marked the calling thread as executing a callback.
-    fn deliver(&self, federate: &mut Option<BoxedFederate>, item: Item) {
+    /// marked the calling thread as executing a callback, for the connection `generation` belongs to.
+    ///
+    /// When that connection was released during the callback (Close, or the last clone of the ambassador
+    /// dropped by the callback itself), the federate ambassador goes with it: it is taken out and returned,
+    /// for the caller to drop once it has let go of the delivery lock, since dropping it may release the
+    /// ambassador and take that lock again.
+    #[must_use]
+    fn deliver(
+        &self,
+        federate: &mut Option<BoxedFederate>,
+        item: Item,
+        generation: u64,
+    ) -> Option<BoxedFederate> {
         match item {
             Item::Lost(fault_description) => {
                 if let Some(federate) = federate.as_mut()
@@ -394,8 +405,13 @@ impl Shared {
             }
             Item::Callback(delivery) => self.deliver_request(federate, *delivery),
         }
-        self.lock().in_callback = None;
-        self.changed.notify_all();
+        let released = {
+            let mut state = self.lock();
+            state.in_callback = None;
+            self.changed.notify_all();
+            state.generation != generation
+        };
+        if released { federate.take() } else { None }
     }
 
     fn deliver_request(&self, federate: &mut Option<BoxedFederate>, delivery: LinkCallback) {
@@ -501,7 +517,9 @@ fn immediate_loop(shared: &Shared, generation: u64) {
         }
         let mut federate = shared.lock_federate();
         if let Some(item) = shared.take_deliverable(generation, POLL_INTERVAL) {
-            shared.deliver(&mut federate, item);
+            let retired = shared.deliver(&mut federate, item, generation);
+            drop(federate);
+            drop(retired);
         }
     }
 }
@@ -537,7 +555,8 @@ impl Drop for Owner {
 ///
 /// The ambassador is `Send + Sync` and cheap to clone; all clones are the same ambassador and services may
 /// be invoked from several threads at once (12.8). Each ambassador has at most one connection to an RTI
-/// and one federate ambassador (12.7). Dropping the last clone releases the connection.
+/// and one federate ambassador (12.7). Dropping the last clone releases the connection, as
+/// [`RtiAmbassador::close`] does.
 ///
 /// A federate ambassador that wants to invoke services from inside its callbacks should keep a
 /// [`WeakRtiAmbassador`] (see [`RtiAmbassador::downgrade`]): a strong clone stored inside the federate
@@ -914,6 +933,29 @@ impl RtiAmbassador {
         Ok(())
     }
 
+    /// Ends the connection without the Disconnect service, whatever the state of the federate. An extension
+    /// of this library, not a service of the standard.
+    ///
+    /// The link is closed at once: for the Federate Protocol, the session is terminated
+    /// (`CTRL_TERMINATE_SESSION`). The RTI sees the connection of the federate end as it would see it
+    /// lost: a federate still joined is a lost federate (4.1.6), which the RTI resigns with its Automatic
+    /// Resign Directive (4.12, 10.45), and the other federates are told as for any lost federate. The
+    /// federate ambassador does not receive Connection Lost: nothing was lost. The delivery thread of the
+    /// IMMEDIATE model ends, the federate ambassador is dropped, and the ambassador is in the Not
+    /// Connected state: services fail with `NotConnected`, Connect may be invoked again (an ambassador made
+    /// with [`RtiAmbassador::with_link`] has no second link).
+    ///
+    /// `close` cannot fail and may be invoked at any time: when not connected it does nothing, so a second
+    /// invocation has no effect. Unlike Disconnect, which 12.8 forbids inside a callback, it may be invoked
+    /// by a callback of this ambassador: the connection ends at once, services invoked afterwards by that
+    /// callback fail with `NotConnected`, no other callback is delivered, and the federate ambassador is
+    /// dropped once the callback has returned. Invoked on another thread while a callback is in progress,
+    /// it returns when that callback has returned, as Disconnect does. A Connect in progress on another
+    /// thread is not interrupted. Dropping the last clone of the ambassador does the same as `close`.
+    pub fn close(&self) {
+        self.shared().release();
+    }
+
     // ---- Join and Resign (4.11, 4.12) ----
 
     /// Join Federation Execution service (4.11); wire message `JoinFederationExecutionRequest`.
@@ -1129,11 +1171,12 @@ impl RtiAmbassador {
         let minimum_deadline = start.checked_add(minimum);
         let passed = |deadline: Option<Instant>| deadline.is_some_and(|deadline| Instant::now() >= deadline);
         let mut delivered = 0;
+        let mut retired = None;
         let mut federate = shared.lock_federate();
         match maximum {
             None => {
                 if let Some(item) = shared.take_deliverable(generation, minimum) {
-                    shared.deliver(&mut federate, item);
+                    retired = shared.deliver(&mut federate, item, generation);
                     delivered += 1;
                 }
             }
@@ -1144,7 +1187,7 @@ impl RtiAmbassador {
                         .map_or(Duration::MAX, |deadline| deadline.saturating_duration_since(Instant::now()));
                     match shared.take_deliverable(generation, wait) {
                         Some(item) => {
-                            shared.deliver(&mut federate, item);
+                            retired = retired.or(shared.deliver(&mut federate, item, generation));
                             delivered += 1;
                         }
                         None => {
@@ -1159,7 +1202,11 @@ impl RtiAmbassador {
                 }
             }
         }
-        Ok(EvokeOutcome { delivered, pending: shared.has_pending(generation) })
+        let pending = shared.has_pending(generation);
+        // The delivery lock first: dropping a released federate ambassador may take it (`Shared::deliver`).
+        drop(federate);
+        drop(retired);
+        Ok(EvokeOutcome { delivered, pending })
     }
 
     /// Enable Callbacks service (10.59): callbacks are delivered again (the initial condition).
