@@ -1263,6 +1263,119 @@ fn with_an_undefined_galt_the_federate_whose_implicit_advance_waits_for_the_save
     f.expect_exception(f.send_request(salvo, "early", 25), InvalidLogicalTime);
 }
 
+/// How the federates get out of the degenerate state of
+/// [`a_save_that_waits_for_a_federate_held_back_by_8_1_6_ends_by_the_ways_out_of_that_state`].
+#[derive(Clone, Copy, Debug)]
+enum WayOut {
+    /// A federate becomes time-regulating: GALT is defined again.
+    Regulator,
+    /// `b` invokes Abort Federation Save (4.24).
+    Abort,
+    /// `f` invokes Disable Time Constrained (8.7).
+    DisableTimeConstrained,
+    /// `f` resigns (4.12).
+    Resign,
+}
+
+/// The save status of every joined federate, in handle order (4.25, 4.26).
+#[track_caller]
+fn save_statuses(federate: &Fed) -> Vec<proto::SaveStatus> {
+    federate.call_ok(proto::QueryFederationSaveStatusRequest {});
+    let response: proto::FederationSaveStatusResponse = federate.expect();
+    let pairs = response.response.expect("the status pairs").federate_handle_save_status_pair;
+    pairs.iter().map(|pair| proto::SaveStatus::try_from(pair.save_status).expect("a save status")).collect()
+}
+
+/// 4.19, 8.2 and 8.1.6: no federate is time-regulating any more and the Non-Regulated Grant switch is
+/// disabled. `f`, time-constrained with lookahead 1, asks to become time-regulating after `b` was
+/// instructed to save at 25, and `c`, which held the save back, resigns. `f` has to start at 25 so that
+/// it cannot send up to 25 to `b`: an advance beyond its logical time, which 8.1.6 does not grant
+/// without a time-regulating federate; and its implicit grant would be at 25, not beyond, so it cannot
+/// be instructed either (4.19, Available form). The save waits for it: one of the degenerate states that
+/// 8.1.6 leaves to the federates to avoid or to get out of. Each way out ends it cleanly, and `b` never
+/// receives a timestamp-order message up to 25. The switch is not a way out here: it comes from the FDD,
+/// the standard has only Get Non Regulated Grant Switch (10.56) and a static MOM attribute (11), and
+/// this RTI offers no other means to change it. (On 6b7fb81, `f` started at 0 as soon as `c` resigned,
+/// free to send to `b` up to 25, and the save went on.)
+#[test]
+fn a_save_that_waits_for_a_federate_held_back_by_8_1_6_ends_by_the_ways_out_of_that_state() {
+    use proto::SaveStatus::{FederateWaitingForFederationToSave, NoSaveInProgress};
+    let ways = [WayOut::Regulator, WayOut::Abort, WayOut::DisableTimeConstrained, WayOut::Resign];
+    for way in ways {
+        let case = format!("{way:?}");
+        let [a, b, c, f, x] = integer();
+        let salvo = interaction("Fire.Salvo", &[&f], &[&b]);
+        f.constrain();
+        assert_eq!(f.events(), ["constrained @0"]);
+        instructed_at_25(&a, &b, &c);
+        b.save_own_state();
+        f.regulate(1);
+        c.resign(proto::ResignAction::NoAction);
+        // The state: f waits for its implicit advance, the save waits for f (and so for a and x).
+        for federate in [&a, &b, &f, &x] {
+            federate.expect_no_callbacks();
+        }
+        f.expect_exception(
+            proto::TimeAdvanceRequestRequest { time: Some(f.time(30)) },
+            RequestForTimeRegulationPending,
+        );
+        let waiting =
+            [NoSaveInProgress, FederateWaitingForFederationToSave, NoSaveInProgress, NoSaveInProgress];
+        assert_eq!(save_statuses(&a), waiting, "{case}");
+        match way {
+            WayOut::Regulator => {
+                x.regulate(1);
+                assert_eq!(x.events(), ["regulating @25"], "{case}");
+                assert_eq!(f.events(), ["regulating @25"], "{case}");
+                f.expect_exception(f.send_request(salvo, "early", 25), InvalidLogicalTime);
+                assert!(f.send_at(salvo, "late", 26).is_some());
+                x.tar(40);
+                f.tar(30);
+                for federate in [&a, &f, &x] {
+                    federate.save_own_state();
+                }
+                assert_eq!(b.events(), ["saved", "receive late @26 TSO>TSO", "grant @30"], "{case}");
+                assert_eq!(f.events(), ["initiate save S @25", "saved", "grant @30"], "{case}");
+            }
+            WayOut::Abort => {
+                b.call_ok(proto::AbortFederationSaveRequest {});
+                assert_eq!(
+                    (a.events(), b.events()),
+                    (vec!["not saved".to_owned()], vec!["not saved".to_owned()])
+                );
+                // The save is over; the request of f still waits for a time-regulating federate (8.1.6),
+                // and then starts where b's instruction left it.
+                f.expect_no_callbacks();
+                x.regulate(1);
+                assert_eq!(x.events(), ["regulating @25"], "{case}");
+                assert_eq!(f.events(), ["regulating @25"], "{case}");
+            }
+            WayOut::DisableTimeConstrained => {
+                // Not constrained, f is honoured at once (8.2), still beyond 25 for b, and instructed.
+                f.call_ok(proto::DisableTimeConstrainedRequest {});
+                assert_eq!(f.events(), ["regulating @25", "initiate save S @25"], "{case}");
+                f.save_own_state();
+                a.save_own_state();
+                x.save_own_state();
+                assert_eq!(b.events(), ["saved"], "{case}");
+                f.expect_exception(f.send_request(salvo, "early", 25), InvalidLogicalTime);
+            }
+            WayOut::Resign => {
+                f.resign(proto::ResignAction::NoAction);
+                a.save_own_state();
+                x.save_own_state();
+                assert_eq!(b.events(), ["saved"], "{case}");
+            }
+        }
+        if !matches!(way, WayOut::Abort) {
+            assert_eq!(a.events(), ["initiate save S @25", "saved"], "{case}");
+            let advanced: &[&str] = if matches!(way, WayOut::Regulator) { &["grant @40"] } else { &[] };
+            let saved = [advanced, &["initiate save S @25", "saved"]].concat();
+            assert_eq!(x.events(), saved, "{case}");
+        }
+    }
+}
+
 /// 4.19 with 8.2 and 4.27 to 4.32: what `b` was told when it was instructed to save at 25 still holds
 /// after Federation Saved †, while `b` waits for a grant beyond 25, and after a restore of that save,
 /// whose state was captured after the instruction. Once `b` has been granted beyond 25, a federate that

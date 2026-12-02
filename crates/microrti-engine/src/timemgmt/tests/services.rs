@@ -972,6 +972,25 @@ fn an_implicit_advance_held_by_a_save_gets_the_messages_up_to_it_and_is_never_gr
 }
 
 #[test]
+fn the_non_regulated_grant_switch_would_release_an_implicit_advance_that_8_1_6_holds() {
+    // GALT undefined, switch disabled: federate 2 was instructed to save at 5; federate 3, constrained
+    // with lookahead 1, has to start at 5, beyond its logical time, which 8.1.6 does not grant.
+    let mut tm = federation_with(TimeKind::Integer64, false, 3);
+    constrained(&mut tm, 2);
+    constrained(&mut tm, 3);
+    assert_eq!(ev(&mut tm), ["2 constrained @0", "3 constrained @0"]);
+    tm.set_save_barrier(Some(t(5)));
+    tm.close_through(f(2), t(5));
+    regulating(&mut tm, 3, 1);
+    quiet(&mut tm);
+    assert_eq!(tm.implicit_advance(f(3)), Some(t(5)));
+    // The component honours it once the switch is enabled; the engine offers no way to change the
+    // switch during an execution (only Get Non Regulated Grant Switch exists, 10.56).
+    tm.set_non_regulated_grant(true);
+    assert_eq!(ev(&mut tm), ["3 regulating @5"]);
+}
+
+#[test]
 fn non_regulated_grant_switch() {
     // 8.1.6: GALT undefined. Disabled: no grant beyond the current logical time.
     let mut tm = federation_with(TimeKind::Integer64, false, 2);
