@@ -61,7 +61,8 @@ licence (see `NOTICE`).
 microrti-proto     prost types generated from proto/*.proto (CallRequest, CallResponse, CallbackRequest...)
 microrti-core      ExceptionKind / RtiError, LogicalTime / LogicalTimeInterval / TimeKind, default ports
 microrti-encoding  HLA data encoding helpers (basic types, arrays, records, variant records)
-microrti-fom       FOM module parser (OMT DIF XML), module merging, merged FDD model, FDD writer
+microrti-fom       FOM module parser (OMT DIF XML), module merging, merged FDD model, FDD writer;
+                   with the feature `url-reader`, the reader of modules named by file/http/https URL
 microrti-fedpro    Federate Protocol: framing, session layer (both roles), transports TCP/TLS/WS/WSS
 microrti-engine    the RTI itself: a synchronous, deterministic state machine, no I/O
 microrti    binary `microrti`: hosts the engine behind Federate Protocol listeners
@@ -70,8 +71,9 @@ microrti-examples  example federates and command line tools
 ```
 
 Dependency direction (no cycles): `proto <- core <- {encoding, fom, fedpro} <- engine <- server`,
-`client` depends on `proto` and `core`, on `fedpro` with its default feature `fedpro`, and on `engine` with
-the optional feature `embedded`.
+`client` depends on `proto` and `core`, on `fedpro` with its default feature `fedpro`, and on `engine` and
+`fom` (feature `url-reader`) with the optional feature `embedded`. `fom` reaches the network (ureq, rustls)
+only with its feature `url-reader`, which the server and the embedded RTI enable and the engine does not.
 `encoding` depends on `fom` only with its optional feature `fom` (module `microrti_encoding::fom`: the
 FOM-driven codec `FomCodec` and its `Value` tree, used for MOM values and by tools).
 
@@ -148,10 +150,14 @@ The engine is single threaded behind `&mut self`; the server wraps it in a mutex
 reads no clock except the `now` passed to `tick`. What has to outlive or leave the process goes through
 a port the host may replace: `SnapshotStore` (`Rti::set_snapshot_store`, federation saves) and
 `ServiceReportLog` (`Rti::set_service_report_log`, the MOM service report logs of 11.5.2); both are in
-memory by default. One exception reads the disk: a FOM module or MIM named by URL (12.13.3.3 a)), a
-`file:` URL or a path, is read from the file system of the host, as far as the `FomUrlPolicy` the host
-sets with `Rti::set_fom_url_policy` allows (default: every path; the `microrti` server: none, or the
-files of `fom_url_directory`). All state of a federation execution derives
+memory by default. A FOM module or MIM named by URL (12.13.3.3 a)) is not read by the engine either: the
+host asks `Rti::fom_urls_to_read` which URLs a Create or Join Federation Execution request needs (none when
+the service would raise an exception before it uses its modules: not connected, unauthorized, the
+federation execution exists, already joined, save or restore in progress, in the precedence of 4.5.5 and
+4.11.5), reads them without holding the engine (`microrti_fom::FomUrlReader`), and hands what it read to
+`Rti::call_with_fom_urls`, which raises what could not be read as `CouldNotOpen...` or `ErrorReading...`
+where the module ranks among the exceptions of the service. `Rti::call` answers every URL as a module that
+cannot be opened. All state of a federation execution derives
 `serde::Serialize + Deserialize` so that federation save/restore can snapshot it.
 
 Callback model (EVOKED / IMMEDIATE), Evoke Callback, Evoke Multiple Callbacks, Enable Callbacks and
@@ -301,7 +307,10 @@ itself a connector (`EmbeddedRti::ambassador()`, `EmbeddedRti::register(scheme)`
 With `embedded`, the federates of one process share one RTI without a network. Each `RtiAmbassador` has a
 link of its own to the same engine, a service invocation is a function call under the lock of the hub, and
 a thread calls `Rti::tick` through the hub every 100 ms (`DEFAULT_TICK_PERIOD`). The federates share
-federation executions as they would through a server.
+federation executions as they would through a server. The FOM modules named by URL are read as the server
+reads them, by a `FomUrlReader` (`EmbeddedRti::set_fom_url_policy`, `set_fom_url_reader`; by default every
+`file:`, `http:` and `https:` URL), on the thread of the calling federate and without the lock of the hub
+(`LocalRti::prepare_call`).
 
 ```mermaid
 flowchart TB
@@ -336,11 +345,14 @@ listeners and serves on its own threads; `RunningServer` gives `local_addrs()`, 
   (Table 31, seconds), `max_message_size`, `tick_period_ms`, `service_report_directory` (one MOM service
   report log file per federate, 11.5.2), `save_directory` (federation saves as files, 4.1.2:
   `FileSnapshotStore`, given to the engine by `RtiServer::start`; without it they stay in memory),
-  `fom_url_directory` (the only directory from which FOM modules and MIMs named by URL are read:
-  `FomUrlPolicy::directory`, relative designators relative to it, `..`, symbolic links that lead out and
-  what is not a regular file the RTI can open refused alike; without it every one is refused,
-  `FomUrlPolicy::refused`; an empty value is an error; applied by `RtiServer::start` and
-  `RtiServer::start_with_rti`, logged once at start, shown by `check-config`),
+  `fom_urls` (`all`, the default: every `file:`, `http:` and `https:` URL; `none`), `fom_url_directory`
+  (only the regular files of this directory, named by `file:` URLs, relative ones relative to it, `..`,
+  symbolic links that lead out and what is not a regular file the RTI can open refused alike, `http:` and
+  `https:` refused; `FomUrlPolicy::directory`; an empty value is an error; it excludes `fom_urls`),
+  `fom_url_timeout` (seconds, default 30: connection and download of one module), `fom_url_root_certificates`
+  (PEM: the roots `https:` servers are verified against instead of the trust store of the system); together
+  `ServerSettings::fom_url_reader`, used by `RtiServer::start` and `RtiServer::start_with_rti`, logged once
+  at start, shown by `check-config`),
   `log_level`, `[authorization]` (`enabled`,
   `authorizer`, `password` or `password_env` or `password_file`). Every other key the engine's
   `RtiConfig` serializes is accepted and handed to the engine; an unknown key is an error. Defaults: TCP
@@ -350,7 +362,11 @@ listeners and serves on its own threads; `RunningServer` gives `local_addrs()`, 
   its peer (`CallbackSender::peer_addr`, MOM `HLAfederateHost`). Each call locks the engine,
   runs the service and takes the ready callbacks under the lock (`outbox::stage`); they are handed to the
   `CallbackSender`s after the lock is released, one flusher at a time, which keeps the order of each
-  connection. The same happens after every tick (default 100 ms, own thread) and every session end.
+  connection. The same happens after every tick (default 100 ms, own thread) and every session end. A
+  Create or Join Federation Execution that names modules by URL is the exception to "one lock per call":
+  under the lock `Rti::fom_urls_to_read`; when it names nothing, the call follows under the same lock;
+  otherwise the lock is released while the `FomUrlReader` reads them (on the blocking thread of the
+  session: only this federate waits), then taken again for `Rti::call_with_fom_urls`.
   `session_closed(Terminated)` is `close_connection`; `session_closed(Lost)` is `connection_lost` then
   `close_connection`. Disconnect keeps the session. A callback response goes to the engine
   (`Rti::callback_response`) only while the engine waits for the outcome of a callback (MOM service

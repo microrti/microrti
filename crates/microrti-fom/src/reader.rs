@@ -4,26 +4,6 @@
 //! gives the content or a [`FomUrlError`] that the RTI raises as `CouldNotOpen...` or `ErrorReading...`
 //! (4.5.5, 4.11.5). The standard leaves open which URLs an RTI reads (12.13.3.3 a) 1)): everything here is
 //! a choice of this crate.
-//!
-//! What is read, whatever the policy:
-//!
-//! * the schemes `file`, `http` and `https` only, in any letter case. A designator without a scheme (a
-//!   path such as `fom.xml`, `/srv/fom.xml` or `C:\fom.xml`) is not a URL and is refused;
-//! * a `file:` URL names a path of the host of the RTI: no host or the host `localhost`, `%XX` escapes
-//!   decoded. Only a regular file is read: a directory, a named pipe or a device is refused without being
-//!   opened (opening a pipe waits for a writer, a device need not end);
-//! * an `http:` or `https:` URL is downloaded directly, without a proxy, within one time limit for the
-//!   connection and the whole download ([`FomUrlReader::DEFAULT_TIMEOUT`] by default), following at most
-//!   [`FomUrlReader::MAX_REDIRECTS`] redirections, never from `https:` to `http:`. An `https:` server is
-//!   verified against the trust store of the system, or against the certificates given to
-//!   [`FomUrlReader::with_root_certificates`]. Nothing is decompressed;
-//! * at most [`MAX_MODULE_SIZE`] bytes; more is an error, also when the server announces it.
-//!
-//! Exceptions: whatever fails before there is content to read (a refused, malformed or unsupported URL, a
-//! file that cannot be opened, a server that cannot be reached, answers with an error status or does not
-//! answer in time) is [`FomUrlError::CouldNotOpen`]; whatever fails while reading (not a regular file, too
-//! large, a read or a download that breaks or does not end in time) is [`FomUrlError::ErrorReading`]. No
-//! reason holds content of what was read.
 
 use std::fmt;
 use std::io::Read;
@@ -188,8 +168,28 @@ fn lexically_inside(path: &Path, canonical: &Path, given: Option<&Path>) -> Opti
 }
 
 /// Reads the FOM modules and MIMs named by URL for the host of an RTI: `file:`, `http:` and `https:`, as
-/// far as its [`FomUrlPolicy`] allows (see the [module documentation](self) for what is read and the
-/// exceptions). Cheap to clone; safe to use from several threads at once.
+/// far as its [`FomUrlPolicy`] allows. Cheap to clone; safe to use from several threads at once. The
+/// standard leaves open which URLs an RTI reads (12.13.3.3 a) 1)): what follows is a choice of this crate.
+///
+/// What is read, whatever the policy:
+///
+/// * the schemes `file`, `http` and `https` only, in any letter case. A designator without a scheme (a
+///   path such as `fom.xml`, `/srv/fom.xml` or `C:\fom.xml`) is not a URL and is refused;
+/// * a `file:` URL names a path of the host of the RTI: no host or the host `localhost`, `%XX` escapes
+///   decoded. Only a regular file is read: a directory, a named pipe or a device is refused without being
+///   opened (opening a pipe waits for a writer, a device need not end);
+/// * an `http:` or `https:` URL is downloaded directly, without a proxy, within one time limit for the
+///   connection and the whole download ([`FomUrlReader::DEFAULT_TIMEOUT`] by default), following at most
+///   [`FomUrlReader::MAX_REDIRECTS`] redirections, never from `https:` to `http:`. An `https:` server is
+///   verified against the trust store of the system, or against the certificates given to
+///   [`FomUrlReader::with_root_certificates`]. Nothing is decompressed;
+/// * at most [`MAX_MODULE_SIZE`] bytes; more is an error, also when the server announces it.
+///
+/// Exceptions: whatever fails before there is content to read (a refused, malformed or unsupported URL, a
+/// file that cannot be opened, a server that cannot be reached, answers with an error status or does not
+/// answer in time) is [`FomUrlError::CouldNotOpen`]; whatever fails while reading (not a regular file, too
+/// large, a read or a download that breaks or does not end in time) is [`FomUrlError::ErrorReading`]. No
+/// reason holds content of what was read.
 ///
 /// ```
 /// use microrti_fom::{FomUrlError, FomUrlPolicy, FomUrlReader};

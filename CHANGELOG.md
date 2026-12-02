@@ -7,6 +7,58 @@ for what counts as a breaking change.
 
 ## [Unreleased]
 
+### Added
+
+- FOM modules and MIMs named by `http:` and `https:` URL (IEEE 1516.1-2025, 12.13.3.3 a): the `microrti`
+  server and the RTI embedded in a process download them, directly (no proxy), within a time limit for the
+  connection and the whole download (`fom_url_timeout`, 30 s by default), following at most 5
+  redirections and never from https to http, up to 64 MiB; an https server is verified against the trust
+  store of the system, or against the certificates of `fom_url_root_certificates`. A module that cannot be
+  read is `CouldNotOpenFOM` (unreachable, refused, error status, no answer in time) or `ErrorReadingFOM`
+  (too large, a download that breaks or does not end in time), the MIM exceptions for a MIM.
+- The setting `fom_urls = "none"` (`--fom-urls none`): the RTI reads no module named by URL, federates
+  send their content. `fom_url_timeout` (`--fom-url-timeout`) and `fom_url_root_certificates`
+  (`--fom-url-root-certificates`) as above; `microrti check-config` checks all of them.
+- `microrti-fom`, feature `url-reader`: `FomUrlReader`, the reader the server and the embedded RTI share,
+  and `FomUrlPolicy`; without the feature, `FomUrlContents`, `FomUrlError` and `MAX_MODULE_SIZE`.
+  `Rti::fom_urls_to_read` and `Rti::call_with_fom_urls` (engine); `EmbeddedRti::set_fom_url_policy`,
+  `EmbeddedRti::set_fom_url_reader` and `EmbeddedRti::fom_url_reader`; `LocalRti::prepare_call` and the
+  types `OutsideWork` and `FinishCall` (`microrti_client::local`); `ServerSettings::fom_url_reader`, the
+  enum `FomUrls`.
+
+### Changed
+
+- **Incompatible**: by default the `microrti` server now reads every FOM module and MIM that a federate
+  names by a `file:`, `http:` or `https:` URL, wherever it leads (in 0.4 it refused them all unless
+  `fom_url_directory` named a directory). Any federate that reaches the RTI can then have it read the files
+  its process may read and request any address its host reaches, inside its network too: the content never
+  comes back in a message, but a valid FOM module becomes part of the FDD the MOM shows, and a failure tells
+  something about the host and its network. When federates from outside a trusted network can reach the
+  RTI, set `fom_urls = "none"` or `fom_url_directory`. The RTI embedded in a process reads the same URLs.
+- **Incompatible**: a designator without a scheme (`fom.xml`, `/srv/fom.xml`, `C:\fom.xml`) is not a URL
+  and is no longer read, also under `fom_url_directory`: write `file:fom.xml` (relative to the directory
+  there) or `file:///srv/fom.xml`. Without a directory a `file:` URL names an absolute path; `file:fom.xml`
+  is refused, where the embedded RTI of 0.4 read it relative to the working directory of the process.
+  `fom_urls` and `fom_url_directory` exclude each other; under `fom_url_directory`, `http:` and `https:`
+  URLs are refused.
+- **Incompatible** (libraries): the engine reads no URL any more, nor any file: `Rti::set_fom_url_policy`
+  and `Rti::fom_url_policy` are removed, `Rti::call` answers every module named by URL with
+  `CouldNotOpenFOM` / `CouldNotOpenMIM`, and a host reads them itself without holding the engine (the
+  server and `EmbeddedRti` do). `FomUrlPolicy` moved from `microrti-engine` to `microrti-fom` (re-exported by
+  `microrti` and `microrti_client::embedded`); its `unrestricted` policy now includes `http:` and `https:`.
+  `ServerSettings::fom_url_directory` is replaced by `ServerSettings::fom_urls` (`FomUrls::All`,
+  `FomUrls::None`, `FomUrls::Directory`), with the new fields `fom_url_timeout` and
+  `fom_url_root_certificates`; `Rid` has the new fields `fom_urls`, `fom_url_timeout` and
+  `fom_url_root_certificates`. `RtiServer::start_with_rti` no longer changes the engine it is given. The
+  feature `embedded` of `microrti-client` now depends on `microrti-fom` with an HTTP client (ureq, rustls,
+  the trust store of the system through rustls-platform-verifier).
+- Reading a module named by URL no longer holds the RTI: a slow file or download makes the federate that
+  named it wait, and the RTI serves the others meanwhile. Nothing is read for a federate that is not
+  connected or not authorized, nor for a Create or Join Federation Execution that fails before its modules
+  (the federation execution exists, already joined, save or restore in progress); the exceptions keep the
+  precedence of 4.5.5 and 4.11.5. An authorization service (`Authorizer`) is asked twice for a Create or
+  Join that names modules by URL: before they are read, and when the service executes.
+
 ## [0.4.1] - 2026-12-02
 
 ### Changed

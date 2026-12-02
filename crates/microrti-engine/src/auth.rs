@@ -104,6 +104,11 @@ impl AuthorizationResult {
 ///
 /// Every implementation supports the credentials type `HLAnoCredentials` (whether it authorizes it is its
 /// own decision) and answers [`AuthorizationCode::Unauthorized`] for a type it does not recognize.
+///
+/// The RTI may ask the same question twice for one service invocation: a Create or Join Federation
+/// Execution that names FOM modules by URL is authorized before its host reads them
+/// ([`Rti::fom_urls_to_read`](crate::Rti::fom_urls_to_read)) and again when it executes. An authorizer
+/// decides without side effects.
 pub trait Authorizer: Send + Sync {
     /// Name of the authorization service.
     fn name(&self) -> &str;

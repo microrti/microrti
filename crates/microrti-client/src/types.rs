@@ -518,7 +518,7 @@ pub enum FomModule {
     },
     /// A module compressed as a ZIP archive.
     Compressed(Bytes),
-    /// A URL from which the RTI fetches the module.
+    /// A URL from which the RTI reads the module, on its own host.
     Url(String),
 }
 
@@ -538,9 +538,13 @@ impl FomModule {
         FomModule::Compressed(archive.into())
     }
 
-    /// A module the RTI fetches from a URL, on its own host. The `microrti` server refuses it unless its
-    /// operator offers a directory of modules (`fom_url_directory`); [`FomModule::file`] sends the content
-    /// of a local file instead.
+    /// A module the RTI reads from a URL, on its own host: the designator of the module is the URL as
+    /// given. The `microrti` server and the embedded RTI read `file:` URLs (a file of the host of the RTI,
+    /// `file:///srv/fom/Lunch.xml`), `http:` and `https:` URLs (downloaded by the RTI), unless their
+    /// operator restricts it (`fom_urls = "none"`, `fom_url_directory`, `EmbeddedRti::set_fom_url_policy`);
+    /// a path without a scheme is not a URL and is refused with `CouldNotOpenFOM` / `CouldNotOpenMIM`.
+    /// Another RTI may read other URLs, or none. [`FomModule::file`] sends the content of a local file
+    /// instead, which every RTI accepts.
     pub fn url(url: impl Into<String>) -> Self {
         FomModule::Url(url.into())
     }
