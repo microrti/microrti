@@ -809,7 +809,7 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
 name = "microrti"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "clap",
  "crc32fast",
@@ -836,7 +836,7 @@ dependencies = [
 
 [[package]]
 name = "microrti-cli"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -854,7 +854,7 @@ dependencies = [
 
 [[package]]
 name = "microrti-client"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "bytes",
  "microrti-client",
@@ -870,7 +870,7 @@ dependencies = [
 
 [[package]]
 name = "microrti-core"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "microrti-proto",
  "postcard",
@@ -880,7 +880,7 @@ dependencies = [
 
 [[package]]
 name = "microrti-encoding"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "microrti-core",
  "microrti-fom",
@@ -893,7 +893,7 @@ dependencies = [
 
 [[package]]
 name = "microrti-engine"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "bytes",
  "crc32fast",
@@ -910,7 +910,7 @@ dependencies = [
 
 [[package]]
 name = "microrti-examples"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -926,7 +926,7 @@ dependencies = [
 
 [[package]]
 name = "microrti-fedpro"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "bytes",
  "futures-util",
@@ -944,7 +944,7 @@ dependencies = [
 
 [[package]]
 name = "microrti-fom"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "libc",
  "microrti-core",
@@ -959,7 +959,7 @@ dependencies = [
 
 [[package]]
 name = "microrti-proto"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "bytes",
  "postcard",
@@ -1150,9 +1150,9 @@ dependencies = [
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.18"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c938015719552d665fd0553b90d96cd7ff58e83e4c061ca99e6bb78865a72752"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "postcard"

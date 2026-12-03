@@ -193,6 +193,8 @@ pub struct PendingCalls {
     release: tokio::sync::Notify,
     /// Pending calls that began.
     pub begun: AtomicUsize,
+    /// Pending calls whose response future was polled.
+    pub polled: AtomicUsize,
     /// Pending calls the session asked to abandon.
     pub abandoned: AtomicUsize,
     /// Pending calls whose future was dropped before it ended.
@@ -304,6 +306,7 @@ impl RtiService for TestService {
         CallOutcome::Pending(PendingResponse::new(
             async move {
                 let mut witness = DropWitness(Arc::clone(&pending), false);
+                pending.polled.fetch_add(1, Ordering::SeqCst);
                 let response = loop {
                     let woken = pending.release.notified();
                     if pending.released.load(Ordering::SeqCst) {

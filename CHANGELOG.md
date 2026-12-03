@@ -7,6 +7,8 @@ for what counts as a breaking change.
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-03
+
 ### Changed
 
 - The operator tool `microrti-cli` has a crate of its own, `microrti-cli`, published on crates.io:
@@ -29,6 +31,12 @@ for what counts as a breaking change.
   most one second at the end of a command. It never asks with `--json`, when its standard output or
   standard error is not a terminal (scripts, other programs), when `CI` is set, or when
   `MICRORTI_NO_UPDATE_CHECK` is set (to anything but an empty string or `0`).
+
+### Fixed
+
+- Stabilized two Federate Protocol shutdown tests by waiting for the pending response to be dropped
+  and keeping the client's reconnection port reserved until the test ends.
+- Updated the locked `pin-project-lite` dependency to 0.2.19 after crates.io yanked 0.2.18.
 
 ## [0.5.0] - 2026-12-02
 
