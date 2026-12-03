@@ -559,12 +559,16 @@ async fn calls_received_before_the_termination_are_answered() {
 async fn server_shutdown_ends_the_sessions() {
     bounded(async {
         let server = TestServer::start(tcp_server_config()).await;
-        let mut client = client_config(server.endpoint());
+        let proxy = Proxy::start(server.addr()).await;
+        let mut client = client_config(proxy.endpoint());
         client.fed_timeout_reconnect = Duration::from_millis(300);
         let (session, mut callbacks) = ClientSession::connect(client).await.expect("connect");
         assert_eq!(session.call(echo_request("before")).await, Ok(echo_response("before")));
         let sender = server.service.only_sender();
         assert!(!sender.is_closed());
+        // Keep the client endpoint bound and refuse new connections so a resumed connection cannot
+        // reach another test server that acquires the freed RTI port.
+        proxy.block(true);
         let service = server.stop().await;
         assert_eq!(service.close_reasons(), vec![CloseReason::Lost(LossCause::Shutdown)]);
         assert!(sender.is_closed());

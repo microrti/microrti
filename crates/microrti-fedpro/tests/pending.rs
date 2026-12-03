@@ -7,8 +7,8 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use common::*;
-use microrti_fedpro::CloseReason;
 use microrti_fedpro::frame::{Message, decode_call_response};
+use microrti_fedpro::{CloseReason, LossCause};
 
 fn call(sequence_number: u32, session_id: u64, name: &str) -> bytes::Bytes {
     encode(sequence_number, session_id, None, Message::call_request(&echo_request(name)))
@@ -109,20 +109,24 @@ async fn a_shutdown_abandons_a_pending_call() {
     bounded(async {
         let server = TestServer::start(tcp_server_config()).await;
         let (mut connection, id) = raw_session(server.addr()).await;
-        connection.send(call(1, id, "later:s")).await.expect("send");
-        wait_until("the pending call", || server.service.pending().begun.load(Ordering::SeqCst) == 1).await;
+        // A call already executing can only answer when released, even after an abandon request.
+        connection.send(call(1, id, "busy:s")).await.expect("send");
+        wait_until("the session to await the response", || {
+            server.service.pending().polled.load(Ordering::SeqCst) == 1
+        })
+        .await;
         let service = server.service.clone();
         // `stop` bounds the wait for `serve` with ten seconds: a session that waited for the pending
         // call would never end, since nothing releases it.
         let stopped = tokio::time::timeout(Duration::from_secs(20), server.stop()).await;
         assert!(stopped.is_ok(), "the shutdown waited for the pending call");
-        assert_eq!(service.pending().dropped.load(Ordering::SeqCst), 1);
+        // The aborted response task can be dropped after `serve` returns.
+        wait_until("the pending response to be dropped", || {
+            service.pending().dropped.load(Ordering::SeqCst) == 1
+        })
+        .await;
         assert_eq!(service.pending().abandoned.load(Ordering::SeqCst), 1);
-        assert!(
-            matches!(service.close_reasons().as_slice(), [CloseReason::Lost(_)]),
-            "{:?}",
-            service.closed()
-        );
+        assert_eq!(service.close_reasons(), vec![CloseReason::Lost(LossCause::Shutdown)]);
     })
     .await;
 }
