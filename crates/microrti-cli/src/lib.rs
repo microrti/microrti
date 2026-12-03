@@ -12,9 +12,11 @@
 //! * [`model`]: the FOM modules of a federation execution as a decoder and encoder of values, and the text
 //!   syntax of values on the command line;
 //! * [`observer`]: a subscriber that turns callbacks into events with class, attribute and parameter
-//!   names and decoded values.
+//!   names and decoded values;
+//! * [`update`]: the update notice, at most one question to GitHub a day.
 #![warn(missing_docs)]
 
 pub mod model;
 pub mod observer;
 pub mod session;
+pub mod update;

@@ -17,6 +17,18 @@ for what counts as a breaking change.
   `cargo run -p microrti-cli -- <command>` instead of `cargo run -p microrti-examples --bin microrti-cli`.
 - `microrti-examples` (`chat`, `restaurant`, the examples `minimal_federate` and `interop_scenario`) is
   published on crates.io too: `cargo install microrti-examples` installs `chat` and `restaurant`.
+- The binary releases are built by cargo-dist: `microrti` and `microrti-cli` for macOS (ARM and Intel),
+  Windows (x86-64 and ARM) and Linux (x86-64 and ARM64, against glibc and statically against musl), one
+  archive per binary and target, with a shell and a PowerShell installer for each binary. The Linux
+  archives no longer hold both binaries: `microrti-<target>.tar.gz` and `microrti-cli-<target>.tar.gz`.
+
+### Added
+
+- `microrti-cli` tells a person at a terminal when a newer release of MicroRTI exists, with the command
+  that updates it. It asks GitHub at most once a day, on a thread of its own, and waits for the answer at
+  most one second at the end of a command. It never asks with `--json`, when its standard output or
+  standard error is not a terminal (scripts, other programs), when `CI` is set, or when
+  `MICRORTI_NO_UPDATE_CHECK` is set (to anything but an empty string or `0`).
 
 ## [0.5.0] - 2026-12-02
 

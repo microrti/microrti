@@ -13,6 +13,10 @@ repository.workspace = true
 # The binaries are the files of src/bin: `chat` and `restaurant`. The operator tool `microrti-cli` has a
 # crate of its own; the examples use its library (connection options, FOM codec, observer).
 
+# Not in the binary releases: the examples are installed with Cargo or run from a clone.
+[package.metadata.dist]
+dist = false
+
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true

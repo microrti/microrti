@@ -13,6 +13,7 @@ use microrti_cli::session::{
     ANSWER_TIMEOUT, ConnectOptions, LEAVE_GRACE, Session, counted, finish, print_error, print_line,
     shutdown_flag,
 };
+use microrti_cli::update::UpdateCheck;
 use microrti_client::{
     AttributeHandleSet, Bytes, Callback, CallbackModel, ExceptionKind, ParameterHandleValueMap, ResignAction,
 };
@@ -32,6 +33,11 @@ Operator tool for an HLA 4 (IEEE 1516.1-2025) RTI, speaking the standard Federat
   ping      connect and disconnect; the exit status tells whether the RTI answers
 
 Exit status: 0 success, 1 failure (the reason is on the standard error), 2 wrong command line.
+
+UPDATES. At a terminal, at most once a day, the tool asks GitHub for the latest release of MicroRTI and
+says on the standard error when a newer one exists, with the command that updates it. It never asks with
+--json, in a script (standard output or error not a terminal), when CI is set, or when
+MICRORTI_NO_UPDATE_CHECK is set to anything but an empty string or 0.
 
 `monitor` runs until Ctrl-C, SIGTERM or SIGHUP, then resigns and disconnects. When it cannot reach the RTI
 any more (the connection is being resumed) it quits two seconds after the signal without resigning; an RTI
@@ -169,6 +175,7 @@ struct SendArgs {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    let update = UpdateCheck::start(cli.json);
     let outcome = match &cli.command {
         Command::List => list(&cli),
         Command::Members { federation } => members(&cli, federation),
@@ -177,6 +184,9 @@ fn main() -> ExitCode {
         Command::Send(arguments) => send(&cli, arguments),
         Command::Ping { count } => ping(&cli, *count),
     };
+    if let Some(notice) = update.finish() {
+        eprintln!("{notice}");
+    }
     finish("microrti-cli", outcome)
 }
 

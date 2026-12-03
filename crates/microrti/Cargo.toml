@@ -16,6 +16,10 @@ path = "src/main.rs"
 # The library has the same name: its documentation is the one that is published.
 doc = false
 
+# The archives of the release carry the commented example of the configuration file and the notice.
+[package.metadata.dist]
+include = ["microrti.example.toml", "NOTICE"]
+
 [dependencies]
 clap.workspace = true
 # The `log` records of rustls go to the log of the binary at `debug` (`src/main.rs`).
