@@ -117,7 +117,8 @@ pub struct SessionQueue {
     /// session executes) and those in the queue of the connection's writer. A callback taken while the
     /// session has no connection is kept for the resume and no longer counted here.
     pub callbacks_waiting: u64,
-    /// Messages of every type handed to the current connection and not yet written to it.
+    /// Messages of every type handed to the current connection and not yet written to it (the writer
+    /// writes them in batches: a batch counts until its last byte is written).
     pub messages_unwritten: u64,
     /// Their size in bytes, headers included. A callback the session has not taken yet is not encoded
     /// and has no size here.
