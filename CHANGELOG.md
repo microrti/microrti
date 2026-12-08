@@ -7,6 +7,21 @@ for what counts as a breaking change.
 
 ## [Unreleased]
 
+### Added
+
+- `microrti-engine` has a read-only view of its state for the administration interface of a host
+  (`microrti_engine::inspect`, `Rti::inspect_*`, `Rti::inspect_all`, `Rti::federate_of`): federation
+  executions with their FOM modules, switches, federates, save and restore; the temporal state of every
+  federate; synchronization points; objects with the ownership of their attributes; the MOM counters,
+  declarations, regions and known objects of each federate. Every view is a sorted, serializable copy.
+- `Rti::admin_resign` resigns a federate on behalf of an administrator (Resign Federation Execution,
+  4.12, as the MOM interaction `HLAresignFederationExecution` does) and `Rti::admin_destroy` destroys a
+  federation execution (4.6), optionally after resigning its joined federates with a given resign action.
+- The `HLAauthorizer` takes passwords of their own for some federation executions
+  (`AuthorizationConfig::federation_passwords`): Create, Destroy and Join Federation Execution for such a
+  federation execution need its password; Connect accepts the global password and every federation
+  password. `Rti::inspect_authorization` tells which federation executions have one, without the passwords.
+
 ## [0.5.1] - 2026-12-03
 
 ### Changed

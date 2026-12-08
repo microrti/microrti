@@ -904,6 +904,7 @@ dependencies = [
  "postcard",
  "protox",
  "serde",
+ "serde_json",
  "thiserror",
  "zip",
 ]

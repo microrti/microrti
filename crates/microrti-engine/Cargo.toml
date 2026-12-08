@@ -25,6 +25,8 @@ zip.workspace = true
 [dev-dependencies]
 # The hostile-call campaign reads the protobuf schema (Annex D) to generate structured requests.
 protox.workspace = true
+# The inspection views are checked in the JSON shape a host gives them.
+serde_json.workspace = true
 
 [lints]
 workspace = true
