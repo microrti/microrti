@@ -356,6 +356,31 @@ impl FederationSave {
     pub(crate) fn rti_error(&self) -> Option<&str> {
         self.rti_error.as_deref()
     }
+
+    /// The requested or running save as the administration inspection shows it; `None` when no save
+    /// is requested.
+    pub(crate) fn progress(&self) -> Option<SaveProgress<'_>> {
+        self.run.as_ref().map(|run| SaveProgress {
+            label: &run.label,
+            time: run.time,
+            instructed: run.participants.len(),
+            failure: run.failure,
+        })
+    }
+}
+
+/// The requested or running federation save, read for the administration inspection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SaveProgress<'a> {
+    /// Federation save label.
+    pub(crate) label: &'a str,
+    /// Timestamp of the request; `None` for a save without timestamp.
+    pub(crate) time: Option<LogicalTime>,
+    /// Number of federates that received Initiate Federate Save and were not yet told how the save
+    /// ended; zero while the save is only requested.
+    pub(crate) instructed: usize,
+    /// The first reason for which the save cannot succeed any more.
+    pub(crate) failure: Option<SaveFailureReason>,
 }
 
 /// The timestamp rules of Request Federation Save (4.19.3 d), checked in order of decreasing

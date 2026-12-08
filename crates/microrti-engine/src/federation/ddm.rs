@@ -285,6 +285,23 @@ impl Ddm {
             .flat_map(|s| s.interactions.iter().map(|(class, regions)| (*class, regions)))
     }
 
+    /// Every update region association a federate made, by object instance and attribute, ascending:
+    /// in effect while the federate owns the instance attribute, waiting otherwise (9.1.3.2 a).
+    pub(crate) fn update_associations_of(
+        &self,
+        federate: FederateHandle,
+    ) -> Vec<(ObjectInstanceHandle, AttributeHandle, &BTreeSet<RegionHandle>)> {
+        let mut associations = Vec::new();
+        for (instance, by_federate) in &self.updates {
+            for ((associating, attribute), regions) in by_federate {
+                if *associating == federate {
+                    associations.push((*instance, *attribute, regions));
+                }
+            }
+        }
+        associations
+    }
+
     /// Whether the federate is subscribed with regions to exactly this interaction class (9.1.5).
     pub(crate) fn is_interaction_subscribed(
         &self,

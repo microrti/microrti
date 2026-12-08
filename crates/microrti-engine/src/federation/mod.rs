@@ -225,6 +225,12 @@ impl Federation {
         self.creation_modules = modules;
     }
 
+    /// The connection that created the federation execution and the FOM module designators it
+    /// supplied (administration inspection).
+    pub(crate) fn creation(&self) -> (Option<ConnId>, &[String]) {
+        (self.creator, &self.creation_modules)
+    }
+
     /// Handle of `HLAprivilegeToDeleteObject`, an attribute of the object root in every FDD.
     pub(crate) fn privilege_to_delete(&self) -> Option<AttributeHandle> {
         self.fdd.attribute_by_name(self.fdd.object_root(), PRIVILEGE_TO_DELETE).map(Into::into)
