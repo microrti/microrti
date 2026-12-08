@@ -133,11 +133,12 @@ fn record_into(node: &Node, indent: usize, lines: &mut Vec<String>) {
     }
 }
 
-/// Whether an object reads well on one line: a value, or a `{handle, name}` reference.
+/// Whether an object reads well on one line without losing anything: a value, or a reference that is
+/// only `{handle, name}`.
 fn inline(node: &Node) -> bool {
     is_value(node)
         || node.as_object().is_some_and(|entries| {
-            entries.len() <= 3
+            entries.len() == 2
                 && node.get("name").is_some_and(Node::is_scalar)
                 && node.get("handle").is_some_and(Node::is_scalar)
         })
@@ -222,7 +223,8 @@ mod tests {
                 "listeners":[{"transport":"tcp","endpoint":"tcp://127.0.0.1:15164"},
                              {"transport":"admin","endpoint":"http://127.0.0.1:15170"}],
                 "counts":{"sessions":3,"federates":2},
-                "federate":{"handle":2,"name":"Waiter"},"modules":["a.xml","b.xml"],"empty":[]}"#,
+                "federate":{"handle":2,"name":"Waiter"},"modules":["a.xml","b.xml"],"empty":[],
+                "dimensions":[{"handle":1,"name":"Table","upper_bound":10}]}"#,
         );
         assert_eq!(
             record(&server),
@@ -240,6 +242,9 @@ mod tests {
                 "federate: Waiter (2)",
                 "modules: a.xml, b.xml",
                 "empty: -",
+                "dimensions:",
+                "  HANDLE  NAME   UPPER_BOUND",
+                "  1       Table  10",
             ]
         );
     }
