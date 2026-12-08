@@ -102,6 +102,38 @@ Examples:
   microrti-cli ping --fedpro tcp://localhost:15164
   microrti-cli describe > microrti-cli.json             # for a program or an agent";
 
+const EVENTS_HELP: &str = "\
+The event log of the server, newest first (GET /v1/events): one page, --limit and --cursor for the
+next ones. With --follow, the events that come next, as they come (GET /v1/events/stream), from
+--since SEQ when the server still has it.
+
+Kinds of events, with their level:
+  server_started, server_stopping                       info
+  session_opened, session_closed, session_resumed       info
+  session_inactive, session_lost, connect_refused       warn
+  tls_handshake_failed, protocol_error                  warn
+  federation_created, federation_destroyed              info
+  federate_joined, federate_resigned                    info
+  federate_lost                                         warn
+  fom_url_read                                          info
+  fom_url_failed                                        warn
+  save_requested, save_completed                        info
+  restore_requested, restore_completed                  info
+  save_failed, restore_failed                           warn
+  service_exception (an exception raised to a call)     warn
+  diagnostic_report (federation diagnose-join)          info
+  log_filter_changed, admin_action                      info";
+
+const WATCH_HELP: &str = "\
+What the federates of a federation execution send, live, as the server accepted it (GET
+/v1/federations/{f}/traffic/stream): Update Attribute Values, Send Interaction, Register Object
+Instance and Delete Object Instance. The server decodes the values by the data types of the FOM;
+the text output shows them decoded, --json prints the records as the server sends them, values as
+{\"raw\", \"decoded\", \"error\"}.
+
+This replaces the old `monitor`: nothing joins the federation, nothing subscribes, and a slow
+reader loses records (reported as dropped) instead of slowing the federation down.";
+
 /// The command line.
 #[derive(Parser, Debug)]
 #[command(name = "microrti-cli", version, about = ABOUT, long_about = LONG_ABOUT, after_long_help = EXAMPLES)]
@@ -154,6 +186,7 @@ pub enum Command {
     /// Whether the administration API answers (GET /healthz): exit status 0, or 5 when it does not
     Health,
     /// The event log of the server, newest first (GET /v1/events); --follow streams new events
+    #[command(long_about = EVENTS_HELP)]
     Events(EventsArgs),
     /// The Federate Protocol sessions of the server
     #[command(subcommand)]
@@ -233,8 +266,7 @@ pub struct EventsArgs {
     #[arg(long, value_enum)]
     pub level: Option<Level>,
 
-    /// Only events of these kinds, comma-separated or repeated: federate_joined, federate_lost,
-    /// session_lost, service_exception... (see `microrti-cli events --help`)
+    /// Only events of these kinds, comma-separated or repeated (the kinds are listed above)
     #[arg(long, value_name = "KIND", value_delimiter = ',')]
     pub kind: Vec<String>,
 
@@ -477,6 +509,7 @@ pub enum FederationCommand {
     },
     /// What the federates send, live and decoded: updates, interactions, registrations, deletions
     /// (GET /v1/federations/{f}/traffic/stream); runs until --seconds, --count or Ctrl-C
+    #[command(long_about = WATCH_HELP)]
     Watch {
         /// Name of the federation execution
         federation: String,
