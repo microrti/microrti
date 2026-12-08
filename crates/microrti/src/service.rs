@@ -114,6 +114,24 @@ fn creation(
     })
 }
 
+/// The federation execution a call names, for the events of a failure and the readings of FOM modules.
+fn named_federation(observed: &Observed) -> Option<String> {
+    match observed {
+        Observed::Create(creation) => Some(creation.federation.clone()),
+        Observed::Destroy(federation) | Observed::Join { federation, .. } => Some(federation.clone()),
+        _ => None,
+    }
+}
+
+/// A Create or Join Federation Execution reading its FOM modules named by URL.
+#[derive(Clone, Debug)]
+pub(crate) struct ReadingBook {
+    pub(crate) service: &'static str,
+    pub(crate) federation: Option<String>,
+    pub(crate) urls: Vec<String>,
+    pub(crate) started: Instant,
+}
+
 /// The resign action of the API (snake case) for the value of the request.
 fn resign_action(value: i32) -> Option<&'static str> {
     use microrti_proto::ResignAction as A;
@@ -667,6 +685,15 @@ impl Books<'_> {
         })
     }
 
+    /// The calls reading FOM modules named by URL, with the public id of their session.
+    pub(crate) fn readings(&self) -> Vec<(PublicSession, ReadingBook)> {
+        self.registry
+            .reading
+            .iter()
+            .filter_map(|(session, book)| Some((self.registry.sessions.get(session)?.public, book.clone())))
+            .collect()
+    }
+
     /// The session of a joined federate.
     pub(crate) fn of_federate(&self, federation: &str, handle: u32) -> Option<SessionBook> {
         self.registry.sessions.iter().find_map(|(session, entry)| {
@@ -686,6 +713,8 @@ struct Registry {
     federation_books: BTreeMap<String, FederationBook>,
     /// The connections whose federate the administrator is resigning, with the resign action.
     admin_resigns: BTreeMap<ConnId, &'static str>,
+    /// The calls reading FOM modules named by URL, by session.
+    reading: BTreeMap<SessionId, ReadingBook>,
     /// Connections for which the engine waits for the outcome of a callback (MOM service reports).
     awaited: BTreeSet<ConnId>,
     sessions_opened: u64,
@@ -1309,6 +1338,13 @@ impl EngineService {
         }
         let mut call = call;
         call.urls = shown;
+        let book = ReadingBook {
+            service: call.method,
+            federation: named_federation(&call.observed),
+            urls: call.urls.clone(),
+            started: call.started,
+        };
+        self.lock_registry().reading.insert(session, book);
         Begun::Reading(Box::new(Pending { call, read: self.fom_urls.start(urls) }))
     }
 
@@ -1316,7 +1352,12 @@ impl EngineService {
     /// the engine lock, so the call is either executed and answered, or neither.
     fn complete(&self, call: Call, contents: FomUrlContents, abandoned: &AtomicBool) -> CallResponse {
         let rti = self.lock_rti();
-        if abandoned.load(Ordering::Acquire) || !self.lock_registry().sessions.contains_key(&call.session) {
+        let known = {
+            let mut registry = self.lock_registry();
+            registry.reading.remove(&call.session);
+            registry.sessions.contains_key(&call.session)
+        };
+        if abandoned.load(Ordering::Acquire) || !known {
             return abandoned_call();
         }
         self.execute(rti, call, Some(contents))
@@ -1332,11 +1373,7 @@ impl EngineService {
         let Call { session, conn, mut observed, service, method, request, started, urls } = call;
         let mut events = Vec::new();
         // The federation execution the call names, for the events of a failure.
-        let named_federation = match &observed {
-            Observed::Create(creation) => Some(creation.federation.clone()),
-            Observed::Destroy(federation) | Observed::Join { federation, .. } => Some(federation.clone()),
-            _ => None,
-        };
+        let named_federation = named_federation(&observed);
         let (response, detail) = {
             let interest = match (&self.taps, &request.call_request) {
                 (Some(taps), Some(alternative)) => {
@@ -1511,12 +1548,16 @@ impl RtiService for EngineService {
                 // Dropped before the end (the session ended): the same as abandoned.
                 let guard = Abandon(Arc::clone(&abandoned));
                 let Pending { call, mut read } = *reading;
+                let call_session = call.session;
                 // The reader gives up at its time limit; a reader stuck where nothing interrupts it is
                 // given up a second later.
                 let limit = tokio::time::Instant::from_std(read.deadline() + READER_GRACE);
                 let read_in_time = tokio::select! {
                     biased;
-                    () = abandoned.woken.notified() => return abandoned_call(),
+                    () = abandoned.woken.notified() => {
+                        service.lock_registry().reading.remove(&call_session);
+                        return abandoned_call();
+                    }
                     read_in_time = tokio::time::timeout_at(limit, &mut read) => read_in_time.ok(),
                 };
                 let contents = match read_in_time {
@@ -1570,6 +1611,7 @@ impl RtiService for EngineService {
             let Some(entry) = registry.sessions.remove(&session) else { return };
             registry.by_conn.remove(&entry.conn);
             registry.by_public.remove(&entry.public);
+            registry.reading.remove(&session);
             if let Some(taps) = &self.taps {
                 taps.forget_connection(entry.conn);
             }

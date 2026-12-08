@@ -50,6 +50,16 @@ pub(crate) fn rows(settings: &ServerSettings, filter: &str, changed: bool) -> Ve
         ("authorization.enabled", Value::from(authorization.enabled)),
         ("authorization.authorizer", Value::from(authorization.authorizer.clone())),
         ("authorization.password", secret(!authorization.password.is_empty())),
+        (
+            "authorization.federation_passwords",
+            Value::Object(
+                authorization
+                    .federation_passwords
+                    .keys()
+                    .map(|name| (name.clone(), Value::from(REDACTED)))
+                    .collect(),
+            ),
+        ),
         ("admin.listen", admin.listen.map_or(Value::Null, |listen| Value::from(listen.url()))),
         ("admin.reader_token", secret(admin.reader_token.is_some())),
         ("admin.admin_token", secret(admin.admin_token.is_some())),

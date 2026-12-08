@@ -189,6 +189,17 @@ enabled = false
 # password = "change me"                      # in the RID itself
 # password_env = "MICRORTI_PASSWORD"          # in this environment variable of the RTI process
 # password_file = "/run/secrets/microrti"     # in this file (a line end at its end is not part of it)
+#
+# A federation execution may have a password of its own: Create, Destroy and Join Federation Execution
+# on it then accept only that password, and Connect accepts the global one and each of these (an
+# extension of the predefined HLAauthorizer of 12.6). Each in one of the same three forms, the name of the
+# federation execution followed by _file or _env for the last two (so a federation execution whose name
+# ends with _file or _env takes one of those forms). Never shown, by microrti check-config nor by the
+# administration API.
+# [authorization.federation_passwords]
+# Lunch = "lunch password"
+# Dinner_file = "/run/secrets/dinner"
+# Breakfast_env = "MICRORTI_BREAKFAST_PASSWORD"
 
 # The HTTP administration API: read the state of the server and act on it with microrti-cli or any HTTP
 # client, as JSON (docs/ADMIN-API.md; GET /v1/openapi.json describes every operation). It is off until

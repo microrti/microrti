@@ -1,7 +1,6 @@
 //! `GET /v1/openapi.json`: an OpenAPI 3.1 document of the whole API, built from the table of operations the
-//! router is built from, so that the two cannot differ. Each operation carries `x-role` (the role it
-//! needs) and `x-available` (false for an operation this version declares but does not serve: it answers
-//! `501 not_implemented`).
+//! router is built from, so that the two cannot differ. Each operation carries `x-role`, the role it
+//! needs.
 
 use serde_json::{Map, Value, json};
 
@@ -82,9 +81,6 @@ fn operation(route: &Route) -> Value {
     }
     responses
         .insert("429".to_owned(), error("rate_limited: more than 50 requests per second from one address"));
-    if !route.available() {
-        responses.insert("501".to_owned(), error("not_implemented by this version of the server"));
-    }
     let mut operation = json!({
         "operationId": route.id,
         "summary": route.summary,
@@ -92,8 +88,11 @@ fn operation(route: &Route) -> Value {
         "parameters": parameters,
         "responses": responses,
         "x-role": route.role.map_or("none", Role::as_str),
-        "x-available": route.available(),
     });
+    if matches!(route.id, "setLogFilter" | "shutdown") {
+        operation["responses"]["501"] =
+            error("not_implemented: the program that embeds the server gives no log control or stop handler");
+    }
     if route.role.is_none() {
         operation["security"] = json!([]);
     }
@@ -203,8 +202,8 @@ fn object(properties: Value) -> Value {
     json!({ "type": "object", "required": required, "properties": properties })
 }
 
-/// A resource this version does not serve yet: described by the contract, in docs/ADMIN-API.md.
-fn later(section: &str) -> Value {
+/// A resource whose fields docs/ADMIN-API.md describes, in this section.
+fn described(section: &str) -> Value {
     json!({ "type": "object", "description": format!("See docs/ADMIN-API.md, {section}.") })
 }
 
@@ -285,34 +284,34 @@ fn schemas() -> Value {
             "hint": nullable_string,
         })),
         "Dropped": object(json!({ "kind": { "const": "dropped" }, "count": { "type": "integer" } })),
-        "Authorization": later("3.1"),
-        "Dump": later("3.1"),
-        "Session": later("3.3"),
-        "SessionDetail": later("3.3"),
-        "Closed": later("3.3"),
-        "FederationSummary": later("3.4"),
-        "Federation": later("3.4"),
-        "Destroyed": later("3.4"),
-        "Fdd": later("3.4"),
-        "FomModule": later("3.4"),
-        "TimeRow": later("3.4"),
-        "SyncPoint": later("3.4"),
-        "ObjectSummary": later("3.4"),
-        "Object": later("3.4"),
-        "LostFederate": later("3.4"),
-        "DiagnosticReport": later("3.4"),
-        "Traffic": later("3.4"),
-        "FederateSummary": later("3.5"),
-        "Federate": later("3.5"),
-        "Declarations": later("3.5"),
-        "Ddm": later("3.5"),
-        "KnownObject": later("3.5"),
-        "Performance": later("3.5"),
-        "ServiceException": later("3.5"),
-        "Trace": later("3.5"),
-        "TraceRecord": later("3.5"),
-        "Resign": later("3.5"),
-        "Resigned": later("3.5"),
+        "Authorization": described("3.1"),
+        "Dump": described("3.1"),
+        "Session": described("3.3"),
+        "SessionDetail": described("3.3"),
+        "Closed": described("3.3"),
+        "FederationSummary": described("3.4"),
+        "Federation": described("3.4"),
+        "Destroyed": described("3.4"),
+        "Fdd": described("3.4"),
+        "FomModule": described("3.4"),
+        "TimeRow": described("3.4"),
+        "SyncPoint": described("3.4"),
+        "ObjectSummary": described("3.4"),
+        "Object": described("3.4"),
+        "LostFederate": described("3.4"),
+        "DiagnosticReport": described("3.4"),
+        "Traffic": described("3.4"),
+        "FederateSummary": described("3.5"),
+        "Federate": described("3.5"),
+        "Declarations": described("3.5"),
+        "Ddm": described("3.5"),
+        "KnownObject": described("3.5"),
+        "Performance": described("3.5"),
+        "ServiceException": described("3.5"),
+        "Trace": described("3.5"),
+        "TraceRecord": described("3.5"),
+        "Resign": described("3.5"),
+        "Resigned": described("3.5"),
     })
 }
 
@@ -341,7 +340,6 @@ mod tests {
         for route in ROUTES {
             let operation = &document["paths"][route.path][route.method.as_str().to_ascii_lowercase()];
             assert_eq!(operation["operationId"], route.id, "{} {}", route.method, route.path);
-            assert_eq!(operation["x-available"], route.available());
             for name in path_parameters(route.path) {
                 let declared = operation["parameters"]
                     .as_array()

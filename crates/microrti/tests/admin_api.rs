@@ -282,7 +282,7 @@ fn the_openapi_document_describes_every_route_of_the_router() {
     listed.sort();
     assert_eq!(listed, contract);
 
-    // Every documented operation is routed: it answers, and an operation not available yet answers 501.
+    // Every documented operation is routed and answers.
     for (method, path, operation) in &documented {
         let mut concrete = path
             .replace("{federation}", "Lunch")
@@ -295,17 +295,13 @@ fn the_openapi_document_describes_every_route_of_the_router() {
             concrete.push_str("?max_seconds=0.1");
         }
         let reply = api.send(&method.to_ascii_uppercase(), &concrete, &[], None);
-        let available = operation["x-available"].as_bool().unwrap();
         assert!(reply.status != 405, "{method} {path} is not routed");
         assert!(reply.status != 404 || reply.error() != "not_found", "{method} {path} is not routed");
-        if available {
-            assert!(
-                reply.status < 500 || reply.error() == "not_implemented",
-                "{method} {path}: {}",
-                reply.text
-            );
-        } else {
-            assert_eq!((reply.status, reply.error()), (501, "not_implemented".to_owned()), "{method} {path}");
+        // Every operation is served: it answers, at worst that the arguments name nothing (404 with the code of
+        // what is missing), or that the program gives no log control or stop handler (501).
+        assert!(reply.status < 500 || reply.error() == "not_implemented", "{method} {path}: {}", reply.text);
+        if reply.status == 501 {
+            assert!(["/v1/server/log", "/v1/server/shutdown"].contains(&path.as_str()), "{method} {path}");
         }
         // Reading needs the reader role, acting the admin role (a diagnosis only reads; the dump is for admins).
         let expected = match (method.as_str(), path.as_str()) {

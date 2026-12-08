@@ -21,6 +21,7 @@
 mod access;
 mod actions;
 mod api;
+mod diagnosis;
 mod digest;
 mod engine;
 mod environment;

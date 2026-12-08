@@ -20,7 +20,7 @@ use super::access::{Role, require};
 use super::api::{self, ApiError, Page, Params, cursor_after, envelope, enveloped, parse_cursor, plain_json};
 use super::events::{EventDraft, EventFilter, EventKind, Level};
 use super::stream::{self, Format, Limits};
-use super::{AdminState, actions, engine, environment, openapi, sessions, trace};
+use super::{AdminState, actions, diagnosis, engine, environment, openapi, sessions, trace};
 use crate::session_ids::PublicSession;
 
 /// Longest grace period `POST /v1/server/shutdown` accepts.
@@ -72,8 +72,8 @@ pub(crate) enum Op {
     TrafficStream,
     Resign,
     Destroy,
-    /// Declared, with its role, but not served by this version: what it needs.
-    Later(&'static str),
+    Authorization,
+    DiagnoseJoin,
 }
 
 /// Where a parameter goes.
@@ -131,12 +131,6 @@ pub(crate) struct Route {
     /// The schema of the JSON body, when the operation takes one.
     pub(crate) body: Option<&'static str>,
     pub(crate) answer: Answer,
-}
-
-impl Route {
-    pub(crate) fn available(&self) -> bool {
-        !matches!(self.op, Op::Later(_))
-    }
 }
 
 const PAGE: [Param; 2] = [
@@ -204,8 +198,6 @@ const STREAM_ONLY: [Param; 3] = [
     query("max_records", "integer", "End the stream after this many records."),
 ];
 
-const ENGINE: &str = "the inspection view of the engine";
-
 macro_rules! route {
     ($method:ident $path:literal, $role:expr, $op:expr, $id:literal, $tag:literal, $summary:literal,
      $params:expr, $body:expr, $answer:expr) => {
@@ -234,7 +226,7 @@ pub(crate) const ROUTES: &[Route] = &[
     route!(GET "/v1/server/settings", R, Op::Settings, "getSettings", "server", "Every effective setting with its source; secrets redacted.", &[], None, Answer::Data("Settings")),
     route!(GET "/v1/server/environment", R, Op::Environment, "getEnvironment", "server", "Host, process and build; never the environment variables.", &[], None, Answer::Data("Environment")),
     route!(PUT "/v1/server/log", A, Op::SetLog, "setLogFilter", "server", "Change the log filter of the process (RUST_LOG syntax) until it ends.", &[], Some("LogFilter"), Answer::Data("LogFilter")),
-    route!(GET "/v1/server/authorization", R, Op::Later(ENGINE), "getAuthorization", "server", "Authorization state and the federations with a password of their own.", &[], None, Answer::Data("Authorization")),
+    route!(GET "/v1/server/authorization", R, Op::Authorization, "getAuthorization", "server", "Authorization state and the federations with a password of their own.", &[], None, Answer::Data("Authorization")),
     route!(GET "/v1/server/dump", A, Op::Dump, "getDump", "server", "The whole inspection view in one document, for diagnosis.", &[], None, Answer::Data("Dump")),
     route!(POST "/v1/server/shutdown", A, Op::Shutdown, "shutdown", "server", "Stop the server the way SIGTERM does, after an optional grace period.", &[], Some("Shutdown"), Answer::Accepted("ShuttingDown")),
     route!(GET "/v1/events", R, Op::Events, "listEvents", "events", "The events kept in memory, newest first.", &EVENTS_PARAMS, None, Answer::List("Event")),
@@ -254,7 +246,7 @@ pub(crate) const ROUTES: &[Route] = &[
     route!(GET "/v1/federations/{federation}/objects", R, Op::Objects, "listObjects", "federations", "The object instances.", &[query("class", "string", "Class handle or qualified name; subclasses included."), query("registered_by", "integer", "Federate handle."), PAGE[0], PAGE[1]], None, Answer::List("ObjectSummary")),
     route!(GET "/v1/federations/{federation}/objects/{object}", R, Op::Object, "getObject", "federations", "One object instance, with attributes, owners and last values.", &[], None, Answer::Data("Object")),
     route!(GET "/v1/federations/{federation}/lost-federates", R, Op::LostFederates, "listLostFederates", "federations", "The federates lost, at most 1000 per federation execution.", &[], None, Answer::List("LostFederate")),
-    route!(POST "/v1/federations/{federation}/diagnose-join", R, Op::Later(ENGINE), "diagnoseJoin", "federations", "Why joins may be refused or slow.", &[], None, Answer::Data("DiagnosticReport")),
+    route!(POST "/v1/federations/{federation}/diagnose-join", R, Op::DiagnoseJoin, "diagnoseJoin", "federations", "Why joins may be refused or slow.", &[], None, Answer::Data("DiagnosticReport")),
     route!(GET "/v1/federations/{federation}/traffic/stream", R, Op::TrafficStream, "streamTraffic", "federations", "Updates, interactions, registrations and deletions, live.", &TRAFFIC_PARAMS, None, Answer::Stream("Traffic")),
     route!(GET "/v1/federations/{federation}/federates", R, Op::Federates, "listFederates", "federates", "The joined federates.", &PAGE, None, Answer::List("FederateSummary")),
     route!(GET "/v1/federations/{federation}/federates/{federate}", R, Op::Federate, "getFederate", "federates", "One federate: counters, time, switches, save and sync states.", &[], None, Answer::Data("Federate")),
@@ -336,10 +328,8 @@ fn method_router(route: &Route, filter: MethodFilter) -> MethodRouter<Arc<AdminS
         Op::TrafficStream => on(filter, trace::traffic_stream),
         Op::Resign => on(filter, actions::resign),
         Op::Destroy => on(filter, actions::destroy),
-        Op::Later(needs) => {
-            let (method, path) = (route.method.clone(), route.path);
-            on(filter, move || async move { later(&method, path, needs) })
-        }
+        Op::Authorization => on(filter, diagnosis::authorization),
+        Op::DiagnoseJoin => on(filter, diagnosis::diagnose_join),
     }
 }
 
@@ -414,13 +404,6 @@ async fn not_found() -> ApiError {
 
 async fn method_not_allowed() -> ApiError {
     ApiError::method_not_allowed()
-}
-
-fn later(method: &Method, path: &str, needs: &str) -> ApiError {
-    ApiError::not_implemented(format!("{method} {path} is not implemented by this version of the server"))
-        .with_hint(format!(
-            "it needs {needs}; GET /v1/openapi.json marks the operations this server offers with x-available"
-        ))
 }
 
 async fn health() -> Response {

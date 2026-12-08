@@ -22,7 +22,7 @@ pub use admin::{
 };
 pub use provenance::{Provenance, SettingSource};
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -409,6 +409,9 @@ pub struct RidAuthorization {
     pub password_env: Option<String>,
     /// File that holds the password (line ends at the end of the file are not part of it).
     pub password_file: Option<PathBuf>,
+    /// The `[authorization.federation_passwords]` table: a password of its own for some federation
+    /// executions, `Name = "password"`, `Name_file = "file"` or `Name_env = "VARIABLE"`.
+    pub federation_passwords: Option<BTreeMap<String, String>>,
 }
 
 impl RidAuthorization {
@@ -426,6 +429,7 @@ impl fmt::Debug for RidAuthorization {
             .field("password", &self.password.as_ref().map(|_| "<redacted>"))
             .field("password_env", &self.password_env)
             .field("password_file", &self.password_file)
+            .field("federation_passwords", &self.federation_passwords.as_ref().map(|table| table.len()))
             .finish()
     }
 }
@@ -512,6 +516,13 @@ impl Rid {
             }
             anchor(&mut rid.fom_url_root_certificates);
             anchor(&mut rid.authorization.password_file);
+            if let Some(table) = &mut rid.authorization.federation_passwords {
+                for (key, value) in table.iter_mut() {
+                    if key.ends_with("_file") && Path::new(value.as_str()).is_relative() {
+                        *value = directory.join(&*value).display().to_string();
+                    }
+                }
+            }
             rid.admin.anchor(directory);
         }
         Ok(rid)
@@ -612,6 +623,9 @@ impl Rid {
         if self.authorization.has_password_source() {
             keys.push(("authorization.password", self.authorization.password_env.is_some()));
         }
+        if let Some(table) = &self.authorization.federation_passwords {
+            keys.push(("authorization.federation_passwords", table.keys().any(|key| key.ends_with("_env"))));
+        }
         self.admin.present_keys(&mut keys);
         keys
     }
@@ -701,6 +715,10 @@ impl Rid {
                  password_file",
             ));
         }
+        engine.authorization.federation_passwords = match &authorization.federation_passwords {
+            Some(table) => federation_passwords(table, engine.authorization.enabled)?,
+            None => BTreeMap::new(),
+        };
         if let Some(password) = authorization.password {
             engine.authorization.password = password;
         } else if engine.authorization.enabled {
@@ -791,7 +809,12 @@ fn syntax_message(text: &str, error: &toml::de::Error) -> String {
         .and_then(|after| after.find('\n'))
         .map_or(text.len(), |end| span.end.max(span.start) + end);
     let Some(lines) = text.get(start..end) else { return full };
-    if !lines.lines().any(holds_secret) {
+    // Every line of the table of the federation passwords is a secret.
+    let table = text
+        .get(..start)
+        .and_then(|before| before.lines().rev().find(|line| line.trim_start().starts_with('[')));
+    let in_passwords = table.is_some_and(|header| header.contains("federation_passwords"));
+    if !in_passwords && !lines.lines().any(holds_secret) {
         return full;
     }
     let line = text.get(..start).map_or(0, |before| before.matches('\n').count()) + 1;
@@ -815,6 +838,9 @@ fn syntax_message(text: &str, error: &toml::de::Error) -> String {
 /// True when a line of the RID gives a value to a secret key (`password = ...`, also in a dotted key or
 /// an inline table).
 fn holds_secret(line: &str) -> bool {
+    if line.contains("federation_passwords") {
+        return true;
+    }
     let mut rest = line;
     while let Some((before, after)) = rest.split_once('=') {
         let key = before.rsplit([',', '{', ' ', '\t']).find(|piece| !piece.is_empty()).unwrap_or_default();
@@ -962,6 +988,51 @@ fn check_fom_url_timeout(time: Duration) -> Result<(), SettingsError> {
         ));
     }
     Ok(())
+}
+
+/// The passwords of `[authorization.federation_passwords]` by federation execution: `Name = "password"`,
+/// `Name_file = "file"` (read now) or `Name_env = "VARIABLE"` (read now). The files and variables are read
+/// only when authorization is enabled; otherwise the names are kept with empty passwords, which the
+/// engine does not use.
+fn federation_passwords(
+    table: &BTreeMap<String, String>,
+    enabled: bool,
+) -> Result<BTreeMap<String, String>, SettingsError> {
+    let mut passwords = BTreeMap::new();
+    for (key, value) in table {
+        let setting = format!("authorization.federation_passwords.{key}");
+        let name = key.strip_suffix("_file").or_else(|| key.strip_suffix("_env")).unwrap_or(key);
+        if name.is_empty() {
+            return Err(invalid(setting, "name the federation execution before _file or _env"));
+        }
+        if passwords.insert(name.to_owned(), String::new()).is_some() {
+            return Err(invalid(
+                setting,
+                format!("the federation execution {name} has more than one password"),
+            ));
+        }
+        let password = if key.ends_with("_file") {
+            if enabled { password_from_file(Path::new(value)) } else { Ok(String::new()) }
+        } else if key.ends_with("_env") {
+            if enabled { password_from_env(value) } else { Ok(String::new()) }
+        } else {
+            Ok(value.clone())
+        };
+        let password = password.map_err(|error| relabel(error, &setting))?;
+        if enabled && password.is_empty() {
+            return Err(invalid(setting, "the password is empty"));
+        }
+        passwords.insert(name.to_owned(), password);
+    }
+    Ok(passwords)
+}
+
+/// An error of a password source, said of the setting that named it.
+fn relabel(error: SettingsError, setting: &str) -> SettingsError {
+    match error {
+        SettingsError::Invalid { message, .. } => invalid(setting, message),
+        other => other,
+    }
 }
 
 /// `name`: some text without control characters, at most [`MAX_SERVER_NAME`] characters.
@@ -1335,6 +1406,10 @@ impl fmt::Display for ServerSettings {
             writeln!(f, "# no password")?;
         } else {
             writeln!(f, "# password: set (not shown)")?;
+        }
+        if !authorization.federation_passwords.is_empty() {
+            let names: Vec<&str> = authorization.federation_passwords.keys().map(String::as_str).collect();
+            writeln!(f, "# federation_passwords: set for {} (not shown)", names.join(", "))?;
         }
         self.admin.write_rid(f)
     }
@@ -2204,5 +2279,54 @@ mod tests {
         assert_eq!(settings.provenance.source("log_level"), SettingSource::Default);
         // Provenance is not part of the comparison.
         assert_eq!(ServerSettings::from_toml("log_level = \"info\"").unwrap(), ServerSettings::default());
+    }
+
+    #[test]
+    fn federations_may_have_passwords_of_their_own() {
+        let file = TempFile::new("dinner.password", "dinner-secret\n");
+        let rid = TempFile::new(
+            "federation-passwords.toml",
+            &format!(
+                "[authorization]\nenabled = true\npassword = \"global-secret\"\n\
+                 [authorization.federation_passwords]\nLunch = \"lunch-secret\"\nDinner_file = {}\n",
+                quoted(&file.0.file_name().unwrap().to_string_lossy())
+            ),
+        );
+        let settings = ServerSettings::load(Some(&rid.0), Rid::default()).unwrap();
+        let passwords = &settings.engine.authorization.federation_passwords;
+        assert_eq!(passwords.get("Lunch").map(String::as_str), Some("lunch-secret"));
+        assert_eq!(passwords.get("Dinner").map(String::as_str), Some("dinner-secret"), "relative to the RID");
+        assert_eq!(settings.provenance.source("authorization.federation_passwords"), SettingSource::Rid);
+        let shown = settings.to_string();
+        let debug = format!("{settings:?}");
+        for secret in ["lunch-secret", "dinner-secret", "global-secret"] {
+            assert!(!shown.contains(secret) && !debug.contains(secret), "{shown}\n{debug}");
+        }
+        assert!(shown.contains("# federation_passwords: set for Dinner, Lunch (not shown)"), "{shown}");
+        assert_invalid(
+            "[authorization]\nenabled = true\npassword = \"x\"\n[authorization.federation_passwords]\nLunch_env = \"MICRORTI_UNSET_VARIABLE_FOR_TESTS\"",
+            "authorization.federation_passwords.Lunch_env",
+            "is not set",
+        );
+        assert_invalid(
+            "[authorization]\nenabled = true\npassword = \"x\"\n[authorization.federation_passwords]\nLunch = \"\"",
+            "authorization.federation_passwords.Lunch",
+            "empty",
+        );
+        assert_invalid(
+            "[authorization]\nenabled = true\npassword = \"x\"\n[authorization.federation_passwords]\nLunch = \"a\"\nLunch_file = \"b\"",
+            "authorization.federation_passwords.Lunch_file",
+            "",
+        );
+        // Without authorization the sources are not read.
+        let off =
+            ServerSettings::from_toml("[authorization.federation_passwords]\nLunch_file = \"/nonexistent\"")
+                .unwrap();
+        assert!(off.engine.authorization.federation_passwords.contains_key("Lunch"));
+        // A syntax error in the table never repeats a password.
+        match error_of("[authorization.federation_passwords]\nLunch = lunch-secret") {
+            SettingsError::Syntax { message, .. } => assert!(!message.contains("lunch-secret"), "{message}"),
+            other => panic!("{other:?}"),
+        }
     }
 }

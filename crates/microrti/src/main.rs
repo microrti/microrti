@@ -200,6 +200,7 @@ impl Options {
                 password: None,
                 password_env: self.password_env,
                 password_file: self.password_file,
+                federation_passwords: None,
             },
             admin: RidAdmin {
                 listen: self.admin_listen,
