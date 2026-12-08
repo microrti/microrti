@@ -547,20 +547,22 @@ fn objects_show_their_class_registrant_attributes_and_who_knows_them() {
 
     let view = inspect(&rti, |rti| rti.inspect_object("F", soda)).expect("the soda exists");
     assert_eq!(view.summary, objects[0]);
-    let attributes: Vec<(&str, Option<FederateHandle>, OwnershipView, Vec<FederateHandle>, &str, &str)> =
-        view.attributes
-            .iter()
-            .map(|attribute| {
-                (
-                    attribute.name.as_str(),
-                    attribute.owner,
-                    attribute.ownership,
-                    attribute.acquirers.clone(),
-                    attribute.transportation.as_str(),
-                    attribute.order.as_str(),
-                )
-            })
-            .collect();
+    // Name, owner, ownership, acquirers, transportation, order.
+    type Row<'a> = (&'a str, Option<FederateHandle>, OwnershipView, Vec<FederateHandle>, &'a str, &'a str);
+    let attributes: Vec<Row<'_>> = view
+        .attributes
+        .iter()
+        .map(|attribute| {
+            (
+                attribute.name.as_str(),
+                attribute.owner,
+                attribute.ownership,
+                attribute.acquirers.clone(),
+                attribute.transportation.as_str(),
+                attribute.order.as_str(),
+            )
+        })
+        .collect();
     let owner = Some(a.handle);
     assert_eq!(
         attributes,
@@ -817,7 +819,9 @@ fn declarations_show_publications_subscriptions_and_their_scope() {
 
     let user =
         inspect(&rti, |rti| rti.inspect_declarations("F", a.handle, DeclarationScope::User)).expect("A");
-    let rows: Vec<(&str, &str, bool, Option<SubscriptionMode>, &str, &str, Option<&str>)> = user
+    // Class, attribute, published, subscribed, order, transportation, update rate.
+    type Row<'a> = (&'a str, &'a str, bool, Option<SubscriptionMode>, &'a str, &'a str, Option<&'a str>);
+    let rows: Vec<Row<'_>> = user
         .object_classes
         .iter()
         .map(|row| {
