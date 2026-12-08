@@ -66,6 +66,13 @@ fn the_example_rid_documents_every_setting_with_its_default() {
         "fom_urls",
         "fom_url_timeout",
         "authorizer",
+        "name",
+        "allowed_origins",
+        "last_values",
+        "event_log_capacity",
+        "event_log_files_to_keep",
+        "event_log_max_file_size_mb",
+        "trace_directory",
     ] {
         let commented = format!("\n# {key} = ");
         assert!(spelled_out.contains(&commented), "the example lacks the default of {key}");
@@ -88,9 +95,44 @@ fn the_example_rid_documents_every_setting_with_its_default() {
         "\"tls\"",
         "\"ws\"",
         "\"wss\"",
+        "[admin]",
+        "listen = ",
+        "reader_token_file",
+        "reader_token_env",
+        "admin_token_file",
+        "admin_token_env",
+        "event_log_directory",
     ] {
         assert!(example.contains(key), "the example does not mention {key}");
     }
+}
+
+#[test]
+fn check_config_refuses_an_administration_listener_it_cannot_secure() {
+    // Other hosts can reach it, and nobody needs a token.
+    let output = microrti(&["check-config", "--admin-listen", "0.0.0.0:15170"]);
+    assert_eq!(output.status.code(), Some(2), "{}", stdout(&output));
+    assert!(stderr(&output).contains("invalid setting `admin.listen`"), "{}", stderr(&output));
+    assert!(stderr(&output).contains("needs a token"), "{}", stderr(&output));
+    // HTTPS without the certificate of the tls and wss listeners.
+    let output = microrti(&["check-config", "--admin-listen", "https://127.0.0.1:15170"]);
+    assert_eq!(output.status.code(), Some(2), "{}", stdout(&output));
+    assert!(stderr(&output).contains("needs a certificate"), "{}", stderr(&output));
+    // With a token and a certificate, both are accepted, and the token stays out of the output.
+    let token = TempFile::new("check-config-admin.token", "check-config-secret\n");
+    let output = microrti(&[
+        "check-config",
+        "--admin-listen",
+        "https://0.0.0.0:15170",
+        "--tls-self-signed",
+        "--admin-token-file",
+        &token.path_text(),
+    ]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let shown = stdout(&output);
+    assert!(shown.contains("[admin]\nlisten = \"https://0.0.0.0:15170\"\n"), "{shown}");
+    assert!(shown.contains(&format!("admin_token_file = \"{}\"", token.path_text())), "{shown}");
+    assert!(!shown.contains("check-config-secret"), "{shown}");
 }
 
 #[test]

@@ -8,6 +8,9 @@
 # this file. A key that the RTI does not know is an error, so that a misspelt setting is noticed.
 # Clause and table numbers refer to IEEE Std 1516.1-2025.
 
+# The name of this RTI, shown by the administration API (GET /v1/server) to tell RTIs apart.
+# name = "microrti"
+
 # Verbosity of the log (standard error): "error", "warn", "info", "debug" or "trace".
 # "info" reports listeners, sessions opened / closed / lost, federation executions created / destroyed,
 # federates joined / resigned (federate name and type), failed TLS handshakes (with the address of the
@@ -186,3 +189,41 @@ enabled = false
 # password = "change me"                      # in the RID itself
 # password_env = "MICRORTI_PASSWORD"          # in this environment variable of the RTI process
 # password_file = "/run/secrets/microrti"     # in this file (a line end at its end is not part of it)
+
+# The HTTP administration API: read the state of the server and act on it with microrti-cli or any HTTP
+# client, as JSON (docs/ADMIN-API.md; GET /v1/openapi.json describes every operation). It is off until
+# listen is set: no port is opened and nothing is recorded. It is not a federate: it never joins a
+# federation execution, and appears neither among the federates nor in the MOM.
+[admin]
+# Where it listens: "http://IP:PORT", "https://IP:PORT" (with the certificate of the tls and wss
+# listeners above) or a bare "IP:PORT" (http). The default port is 15170.
+# listen = "127.0.0.1:15170"
+#
+# Tokens. A request carries "Authorization: Bearer <token>". The reader token allows every GET and every
+# stream; the admin token allows everything, actions included (shutdown, log level...). Each comes from
+# a file (the white space around it is not part of it) or from an environment variable of the RTI
+# process; only visible ASCII characters. Without any token the listener must be on a loopback address
+# and every caller has the role admin: an address other hosts can reach needs a token. Tokens are never
+# logged nor shown.
+# reader_token_file = "reader.token"          # or reader_token_env = "MICRORTI_READER_TOKEN"
+# admin_token_file = "admin.token"            # or admin_token_env = "MICRORTI_ADMIN_TOKEN"
+#
+# Browser origins (scheme://host[:port]) allowed to call the API; a request with another Origin header is
+# refused. Requests without Origin (curl, microrti-cli) are not concerned.
+# allowed_origins = []
+#
+# Attribute values the last-value cache keeps (0: no cache).
+# last_values = 100000
+#
+# The event log: what happens on the server (sessions, federation executions, federates, failures,
+# administration actions), kept in memory, read with GET /v1/events and followed live with
+# GET /v1/events/stream. With event_log_directory, every event is also written as one JSON line to
+# events-<start time>-<n>.jsonl in that directory; a file larger than event_log_max_file_size_mb (MiB)
+# is closed and the next one started, and only the event_log_files_to_keep newest files are kept.
+# event_log_capacity = 10000
+# event_log_directory = "events"
+# event_log_files_to_keep = 10
+# event_log_max_file_size_mb = 100
+#
+# Where the traces of federates written to file go.
+# trace_directory = "traces"

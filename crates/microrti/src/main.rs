@@ -5,7 +5,9 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
-use microrti::{LogLevel, Rid, RidAuthorization, RidListener, RtiServer, ServerError, ServerSettings};
+use microrti::{
+    LogLevel, Rid, RidAdmin, RidAuthorization, RidListener, RtiServer, ServerError, ServerSettings,
+};
 use tracing::level_filters::LevelFilter;
 use tracing::{debug, info, trace, warn};
 use tracing_appender::non_blocking::{ErrorCounter, NonBlockingBuilder, WorkerGuard};
@@ -38,6 +40,8 @@ Examples:
   microrti --save-directory saves            federation saves kept in files, across restarts
   microrti --fom-urls none                   no FOM module named by URL is read: federates send the content
   microrti --fom-url-directory /srv/foms     FOM modules named by file: URL read from this directory only
+  microrti --admin-listen 127.0.0.1:15170    the HTTP administration API on the loopback interface
+  microrti --admin-listen https://0.0.0.0:15170 --tls-self-signed --admin-token-file admin.token
   microrti check-config microrti.toml        validate a RID and print the effective settings
 
 A federate reaches the RTI with the RTI address tcp://HOST:15164 (or tls://, ws://, wss://).";
@@ -149,6 +153,20 @@ struct Options {
     /// error, warn, info, debug or trace [default: info]; RUST_LOG, when set, selects per module
     #[arg(long, global = true, value_name = "LEVEL")]
     log_level: Option<String>,
+
+    /// Serve the HTTP administration API on this address: http://IP[:PORT], https://IP[:PORT] (with the
+    /// certificate of the tls and wss listeners) or a bare IP[:PORT]; the default port is 15170. Without a
+    /// token it must be a loopback address [default: off]
+    #[arg(long, global = true, value_name = "[http|https://]IP[:PORT]")]
+    admin_listen: Option<String>,
+
+    /// Take the token of the role admin of the administration API from this file
+    #[arg(long, global = true, value_name = "FILE")]
+    admin_token_file: Option<PathBuf>,
+
+    /// Take the token of the role reader (read-only) of the administration API from this file
+    #[arg(long, global = true, value_name = "FILE")]
+    admin_reader_token_file: Option<PathBuf>,
 }
 
 impl Options {
@@ -179,6 +197,12 @@ impl Options {
                 password: None,
                 password_env: self.password_env,
                 password_file: self.password_file,
+            },
+            admin: RidAdmin {
+                listen: self.admin_listen,
+                admin_token_file: self.admin_token_file,
+                reader_token_file: self.admin_reader_token_file,
+                ..RidAdmin::default()
             },
             ..Rid::default()
         }

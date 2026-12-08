@@ -7,6 +7,20 @@
 //! ([`RtiConfig`]) are part of the same file: every key the engine knows is accepted and handed to it.
 //!
 //! The file `microrti.example.toml` in this crate documents every setting.
+//!
+//! [`ServerSettings::provenance`] tells where each effective value came from (the default, the RID file,
+//! the environment or the command line); the `[admin]` table ([`AdminSettings`]) configures the HTTP
+//! administration API, off by default.
+
+mod admin;
+mod provenance;
+
+pub use admin::{
+    AdminListen, AdminSettings, AdminToken, DEFAULT_ADMIN_PORT, DEFAULT_EVENT_LOG_CAPACITY,
+    DEFAULT_EVENT_LOG_FILES_TO_KEEP, DEFAULT_EVENT_LOG_MAX_FILE_SIZE_MB, DEFAULT_LAST_VALUES,
+    DEFAULT_TRACE_DIRECTORY, MAX_EVENT_LOG_CAPACITY, MAX_LAST_VALUES, RidAdmin, TokenOrigin,
+};
+pub use provenance::{Provenance, SettingSource};
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -36,8 +50,16 @@ pub const MAX_MESSAGE_SIZE: usize = u32::MAX as usize;
 /// Default of `service_report_directory`, relative to the working directory.
 pub const DEFAULT_SERVICE_REPORT_DIRECTORY: &str = "microrti-service-reports";
 
+/// Default of `name`, the name of the server shown by the administration API.
+pub const DEFAULT_SERVER_NAME: &str = "microrti";
+
+/// Longest accepted `name`, in characters.
+pub const MAX_SERVER_NAME: usize = 128;
+
 /// The top-level RID keys that belong to the server; every other accepted key belongs to the engine.
-const SERVER_KEYS: [&str; 17] = [
+const SERVER_KEYS: [&str; 19] = [
+    "name",
+    "admin",
     "listener",
     "tls_certificate_chain",
     "tls_private_key",
@@ -61,8 +83,9 @@ const SERVER_KEYS: [&str; 17] = [
 const PASSWORD_SOURCE_KEYS: [&str; 2] = ["password_env", "password_file"];
 
 /// The keys of the server, in whichever table, that take a string; those of the engine are found in its
-/// settings.
-const SERVER_STRING_KEYS: [&str; 12] = [
+/// settings, those of `[admin]` in [`admin::ADMIN_STRING_KEYS`].
+const SERVER_STRING_KEYS: [&str; 13] = [
+    "name",
     "transport",
     "address",
     "tls_certificate_chain",
@@ -283,8 +306,13 @@ impl TlsSettings {
         !matches!(self, TlsSettings::None)
     }
 
-    /// Reads or generates the certificate and checks that it is usable PEM.
-    fn load(&self, listeners: &[ListenerSettings]) -> Result<Option<ServerTls>, SettingsError> {
+    /// Reads or generates the certificate and checks that it is usable PEM. A generated one is valid for
+    /// the addresses of the listeners and for `extra`, the address of the administration listener.
+    fn load(
+        &self,
+        listeners: &[ListenerSettings],
+        extra: Option<IpAddr>,
+    ) -> Result<Option<ServerTls>, SettingsError> {
         let read = |path: &Path| {
             std::fs::read(path)
                 .map_err(|error| SettingsError::Read { path: path.to_owned(), reason: error.to_string() })
@@ -297,7 +325,7 @@ impl TlsSettings {
                 private_key.display().to_string(),
             ),
             TlsSettings::Pem(tls) => (tls.clone(), "the PEM text".to_owned(), "the PEM text".to_owned()),
-            TlsSettings::SelfSigned => return self_signed(listeners).map(Some),
+            TlsSettings::SelfSigned => return self_signed(listeners, extra).map(Some),
         };
         let mut reader: &[u8] = &tls.certificate_chain_pem;
         let certificates = rustls_pemfile::certs(&mut reader)
@@ -333,12 +361,12 @@ impl TlsSettings {
 
 /// Generates the ephemeral certificate of [`TlsSettings::SelfSigned`], valid for the local host and for
 /// the specific addresses of the listeners.
-fn self_signed(listeners: &[ListenerSettings]) -> Result<ServerTls, SettingsError> {
+fn self_signed(listeners: &[ListenerSettings], extra: Option<IpAddr>) -> Result<ServerTls, SettingsError> {
     let mut names: BTreeSet<String> =
         ["localhost", "127.0.0.1", "::1"].into_iter().map(str::to_owned).collect();
-    for listener in listeners {
-        if !listener.address.ip().is_unspecified() {
-            names.insert(listener.address.ip().to_string());
+    for ip in listeners.iter().map(|listener| listener.address.ip()).chain(extra) {
+        if !ip.is_unspecified() {
+            names.insert(ip.to_string());
         }
     }
     let names: Vec<String> = names.into_iter().collect();
@@ -448,6 +476,10 @@ pub struct Rid {
     /// applied to them.
     #[serde(skip)]
     pub engine: RtiConfig,
+    /// The name of the server, shown by the administration API.
+    pub name: Option<String>,
+    /// The `[admin]` table: the HTTP administration API.
+    pub admin: RidAdmin,
 }
 
 impl Rid {
@@ -480,6 +512,7 @@ impl Rid {
             }
             anchor(&mut rid.fom_url_root_certificates);
             anchor(&mut rid.authorization.password_file);
+            rid.admin.anchor(directory);
         }
         Ok(rid)
     }
@@ -536,6 +569,8 @@ impl Rid {
         take(&mut self.fom_url_timeout, overrides.fom_url_timeout);
         take(&mut self.fom_url_root_certificates, overrides.fom_url_root_certificates);
         take(&mut self.log_level, overrides.log_level);
+        take(&mut self.name, overrides.name);
+        self.admin.merge(overrides.admin);
         let replace_password = overrides.authorization.has_password_source();
         take(&mut self.authorization.enabled, overrides.authorization.enabled);
         take(&mut self.authorization.authorizer, overrides.authorization.authorizer);
@@ -546,8 +581,72 @@ impl Rid {
         }
     }
 
-    /// Fills in the defaults, fetches the password and validates: the effective settings.
+    /// The keys this RID sets, by their RID name, with `true` for a secret it takes from the environment.
+    /// `fom_urls` and `fom_url_directory`, and the three sources of the password, are each reported as the
+    /// setting they give.
+    fn present_keys(&self) -> Vec<(&'static str, bool)> {
+        let mut keys = Vec::new();
+        let mut note = |key: &'static str, present: bool| {
+            if present {
+                keys.push((key, false));
+            }
+        };
+        note("name", self.name.is_some());
+        note("listener", self.listeners.is_some());
+        note("tls_certificate_chain", self.tls_certificate_chain.is_some());
+        note("tls_private_key", self.tls_private_key.is_some());
+        note("tls_self_signed", self.tls_self_signed.is_some());
+        note("rti_timeout_heart", self.rti_timeout_heart.is_some());
+        note("rti_timeout_purge", self.rti_timeout_purge.is_some());
+        note("max_message_size", self.max_message_size.is_some());
+        note("tick_period_ms", self.tick_period_ms.is_some());
+        note("service_report_directory", self.service_report_directory.is_some());
+        note("save_directory", self.save_directory.is_some());
+        note("fom_urls", self.fom_urls.is_some());
+        note("fom_url_directory", self.fom_url_directory.is_some());
+        note("fom_url_timeout", self.fom_url_timeout.is_some());
+        note("fom_url_root_certificates", self.fom_url_root_certificates.is_some());
+        note("log_level", self.log_level.is_some());
+        note("authorization.enabled", self.authorization.enabled.is_some());
+        note("authorization.authorizer", self.authorization.authorizer.is_some());
+        if self.authorization.has_password_source() {
+            keys.push(("authorization.password", self.authorization.password_env.is_some()));
+        }
+        self.admin.present_keys(&mut keys);
+        keys
+    }
+
+    /// Fills in the defaults, fetches the password and validates: the effective settings. Every setting
+    /// this RID gives has the source [`SettingSource::Rid`] (or [`SettingSource::Environment`] for a secret
+    /// read from the environment).
     pub fn resolve(self) -> Result<ServerSettings, SettingsError> {
+        self.resolve_from(None, &BTreeSet::new())
+    }
+
+    /// [`Rid::resolve`] for a RID read from `file`, where the keys in `overridden` came from the overrides.
+    fn resolve_from(
+        self,
+        file: Option<&Path>,
+        overridden: &BTreeSet<&'static str>,
+    ) -> Result<ServerSettings, SettingsError> {
+        let mut provenance = Provenance::default();
+        provenance.set_rid_file(file.map(Path::to_path_buf));
+        for (key, from_environment) in self.present_keys() {
+            let source = if from_environment {
+                SettingSource::Environment
+            } else if overridden.contains(key) {
+                SettingSource::CommandLine
+            } else {
+                SettingSource::Rid
+            };
+            provenance.set(key, source);
+        }
+        let mut settings = self.resolve_values()?;
+        settings.provenance = provenance;
+        Ok(settings)
+    }
+
+    fn resolve_values(self) -> Result<ServerSettings, SettingsError> {
         let tls = match (self.tls_certificate_chain, self.tls_private_key, self.tls_self_signed == Some(true))
         {
             (None, None, false) => TlsSettings::None,
@@ -668,6 +767,12 @@ impl Rid {
                 None => LogLevel::default(),
             },
             engine,
+            name: match self.name {
+                Some(name) => server_name(name)?,
+                None => DEFAULT_SERVER_NAME.to_owned(),
+            },
+            admin: self.admin.resolve()?,
+            provenance: Provenance::default(),
         };
         settings.validate()?;
         Ok(settings)
@@ -746,7 +851,8 @@ fn unquoted_string_hint(text: &str, error: &toml::de::Error) -> Option<String> {
     if value.is_empty() || value.contains(['"', '\'']) || value.starts_with('{') {
         return None;
     }
-    let mut string_keys: BTreeSet<String> = SERVER_STRING_KEYS.into_iter().map(str::to_owned).collect();
+    let mut string_keys: BTreeSet<String> =
+        SERVER_STRING_KEYS.into_iter().chain(admin::ADMIN_STRING_KEYS).map(str::to_owned).collect();
     if let Ok(engine) = toml::Table::try_from(RtiConfig::default()) {
         collect_string_keys(&engine, &mut string_keys);
     }
@@ -780,6 +886,16 @@ fn check_keys(table: &toml::Table) -> Result<(), SettingsError> {
         if !known.contains(key.as_str()) {
             let list: Vec<&str> = known.iter().copied().filter(|key| !key.starts_with("RTI_")).collect();
             return Err(invalid(key, format!("unknown setting (known: {})", list.join(", "))));
+        }
+    }
+    if let Some(toml::Value::Table(admin)) = table.get("admin") {
+        for key in admin.keys() {
+            if !admin::ADMIN_KEYS.contains(&key.as_str()) {
+                return Err(invalid(
+                    format!("admin.{key}"),
+                    format!("unknown setting (known: {})", admin::ADMIN_KEYS.join(", ")),
+                ));
+            }
         }
     }
     if let Some(toml::Value::Table(authorization)) = table.get("authorization") {
@@ -846,6 +962,21 @@ fn check_fom_url_timeout(time: Duration) -> Result<(), SettingsError> {
         ));
     }
     Ok(())
+}
+
+/// `name`: some text without control characters, at most [`MAX_SERVER_NAME`] characters.
+fn server_name(name: String) -> Result<String, SettingsError> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err(invalid("name", "the name is empty: leave the key out for the default \"microrti\""));
+    }
+    if trimmed.chars().count() > MAX_SERVER_NAME || trimmed.chars().any(char::is_control) {
+        return Err(invalid(
+            "name",
+            format!("give at most {MAX_SERVER_NAME} characters, without control characters"),
+        ));
+    }
+    Ok(trimmed.to_owned())
 }
 
 fn password_from_env(variable: &str) -> Result<String, SettingsError> {
@@ -918,6 +1049,12 @@ pub struct ServerSettings {
     pub log_level: LogLevel,
     /// The settings of the engine, authorization included, with the password already fetched.
     pub engine: RtiConfig,
+    /// The name of the server, shown by the administration API. Default `microrti`.
+    pub name: String,
+    /// The HTTP administration API. Default: off ([`AdminSettings::listen`] is `None`): no port is opened.
+    pub admin: AdminSettings,
+    /// Where each value came from. Not a setting: it takes no part in the comparison of settings.
+    pub provenance: Provenance,
 }
 
 impl Default for ServerSettings {
@@ -936,6 +1073,9 @@ impl Default for ServerSettings {
             fom_url_root_certificates: None,
             log_level: LogLevel::default(),
             engine: RtiConfig::default(),
+            name: DEFAULT_SERVER_NAME.to_owned(),
+            admin: AdminSettings::default(),
+            provenance: Provenance::default(),
         }
     }
 }
@@ -947,13 +1087,18 @@ impl ServerSettings {
     }
 
     /// The settings of an optional RID file with `overrides` (for example the command line) laid over it.
+    ///
+    /// [`ServerSettings::provenance`] tells which value came from the file and which from the overrides,
+    /// which it reports as [`SettingSource::CommandLine`].
     pub fn load(file: Option<&Path>, overrides: Rid) -> Result<ServerSettings, SettingsError> {
         let mut rid = match file {
             Some(file) => Rid::from_file(file)?,
             None => Rid::default(),
         };
+        let overridden: BTreeSet<&'static str> =
+            overrides.present_keys().into_iter().map(|(key, _)| key).collect();
         rid.merge(overrides);
-        rid.resolve()
+        rid.resolve_from(file, &overridden)
     }
 
     /// Default settings with one listener per given transport, each on the loopback interface with a
@@ -981,6 +1126,7 @@ impl ServerSettings {
             return Err(invalid("save_directory", format!("{} is not a directory", directory.display())));
         }
         self.fom_url_reader()?;
+        self.admin.validate(self.tls.is_configured(), &self.listeners)?;
         self.fedpro_config().map(|_| ())
     }
 
@@ -1042,6 +1188,12 @@ impl ServerSettings {
 
     /// The settings of the Federate Protocol server, validated.
     pub(crate) fn fedpro_config(&self) -> Result<ServerConfig, SettingsError> {
+        self.fedpro_config_and_tls().map(|(config, _)| config)
+    }
+
+    /// [`ServerSettings::fedpro_config`] and the certificate it gives the `tls` and `wss` listeners, read or
+    /// generated once, which an `https` administration listener uses as well.
+    pub(crate) fn fedpro_config_and_tls(&self) -> Result<(ServerConfig, Option<ServerTls>), SettingsError> {
         if self.listeners.is_empty() {
             return Err(invalid("listener", "the RTI needs at least one listener"));
         }
@@ -1090,7 +1242,8 @@ impl ServerSettings {
         }
         self.engine.validate().map_err(|error| invalid("authorization", error.to_string()))?;
 
-        let tls = self.tls.load(&self.listeners)?;
+        let admin_ip = self.admin.listen.map(|listen| listen.address.ip());
+        let tls = self.tls.load(&self.listeners, admin_ip)?;
         let listeners = self
             .listeners
             .iter()
@@ -1104,17 +1257,18 @@ impl ServerSettings {
         config.rti_timeout_heart = self.rti_timeout_heart;
         config.rti_timeout_purge = self.rti_timeout_purge;
         config.max_message_size = self.max_message_size;
-        Ok(config)
+        Ok((config, tls))
     }
 }
 
-fn quoted(text: &str) -> String {
+pub(crate) fn quoted(text: &str) -> String {
     toml::Value::String(text.to_owned()).to_string()
 }
 
 /// The effective settings in the syntax of the RID. The password is never shown.
 impl fmt::Display for ServerSettings {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(f, "name = {}", quoted(&self.name))?;
         writeln!(f, "log_level = {}", quoted(self.log_level.as_str()))?;
         writeln!(f, "tick_period_ms = {}", self.tick_period.as_millis())?;
         let reports = self.service_report_directory.display().to_string();
@@ -1178,10 +1332,11 @@ impl fmt::Display for ServerSettings {
         writeln!(f, "enabled = {}", authorization.enabled)?;
         writeln!(f, "authorizer = {}", quoted(&authorization.authorizer))?;
         if authorization.password.is_empty() {
-            writeln!(f, "# no password")
+            writeln!(f, "# no password")?;
         } else {
-            writeln!(f, "# password: set (not shown)")
+            writeln!(f, "# password: set (not shown)")?;
         }
+        self.admin.write_rid(f)
     }
 }
 
@@ -1826,5 +1981,228 @@ mod tests {
         assert!(config.listeners.iter().all(|listener| listener.kind.is_secure() == listener.tls.is_some()));
         assert_eq!(ServerSettings::loopback(&[TransportKind::Tcp]).tls, TlsSettings::None);
         assert_eq!(ListenerSettings::loopback(TransportKind::Tcp).to_string(), "tcp://127.0.0.1:0");
+    }
+
+    #[test]
+    fn the_administration_api_is_off_by_default_and_the_name_is_microrti() {
+        let settings = ServerSettings::from_toml("").unwrap();
+        assert_eq!(settings.name, "microrti");
+        assert_eq!(settings.admin, AdminSettings::default());
+        assert_eq!(settings.admin.listen, None, "no port is opened without [admin]");
+        assert_eq!(settings.admin.event_log_capacity, 10_000);
+        assert_eq!(settings.admin.last_values, 100_000);
+        assert_eq!(settings.admin.event_log_files_to_keep, 10);
+        assert_eq!(settings.admin.event_log_max_file_size_mb, 100);
+        assert_eq!(settings.admin.trace_directory, PathBuf::from("traces"));
+        assert_eq!(ServerSettings::loopback(&[TransportKind::Tcp]).admin.listen, None);
+    }
+
+    #[test]
+    fn the_admin_table_is_read() {
+        let reader = TempFile::new("reader.token", "  reader-secret-1\n");
+        let admin = TempFile::new("admin.token", "admin-secret-2\r\n");
+        let text = format!(
+            "name = \"Lunch RTI\"\n[admin]\nlisten = \"http://127.0.0.1:0\"\nreader_token_file = {}\n\
+             admin_token_file = {}\nallowed_origins = [\"https://console.example:8443\"]\nlast_values = 0\n\
+             event_log_capacity = 5\nevent_log_directory = \"/var/log/microrti\"\nevent_log_files_to_keep = 3\n\
+             event_log_max_file_size_mb = 2\ntrace_directory = \"/var/trace\"\n",
+            quoted(&reader.0.display().to_string()),
+            quoted(&admin.0.display().to_string()),
+        );
+        let settings = ServerSettings::from_toml(&text).unwrap();
+        assert_eq!(settings.name, "Lunch RTI");
+        let admin_settings = &settings.admin;
+        assert_eq!(admin_settings.listen, Some(AdminListen::parse("127.0.0.1:0").unwrap()));
+        assert_eq!(admin_settings.reader_token.as_ref().map(AdminToken::secret), Some("reader-secret-1"));
+        assert_eq!(admin_settings.admin_token.as_ref().map(AdminToken::secret), Some("admin-secret-2"));
+        assert_eq!(
+            admin_settings.reader_token.as_ref().unwrap().origin(),
+            &TokenOrigin::File(reader.0.clone())
+        );
+        assert_eq!(admin_settings.allowed_origins, ["https://console.example:8443"]);
+        assert_eq!(admin_settings.last_values, 0);
+        assert_eq!(admin_settings.event_log_capacity, 5);
+        assert_eq!(admin_settings.event_log_directory, Some(PathBuf::from("/var/log/microrti")));
+        assert_eq!(admin_settings.event_log_files_to_keep, 3);
+        assert_eq!(admin_settings.event_log_max_file_size_mb, 2);
+        assert_eq!(admin_settings.trace_directory, PathBuf::from("/var/trace"));
+        // The tokens are never shown, only where they come from.
+        let shown = settings.to_string();
+        let debug = format!("{settings:?}");
+        for secret in ["reader-secret-1", "admin-secret-2"] {
+            assert!(!shown.contains(secret) && !debug.contains(secret), "{shown}\n{debug}");
+        }
+        assert!(
+            shown.contains("\n[admin]\nlisten = \"http://127.0.0.1:0\"\nreader_token_file = "),
+            "{shown}"
+        );
+        // The printed settings are a RID with the same meaning, tokens read again from their files.
+        assert_eq!(ServerSettings::from_toml(&shown).unwrap(), settings);
+        // An empty directory means no event files.
+        let none = ServerSettings::from_toml("[admin]\nevent_log_directory = \"\"").unwrap();
+        assert_eq!(none.admin.event_log_directory, None);
+        // Without a listener, the token sources are not read at all.
+        let unread = ServerSettings::from_toml("[admin]\nadmin_token_file = \"/nonexistent/token\"").unwrap();
+        assert_eq!(unread.admin.admin_token, None);
+    }
+
+    #[test]
+    fn the_admin_listener_address_forms() {
+        let parse = |text: &str| AdminListen::parse(text).map(|listen| listen.url());
+        assert_eq!(parse("127.0.0.1:15170").unwrap(), "http://127.0.0.1:15170");
+        assert_eq!(parse("http://127.0.0.1").unwrap(), "http://127.0.0.1:15170");
+        assert_eq!(parse("HTTPS://0.0.0.0:8443/").unwrap(), "https://0.0.0.0:8443");
+        assert_eq!(parse("https://[::1]").unwrap(), "https://[::1]:15170");
+        assert_eq!(parse("[::1]:9").unwrap(), "http://[::1]:9");
+        assert_eq!(parse("::1").unwrap(), "http://[::1]:15170");
+        assert_eq!(parse("localhost:0").unwrap(), "http://127.0.0.1:0");
+        assert_eq!(AdminListen::parse("https://[::1]:1").unwrap().transport(), "admin-tls");
+        assert_eq!(AdminListen::loopback().transport(), "admin");
+        for wrong in ["ftp://127.0.0.1", "rti.example:15170", "127.0.0.1:99999", ""] {
+            match AdminListen::parse(wrong) {
+                Err(SettingsError::Invalid { key, .. }) => assert_eq!(key, "admin.listen", "{wrong}"),
+                other => panic!("{wrong}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_admin_settings_are_explained() {
+        let token = TempFile::new("token", "secret-token");
+        let token_text = quoted(&token.0.display().to_string());
+        assert_invalid("[admin]\nlisen = \"127.0.0.1\"", "admin.lisen", "unknown setting (known: listen");
+        assert_invalid("[admin]\nlisten = \"0.0.0.0:15170\"", "admin.listen", "needs a token");
+        assert_invalid("[admin]\nlisten = \"192.0.2.1:15170\"", "admin.listen", "needs a token");
+        assert_invalid("[admin]\nlisten = \"https://127.0.0.1:0\"", "admin.listen", "needs a certificate");
+        assert_invalid(
+            "[admin]\nlisten = \"127.0.0.1:4000\"\n[[listener]]\ntransport = \"tcp\"\naddress = \"127.0.0.1:4000\"",
+            "admin.listen",
+            "Federate Protocol listener",
+        );
+        assert_invalid(
+            &format!(
+                "[admin]\nlisten = \"127.0.0.1:0\"\nreader_token_file = {token_text}\nadmin_token_file = {token_text}"
+            ),
+            "admin.reader_token_file",
+            "the same",
+        );
+        assert_invalid(
+            &format!(
+                "[admin]\nlisten = \"127.0.0.1:0\"\nadmin_token_file = {token_text}\nadmin_token_env = \"X\""
+            ),
+            "admin.admin_token_file",
+            "more than once",
+        );
+        assert_invalid(
+            "[admin]\nlisten = \"127.0.0.1:0\"\nadmin_token_env = \"MICRORTI_UNSET_VARIABLE_FOR_TESTS\"",
+            "admin.admin_token_file",
+            "is not set",
+        );
+        let empty = TempFile::new("empty-token", "\n");
+        assert_invalid(
+            &format!(
+                "[admin]\nlisten = \"127.0.0.1:0\"\nreader_token_file = {}",
+                quoted(&empty.0.display().to_string())
+            ),
+            "admin.reader_token_file",
+            "holds no token",
+        );
+        let spaced = TempFile::new("spaced-token", "two words");
+        assert_invalid(
+            &format!(
+                "[admin]\nlisten = \"127.0.0.1:0\"\nreader_token_file = {}",
+                quoted(&spaced.0.display().to_string())
+            ),
+            "admin.reader_token_file",
+            "visible ASCII",
+        );
+        assert_invalid("[admin]\nallowed_origins = [\"*\"]", "admin.allowed_origins", "not an origin");
+        assert_invalid(
+            "[admin]\nallowed_origins = [\"https://a.example/path\"]",
+            "admin.allowed_origins",
+            "without a path",
+        );
+        assert_invalid("[admin]\nevent_log_capacity = 1000001", "admin.event_log_capacity", "out of range");
+        assert_invalid(
+            "[admin]\nevent_log_files_to_keep = 0",
+            "admin.event_log_files_to_keep",
+            "at least one",
+        );
+        assert_invalid(
+            "[admin]\nevent_log_max_file_size_mb = 0",
+            "admin.event_log_max_file_size_mb",
+            "out of range",
+        );
+        assert_invalid("[admin]\ntrace_directory = \"\"", "admin.trace_directory", "empty");
+        let file = TempFile::new("events-not-a-directory", "");
+        assert_invalid(
+            &format!("[admin]\nevent_log_directory = {}", quoted(&file.0.display().to_string())),
+            "admin.event_log_directory",
+            "not a directory",
+        );
+        assert_invalid("name = \"  \"", "name", "empty");
+        assert_invalid(&format!("name = \"{}\"", "x".repeat(129)), "name", "at most 128");
+        // A token makes a listener other hosts reach acceptable; https with a certificate too.
+        let open = format!(
+            "tls_self_signed = true\n[admin]\nlisten = \"https://0.0.0.0:0\"\nadmin_token_file = {token_text}"
+        );
+        let settings = ServerSettings::from_toml(&open).unwrap();
+        assert!(settings.admin.listen.unwrap().https);
+        let (_, tls) = settings.fedpro_config_and_tls().unwrap();
+        assert!(tls.is_some(), "the https listener has the certificate of the tls listeners");
+        // A string written without quotes in [admin] gets the hint.
+        match error_of("[admin]\nlisten = 127.0.0.1") {
+            SettingsError::Syntax { message, .. } => {
+                assert!(message.contains("hint: `listen` takes a string"), "{message}")
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_provenance_of_every_setting_is_kept() {
+        let token = TempFile::new("provenance-token", "the-token");
+        let rid = TempFile::new(
+            "provenance.toml",
+            &format!(
+                "log_level = \"warn\"\nrti_timeout_heart = 20\n[authorization]\nenabled = true\npassword = \"p\"\n\
+                 [admin]\nlisten = \"127.0.0.1:0\"\nadmin_token_file = {}\n",
+                quoted(&token.0.display().to_string())
+            ),
+        );
+        let overrides = Rid {
+            rti_timeout_heart: Some(30.0),
+            admin: RidAdmin { event_log_capacity: Some(7), ..RidAdmin::default() },
+            ..Rid::default()
+        };
+        let settings = ServerSettings::load(Some(&rid.0), overrides).unwrap();
+        let provenance = &settings.provenance;
+        assert_eq!(provenance.rid_file(), Some(rid.0.as_path()));
+        assert_eq!(provenance.source("log_level"), SettingSource::Rid);
+        assert_eq!(provenance.source("rti_timeout_heart"), SettingSource::CommandLine);
+        assert_eq!(provenance.source("rti_timeout_purge"), SettingSource::Default);
+        assert_eq!(provenance.source("authorization.enabled"), SettingSource::Rid);
+        assert_eq!(provenance.source("authorization.password"), SettingSource::Rid);
+        assert_eq!(provenance.source("admin.listen"), SettingSource::Rid);
+        assert_eq!(provenance.source("admin.admin_token"), SettingSource::Rid);
+        assert_eq!(provenance.source("admin.event_log_capacity"), SettingSource::CommandLine);
+        assert_eq!(provenance.source("admin.reader_token"), SettingSource::Default);
+        // A secret taken from the environment has the environment as its source.
+        let from_environment = Rid {
+            authorization: RidAuthorization {
+                password_env: Some("UNUSED".to_owned()),
+                ..RidAuthorization::default()
+            },
+            ..Rid::default()
+        };
+        let settings = ServerSettings::load(None, from_environment).unwrap();
+        assert_eq!(settings.provenance.source("authorization.password"), SettingSource::Environment);
+        assert_eq!(settings.provenance.rid_file(), None);
+        // A RID text given in code.
+        let settings = ServerSettings::from_toml("name = \"x\"").unwrap();
+        assert_eq!(settings.provenance.source("name"), SettingSource::Rid);
+        assert_eq!(settings.provenance.source("log_level"), SettingSource::Default);
+        // Provenance is not part of the comparison.
+        assert_eq!(ServerSettings::from_toml("log_level = \"info\"").unwrap(), ServerSettings::default());
     }
 }
