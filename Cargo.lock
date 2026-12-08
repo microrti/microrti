@@ -845,6 +845,7 @@ dependencies = [
  "microrti-client",
  "microrti-encoding",
  "microrti-fom",
+ "rcgen",
  "rustls",
  "serde",
  "serde_json",
