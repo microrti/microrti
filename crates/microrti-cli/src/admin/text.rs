@@ -1,0 +1,254 @@
+//! The text output: aligned tables for lists, `key: value` blocks for records, and attribute or
+//! parameter values decoded.
+
+use microrti_encoding::fom::Value;
+
+use super::json::Node;
+
+/// A column of a table: its header and the path of keys to the value in each item.
+#[derive(Clone, Copy, Debug)]
+pub struct Column {
+    /// The header, in capitals by convention.
+    pub header: &'static str,
+    /// The keys that lead from an item to the value.
+    pub path: &'static [&'static str],
+}
+
+/// A column whose value sits at `path`.
+pub const fn column(header: &'static str, path: &'static [&'static str]) -> Column {
+    Column { header, path }
+}
+
+/// Whether `node` is a value of the API: an object with `raw` (hex octets), `decoded` and `error`.
+pub fn is_value(node: &Node) -> bool {
+    node.get("raw").is_some_and(|raw| raw.as_str().is_some()) && node.get("decoded").is_some()
+}
+
+/// A value of the API as text: decoded when the server could decode it, in the notation of the FOM
+/// codec (`"text"`, `Cola(101)`, `{EntreeOk: true, ...}`); otherwise the octets and the reason.
+pub fn value_text(value: &Node) -> String {
+    let decoded = value.field("decoded");
+    if !decoded.is_null() {
+        return match serde_json::from_str::<Value>(&decoded.to_json()) {
+            Ok(value) => value.to_string(),
+            Err(_) => decoded.to_json(),
+        };
+    }
+    let raw = value.field("raw").as_str().unwrap_or_default();
+    match value.field("error").as_str() {
+        Some(error) => format!("0x{raw} ({error})"),
+        None => format!("0x{raw}"),
+    }
+}
+
+/// A value in a table cell or after `key: `: on one line, `-` for `null` and for empty arrays.
+pub fn cell(node: &Node) -> String {
+    match node {
+        Node::Null => "-".into(),
+        Node::Array(items) if items.is_empty() => "-".into(),
+        Node::Array(items) => items.iter().map(cell).collect::<Vec<_>>().join(", "),
+        Node::Object(_) if is_value(node) => value_text(node),
+        Node::Object(entries) => {
+            if let (Some(name), Some(handle)) = (node.get("name"), node.get("handle"))
+                && name.is_scalar()
+                && handle.is_scalar()
+            {
+                return format!("{} ({})", cell(name), cell(handle));
+            }
+            if entries.is_empty() {
+                return "-".into();
+            }
+            entries.iter().map(|(key, value)| format!("{key}={}", cell(value))).collect::<Vec<_>>().join(" ")
+        }
+        scalar => scalar.to_string(),
+    }
+}
+
+/// An aligned table: a header line, then one line per item. Columns are separated by two spaces; the
+/// last one is not padded.
+pub fn table(columns: &[Column], items: &[Node]) -> Vec<String> {
+    let rows: Vec<Vec<String>> =
+        std::iter::once(columns.iter().map(|column| column.header.to_owned()).collect())
+            .chain(items.iter().map(|item| columns.iter().map(|column| cell(item.at(column.path))).collect()))
+            .collect();
+    align(&rows)
+}
+
+/// Rows of cells, aligned.
+pub fn align(rows: &[Vec<String>]) -> Vec<String> {
+    let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
+    let widths: Vec<usize> = (0..columns)
+        .map(|index| {
+            rows.iter().filter_map(|row| row.get(index)).map(|text| text.chars().count()).max().unwrap_or(0)
+        })
+        .collect();
+    rows.iter()
+        .map(|row| {
+            let mut line = String::new();
+            for (index, text) in row.iter().enumerate() {
+                if index + 1 == row.len() {
+                    line.push_str(text);
+                } else {
+                    let padding = widths[index] - text.chars().count();
+                    line.push_str(text);
+                    line.push_str(&" ".repeat(padding + 2));
+                }
+            }
+            line
+        })
+        .collect()
+}
+
+/// A record as `key: value` lines, in the order of the server. Nested objects are indented blocks;
+/// arrays of objects are indented tables with a column per key.
+pub fn record(node: &Node) -> Vec<String> {
+    let mut lines = Vec::new();
+    record_into(node, 0, &mut lines);
+    lines
+}
+
+fn record_into(node: &Node, indent: usize, lines: &mut Vec<String>) {
+    let pad = " ".repeat(indent);
+    let Some(entries) = node.as_object() else {
+        lines.push(format!("{pad}{}", cell(node)));
+        return;
+    };
+    for (key, value) in entries {
+        match value {
+            Node::Object(inner) if !inner.is_empty() && !inline(value) => {
+                lines.push(format!("{pad}{key}:"));
+                record_into(value, indent + 2, lines);
+            }
+            Node::Array(items)
+                if items
+                    .iter()
+                    .any(|item| item.as_object().is_some_and(|o| !o.is_empty()) && !inline(item)) =>
+            {
+                lines.push(format!("{pad}{key}:"));
+                let rows = generic_table(items);
+                lines.extend(rows.into_iter().map(|row| format!("{pad}  {row}")));
+            }
+            _ => lines.push(format!("{pad}{key}: {}", cell(value))),
+        }
+    }
+}
+
+/// Whether an object reads well on one line: a value, or a `{handle, name}` reference.
+fn inline(node: &Node) -> bool {
+    is_value(node)
+        || node.as_object().is_some_and(|entries| {
+            entries.len() <= 3
+                && node.get("name").is_some_and(Node::is_scalar)
+                && node.get("handle").is_some_and(Node::is_scalar)
+        })
+}
+
+/// A table of objects with a column per key, in the order the keys first appear.
+pub fn generic_table(items: &[Node]) -> Vec<String> {
+    let mut keys: Vec<&str> = Vec::new();
+    for item in items {
+        for (key, _) in item.as_object().unwrap_or_default() {
+            if !keys.contains(&key.as_str()) {
+                keys.push(key);
+            }
+        }
+    }
+    let header = keys.iter().map(|key| key.to_ascii_uppercase()).collect();
+    let rows: Vec<Vec<String>> = std::iter::once(header)
+        .chain(items.iter().map(|item| keys.iter().map(|key| cell(item.field(key))).collect()))
+        .collect();
+    align(&rows)
+}
+
+/// Octets given in hex as text: quoted when they are printable UTF-8, `0x...` otherwise, nothing when
+/// empty.
+pub fn tag_text(hex: &str) -> Option<String> {
+    if hex.is_empty() {
+        return None;
+    }
+    let octets: Option<Vec<u8>> = (0..hex.len())
+        .step_by(2)
+        .map(|index| hex.get(index..index + 2).and_then(|pair| u8::from_str_radix(pair, 16).ok()))
+        .collect();
+    match octets.and_then(|octets| String::from_utf8(octets).ok()) {
+        Some(text) if !text.chars().any(char::is_control) => Some(format!("{text:?}")),
+        _ => Some(format!("0x{hex}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn node(text: &str) -> Node {
+        Node::parse(text).unwrap()
+    }
+
+    #[test]
+    fn values_are_shown_decoded_or_as_octets_with_the_reason() {
+        let soda = node(r#"{"raw":"0065","decoded":{"$enum":{"name":"Cola","value":101}},"error":null}"#);
+        assert_eq!(value_text(&soda), "Cola(101)");
+        let record = node(r#"{"raw":"01","decoded":{"EntreeOk":true,"Veggy1Ok":false},"error":null}"#);
+        assert_eq!(value_text(&record), "{EntreeOk: true, Veggy1Ok: false}");
+        let text = node(r#"{"raw":"00","decoded":"lunch is ready","error":null}"#);
+        assert_eq!(value_text(&text), "\"lunch is ready\"");
+        let raw = node(r#"{"raw":"0a0b","decoded":null,"error":"2 octets left over"}"#);
+        assert_eq!(value_text(&raw), "0x0a0b (2 octets left over)");
+        assert_eq!(cell(&raw), "0x0a0b (2 octets left over)");
+    }
+
+    #[test]
+    fn cells_are_one_line() {
+        assert_eq!(cell(&Node::Null), "-");
+        assert_eq!(cell(&node("[]")), "-");
+        assert_eq!(cell(&node("[1,2]")), "1, 2");
+        assert_eq!(cell(&node(r#"{"handle":2,"name":"Waiter"}"#)), "Waiter (2)");
+        assert_eq!(cell(&node(r#"{"kind":"tar","time":12}"#)), "kind=tar time=12");
+        assert_eq!(cell(&node(r#""text""#)), "text");
+    }
+
+    #[test]
+    fn tables_are_aligned() {
+        let items =
+            [node(r#"{"name":"Restaurant","federates":3}"#), node(r#"{"name":"Chat","federates":12}"#)];
+        let lines = table(&[column("NAME", &["name"]), column("FEDERATES", &["federates"])], &items);
+        assert_eq!(lines, ["NAME        FEDERATES", "Restaurant  3", "Chat        12"]);
+    }
+
+    #[test]
+    fn records_keep_the_order_and_indent_what_nests() {
+        let server = node(
+            r#"{"name":"microrti","version":"0.6.0","commit":null,
+                "listeners":[{"transport":"tcp","endpoint":"tcp://127.0.0.1:15164"},
+                             {"transport":"admin","endpoint":"http://127.0.0.1:15170"}],
+                "counts":{"sessions":3,"federates":2},
+                "federate":{"handle":2,"name":"Waiter"},"modules":["a.xml","b.xml"],"empty":[]}"#,
+        );
+        assert_eq!(
+            record(&server),
+            [
+                "name: microrti",
+                "version: 0.6.0",
+                "commit: -",
+                "listeners:",
+                "  TRANSPORT  ENDPOINT",
+                "  tcp        tcp://127.0.0.1:15164",
+                "  admin      http://127.0.0.1:15170",
+                "counts:",
+                "  sessions: 3",
+                "  federates: 2",
+                "federate: Waiter (2)",
+                "modules: a.xml, b.xml",
+                "empty: -",
+            ]
+        );
+    }
+
+    #[test]
+    fn tags_are_text_when_they_can_be() {
+        assert_eq!(tag_text(""), None);
+        assert_eq!(tag_text("726f756e642033").as_deref(), Some("\"round 3\""));
+        assert_eq!(tag_text("00ff").as_deref(), Some("0x00ff"));
+        assert_eq!(tag_text("abc").as_deref(), Some("0xabc"));
+    }
+}
