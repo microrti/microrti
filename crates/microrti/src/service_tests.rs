@@ -48,6 +48,10 @@ fn protocol_session() -> (SessionId, CallbackSender) {
     opened
 }
 
+fn ids() -> SessionIds {
+    SessionIds::new().expect("random bytes")
+}
+
 fn join(federate: &str, federation: &str) -> Observed {
     observe(&Request::JoinFederationExecutionWithNameRequest(JoinFederationExecutionWithNameRequest {
         federate_name: federate.to_owned(),
@@ -74,9 +78,16 @@ fn member(federate: &str) -> Membership {
 fn the_books_follow_what_passes_through() {
     let (session, callbacks) = protocol_session();
     let mut registry = Registry::default();
-    registry
-        .sessions
-        .insert(session, SessionEntry { conn: 7, callbacks, connected: false, membership: None });
+    registry.sessions.insert(
+        session,
+        SessionEntry {
+            conn: 7,
+            public: ids().public(session),
+            callbacks,
+            connected: false,
+            membership: None,
+        },
+    );
     registry.by_conn.insert(7, session);
     let mut events = Vec::new();
     let connect = || observe(&Request::ConnectRequest(ConnectRequest {}));
@@ -224,8 +235,12 @@ fn an_abandoned_call_is_not_executed() {
     use microrti_proto::fom_module::FomModule as Form;
 
     let (session, callbacks) = protocol_session();
-    let service =
-        EngineService::start(Rti::new(microrti_engine::RtiConfig::default()), FomUrlReader::default(), None);
+    let service = EngineService::start(
+        Rti::new(microrti_engine::RtiConfig::default()),
+        FomUrlReader::default(),
+        None,
+        Arc::new(ids()),
+    );
     service.session_opened(session, callbacks);
     let connected =
         service.call(session, CallRequest { call_request: Some(Request::ConnectRequest(ConnectRequest {})) });

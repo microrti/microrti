@@ -34,7 +34,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
-use microrti_fedpro::{ServerTls, SessionId};
+use microrti_fedpro::ServerTls;
 use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::runtime::Runtime;
@@ -51,12 +51,6 @@ use api::Stamp;
 
 /// How long [`AdminServer::stop`] lets the runtime of the API finish.
 const STOP_WAIT: Duration = Duration::from_secs(3);
-
-/// The id of a session in the API: the 64-bit session identifier of the Federate Protocol as 16 lowercase
-/// hexadecimal digits, the form the log of the server uses too.
-pub(crate) fn session_id(session: SessionId) -> String {
-    format!("{:016x}", session.get())
-}
 
 /// Changes the log filter of the process while it runs, for `PUT /v1/server/log`. The `microrti` binary
 /// gives one ([`crate::RunningServer::set_log_control`]); an application that embeds the server may give its

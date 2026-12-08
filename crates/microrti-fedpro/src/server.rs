@@ -701,7 +701,8 @@ async fn handle_connection(incoming: Incoming, context: ServerContext) {
                 None => Some(command),
             };
             if let Some(SessionCommand::Resume { stream, .. }) = refused {
-                debug!(%peer, session = %SessionId(session_id), "resume request for an unknown session");
+                let session = context.config.session_labels.label(SessionId(session_id));
+                debug!(%peer, %session, "resume request for an unknown session");
                 refuse_resume(stream, session_id, &context).await;
             }
         }
@@ -744,8 +745,8 @@ async fn start_session(
     match created {
         Ok(stats) => {
             stats.received(request_size, std::time::Instant::now());
-            let id = stats.id();
-            info!(session = %id, peer = ?stream.peer_addr(), transport = %stream.kind(), "session created");
+            let session = context.config.session_labels.label(stats.id());
+            info!(%session, peer = ?stream.peer_addr(), transport = %stream.kind(), "session created");
             Session::new(stats, context, command_rx, stream).run().await;
         }
         Err(status) => {
@@ -812,6 +813,8 @@ enum ServiceOutput {
 /// The state machine of one session (Figures 31 to 33).
 struct Session {
     id: SessionId,
+    /// How the log names the session ([`ServerConfig::session_labels`]).
+    label: String,
     stats: Arc<SessionStats>,
     context: ServerContext,
     commands: mpsc::UnboundedReceiver<SessionCommand>,
@@ -880,6 +883,7 @@ impl Session {
         let link = observed_link(&stats, stream);
         let mut session = Session {
             id,
+            label: context.config.session_labels.label(id),
             stats: Arc::clone(&stats),
             shutdown: context.shared.shutdown.subscribe(),
             history: HistoryBuffer::new(context.config.history_limit),
@@ -970,7 +974,7 @@ impl Session {
                 tokio::spawn(async move { refuse_resume(stream, id, &context).await });
             }
         }
-        debug!(session = %self.id, "session task ended");
+        debug!(session = %self.label, "session task ended");
     }
 
     /// Hands the next queued event to the service on the blocking pool, unless one is still running.
@@ -1006,6 +1010,7 @@ impl Session {
         };
         let service = self.context.service.clone();
         let id = self.id;
+        let label = self.label.clone();
         let task = tokio::task::spawn_blocking(move || {
             for (callback, response) in answers {
                 // A failure here must not take the call that follows with it.
@@ -1013,7 +1018,7 @@ impl Session {
                     service.callback_response(id, callback, response);
                 }));
                 if notified.is_err() {
-                    warn!(session = %id, "the RTI service failed on a callback response");
+                    warn!(session = %label, "the RTI service failed on a callback response");
                 }
             }
             match event {
@@ -1042,7 +1047,7 @@ impl Session {
 
     fn on_service_result(&mut self, kind: InFlight, result: Result<ServiceOutput, JoinError>) {
         if let Err(error) = &result {
-            warn!(session = %self.id, %error, "the RTI service failed");
+            warn!(session = %self.label, %error, "the RTI service failed");
         }
         match kind {
             InFlight::Closed => self.finished = true,
@@ -1120,7 +1125,7 @@ impl Session {
                 self.unanswered.push_back((sequence_number, position, now));
                 self.stats.set_awaiting_response(self.unanswered.len());
             }
-            None => warn!(session = %self.id, "callback request too large to be sent; dropped"),
+            None => warn!(session = %self.label, "callback request too large to be sent; dropped"),
         }
     }
 
@@ -1200,7 +1205,7 @@ impl Session {
                     self.service_queue.push_back(ServiceEvent::CallbackResponse(callback, response));
                 } else {
                     warn!(
-                        session = %self.id,
+                        session = %self.label,
                         in_response_to, "HLA_CALLBACK_RESPONSE answers no pending callback request; ignored"
                     );
                 }
@@ -1212,7 +1217,7 @@ impl Session {
                 self.accept_hla(sequence_number, message_type.name())?;
                 self.stats.call_received();
                 warn!(
-                    session = %self.id,
+                    session = %self.label,
                     size, max, "HLA_CALL_REQUEST larger than max_message_size dropped; the call is refused"
                 );
                 let response = internal_error(&format!(
@@ -1226,7 +1231,7 @@ impl Session {
                 self.accept_hla(sequence_number, message_type.name())?;
                 self.stats.callback_response_received();
                 warn!(
-                    session = %self.id,
+                    session = %self.label,
                     size, max, "HLA_CALLBACK_RESPONSE larger than max_message_size dropped; counted as a failure"
                 );
                 if let Some(callback) = in_response_to.and_then(|number| self.settle_callback(number, now)) {
@@ -1298,7 +1303,7 @@ impl Session {
 
     /// Figure 33, ERROR-1 and INACTIVE: the connection is closed, the session stays and may be resumed.
     fn deactivate(&mut self, cause: InactiveCause) {
-        debug!(session = %self.id, ?cause, "session inactive");
+        debug!(session = %self.label, ?cause, "session inactive");
         if let Some(link) = self.link.take() {
             link.abort();
         }
@@ -1316,7 +1321,7 @@ impl Session {
         if self.ended {
             return;
         }
-        info!(session = %self.id, %reason, "session ended");
+        info!(session = %self.label, %reason, "session ended");
         match &reason {
             CloseReason::Lost(LossCause::BadMessage(detail)) => {
                 self.emit(SessionEventKind::ProtocolError { error: detail.clone() });
@@ -1421,7 +1426,7 @@ impl Session {
             self.history.acknowledge(number);
         }
         // RESEND: original order, original sequence numbers, current acknowledgement.
-        info!(session = %self.id, resent = missing.len(), "session resumed");
+        info!(session = %self.label, resent = missing.len(), "session resumed");
         let resent = missing.len();
         if let Some(link) = &self.link {
             for (_, encoded) in missing {

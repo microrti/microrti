@@ -76,7 +76,8 @@ pub use client::{
 };
 pub use config::{
     ClientConfig, Endpoint, FED_INT_HEART, FED_TIMEOUT_HEART, FED_TIMEOUT_RECONNECT, ListenerConfig,
-    RTI_TIMEOUT_HEART, RTI_TIMEOUT_PURGE, ServerConfig, ServerTls, TlsMode, TransportKind, TrustAnchors,
+    RTI_TIMEOUT_HEART, RTI_TIMEOUT_PURGE, ServerConfig, ServerTls, SessionLabels, TlsMode, TransportKind,
+    TrustAnchors,
 };
 pub use error::FedProError;
 pub use frame::{Frame, FrameError, Message, MessageType, NewSessionStatus, ResumeStatus};

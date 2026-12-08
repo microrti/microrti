@@ -51,6 +51,7 @@ mod report_log;
 mod save_store;
 mod server;
 mod service;
+mod session_ids;
 pub mod settings;
 
 pub use admin::LogControl;

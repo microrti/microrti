@@ -21,6 +21,7 @@ use super::api::{self, ApiError, Page, Params, cursor_after, envelope, enveloped
 use super::events::{EventDraft, EventFilter, EventKind, Level};
 use super::stream::{self, Format, Limits};
 use super::{AdminState, environment, openapi};
+use crate::session_ids::PublicSession;
 
 /// Longest grace period `POST /v1/server/shutdown` accepts.
 const MAX_GRACE_SECONDS: f64 = 3600.0;
@@ -563,18 +564,12 @@ fn event_filter(params: &Params) -> Result<EventFilter, ApiError> {
 /// A session id as paths and filters give it: 1 to 16 hexadecimal digits, made the 16 lowercase digits of
 /// the API.
 pub(crate) fn session_id(text: &str) -> Result<String, ApiError> {
-    let digits = text.trim();
-    match u64::from_str_radix(digits, 16) {
-        Ok(id)
-            if !digits.is_empty() && digits.len() <= 16 && digits.bytes().all(|b| b.is_ascii_hexdigit()) =>
-        {
-            Ok(format!("{id:016x}"))
-        }
-        _ => Err(ApiError::invalid_parameter(
+    PublicSession::parse(text).map(|session| session.to_string()).ok_or_else(|| {
+        ApiError::invalid_parameter(
             "session",
             format!("`{}` is not a session id (16 hexadecimal digits)", api::printable(text)),
-        )),
-    }
+        )
+    })
 }
 
 async fn events(

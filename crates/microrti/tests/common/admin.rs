@@ -6,6 +6,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use microrti::{AdminListen, ServerSettings};
+use microrti_fedpro::{ClientConfig, Endpoint, blocking};
+use microrti_proto::call_request::CallRequest as Request;
+use microrti_proto::{CallRequest, ConnectRequest};
 use serde_json::Value;
 use ureq::tls::{Certificate, PemItem, RootCerts, TlsConfig, TlsProvider};
 
@@ -209,4 +212,15 @@ pub fn wait_for_event(api: &Api, query: &str, condition: impl Fn(&Value) -> bool
         // Well below the rate limit of the API.
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// A raw Federate Protocol session to a TCP listener that has called Connect, with its protocol session
+/// identifier in 16 hexadecimal digits.
+pub fn raw_session(address: std::net::SocketAddr) -> (blocking::ClientSession, String) {
+    let config = ClientConfig::new(Endpoint::tcp(&address.ip().to_string(), address.port()));
+    let session = blocking::ClientSession::connect(config).expect("open a session");
+    let connect = CallRequest { call_request: Some(Request::ConnectRequest(ConnectRequest {})) };
+    session.call(connect).expect("Connect");
+    let protocol = format!("{:016x}", session.session_id());
+    (session, protocol)
 }

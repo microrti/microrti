@@ -36,8 +36,9 @@ use microrti_proto::{CallRequest, CallResponse, CallbackRequest, CallbackRespons
 use serde_json::Value;
 use tracing::{debug, info, warn};
 
-use crate::admin::{EventDraft, EventKind, EventLog, FederateRef, exception_hint, session_id};
+use crate::admin::{EventDraft, EventKind, EventLog, FederateRef, exception_hint};
 use crate::outbox::Outbox;
+use crate::session_ids::{PublicSession, SessionIds};
 
 /// What a request means for the books, extracted before the engine consumes the request.
 enum Observed {
@@ -266,7 +267,7 @@ enum Event {
 }
 
 impl Event {
-    fn log(&self, session: SessionId) {
+    fn log(&self, session: PublicSession) {
         match self {
             Event::Connected => info!(%session, "federate connected"),
             Event::Disconnected => info!(%session, "federate disconnected"),
@@ -314,8 +315,7 @@ impl Event {
     }
 
     /// The event of the event log, `None` for what the contract does not list (Connect and Disconnect).
-    fn draft(&self, origin: &Origin) -> Option<EventDraft> {
-        let session = session_id(origin.session);
+    fn draft(&self, origin: &Origin, session: PublicSession) -> Option<EventDraft> {
         let mut draft = match self {
             Event::Connected | Event::Disconnected | Event::ConnectionLost => return None,
             Event::SessionOpened => {
@@ -444,7 +444,7 @@ impl Event {
             .detail("label", label.clone())
             .member(member),
         };
-        draft.session = Some(session);
+        draft.session = Some(session.to_string());
         draft.host = origin.peer.map(|peer| peer.ip().to_string());
         Some(draft)
     }
@@ -502,6 +502,8 @@ struct Membership {
 
 struct SessionEntry {
     conn: ConnId,
+    /// The id the server shows for the session ([`crate::session_ids`]).
+    public: PublicSession,
     callbacks: CallbackSender,
     /// The Connect service has succeeded and Disconnect has not.
     connected: bool,
@@ -512,6 +514,7 @@ struct SessionEntry {
 struct Registry {
     sessions: BTreeMap<SessionId, SessionEntry>,
     by_conn: BTreeMap<ConnId, SessionId>,
+    by_public: BTreeMap<PublicSession, SessionId>,
     federations: BTreeSet<String>,
     /// Connections for which the engine waits for the outcome of a callback (MOM service reports).
     awaited: BTreeSet<ConnId>,
@@ -649,10 +652,17 @@ pub(crate) struct EngineService {
     revision: AtomicU64,
     /// The event log of the administration API, when it is on.
     events: Option<Arc<EventLog>>,
+    /// The key of the public session ids, the only ids the server shows.
+    ids: Arc<SessionIds>,
 }
 
 impl EngineService {
-    pub(crate) fn start(rti: Rti, fom_urls: FomUrlReader, events: Option<Arc<EventLog>>) -> Arc<Self> {
+    pub(crate) fn start(
+        rti: Rti,
+        fom_urls: FomUrlReader,
+        events: Option<Arc<EventLog>>,
+        ids: Arc<SessionIds>,
+    ) -> Arc<Self> {
         Arc::new_cyclic(|me| EngineService {
             rti: Arc::new(Mutex::new(rti)),
             registry: Mutex::new(Registry::default()),
@@ -662,6 +672,7 @@ impl EngineService {
             me: me.clone(),
             revision: AtomicU64::new(0),
             events,
+            ids,
         })
     }
 
@@ -727,9 +738,10 @@ impl EngineService {
     fn finish(&self, events: Noted) {
         self.outbox.flush();
         for (origin, event) in events {
-            event.log(origin.session);
+            let public = self.ids.public(origin.session);
+            event.log(public);
             if let Some(log) = &self.events
-                && let Some(draft) = event.draft(&origin)
+                && let Some(draft) = event.draft(&origin, public)
             {
                 log.record(draft);
             }
@@ -760,7 +772,7 @@ fn status_of(registry: &Registry) -> StatusSnapshot {
         connected: registry.sessions.values().filter(|entry| entry.connected).count(),
         federates: registry.sessions.values().filter(|entry| entry.membership.is_some()).count(),
         federations: registry.federations.iter().cloned().collect(),
-        session_ids: registry.sessions.keys().map(|session| session.get()).collect(),
+        session_ids: registry.by_public.keys().map(|session| session.get()).collect(),
         sessions_opened: registry.sessions_opened,
         sessions_lost: registry.sessions_lost,
         calls: registry.calls,
@@ -902,11 +914,12 @@ impl EngineService {
             .collect();
         // Counted here, outside the engine lock, which looked at the first URLs only.
         let count = url_modules(&call.request);
-        info!(%session, service, count, urls = %shown.join(" "), "reading the FOM modules named by URL");
+        let public = self.ids.public(session);
+        info!(session = %public, service, count, urls = %shown.join(" "), "reading the FOM modules named by URL");
         if let Some(log) = &self.events {
             let origin = self.lock_registry().origin(session);
             let event = Event::FomUrlRead { service, urls: shown.clone() };
-            if let Some(draft) = event.draft(&origin) {
+            if let Some(draft) = event.draft(&origin, public) {
                 log.record(draft);
             }
         }
@@ -1002,22 +1015,23 @@ impl EngineService {
         };
         self.finish(events);
         if let Some(Response::ExceptionData(exception)) = &response.call_response {
+            let public = self.ids.public(session);
             if is_authorization_refusal(&exception.exception_name) {
                 // 4.1.7: Connect, Create, Join or Destroy refused for the credentials of the federate.
                 let peer =
                     self.peer_of(session).map_or_else(|| "unknown".to_owned(), |peer| peer.to_string());
                 warn!(
-                    %session, %peer, service, exception = %exception.exception_name,
+                    session = %public, %peer, service, exception = %exception.exception_name,
                     details = %exception.details, "authorization refused"
                 );
             } else {
                 debug!(
-                    %session, service, exception = %exception.exception_name, details = %exception.details,
+                    session = %public, service, exception = %exception.exception_name, details = %exception.details,
                     "service raised an exception"
                 );
             }
             if let Some(detail) = detail {
-                debug!(%session, service, %detail, "the module named by URL in full");
+                debug!(session = %public, service, %detail, "the module named by URL in full");
             }
         }
         response
@@ -1036,18 +1050,22 @@ impl RtiService for EngineService {
             // engine what it needs of that.
             rti.expect_callback_responses(conn);
             let mut registry = self.lock_registry();
-            registry
-                .sessions
-                .insert(session, SessionEntry { conn, callbacks, connected: false, membership: None });
+            let public = self.ids.public(session);
+            registry.sessions.insert(
+                session,
+                SessionEntry { conn, public, callbacks, connected: false, membership: None },
+            );
             registry.by_conn.insert(conn, session);
+            registry.by_public.insert(public, session);
             registry.sessions_opened += 1;
             self.advance();
             (conn, registry.origin(session))
         };
         let (conn, origin) = conn;
-        info!(%session, connection = conn, "session opened");
+        let public = self.ids.public(session);
+        info!(session = %public, connection = conn, "session opened");
         if let Some(log) = &self.events
-            && let Some(draft) = Event::SessionOpened.draft(&origin)
+            && let Some(draft) = Event::SessionOpened.draft(&origin, public)
         {
             log.record(draft);
         }
@@ -1109,7 +1127,8 @@ impl RtiService for EngineService {
     fn callback_response(&self, session: SessionId, callback: u64, response: CallbackResponse) {
         if let Some(CallbackOutcome::CallbackFailed(failure)) = &response.callback_response {
             debug!(
-                %session, callback, exception = %failure.exception_name, details = %failure.details,
+                session = %self.ids.public(session), callback, exception = %failure.exception_name,
+                details = %failure.details,
                 "the federate reported a failed callback"
             );
         }
@@ -1133,6 +1152,7 @@ impl RtiService for EngineService {
     }
 
     fn session_closed(&self, session: SessionId, reason: CloseReason) {
+        let public = self.ids.public(session);
         let mut events = Vec::new();
         {
             let mut rti = self.lock_rti();
@@ -1140,6 +1160,7 @@ impl RtiService for EngineService {
             let origin = registry.origin(session);
             let Some(entry) = registry.sessions.remove(&session) else { return };
             registry.by_conn.remove(&entry.conn);
+            registry.by_public.remove(&entry.public);
             self.advance();
             self.no_outcome_awaited(&mut registry, entry.conn);
             if let CloseReason::Lost(cause) = &reason {
@@ -1157,11 +1178,11 @@ impl RtiService for EngineService {
             events.push((origin, Event::SessionClosed { reason: reason.to_string(), lost }));
         }
         match &reason {
-            CloseReason::Terminated => info!(%session, "session closed by the federate"),
-            CloseReason::Lost(cause) => warn!(%session, %cause, "session lost"),
+            CloseReason::Terminated => info!(session = %public, "session closed by the federate"),
+            CloseReason::Lost(cause) => warn!(session = %public, %cause, "session lost"),
             // A reason a later version of microrti-fedpro may add: the session is over all the same, and
             // the engine resigns a federate still joined (`close_connection`).
-            other => warn!(%session, reason = %other, "session ended"),
+            other => warn!(session = %public, reason = %other, "session ended"),
         }
         self.finish(events);
     }
@@ -1178,7 +1199,8 @@ pub struct StatusSnapshot {
     pub federates: usize,
     /// Names of the federation executions created through this server and not destroyed, sorted.
     pub federations: Vec<String>,
-    /// The identifiers of the sessions, ascending.
+    /// The public ids of the sessions (the ids the log and the administration API show, never the
+    /// session identifiers of the Federate Protocol), ascending.
     pub session_ids: Vec<u64>,
     /// Sessions opened since the server started.
     pub sessions_opened: u64,

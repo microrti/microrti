@@ -7,7 +7,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime};
 
 use microrti_engine::Rti;
-use microrti_fedpro::{FedProError, RtiService, Server, ServerHandle, TransportKind};
+use microrti_fedpro::{FedProError, RtiService, Server, ServerHandle, SessionLabels, TransportKind};
 use tokio::runtime::Runtime;
 use tracing::{info, warn};
 
@@ -15,6 +15,7 @@ use crate::admin::{self, AdminServer, Controls, Endpoint, EventKind, EventLog, L
 use crate::report_log::FileServiceReportLog;
 use crate::save_store::FileSnapshotStore;
 use crate::service::{EngineService, ServerStatus};
+use crate::session_ids::SessionIds;
 use crate::settings::{AdminListen, ListenerSettings, ServerSettings, SettingsError};
 
 /// How long [`RunningServer::shutdown`] waits for the sessions to end.
@@ -110,7 +111,14 @@ impl RtiServer {
         mut rti: Rti,
         apply_save_directory: bool,
     ) -> Result<RunningServer, ServerError> {
-        let (config, tls) = settings.fedpro_config_and_tls()?;
+        let (mut config, tls) = settings.fedpro_config_and_tls()?;
+        // The session identifier of the protocol never leaves the session layer: the log names sessions by
+        // their public id, as the administration API does.
+        let ids = Arc::new(
+            SessionIds::new().map_err(|reason| ServerError::Resources { what: "session ids", reason })?,
+        );
+        let labels = Arc::clone(&ids);
+        config.session_labels = SessionLabels::new(move |session| labels.public(session).to_string());
         let started_at = SystemTime::now();
         // The administration listener is bound before anything serves: an address in use stops the start.
         let prepared = admin::prepare(&settings, tls.as_ref(), started_at).map_err(|error| match error {
@@ -179,7 +187,7 @@ impl RtiServer {
             .collect();
         let handle = server.handle();
         let events = prepared.as_ref().map(admin::Prepared::events);
-        let service = EngineService::start(rti, fom_urls, events.clone());
+        let service = EngineService::start(rti, fom_urls, events.clone(), ids);
         let controls = Arc::new(Controls::default());
         let mut endpoints: Vec<Endpoint> = listeners
             .iter()

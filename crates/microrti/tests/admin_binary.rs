@@ -9,7 +9,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use common::admin::Api;
+use common::admin::{Api, raw_session};
 use common::{Federate, WAIT, round_trip, wait_until};
 use microrti_client::ServiceGroup;
 
@@ -119,7 +119,27 @@ fn the_binary_changes_its_log_filter_and_stops_when_asked() {
     assert_eq!(api.get("/v1/server").data()["log_level"], "debug", "a refused filter changes nothing");
 
     federate.disconnect();
+
+    // The log names sessions by their public id, never by the identifier of the protocol.
+    let address: std::net::SocketAddr = process.tcp.trim_start_matches("tcp://").parse().unwrap();
+    let (session, protocol) = raw_session(address);
+    session.terminate().unwrap();
+    let closed = common::admin::wait_for_event(api, "kind=session_closed", |_| true);
+    let _ = closed;
+    let publics: Vec<String> = api.get("/v1/events?kind=session_opened").data()["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|event| event["session"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(publics.len(), 2, "the federate, then the raw session");
+    for public in &publics {
+        wait_until("the session in the log", || process.log_lines(&format!("session={public}")) >= 2);
+    }
+    let log = Arc::clone(&process.log);
     assert!(process.stop(), "the process ends with success when the API stops it");
+    let text = log.lock().unwrap().join("\n");
+    assert!(!text.contains(&protocol), "the log shows the protocol identifier");
 }
 
 #[test]
