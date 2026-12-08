@@ -20,13 +20,16 @@
 //! With the administration API on, what happens is also recorded in its event log ([`EventLog`]), outside
 //! every lock, and every engine call, tick and session end counts in the revision the API reports.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use microrti_engine::{ConnId, Rti, meta};
-use microrti_fedpro::{CallOutcome, CallbackSender, CloseReason, PendingResponse, RtiService, SessionId};
+use microrti_fedpro::{
+    CallOutcome, CallbackSender, CloseReason, PendingResponse, RtiService, ServerHandle, SessionId,
+};
 use microrti_fom::{FomUrlContents, FomUrlRead, FomUrlReader, mask_credentials};
 use microrti_proto::call_request::CallRequest as Request;
 use microrti_proto::call_response::CallResponse as Response;
@@ -228,7 +231,10 @@ enum Event {
         reason: String,
     },
     /// The events below go to the event log only: the log has its own lines for them, or none.
-    SessionOpened,
+    SessionOpened {
+        /// `tcp`, `tls`, `ws` or `wss`, as the session layer tells it.
+        transport: Option<&'static str>,
+    },
     SessionClosed {
         reason: String,
         lost: bool,
@@ -303,7 +309,7 @@ impl Event {
             Event::RestoreFailed { member: Membership { federation, federate, .. }, label, reason } => {
                 warn!(%session, %federation, %federate, %label, %reason, "federation restore failed");
             }
-            Event::SessionOpened
+            Event::SessionOpened { .. }
             | Event::SessionClosed { .. }
             | Event::ConnectRefused { .. }
             | Event::ServiceException { .. }
@@ -318,9 +324,9 @@ impl Event {
     fn draft(&self, origin: &Origin, session: PublicSession) -> Option<EventDraft> {
         let mut draft = match self {
             Event::Connected | Event::Disconnected | Event::ConnectionLost => return None,
-            Event::SessionOpened => {
+            Event::SessionOpened { transport } => {
                 EventDraft::new(EventKind::SessionOpened, format!("session {session} opened"))
-                    .detail("transport", Value::Null)
+                    .detail("transport", *transport)
                     .detail("peer", origin.peer.map(|peer| peer.to_string()))
             }
             Event::SessionClosed { reason, lost: false } => {
@@ -508,6 +514,118 @@ struct SessionEntry {
     /// The Connect service has succeeded and Disconnect has not.
     connected: bool,
     membership: Option<Membership>,
+    /// When the federate of the membership joined.
+    joined_at: Option<SystemTime>,
+    /// Time Advance Grant callbacks sent to the federate of the membership.
+    grants: u64,
+}
+
+impl SessionEntry {
+    fn new(conn: ConnId, public: PublicSession, callbacks: CallbackSender) -> SessionEntry {
+        SessionEntry {
+            conn,
+            public,
+            callbacks,
+            connected: false,
+            membership: None,
+            joined_at: None,
+            grants: 0,
+        }
+    }
+}
+
+/// Lost federates kept per federation execution.
+const LOST_FEDERATES: usize = 1000;
+
+/// What the server keeps about a federation execution, beyond the engine.
+#[derive(Clone, Debug)]
+pub(crate) struct FederationBook {
+    pub(crate) created_at: SystemTime,
+    /// The session and the address of the federate that created it.
+    pub(crate) created_by: Option<(PublicSession, Option<IpAddr>)>,
+    /// The federates lost, oldest first, at most [`LOST_FEDERATES`].
+    pub(crate) lost: VecDeque<LostFederate>,
+}
+
+/// A federate lost (4.1.6), as the server saw it go.
+#[derive(Clone, Debug)]
+pub(crate) struct LostFederate {
+    pub(crate) handle: Option<u32>,
+    pub(crate) name: String,
+    pub(crate) federate_type: String,
+    pub(crate) host: Option<IpAddr>,
+    pub(crate) lost_at: SystemTime,
+    pub(crate) cause: Option<String>,
+}
+
+/// A session as the server books it.
+#[derive(Clone, Debug)]
+pub(crate) struct SessionBook {
+    pub(crate) session: SessionId,
+    pub(crate) public: PublicSession,
+    pub(crate) peer: Option<SocketAddr>,
+    pub(crate) connected: bool,
+    /// The federation, handle and name of the federate joined on the session.
+    pub(crate) federate: Option<(String, Option<u32>, String)>,
+    pub(crate) joined_at: Option<SystemTime>,
+    pub(crate) grants: u64,
+}
+
+/// A read-only view of the books of the server, taken under its lock ([`EngineService::read`]).
+pub(crate) struct Books<'a> {
+    registry: &'a Registry,
+}
+
+impl Books<'_> {
+    pub(crate) fn federation(&self, name: &str) -> Option<FederationBook> {
+        self.registry.federation_books.get(name).cloned()
+    }
+
+    fn book(&self, session: SessionId, entry: &SessionEntry) -> SessionBook {
+        SessionBook {
+            session,
+            public: entry.public,
+            peer: entry.callbacks.peer_addr(),
+            connected: entry.connected,
+            federate: entry
+                .membership
+                .as_ref()
+                .map(|member| (member.federation.clone(), member.handle, member.federate.clone())),
+            joined_at: entry.joined_at,
+            grants: entry.grants,
+        }
+    }
+
+    /// Every session, in the order of their public ids.
+    pub(crate) fn sessions(&self) -> Vec<SessionBook> {
+        let registry = self.registry;
+        registry
+            .by_public
+            .values()
+            .filter_map(|session| Some(self.book(*session, registry.sessions.get(session)?)))
+            .collect()
+    }
+
+    /// The session of an engine connection.
+    pub(crate) fn of_conn(&self, conn: ConnId) -> Option<SessionBook> {
+        let session = self.registry.by_conn.get(&conn)?;
+        Some(self.book(*session, self.registry.sessions.get(session)?))
+    }
+
+    /// The session with this public id.
+    pub(crate) fn of_public(&self, public: PublicSession) -> Option<SessionBook> {
+        let session = self.registry.by_public.get(&public)?;
+        Some(self.book(*session, self.registry.sessions.get(session)?))
+    }
+
+    /// The session of a joined federate.
+    pub(crate) fn of_federate(&self, federation: &str, handle: u32) -> Option<SessionBook> {
+        self.registry.sessions.iter().find_map(|(session, entry)| {
+            let member = entry.membership.as_ref()?;
+            (member.federation == federation && member.handle == Some(handle))
+                .then(|| self.book(*session, entry))
+        })
+    }
 }
 
 #[derive(Default)]
@@ -516,6 +634,7 @@ struct Registry {
     by_conn: BTreeMap<ConnId, SessionId>,
     by_public: BTreeMap<PublicSession, SessionId>,
     federations: BTreeSet<String>,
+    federation_books: BTreeMap<String, FederationBook>,
     /// Connections for which the engine waits for the outcome of a callback (MOM service reports).
     awaited: BTreeSet<ConnId>,
     sessions_opened: u64,
@@ -538,10 +657,18 @@ impl Registry {
             Observed::Other => {}
             Observed::Create(creation) => {
                 self.federations.insert(creation.federation.clone());
+                let created_by = self
+                    .sessions
+                    .get(&session)
+                    .map(|entry| (entry.public, origin.peer.map(|peer| peer.ip())));
+                let book =
+                    FederationBook { created_at: SystemTime::now(), created_by, lost: VecDeque::new() };
+                self.federation_books.insert(creation.federation.clone(), book);
                 note(Event::FederationCreated(creation));
             }
             Observed::Destroy(federation) => {
                 self.federations.remove(&federation);
+                self.federation_books.remove(&federation);
                 note(Event::FederationDestroyed(federation));
             }
             Observed::Connect
@@ -568,6 +695,8 @@ impl Registry {
                         let member =
                             Membership { federation, federate, federate_type, handle, join_milliseconds };
                         entry.membership = Some(member.clone());
+                        entry.joined_at = Some(SystemTime::now());
+                        entry.grants = 0;
                         note(Event::Joined(member));
                     }
                     Observed::Resign(action) => {
@@ -600,9 +729,41 @@ impl Registry {
     fn note_callbacks(&mut self, session: SessionId, callbacks: &[CallbackRequest], events: &mut Noted) {
         self.callbacks += callbacks.len() as u64;
         let origin = self.origin(session);
+        let mut lost_members = Vec::new();
+        self.note_session_callbacks(session, origin, callbacks, events, &mut lost_members);
+        for (member, cause) in lost_members {
+            self.record_lost(&member, origin.peer, cause);
+        }
+    }
+
+    /// Keeps a lost federate in the history of its federation execution.
+    fn record_lost(&mut self, member: &Membership, peer: Option<SocketAddr>, cause: Option<String>) {
+        let Some(book) = self.federation_books.get_mut(&member.federation) else { return };
+        if book.lost.len() == LOST_FEDERATES {
+            book.lost.pop_front();
+        }
+        book.lost.push_back(LostFederate {
+            handle: member.handle,
+            name: member.federate.clone(),
+            federate_type: member.federate_type.clone(),
+            host: peer.map(|peer| peer.ip()),
+            lost_at: SystemTime::now(),
+            cause,
+        });
+    }
+
+    fn note_session_callbacks(
+        &mut self,
+        session: SessionId,
+        origin: Origin,
+        callbacks: &[CallbackRequest],
+        events: &mut Noted,
+        lost_members: &mut Vec<(Membership, Option<String>)>,
+    ) {
         let Some(entry) = self.sessions.get_mut(&session) else { return };
         for callback in callbacks {
             match &callback.callback_request {
+                Some(Callback::TimeAdvanceGrant(_)) => entry.grants += 1,
                 Some(Callback::FederateResigned(_)) => {
                     if let Some(member) = entry.membership.take() {
                         events.push((origin, Event::Resigned { member, by_rti: true, action: None }));
@@ -611,6 +772,7 @@ impl Registry {
                 Some(Callback::ConnectionLost(lost)) => {
                     if let Some(member) = entry.membership.take() {
                         let cause = Some(lost.fault_description.clone()).filter(|cause| !cause.is_empty());
+                        lost_members.push((member.clone(), cause.clone()));
                         events.push((origin, Event::FederateLost { member, cause }));
                     }
                     if std::mem::take(&mut entry.connected) {
@@ -654,6 +816,8 @@ pub(crate) struct EngineService {
     events: Option<Arc<EventLog>>,
     /// The key of the public session ids, the only ids the server shows.
     ids: Arc<SessionIds>,
+    /// The session layer, for what the events say of a session (its transport).
+    sessions: Option<ServerHandle>,
 }
 
 impl EngineService {
@@ -662,6 +826,7 @@ impl EngineService {
         fom_urls: FomUrlReader,
         events: Option<Arc<EventLog>>,
         ids: Arc<SessionIds>,
+        sessions: Option<ServerHandle>,
     ) -> Arc<Self> {
         Arc::new_cyclic(|me| EngineService {
             rti: Arc::new(Mutex::new(rti)),
@@ -673,6 +838,7 @@ impl EngineService {
             revision: AtomicU64::new(0),
             events,
             ids,
+            sessions,
         })
     }
 
@@ -684,6 +850,20 @@ impl EngineService {
     /// The revision the administration API reports.
     pub(crate) fn revision(&self) -> u64 {
         self.revision.load(Ordering::Relaxed)
+    }
+
+    /// Reads the engine and the books of the server at one instant, under both locks, with the revision
+    /// they belong to. `read` must only copy what it needs: every federate waits meanwhile.
+    pub(crate) fn read<T>(&self, read: impl FnOnce(&Rti, &Books<'_>) -> T) -> (T, u64) {
+        let rti = self.lock_rti();
+        let registry = self.lock_registry();
+        let value = read(&rti, &Books { registry: &registry });
+        (value, self.revision())
+    }
+
+    /// The id the server shows for a session.
+    pub(crate) fn public(&self, session: SessionId) -> PublicSession {
+        self.ids.public(session)
     }
 
     /// The status and the revision it belongs to, read together.
@@ -1051,10 +1231,7 @@ impl RtiService for EngineService {
             rti.expect_callback_responses(conn);
             let mut registry = self.lock_registry();
             let public = self.ids.public(session);
-            registry.sessions.insert(
-                session,
-                SessionEntry { conn, public, callbacks, connected: false, membership: None },
-            );
+            registry.sessions.insert(session, SessionEntry::new(conn, public, callbacks));
             registry.by_conn.insert(conn, session);
             registry.by_public.insert(public, session);
             registry.sessions_opened += 1;
@@ -1064,10 +1241,13 @@ impl RtiService for EngineService {
         let (conn, origin) = conn;
         let public = self.ids.public(session);
         info!(session = %public, connection = conn, "session opened");
-        if let Some(log) = &self.events
-            && let Some(draft) = Event::SessionOpened.draft(&origin, public)
-        {
-            log.record(draft);
+        if let Some(log) = &self.events {
+            // The session layer knows the session already; its lock is not held while it tells us.
+            let transport = self.sessions.as_ref().and_then(|sessions| sessions.session_info(session));
+            let transport = transport.map(|info| info.transport.scheme());
+            if let Some(draft) = (Event::SessionOpened { transport }).draft(&origin, public) {
+                log.record(draft);
+            }
         }
     }
 
@@ -1170,6 +1350,7 @@ impl RtiService for EngineService {
             }
             rti.close_connection(entry.conn);
             if let Some(member) = entry.membership {
+                registry.record_lost(&member, origin.peer, Some(reason.to_string()));
                 events.push((origin, Event::FederateLost { member, cause: Some(reason.to_string()) }));
             }
             // What the departure produced for the other federates.

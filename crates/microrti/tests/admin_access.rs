@@ -35,17 +35,22 @@ fn tokens_give_roles() {
     assert_eq!(reader.get("/v1/server").data()["name"], "microrti");
     assert_eq!(administrator.get("/v1/server").data()["name"], "microrti");
 
-    // Actions need the admin role; the reader gets 403, the admin reaches the operation.
-    for (method, path, body) in [
-        ("PUT", "/v1/server/log", Some(r#"{"filter": "debug"}"#)),
-        ("POST", "/v1/server/shutdown", None),
-        ("DELETE", "/v1/sessions/00000000000000ff", None),
-        ("GET", "/v1/server/dump", None),
+    // Actions need the admin role; the reader gets 403, the admin reaches the operation, which answers
+    // what it answers to anybody allowed: no log control nor stop handler given (501), no such session
+    // (404), the dump (200).
+    for (method, path, body, status, code) in [
+        ("PUT", "/v1/server/log", Some(r#"{"filter": "debug"}"#), 501, Some("not_implemented")),
+        ("POST", "/v1/server/shutdown", None, 501, Some("not_implemented")),
+        ("DELETE", "/v1/sessions/00000000000000ff", None, 404, Some("session_not_found")),
+        ("GET", "/v1/server/dump", None, 200, None),
     ] {
         let forbidden = reader.send(method, path, &[], body);
         assert_eq!((forbidden.status, forbidden.error()), (403, "forbidden".to_owned()), "{method} {path}");
         let reached = administrator.send(method, path, &[], body);
-        assert_eq!((reached.status, reached.error()), (501, "not_implemented".to_owned()), "{method} {path}");
+        assert_eq!(reached.status, status, "{method} {path}: {}", reached.text);
+        if let Some(code) = code {
+            assert_eq!(reached.error(), code, "{method} {path}");
+        }
     }
     // The reader reads everything, streams included.
     let (status, _, _) = reader.stream("/v1/events/stream?since=0&max_records=1", &[]);

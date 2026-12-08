@@ -224,3 +224,65 @@ pub fn raw_session(address: std::net::SocketAddr) -> (blocking::ClientSession, S
     let protocol = format!("{:016x}", session.session_id());
     (session, protocol)
 }
+
+/// A federation execution `Lunch` (Restaurant FOM, `HLAinteger64Time`) with two federates: `Waiter`,
+/// time-regulating, publishes `Food.Drink.Soda` (`Flavor`, `NumberCups`), registers `Soda1`, updates its
+/// flavor to Cola (101) and advances to 5; `Cook`, time-constrained, subscribes the same attributes. A
+/// synchronization point `Ready` is registered.
+pub struct Lunch {
+    pub waiter: super::Federate,
+    pub cook: super::Federate,
+    pub soda: microrti_client::ObjectInstanceHandle,
+    pub flavor: microrti_client::AttributeHandle,
+    pub cups: microrti_client::AttributeHandle,
+    pub soda_class: microrti_client::ObjectClassHandle,
+}
+
+impl Lunch {
+    pub fn start(rti: &super::TestRti) -> Lunch {
+        use microrti_client::{
+            AttributeHandleSet, AttributeHandleValueMap, Bytes, Callback, FomModule, LogicalTime,
+            LogicalTimeInterval,
+        };
+        let fom =
+            FomModule::file(concat!(env!("CARGO_MANIFEST_DIR"), "/../../fom/RestaurantFOMmodule-2025.xml"));
+        let address = rti.address(microrti::TransportKind::Tcp);
+        let waiter = super::Federate::connect(&address);
+        let cook = super::Federate::connect(&rti.address(microrti::TransportKind::WebSocket));
+        waiter.rti.create_federation_execution_with_time("Lunch", &fom, "HLAinteger64Time").unwrap();
+        waiter.rti.join_federation_execution_with_name("Waiter", "Waiter", "Lunch").unwrap();
+        cook.rti.join_federation_execution_with_name("Cook", "Cook", "Lunch").unwrap();
+        let soda_class = waiter.rti.get_object_class_handle("HLAobjectRoot.Food.Drink.Soda").unwrap();
+        let flavor = waiter.rti.get_attribute_handle(&soda_class, "Flavor").unwrap();
+        let cups = waiter.rti.get_attribute_handle(&soda_class, "NumberCups").unwrap();
+        let attributes: AttributeHandleSet = [flavor.clone(), cups.clone()].into_iter().collect();
+        waiter.rti.publish_object_class_attributes(&soda_class, &attributes).unwrap();
+        cook.rti.subscribe_object_class_attributes(&soda_class, &attributes).unwrap();
+        waiter.rti.enable_time_regulation(LogicalTimeInterval::Integer64(1)).unwrap();
+        waiter.wait_for("time regulation", |c| matches!(c, Callback::TimeRegulationEnabled { .. }));
+        cook.rti.enable_time_constrained().unwrap();
+        cook.wait_for("time constrained", |c| matches!(c, Callback::TimeConstrainedEnabled { .. }));
+        waiter.rti.reserve_object_instance_name("Soda1").unwrap();
+        waiter.wait_for("the name", |c| matches!(c, Callback::ObjectInstanceNameReservationSucceeded { .. }));
+        let soda = waiter.rti.register_object_instance_with_name(&soda_class, "Soda1").unwrap();
+        let values = AttributeHandleValueMap::from([(flavor.clone(), Bytes::from_static(&[0, 0, 0, 101]))]);
+        waiter.rti.update_attribute_values(&soda, &values, b"pour").unwrap();
+        // A time-constrained federate receives the update when it advances (8.1); the discovery comes now.
+        cook.wait_for("the soda", |c| matches!(c, Callback::DiscoverObjectInstance { .. }));
+        waiter.rti.register_federation_synchronization_point("Ready", b"go").unwrap();
+        waiter.wait_for("the announcement", |c| matches!(c, Callback::AnnounceSynchronizationPoint { .. }));
+        waiter.rti.time_advance_request(LogicalTime::Integer64(5)).unwrap();
+        waiter.wait_for("the grant", |c| matches!(c, Callback::TimeAdvanceGrant { .. }));
+        Lunch { waiter, cook, soda, flavor, cups, soda_class }
+    }
+
+    /// Resigns both federates, destroys the federation execution and disconnects.
+    pub fn end(self) {
+        use microrti_client::ResignAction;
+        self.cook.rti.resign_federation_execution(ResignAction::NoAction).unwrap();
+        self.waiter.rti.resign_federation_execution(ResignAction::DeleteObjects).unwrap();
+        self.waiter.rti.destroy_federation_execution("Lunch").unwrap();
+        self.cook.disconnect();
+        self.waiter.disconnect();
+    }
+}

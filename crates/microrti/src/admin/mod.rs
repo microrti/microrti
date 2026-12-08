@@ -20,12 +20,14 @@
 
 mod access;
 mod api;
+mod engine;
 mod environment;
 mod events;
 mod hints;
 mod http;
 mod openapi;
 mod routes;
+mod sessions;
 mod settings_view;
 mod stream;
 
@@ -34,7 +36,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
-use microrti_fedpro::ServerTls;
+use microrti_fedpro::{ServerHandle, ServerTls};
 use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::runtime::Runtime;
@@ -112,6 +114,8 @@ pub(crate) struct AdminState {
     pub(crate) bound: Vec<SocketAddr>,
     pub(crate) access: Access,
     pub(crate) controls: Arc<Controls>,
+    /// The session layer: statistics, termination, session events.
+    pub(crate) sessions: ServerHandle,
     /// Turns true when the server stops: the streams end.
     pub(crate) shutdown: watch::Receiver<bool>,
     /// The log filter was changed through the API.
@@ -137,6 +141,17 @@ impl AdminState {
             None => self.settings.log_level.as_str().to_owned(),
         };
         (filter, self.log_changed.load(Ordering::Relaxed))
+    }
+
+    /// The last values of the attributes of an object instance, by attribute handle, as the API shows
+    /// them (`{value, updated_at, producer, timestamp}`).
+    pub(crate) fn last_values(
+        &self,
+        _federation: &str,
+        _object: u64,
+        _view: &microrti_engine::inspect::ObjectView,
+    ) -> std::collections::BTreeMap<u64, Value> {
+        std::collections::BTreeMap::new()
     }
 
     pub(crate) fn mark_log_changed(&self) {
@@ -242,6 +257,19 @@ pub(crate) fn prepare(
     }))
 }
 
+/// What the server gives the administration API to serve.
+pub(crate) struct ServedBy {
+    pub(crate) settings: ServerSettings,
+    pub(crate) service: Arc<EngineService>,
+    /// Every listener of the server, the administration one included.
+    pub(crate) listeners: Vec<Endpoint>,
+    /// The addresses every listener is bound to.
+    pub(crate) bound: Vec<SocketAddr>,
+    pub(crate) controls: Arc<Controls>,
+    pub(crate) sessions: ServerHandle,
+    pub(crate) started_at: SystemTime,
+}
+
 /// The running administration API.
 pub(crate) struct AdminServer {
     listen: AdminListen,
@@ -254,16 +282,9 @@ pub(crate) struct AdminServer {
 
 impl AdminServer {
     /// Serves the API on the prepared listener, on a runtime of its own.
-    pub(crate) fn start(
-        prepared: Prepared,
-        settings: ServerSettings,
-        service: Arc<EngineService>,
-        listeners: Vec<Endpoint>,
-        bound: Vec<SocketAddr>,
-        controls: Arc<Controls>,
-        started_at: SystemTime,
-    ) -> Result<AdminServer, String> {
+    pub(crate) fn start(prepared: Prepared, server: ServedBy) -> Result<AdminServer, String> {
         let Prepared { listener, listen, tls, access, events } = prepared;
+        let ServedBy { settings, service, listeners, bound, controls, sessions, started_at } = server;
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .max_blocking_threads(4)
@@ -282,15 +303,23 @@ impl AdminServer {
             bound,
             access,
             controls,
+            sessions,
             shutdown: stopped.clone(),
             log_changed: AtomicBool::new(false),
         });
+        let relay = sessions::relay(
+            Arc::clone(&state.service),
+            state.sessions.subscribe_events(),
+            Arc::clone(&state.events),
+            stopped.clone(),
+        );
         let router = routes::router(state);
         let listener = {
             let _entered = runtime.enter();
             tokio::net::TcpListener::from_std(listener)
                 .map_err(|error| format!("cannot serve the administration API: {error}"))?
         };
+        runtime.spawn(relay);
         let serving = runtime.spawn(http::serve(listener, tls, router, stopped));
         info!(endpoint = %listen, "administration API listening");
         Ok(AdminServer { listen, events, shutdown, runtime: Some(runtime), serving: Some(serving) })

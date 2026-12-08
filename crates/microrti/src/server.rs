@@ -11,7 +11,9 @@ use microrti_fedpro::{FedProError, RtiService, Server, ServerHandle, SessionLabe
 use tokio::runtime::Runtime;
 use tracing::{info, warn};
 
-use crate::admin::{self, AdminServer, Controls, Endpoint, EventKind, EventLog, LogControl, StartError};
+use crate::admin::{
+    self, AdminServer, Controls, Endpoint, EventKind, EventLog, LogControl, ServedBy, StartError,
+};
 use crate::report_log::FileServiceReportLog;
 use crate::save_store::FileSnapshotStore;
 use crate::service::{EngineService, ServerStatus};
@@ -187,7 +189,7 @@ impl RtiServer {
             .collect();
         let handle = server.handle();
         let events = prepared.as_ref().map(admin::Prepared::events);
-        let service = EngineService::start(rti, fom_urls, events.clone(), ids);
+        let service = EngineService::start(rti, fom_urls, events.clone(), ids, Some(handle.clone()));
         let controls = Arc::new(Controls::default());
         let mut endpoints: Vec<Endpoint> = listeners
             .iter()
@@ -204,12 +206,15 @@ impl RtiServer {
                     listeners.iter().map(|listener| listener.address).chain([listen.address]).collect();
                 let admin = AdminServer::start(
                     prepared,
-                    settings.clone(),
-                    Arc::clone(&service),
-                    endpoints.clone(),
-                    bound,
-                    Arc::clone(&controls),
-                    started_at,
+                    ServedBy {
+                        settings: settings.clone(),
+                        service: Arc::clone(&service),
+                        listeners: endpoints.clone(),
+                        bound,
+                        controls: Arc::clone(&controls),
+                        sessions: handle.clone(),
+                        started_at,
+                    },
                 )
                 .map_err(ServerError::Admin)?;
                 Some(admin)

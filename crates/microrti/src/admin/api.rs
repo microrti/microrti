@@ -337,6 +337,52 @@ pub(crate) fn cursor_after(key: u64) -> String {
     format!("c{key:x}")
 }
 
+/// The opaque cursor of a list ordered by a name: the page after it starts past that name.
+pub(crate) fn cursor_after_name(name: &str) -> String {
+    let hex: String = name.bytes().map(|byte| format!("{byte:02x}")).collect();
+    format!("n{hex}")
+}
+
+/// Reads `?cursor=` for a list ordered by a name.
+pub(crate) fn parse_name_cursor(params: &Params) -> Result<Option<String>, ApiError> {
+    let invalid =
+        || ApiError::invalid_parameter("cursor", "not a cursor of this list: pass the next_cursor of a page");
+    let Some(text) = params.get("cursor")? else { return Ok(None) };
+    let hex = text.strip_prefix('n').ok_or_else(invalid)?;
+    if hex.len() % 2 != 0 {
+        return Err(invalid());
+    }
+    let bytes = (0..hex.len())
+        .step_by(2)
+        .map(|index| hex.get(index..index + 2).and_then(|pair| u8::from_str_radix(pair, 16).ok()))
+        .collect::<Option<Vec<u8>>>()
+        .ok_or_else(invalid)?;
+    String::from_utf8(bytes).map(Some).map_err(|_| invalid())
+}
+
+/// One page of `items` sorted by `key`, after the key of the cursor, with the cursor of the next page.
+pub(crate) fn page_of<T, K: PartialOrd>(
+    items: Vec<T>,
+    key: impl Fn(&T) -> K,
+    after: Option<K>,
+    limit: usize,
+    cursor: impl Fn(&T) -> String,
+) -> (Vec<T>, Option<String>, usize) {
+    let total = items.len();
+    let mut page: Vec<T> = items
+        .into_iter()
+        .filter(|item| after.as_ref().is_none_or(|after| key(item) > *after))
+        .take(limit + 1)
+        .collect();
+    let next = if page.len() > limit {
+        page.truncate(limit);
+        page.last().map(cursor)
+    } else {
+        None
+    };
+    (page, next, total)
+}
+
 /// Reads `?cursor=`.
 pub(crate) fn parse_cursor(params: &Params) -> Result<Option<u64>, ApiError> {
     params
@@ -401,6 +447,20 @@ mod tests {
                 "invalid_parameter"
             );
         }
+    }
+
+    #[test]
+    fn name_cursors_and_pages() {
+        let cursor = cursor_after_name("Lunch Été");
+        let params = Params::parse(Some(&format!("cursor={cursor}"))).unwrap();
+        assert_eq!(parse_name_cursor(&params).unwrap().as_deref(), Some("Lunch Été"));
+        for wrong in ["cursor=c17", "cursor=n1", "cursor=nzz", "cursor=nff"] {
+            assert!(parse_name_cursor(&Params::parse(Some(wrong)).unwrap()).is_err(), "{wrong}");
+        }
+        let (page, next, total) = page_of((1..=5).collect(), |n: &u32| *n, Some(1), 2, |n| n.to_string());
+        assert_eq!((page, next.as_deref(), total), (vec![2, 3], Some("3"), 5));
+        let (page, next, _) = page_of((1..=5).collect(), |n: &u32| *n, Some(3), 2, |n| n.to_string());
+        assert_eq!((page, next), (vec![4, 5], None));
     }
 
     #[test]

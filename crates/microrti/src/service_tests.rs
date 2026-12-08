@@ -78,16 +78,7 @@ fn member(federate: &str) -> Membership {
 fn the_books_follow_what_passes_through() {
     let (session, callbacks) = protocol_session();
     let mut registry = Registry::default();
-    registry.sessions.insert(
-        session,
-        SessionEntry {
-            conn: 7,
-            public: ids().public(session),
-            callbacks,
-            connected: false,
-            membership: None,
-        },
-    );
+    registry.sessions.insert(session, SessionEntry::new(7, ids().public(session), callbacks));
     registry.by_conn.insert(7, session);
     let mut events = Vec::new();
     let connect = || observe(&Request::ConnectRequest(ConnectRequest {}));
@@ -240,6 +231,7 @@ fn an_abandoned_call_is_not_executed() {
         FomUrlReader::default(),
         None,
         Arc::new(ids()),
+        None,
     );
     service.session_opened(session, callbacks);
     let connected =
