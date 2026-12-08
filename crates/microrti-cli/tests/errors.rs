@@ -175,6 +175,8 @@ fn a_wrong_command_line_gives_2() {
         &["federation", "watch", "Restaurant", "--kind", "reflect"],
         &["federation", "time", "Restaurant", "--follow", "--interval", "0"],
         &["--timeout", "0", "server", "info"],
+        &["--timeout", "1e30", "server", "info"],
+        &["--timeout", "NaN", "server", "info"],
         &["--tls-insecure", "--tls-trust-anchors", "x.pem", "server", "info"],
     ] {
         run(&options.args(arguments)).exit(2);

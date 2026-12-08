@@ -68,9 +68,21 @@ pub fn report(failure: &Failure, json: bool) -> ExitCode {
     failure.exit.into()
 }
 
+/// The longest `--timeout`: an hour.
+const LONGEST_TIMEOUT: Duration = Duration::from_secs(3600);
+
+/// `--timeout`, positive and at most [`LONGEST_TIMEOUT`].
+fn timeout(global: &Global) -> Result<Duration, Failure> {
+    let timeout = seconds(global.timeout, "--timeout")?;
+    if timeout > LONGEST_TIMEOUT {
+        return Err(Failure::usage(format!("--timeout {} is longer than an hour", global.timeout)));
+    }
+    Ok(timeout)
+}
+
 /// The client of the API that `global` describes.
 fn client(global: &Global) -> Result<AdminClient, Failure> {
-    let timeout = seconds(global.timeout, "--timeout")?;
+    let timeout = timeout(global)?;
     let token = token(global)?;
     AdminClient::new(&ClientOptions {
         url: global.rti.clone(),
@@ -1046,7 +1058,7 @@ fn ping(client: &AdminClient, out: Output, count: u32) -> Result<(), Failure> {
 }
 
 fn ping_fedpro(global: &Global, out: Output, arguments: &PingArgs, address: &str) -> Result<(), Failure> {
-    let timeout = seconds(global.timeout, "--timeout")?;
+    let timeout = timeout(global)?;
     let mut settings = arguments.settings.clone();
     if !settings.iter().any(|setting| setting.trim().to_ascii_uppercase().starts_with("FED_TIMEOUT_CONNECT"))
     {

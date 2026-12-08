@@ -176,7 +176,8 @@ pub fn follow(
     stop: &AtomicBool,
     mut each: impl FnMut(&Node) -> Result<Flow, Failure>,
 ) -> Result<End, Failure> {
-    let deadline = bounds.seconds.map(|seconds| Instant::now() + seconds);
+    // A bound too far away to be a point in time is no bound.
+    let deadline = bounds.seconds.and_then(|seconds| Instant::now().checked_add(seconds));
     let mut counted = 0u64;
     loop {
         if bounds.count.is_some_and(|count| counted >= count) {
@@ -214,9 +215,10 @@ pub fn poll(
     mut each: impl FnMut() -> Result<Flow, Failure>,
 ) -> Result<End, Failure> {
     let start = Instant::now();
-    let deadline = bounds.seconds.map(|seconds| start + seconds);
+    let deadline = bounds.seconds.and_then(|seconds| start.checked_add(seconds));
     let mut counted = 0u64;
-    let mut next = start;
+    // `None` once the next poll is too far away to be a point in time.
+    let mut next = Some(start);
     loop {
         if bounds.count.is_some_and(|count| counted >= count) {
             return Ok(End::Count);
@@ -228,16 +230,18 @@ pub fn poll(
         if deadline.is_some_and(|deadline| now >= deadline) {
             return Ok(End::Time);
         }
-        if now >= next {
+        if let Some(due) = next
+            && now >= due
+        {
             match each()? {
                 Flow::Counted => counted += 1,
                 Flow::Skipped => {}
                 Flow::OutputClosed => return Ok(End::OutputClosed),
             }
-            next += interval;
+            next = due.checked_add(interval);
             continue;
         }
-        let mut wait = TICK.min(next - now);
+        let mut wait = next.map_or(TICK, |due| TICK.min(due.saturating_duration_since(now)));
         if let Some(deadline) = deadline {
             wait = wait.min(deadline.saturating_duration_since(now));
         }
@@ -351,5 +355,25 @@ mod tests {
         });
         assert_eq!((end, calls), (Ok(End::Count), 3));
         assert!(started.elapsed() >= Duration::from_millis(60));
+    }
+
+    #[test]
+    fn bounds_too_far_away_are_no_bounds_and_no_panic() {
+        let stop = AtomicBool::new(true);
+        let far = Bounds { seconds: Some(Duration::MAX), count: None };
+        let (stream, _open) = stream_of(vec![], true);
+        assert_eq!(follow(&stream, far, &stop, |_| Ok(Flow::Counted)), Ok(End::Signal));
+        let mut calls = 0;
+        let end = poll(
+            Duration::MAX,
+            Bounds { seconds: Some(Duration::MAX), count: Some(1) },
+            &AtomicBool::new(false),
+            || {
+                calls += 1;
+                Ok(Flow::Counted)
+            },
+        );
+        assert_eq!((end, calls), (Ok(End::Count), 1));
+        assert_eq!(poll(Duration::MAX, far, &stop, || Ok(Flow::Counted)), Ok(End::Signal));
     }
 }
