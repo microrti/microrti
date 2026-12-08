@@ -282,9 +282,9 @@ pub struct EventsArgs {
     #[arg(long, requires = "federate")]
     pub by_name: bool,
 
-    /// Only events of this session
-    #[arg(long, value_name = "ID")]
-    pub session: Option<u64>,
+    /// Only events of this session (its id: 16 hex digits)
+    #[arg(long, value_name = "ID", value_parser = session_id)]
+    pub session: Option<String>,
 
     /// Only events about this host (an IP address)
     #[arg(long, value_name = "HOST")]
@@ -347,14 +347,16 @@ pub enum SessionsCommand {
     },
     /// One session, with its counters, queue and configuration (GET /v1/sessions/{id})
     Show {
-        /// The session id
-        id: u64,
+        /// The session id: 16 hex digits, as `sessions list` gives it
+        #[arg(value_parser = session_id)]
+        id: String,
     },
     /// End a session as RTI_TIMEOUT_PURGE would: a federate still joined is lost (DELETE
     /// /v1/sessions/{id}; admin token; needs --yes)
     Close {
-        /// The session id
-        id: u64,
+        /// The session id: 16 hex digits, as `sessions list` gives it
+        #[arg(value_parser = session_id)]
+        id: String,
         /// Confirm the action
         #[arg(long)]
         yes: bool,
@@ -702,6 +704,16 @@ pub struct DescribeArgs {
     /// Do not ask the server for its OpenAPI document
     #[arg(long)]
     pub offline: bool,
+}
+
+/// A session id: a 64-bit number written as 16 hex digits, given in lowercase as the API wants it.
+fn session_id(text: &str) -> Result<String, String> {
+    if text.len() == 16 && text.bytes().all(|octet| octet.is_ascii_hexdigit()) {
+        Ok(text.to_ascii_lowercase())
+    } else {
+        Err("a session id is 16 hex digits, such as 5f0c2a9b13d4e877 (see `microrti-cli sessions list`)"
+            .into())
+    }
 }
 
 fn main() -> ExitCode {

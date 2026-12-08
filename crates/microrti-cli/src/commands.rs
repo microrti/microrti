@@ -473,7 +473,7 @@ fn event_query(client: &AdminClient, arguments: &EventsArgs) -> Result<(Query, O
         }
     };
     query.push_opt("federate", handle);
-    query.push_opt("session", arguments.session);
+    query.push_opt("session", arguments.session.as_deref());
     query.push_opt("host", arguments.host.as_deref());
     Ok((query, handle))
 }
@@ -493,7 +493,7 @@ fn event_wanted(arguments: &EventsArgs, federate: Option<u64>, event: &Node) -> 
         || differs(arguments.federation.as_deref(), "federation")
         || differs(arguments.host.as_deref(), "host")
         || federate.is_some_and(|handle| event.at(&["federate", "handle"]).as_u64() != Some(handle))
-        || arguments.session.is_some_and(|session| event.field("session").as_u64() != Some(session)))
+        || differs(arguments.session.as_deref(), "session"))
 }
 
 /// An event on one line: sequence number, time, level, kind, message and hint.
