@@ -41,6 +41,7 @@
 //! | lost (purged after the timeouts, fatal protocol error, RTI shutdown) | `connection_lost`, then `close_connection`: the federate is resigned (4.1.6) and the others are told |
 #![warn(missing_docs)]
 
+mod admin;
 mod outbox;
 mod report_log;
 mod save_store;
@@ -48,6 +49,7 @@ mod server;
 mod service;
 pub mod settings;
 
+pub use admin::LogControl;
 pub use microrti_engine::{AuthorizationConfig, Rti, RtiConfig, SnapshotError, SnapshotStore};
 pub use microrti_fedpro::{ServerTls, TransportKind};
 pub use microrti_fom::{FomUrlPolicy, FomUrlReader};

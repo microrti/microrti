@@ -16,9 +16,12 @@
 //! thread ([`CallOutcome::Pending`]), the engine lock is free meanwhile, and the limits of the reader
 //! (calls reading at once, URLs and bytes per call, one time limit per call) bound what federates can
 //! make the RTI do. A federate that sends its modules by content never waits for a download.
+//!
+//! With the administration API on, what happens is also recorded in its event log ([`EventLog`]), outside
+//! every lock, and every engine call, tick and session end counts in the revision the API reports.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
@@ -30,23 +33,31 @@ use microrti_proto::call_response::CallResponse as Response;
 use microrti_proto::callback_request::CallbackRequest as Callback;
 use microrti_proto::callback_response::CallbackResponse as CallbackOutcome;
 use microrti_proto::{CallRequest, CallResponse, CallbackRequest, CallbackResponse, ExceptionData};
+use serde_json::Value;
 use tracing::{debug, info, warn};
 
+use crate::admin::{EventDraft, EventKind, EventLog, FederateRef, exception_hint, session_id};
 use crate::outbox::Outbox;
 
 /// What a request means for the books, extracted before the engine consumes the request.
 enum Observed {
     Connect,
     Disconnect,
-    Create(String),
+    Create(Creation),
     Destroy(String),
-    /// `federate` is the name in the request, empty when there is none, until the engine tells.
+    /// `federate` is the name in the request, empty when there is none, until the engine tells; `handle`
+    /// and `join_milliseconds` are known once it has succeeded.
     Join {
         federation: String,
         federate: String,
         federate_type: String,
+        handle: Option<u32>,
+        join_milliseconds: Option<u64>,
     },
-    Resign,
+    /// The resign action of the request, in the snake case of the API.
+    Resign(Option<&'static str>),
+    /// Request Federation Save (4.19).
+    Save(String),
     /// Request Federation Restore (4.27); `error` is why it failed, once the engine has told.
     Restore {
         label: String,
@@ -55,11 +66,87 @@ enum Observed {
     Other,
 }
 
+/// A Create Federation Execution, as the event log tells it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Creation {
+    federation: String,
+    /// The time representation named, or the default `HLAfloat64Time`.
+    time_representation: String,
+    /// The designators of the FOM modules (and of the MIM), credentials of URLs masked.
+    modules: Vec<String>,
+}
+
+/// The designators of FOM modules: the URL (credentials masked) or the file name; a module sent as a Zip
+/// archive has none.
+fn designators(modules: &[microrti_proto::FomModule]) -> Vec<String> {
+    use microrti_proto::fom_module::FomModule as Form;
+    modules
+        .iter()
+        .map(|module| match &module.fom_module {
+            Some(Form::Url(url)) => mask_credentials(url).into_owned(),
+            Some(Form::File(file)) => file.name.clone(),
+            Some(Form::CompressedModule(_)) => "(compressed module)".to_owned(),
+            None => "(empty)".to_owned(),
+        })
+        .collect()
+}
+
+fn creation(
+    federation: &str,
+    modules: &[microrti_proto::FomModule],
+    mim: Option<&microrti_proto::FomModule>,
+    time: Option<&str>,
+) -> Observed {
+    let mut designators = designators(modules);
+    if let Some(mim) = mim {
+        designators.extend(
+            self::designators(std::slice::from_ref(mim)).into_iter().map(|mim| format!("{mim} (MIM)")),
+        );
+    }
+    Observed::Create(Creation {
+        federation: federation.to_owned(),
+        time_representation: time.filter(|name| !name.is_empty()).unwrap_or("HLAfloat64Time").to_owned(),
+        modules: designators,
+    })
+}
+
+/// The resign action of the API (snake case) for the value of the request.
+fn resign_action(value: i32) -> Option<&'static str> {
+    use microrti_proto::ResignAction as A;
+    Some(match A::try_from(value).ok()? {
+        A::UnconditionallyDivestAttributes => "unconditionally_divest_attributes",
+        A::DeleteObjects => "delete_objects",
+        A::CancelPendingOwnershipAcquisitions => "cancel_pending_ownership_acquisitions",
+        A::DeleteObjectsThenDivest => "delete_objects_then_divest",
+        A::CancelThenDeleteThenDivest => "cancel_then_delete_then_divest",
+        A::NoAction => "no_action",
+    })
+}
+
+/// The federate handle a successful Join Federation Execution answered: the engine encodes it on four
+/// bytes, big-endian (see docs/ARCHITECTURE.md, "Handles on the wire").
+fn joined_handle(response: &CallResponse) -> Option<u32> {
+    let result = match &response.call_response {
+        Some(Response::JoinFederationExecutionResponse(r)) => r.result.as_ref(),
+        Some(Response::JoinFederationExecutionWithNameResponse(r)) => r.result.as_ref(),
+        Some(Response::JoinFederationExecutionWithModulesResponse(r)) => r.result.as_ref(),
+        Some(Response::JoinFederationExecutionWithNameAndModulesResponse(r)) => r.result.as_ref(),
+        _ => None,
+    }?;
+    let bytes: [u8; 4] = result.federate_handle.as_ref()?.data.as_ref().try_into().ok()?;
+    Some(u32::from_be_bytes(bytes))
+}
+
 fn observe(request: &Request) -> Observed {
+    fn set(modules: &Option<microrti_proto::FomModuleSet>) -> &[microrti_proto::FomModule] {
+        modules.as_ref().map_or(&[], |set| set.fom_module.as_slice())
+    }
     let join = |federation: &str, federate: &str, federate_type: &str| Observed::Join {
         federation: federation.to_owned(),
         federate: federate.to_owned(),
         federate_type: federate_type.to_owned(),
+        handle: None,
+        join_milliseconds: None,
     };
     match request {
         Request::ConnectRequest(_)
@@ -67,18 +154,30 @@ fn observe(request: &Request) -> Observed {
         | Request::ConnectWithConfigurationRequest(_)
         | Request::ConnectWithConfigurationAndCredentialsRequest(_) => Observed::Connect,
         Request::DisconnectRequest(_) => Observed::Disconnect,
-        Request::CreateFederationExecutionRequest(r) => Observed::Create(r.federation_name.clone()),
-        Request::CreateFederationExecutionWithTimeRequest(r) => Observed::Create(r.federation_name.clone()),
+        Request::CreateFederationExecutionRequest(r) => {
+            creation(&r.federation_name, r.fom_module.as_slice(), None, None)
+        }
+        Request::CreateFederationExecutionWithTimeRequest(r) => creation(
+            &r.federation_name,
+            r.fom_module.as_slice(),
+            None,
+            Some(&r.logical_time_implementation_name),
+        ),
         Request::CreateFederationExecutionWithModulesRequest(r) => {
-            Observed::Create(r.federation_name.clone())
+            creation(&r.federation_name, set(&r.fom_modules), None, None)
         }
         Request::CreateFederationExecutionWithModulesAndTimeRequest(r) => {
-            Observed::Create(r.federation_name.clone())
+            creation(&r.federation_name, set(&r.fom_modules), None, Some(&r.logical_time_implementation_name))
         }
-        Request::CreateFederationExecutionWithMimRequest(r) => Observed::Create(r.federation_name.clone()),
-        Request::CreateFederationExecutionWithMimAndTimeRequest(r) => {
-            Observed::Create(r.federation_name.clone())
+        Request::CreateFederationExecutionWithMimRequest(r) => {
+            creation(&r.federation_name, set(&r.fom_modules), r.mim_module.as_ref(), None)
         }
+        Request::CreateFederationExecutionWithMimAndTimeRequest(r) => creation(
+            &r.federation_name,
+            set(&r.fom_modules),
+            r.mim_module.as_ref(),
+            Some(&r.logical_time_implementation_name),
+        ),
         Request::DestroyFederationExecutionRequest(r) => Observed::Destroy(r.federation_name.clone()),
         Request::JoinFederationExecutionRequest(r) => join(&r.federation_name, "", &r.federate_type),
         Request::JoinFederationExecutionWithModulesRequest(r) => {
@@ -90,7 +189,9 @@ fn observe(request: &Request) -> Observed {
         Request::JoinFederationExecutionWithNameAndModulesRequest(r) => {
             join(&r.federation_name, &r.federate_name, &r.federate_type)
         }
-        Request::ResignFederationExecutionRequest(_) => Observed::Resign,
+        Request::ResignFederationExecutionRequest(r) => Observed::Resign(resign_action(r.resign_action)),
+        Request::RequestFederationSaveRequest(r) => Observed::Save(r.label.clone()),
+        Request::RequestFederationSaveWithTimeRequest(r) => Observed::Save(r.label.clone()),
         Request::RequestFederationRestoreRequest(r) => {
             Observed::Restore { label: r.label.clone(), error: None }
         }
@@ -98,25 +199,68 @@ fn observe(request: &Request) -> Observed {
     }
 }
 
-/// Something worth a line in the log; emitted once the locks are released.
+/// Something worth a line in the log, and an event of the event log of the administration API; emitted once
+/// the locks are released.
 #[derive(Debug, PartialEq, Eq)]
 enum Event {
     Connected,
     Disconnected,
     ConnectionLost,
-    FederationCreated(String),
+    FederationCreated(Creation),
     FederationDestroyed(String),
     Joined(Membership),
     Resigned {
         member: Membership,
         by_rti: bool,
+        /// The resign action the federate asked for; `None` when the RTI resigned it.
+        action: Option<&'static str>,
     },
-    FederateLost(Membership),
+    /// `cause`: why, when the RTI knows.
+    FederateLost {
+        member: Membership,
+        cause: Option<String>,
+    },
     /// The restore a federate requested was refused or could not be carried out.
     RestoreFailed {
         member: Membership,
         label: String,
         reason: String,
+    },
+    /// The events below go to the event log only: the log has its own lines for them, or none.
+    SessionOpened,
+    SessionClosed {
+        reason: String,
+        lost: bool,
+    },
+    /// Connect refused by the authorization service (4.1.7).
+    ConnectRefused {
+        exception: String,
+        details: String,
+    },
+    ServiceException {
+        member: Option<Membership>,
+        /// The federation execution the call is about, when it names one.
+        federation: Option<String>,
+        service: &'static str,
+        exception: String,
+        details: String,
+    },
+    FomUrlRead {
+        service: &'static str,
+        urls: Vec<String>,
+    },
+    FomUrlFailed {
+        federation: Option<String>,
+        urls: Vec<String>,
+        error: String,
+    },
+    SaveRequested {
+        member: Membership,
+        label: String,
+    },
+    RestoreRequested {
+        member: Membership,
+        label: String,
     },
 }
 
@@ -126,30 +270,211 @@ impl Event {
             Event::Connected => info!(%session, "federate connected"),
             Event::Disconnected => info!(%session, "federate disconnected"),
             Event::ConnectionLost => info!(%session, "the RTI ended the connection of the federate"),
-            Event::FederationCreated(federation) => {
+            Event::FederationCreated(Creation { federation, .. }) => {
                 info!(%session, %federation, "federation execution created");
             }
             Event::FederationDestroyed(federation) => {
                 info!(%session, %federation, "federation execution destroyed");
             }
-            Event::Joined(Membership { federation, federate, federate_type }) => {
+            Event::Joined(Membership { federation, federate, federate_type, .. }) => {
                 info!(%session, %federation, %federate, %federate_type, "federate joined");
             }
-            Event::Resigned { member: Membership { federation, federate, federate_type }, by_rti: false } => {
+            Event::Resigned {
+                member: Membership { federation, federate, federate_type, .. },
+                by_rti: false,
+                ..
+            } => {
                 info!(%session, %federation, %federate, %federate_type, "federate resigned");
             }
-            Event::Resigned { member: Membership { federation, federate, federate_type }, by_rti: true } => {
+            Event::Resigned {
+                member: Membership { federation, federate, federate_type, .. },
+                by_rti: true,
+                ..
+            } => {
                 info!(%session, %federation, %federate, %federate_type, "federate resigned by the RTI");
             }
-            Event::FederateLost(Membership { federation, federate, federate_type }) => {
+            Event::FederateLost {
+                member: Membership { federation, federate, federate_type, .. }, ..
+            } => {
                 warn!(%session, %federation, %federate, %federate_type, "federate lost");
             }
             Event::RestoreFailed { member: Membership { federation, federate, .. }, label, reason } => {
                 warn!(%session, %federation, %federate, %label, %reason, "federation restore failed");
             }
+            Event::SessionOpened
+            | Event::SessionClosed { .. }
+            | Event::ConnectRefused { .. }
+            | Event::ServiceException { .. }
+            | Event::FomUrlRead { .. }
+            | Event::FomUrlFailed { .. }
+            | Event::SaveRequested { .. }
+            | Event::RestoreRequested { .. } => {}
         }
     }
+
+    /// The event of the event log, `None` for what the contract does not list (Connect and Disconnect).
+    fn draft(&self, origin: &Origin) -> Option<EventDraft> {
+        let session = session_id(origin.session);
+        let mut draft = match self {
+            Event::Connected | Event::Disconnected | Event::ConnectionLost => return None,
+            Event::SessionOpened => {
+                EventDraft::new(EventKind::SessionOpened, format!("session {session} opened"))
+                    .detail("transport", Value::Null)
+                    .detail("peer", origin.peer.map(|peer| peer.to_string()))
+            }
+            Event::SessionClosed { reason, lost: false } => {
+                EventDraft::new(EventKind::SessionClosed, format!("session {session} closed: {reason}"))
+                    .detail("reason", reason.clone())
+            }
+            Event::SessionClosed { reason, lost: true } => {
+                EventDraft::new(EventKind::SessionLost, format!("session {session} lost: {reason}"))
+                    .detail("cause", reason.clone())
+            }
+            Event::ConnectRefused { exception, details } => EventDraft::new(
+                EventKind::ConnectRefused,
+                format!("Connect refused by the authorization service: {exception}"),
+            )
+            .detail("reason", format!("{exception}: {details}"))
+            .hinted(exception_hint(exception)),
+            Event::FederationCreated(Creation { federation, time_representation, modules }) => {
+                let mut draft = EventDraft::new(
+                    EventKind::FederationCreated,
+                    format!("federation execution {federation} created"),
+                )
+                .detail("time_representation", time_representation.clone())
+                .detail("modules", modules.clone());
+                draft.federation = Some(federation.clone());
+                draft
+            }
+            Event::FederationDestroyed(federation) => {
+                let mut draft = EventDraft::new(
+                    EventKind::FederationDestroyed,
+                    format!("federation execution {federation} destroyed"),
+                );
+                draft.federation = Some(federation.clone());
+                draft
+            }
+            Event::Joined(member) => EventDraft::new(
+                EventKind::FederateJoined,
+                format!(
+                    "federate {} (type {}) joined {}",
+                    member.federate, member.federate_type, member.federation
+                ),
+            )
+            .detail("federate_type", member.federate_type.clone())
+            .detail("join_milliseconds", member.join_milliseconds)
+            .member(member),
+            Event::Resigned { member, by_rti, action } => EventDraft::new(
+                EventKind::FederateResigned,
+                format!("federate {} resigned from {}", member.federate, member.federation),
+            )
+            .detail("resign_action", *action)
+            .detail("by_rti", *by_rti)
+            .detail("by_admin", false)
+            .member(member),
+            Event::FederateLost { member, cause } => EventDraft::new(
+                EventKind::FederateLost,
+                format!("federate {} of {} lost", member.federate, member.federation),
+            )
+            .detail("cause", cause.clone())
+            .member(member),
+            Event::RestoreFailed { member, label, reason } => EventDraft::new(
+                EventKind::RestoreFailed,
+                format!("federation restore {label} of {} failed: {reason}", member.federation),
+            )
+            .detail("label", label.clone())
+            .detail("reason", reason.clone())
+            .member(member),
+            Event::ServiceException { member, federation, service, exception, details } => {
+                let mut draft = EventDraft::new(
+                    EventKind::ServiceException,
+                    format!("{service} raised {exception}: {details}"),
+                )
+                .detail("service", *service)
+                .detail("exception", exception.clone())
+                .detail("message", details.clone())
+                .hinted(exception_hint(exception));
+                if let Some(member) = member {
+                    draft = draft.member(member);
+                }
+                if draft.federation.is_none() {
+                    draft.federation.clone_from(federation);
+                }
+                draft
+            }
+            Event::FomUrlRead { service, urls } => EventDraft::new(
+                EventKind::FomUrlRead,
+                format!("{service} names {} FOM module(s) by URL; the RTI reads them", urls.len()),
+            )
+            .detail("urls", urls.clone()),
+            Event::FomUrlFailed { federation, urls, error } => {
+                let mut draft = EventDraft::new(
+                    EventKind::FomUrlFailed,
+                    format!("a FOM module named by URL failed: {error}"),
+                )
+                .detail("url", if urls.len() == 1 { Value::from(urls[0].clone()) } else { Value::Null })
+                .detail("urls", urls.clone())
+                .detail("error", error.clone());
+                draft.federation.clone_from(federation);
+                draft.hint = Some(
+                    "check that the RTI can read the URL (fom_urls, fom_url_directory, fom_url_timeout), or send the \
+                     content of the module"
+                        .to_owned(),
+                );
+                draft
+            }
+            Event::SaveRequested { member, label } => EventDraft::new(
+                EventKind::SaveRequested,
+                format!(
+                    "federate {} requested the federation save {label} of {}",
+                    member.federate, member.federation
+                ),
+            )
+            .detail("label", label.clone())
+            .member(member),
+            Event::RestoreRequested { member, label } => EventDraft::new(
+                EventKind::RestoreRequested,
+                format!(
+                    "federate {} requested the federation restore {label} of {}",
+                    member.federate, member.federation
+                ),
+            )
+            .detail("label", label.clone())
+            .member(member),
+        };
+        draft.session = Some(session);
+        draft.host = origin.peer.map(|peer| peer.ip().to_string());
+        Some(draft)
+    }
 }
+
+trait DraftExt {
+    fn member(self, member: &Membership) -> Self;
+    fn hinted(self, hint: Option<&str>) -> Self;
+}
+
+impl DraftExt for EventDraft {
+    fn member(mut self, member: &Membership) -> Self {
+        self.federation = Some(member.federation.clone());
+        self.federate = Some(FederateRef { handle: member.handle, name: member.federate.clone() });
+        self
+    }
+
+    fn hinted(mut self, hint: Option<&str>) -> Self {
+        self.hint = hint.map(str::to_owned);
+        self
+    }
+}
+
+/// Where an event comes from: the session, and the address its federate connected from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Origin {
+    session: SessionId,
+    peer: Option<std::net::SocketAddr>,
+}
+
+/// The events of one entry point, noted under the locks and emitted after.
+type Noted = Vec<(Origin, Event)>;
 
 /// A joined federate, as the log names it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -158,6 +483,10 @@ struct Membership {
     /// The federate name, the one the RTI chose when the federate gave none.
     federate: String,
     federate_type: String,
+    /// The federate handle the join answered.
+    handle: Option<u32>,
+    /// How long the Join Federation Execution took, reading of FOM modules named by URL included.
+    join_milliseconds: Option<u64>,
 }
 
 struct SessionEntry {
@@ -182,24 +511,30 @@ struct Registry {
 }
 
 impl Registry {
+    /// Where the events of a session come from.
+    fn origin(&self, session: SessionId) -> Origin {
+        Origin { session, peer: self.sessions.get(&session).and_then(|entry| entry.callbacks.peer_addr()) }
+    }
+
     /// Books the effect of a service that succeeded.
-    fn apply(&mut self, session: SessionId, observed: Observed, events: &mut Vec<(SessionId, Event)>) {
-        let mut note = |event| events.push((session, event));
+    fn apply(&mut self, session: SessionId, observed: Observed, events: &mut Noted) {
+        let origin = self.origin(session);
+        let mut note = |event| events.push((origin, event));
         match observed {
             Observed::Other => {}
-            Observed::Create(federation) => {
-                self.federations.insert(federation.clone());
-                note(Event::FederationCreated(federation));
+            Observed::Create(creation) => {
+                self.federations.insert(creation.federation.clone());
+                note(Event::FederationCreated(creation));
             }
             Observed::Destroy(federation) => {
                 self.federations.remove(&federation);
                 note(Event::FederationDestroyed(federation));
             }
-            Observed::Restore { error: None, .. } => {}
             Observed::Connect
             | Observed::Disconnect
             | Observed::Join { .. }
-            | Observed::Resign
+            | Observed::Resign(_)
+            | Observed::Save(_)
             | Observed::Restore { .. } => {
                 let Some(entry) = self.sessions.get_mut(&session) else { return };
                 match observed {
@@ -209,20 +544,26 @@ impl Registry {
                     }
                     Observed::Disconnect => {
                         if let Some(member) = entry.membership.take() {
-                            note(Event::Resigned { member, by_rti: true });
+                            note(Event::Resigned { member, by_rti: true, action: None });
                         }
                         if std::mem::take(&mut entry.connected) {
                             note(Event::Disconnected);
                         }
                     }
-                    Observed::Join { federation, federate, federate_type } => {
-                        let member = Membership { federation, federate, federate_type };
+                    Observed::Join { federation, federate, federate_type, handle, join_milliseconds } => {
+                        let member =
+                            Membership { federation, federate, federate_type, handle, join_milliseconds };
                         entry.membership = Some(member.clone());
                         note(Event::Joined(member));
                     }
-                    Observed::Resign => {
+                    Observed::Resign(action) => {
                         if let Some(member) = entry.membership.take() {
-                            note(Event::Resigned { member, by_rti: false });
+                            note(Event::Resigned { member, by_rti: false, action });
+                        }
+                    }
+                    Observed::Save(label) => {
+                        if let Some(member) = entry.membership.clone() {
+                            note(Event::SaveRequested { member, label });
                         }
                     }
                     Observed::Restore { label, error: Some(reason) } => {
@@ -230,37 +571,36 @@ impl Registry {
                             note(Event::RestoreFailed { member, label, reason });
                         }
                     }
-                    Observed::Restore { error: None, .. }
-                    | Observed::Create(_)
-                    | Observed::Destroy(_)
-                    | Observed::Other => {}
+                    Observed::Restore { label, error: None } => {
+                        if let Some(member) = entry.membership.clone() {
+                            note(Event::RestoreRequested { member, label });
+                        }
+                    }
+                    Observed::Create(_) | Observed::Destroy(_) | Observed::Other => {}
                 }
             }
         }
     }
 
     /// Books the callbacks that end a membership or a connection on the initiative of the RTI.
-    fn note_callbacks(
-        &mut self,
-        session: SessionId,
-        callbacks: &[CallbackRequest],
-        events: &mut Vec<(SessionId, Event)>,
-    ) {
+    fn note_callbacks(&mut self, session: SessionId, callbacks: &[CallbackRequest], events: &mut Noted) {
         self.callbacks += callbacks.len() as u64;
+        let origin = self.origin(session);
         let Some(entry) = self.sessions.get_mut(&session) else { return };
         for callback in callbacks {
             match &callback.callback_request {
                 Some(Callback::FederateResigned(_)) => {
                     if let Some(member) = entry.membership.take() {
-                        events.push((session, Event::Resigned { member, by_rti: true }));
+                        events.push((origin, Event::Resigned { member, by_rti: true, action: None }));
                     }
                 }
-                Some(Callback::ConnectionLost(_)) => {
+                Some(Callback::ConnectionLost(lost)) => {
                     if let Some(member) = entry.membership.take() {
-                        events.push((session, Event::FederateLost(member)));
+                        let cause = Some(lost.fault_description.clone()).filter(|cause| !cause.is_empty());
+                        events.push((origin, Event::FederateLost { member, cause }));
                     }
                     if std::mem::take(&mut entry.connected) {
-                        events.push((session, Event::ConnectionLost));
+                        events.push((origin, Event::ConnectionLost));
                     }
                 }
                 _ => {}
@@ -293,10 +633,15 @@ pub(crate) struct EngineService {
     fom_urls: FomUrlReader,
     /// The service itself, for the calls that finish after their thread was given back.
     me: Weak<EngineService>,
+    /// Grows with every engine call, tick and session end; changed with both locks held, so that a reader
+    /// holding either sees it agree with what it reads.
+    revision: AtomicU64,
+    /// The event log of the administration API, when it is on.
+    events: Option<Arc<EventLog>>,
 }
 
 impl EngineService {
-    pub(crate) fn start(rti: Rti, fom_urls: FomUrlReader) -> Arc<Self> {
+    pub(crate) fn start(rti: Rti, fom_urls: FomUrlReader, events: Option<Arc<EventLog>>) -> Arc<Self> {
         Arc::new_cyclic(|me| EngineService {
             rti: Arc::new(Mutex::new(rti)),
             registry: Mutex::new(Registry::default()),
@@ -304,7 +649,25 @@ impl EngineService {
             outcomes_awaited: AtomicBool::new(false),
             fom_urls,
             me: me.clone(),
+            revision: AtomicU64::new(0),
+            events,
         })
+    }
+
+    /// One more engine call, tick or session end. Called with both locks held.
+    fn advance(&self) {
+        self.revision.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The revision the administration API reports.
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Relaxed)
+    }
+
+    /// The status and the revision it belongs to, read together.
+    pub(crate) fn stamped_snapshot(&self) -> (StatusSnapshot, u64) {
+        let registry = self.lock_registry();
+        (status_of(&registry), self.revision())
     }
 
     pub(crate) fn engine(&self) -> Arc<Mutex<Rti>> {
@@ -321,7 +684,7 @@ impl EngineService {
 
     /// Takes the callbacks the engine has ready and stages them for their sessions. Called with the
     /// engine lock held, which is what keeps the callbacks of each connection in order.
-    fn collect(&self, rti: &mut Rti, registry: &mut Registry, events: &mut Vec<(SessionId, Event)>) {
+    fn collect(&self, rti: &mut Rti, registry: &mut Registry, events: &mut Noted) {
         for conn in rti.take_ready() {
             let callbacks = rti.take_callbacks(conn);
             let Some(session) = registry.by_conn.get(&conn).copied() else { continue };
@@ -349,11 +712,16 @@ impl EngineService {
     }
 
     /// The part of every entry point that runs without the engine lock: hand the staged callbacks to
-    /// the sessions, write the log.
-    fn finish(&self, events: Vec<(SessionId, Event)>) {
+    /// the sessions, write the log and the event log.
+    fn finish(&self, events: Noted) {
         self.outbox.flush();
-        for (session, event) in events {
-            event.log(session);
+        for (origin, event) in events {
+            event.log(origin.session);
+            if let Some(log) = &self.events
+                && let Some(draft) = event.draft(&origin)
+            {
+                log.record(draft);
+            }
         }
     }
 
@@ -364,24 +732,28 @@ impl EngineService {
             let mut rti = self.lock_rti();
             rti.tick(Instant::now());
             let mut registry = self.lock_registry();
+            self.advance();
             self.collect(&mut rti, &mut registry, &mut events);
         }
         self.finish(events);
     }
 
     pub(crate) fn snapshot(&self) -> StatusSnapshot {
-        let registry = self.lock_registry();
-        StatusSnapshot {
-            sessions: registry.sessions.len(),
-            connected: registry.sessions.values().filter(|entry| entry.connected).count(),
-            federates: registry.sessions.values().filter(|entry| entry.membership.is_some()).count(),
-            federations: registry.federations.iter().cloned().collect(),
-            session_ids: registry.sessions.keys().map(|session| session.get()).collect(),
-            sessions_opened: registry.sessions_opened,
-            sessions_lost: registry.sessions_lost,
-            calls: registry.calls,
-            callbacks: registry.callbacks,
-        }
+        status_of(&self.lock_registry())
+    }
+}
+
+fn status_of(registry: &Registry) -> StatusSnapshot {
+    StatusSnapshot {
+        sessions: registry.sessions.len(),
+        connected: registry.sessions.values().filter(|entry| entry.connected).count(),
+        federates: registry.sessions.values().filter(|entry| entry.membership.is_some()).count(),
+        federations: registry.federations.iter().cloned().collect(),
+        session_ids: registry.sessions.keys().map(|session| session.get()).collect(),
+        sessions_opened: registry.sessions_opened,
+        sessions_lost: registry.sessions_lost,
+        calls: registry.calls,
+        callbacks: registry.callbacks,
     }
 }
 
@@ -395,6 +767,10 @@ struct Call {
     observed: Observed,
     service: &'static str,
     request: CallRequest,
+    /// When the call reached the server.
+    started: Instant,
+    /// The URLs read for it, as shown in the log; empty when it names none.
+    urls: Vec<String>,
 }
 
 /// What [`EngineService::begin`] did with a call.
@@ -402,7 +778,7 @@ enum Begun {
     /// Executed.
     Done(CallResponse),
     /// It needs the FOM modules it names by URL, which the reader is reading.
-    Reading(Pending),
+    Reading(Box<Pending>),
 }
 
 struct Pending {
@@ -478,7 +854,8 @@ impl EngineService {
             Some(request) => (observe(request), meta::meta_of(request).name),
             None => (Observed::Other, "(no service)"),
         };
-        let call = Call { session, conn, observed, service, request };
+        let call =
+            Call { session, conn, observed, service, request, started: Instant::now(), urls: Vec::new() };
         let rti = self.lock_rti();
         let urls = rti.fom_urls_to_read(conn, &call.request);
         if urls.is_empty() {
@@ -502,7 +879,16 @@ impl EngineService {
         // Counted here, outside the engine lock, which looked at the first URLs only.
         let count = url_modules(&call.request);
         info!(%session, service, count, urls = %shown.join(" "), "reading the FOM modules named by URL");
-        Begun::Reading(Pending { call, read: self.fom_urls.start(urls) })
+        if let Some(log) = &self.events {
+            let origin = self.lock_registry().origin(session);
+            let event = Event::FomUrlRead { service, urls: shown.clone() };
+            if let Some(draft) = event.draft(&origin) {
+                log.record(draft);
+            }
+        }
+        let mut call = call;
+        call.urls = shown;
+        Begun::Reading(Box::new(Pending { call, read: self.fom_urls.start(urls) }))
     }
 
     /// Executes a call with what was read for it, unless it was abandoned before: the flag is read under
@@ -522,8 +908,14 @@ impl EngineService {
         call: Call,
         contents: Option<FomUrlContents>,
     ) -> CallResponse {
-        let Call { session, conn, mut observed, service, request } = call;
+        let Call { session, conn, mut observed, service, request, started, urls } = call;
         let mut events = Vec::new();
+        // The federation execution the call names, for the events of a failure.
+        let named_federation = match &observed {
+            Observed::Create(creation) => Some(creation.federation.clone()),
+            Observed::Destroy(federation) | Observed::Join { federation, .. } => Some(federation.clone()),
+            _ => None,
+        };
         let (response, detail) = {
             let response = match contents {
                 None => rti.call(conn, request),
@@ -535,10 +927,12 @@ impl EngineService {
             let succeeded = !matches!(response.call_response, Some(Response::ExceptionData(_)) | None);
             if succeeded {
                 match &mut observed {
-                    Observed::Join { federate, .. } => {
+                    Observed::Join { federate, handle, join_milliseconds, .. } => {
                         if let Some(name) = rti.federate_name(conn) {
                             name.clone_into(federate);
                         }
+                        *handle = joined_handle(&response);
+                        *join_milliseconds = Some(started.elapsed().as_millis() as u64);
                     }
                     // The callbacks of a failed restore carry no reason: the log tells it.
                     Observed::Restore { error, .. } => *error = rti.restore_error(conn).map(str::to_owned),
@@ -547,8 +941,35 @@ impl EngineService {
             }
             let mut registry = self.lock_registry();
             registry.calls += 1;
+            self.advance();
             if succeeded {
                 registry.apply(session, observed, &mut events);
+            } else if self.events.is_some()
+                && let Some(Response::ExceptionData(exception)) = &response.call_response
+            {
+                // For the event log only: what failed, and for whom.
+                let origin = registry.origin(session);
+                let member = registry.sessions.get(&session).and_then(|entry| entry.membership.clone());
+                let (name, details) = (exception.exception_name.clone(), exception.details.clone());
+                let event = if matches!(observed, Observed::Connect) && is_authorization_refusal(&name) {
+                    Event::ConnectRefused { exception: name.clone(), details: details.clone() }
+                } else {
+                    Event::ServiceException {
+                        member,
+                        federation: named_federation.clone(),
+                        service,
+                        exception: name.clone(),
+                        details: details.clone(),
+                    }
+                };
+                events.push((origin, event));
+                if !urls.is_empty() && (name.starts_with("CouldNotOpen") || name.starts_with("ErrorReading"))
+                {
+                    // What the federate was told, never the full message of the log, which may quote the
+                    // module read by URL.
+                    let error = details;
+                    events.push((origin, Event::FomUrlFailed { federation: named_federation, urls, error }));
+                }
             }
             self.collect(&mut rti, &mut registry, &mut events);
             drop(registry);
@@ -596,9 +1017,16 @@ impl RtiService for EngineService {
                 .insert(session, SessionEntry { conn, callbacks, connected: false, membership: None });
             registry.by_conn.insert(conn, session);
             registry.sessions_opened += 1;
-            conn
+            self.advance();
+            (conn, registry.origin(session))
         };
+        let (conn, origin) = conn;
         info!(%session, connection = conn, "session opened");
+        if let Some(log) = &self.events
+            && let Some(draft) = Event::SessionOpened.draft(&origin)
+        {
+            log.record(draft);
+        }
     }
 
     fn call(&self, session: SessionId, request: CallRequest) -> CallResponse {
@@ -631,7 +1059,7 @@ impl RtiService for EngineService {
             async move {
                 // Dropped before the end (the session ended): the same as abandoned.
                 let guard = Abandon(Arc::clone(&abandoned));
-                let Pending { call, mut read } = reading;
+                let Pending { call, mut read } = *reading;
                 // The reader gives up at its time limit; a reader stuck where nothing interrupts it is
                 // given up a second later.
                 let limit = tokio::time::Instant::from_std(read.deadline() + READER_GRACE);
@@ -671,6 +1099,7 @@ impl RtiService for EngineService {
             let mut registry = self.lock_registry();
             let Some(conn) = registry.sessions.get(&session).map(|entry| entry.conn) else { return };
             rti.callback_response(conn, callback, response);
+            self.advance();
             if !rti.awaits_callback_response(conn) {
                 self.no_outcome_awaited(&mut registry, conn);
             }
@@ -684,8 +1113,10 @@ impl RtiService for EngineService {
         {
             let mut rti = self.lock_rti();
             let mut registry = self.lock_registry();
+            let origin = registry.origin(session);
             let Some(entry) = registry.sessions.remove(&session) else { return };
             registry.by_conn.remove(&entry.conn);
+            self.advance();
             self.no_outcome_awaited(&mut registry, entry.conn);
             if let CloseReason::Lost(cause) = &reason {
                 // 4.1.6: the federate is lost; the engine resigns it and tells the others.
@@ -694,10 +1125,12 @@ impl RtiService for EngineService {
             }
             rti.close_connection(entry.conn);
             if let Some(member) = entry.membership {
-                events.push((session, Event::FederateLost(member)));
+                events.push((origin, Event::FederateLost { member, cause: Some(reason.to_string()) }));
             }
             // What the departure produced for the other federates.
             self.collect(&mut rti, &mut registry, &mut events);
+            let lost = !matches!(reason, CloseReason::Terminated);
+            events.push((origin, Event::SessionClosed { reason: reason.to_string(), lost }));
         }
         match &reason {
             CloseReason::Terminated => info!(%session, "session closed by the federate"),

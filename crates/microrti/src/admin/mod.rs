@@ -1,0 +1,338 @@
+//! The HTTP administration API of the server (docs/ADMIN-API.md): JSON over HTTP/1.1 or HTTPS, on a
+//! listener and a runtime of its own, started by [`crate::RtiServer::start`] when the RID has an `[admin]`
+//! table with `listen`, stopped with the server.
+//!
+//! The API is not a federate: it reads what the server and the engine know and never joins a federation.
+//! It cannot slow a federation down: a read takes a snapshot under a lock and serializes it after the lock
+//! is released, every stream reads a bounded feed that drops (and counts) what a slow reader does not take,
+//! and the connections are served by threads of their own.
+//!
+//! | Module | Role |
+//! | --- | --- |
+//! | `api` | envelope, coded errors, timestamps, query parameters, cursor pagination |
+//! | `access` | tokens and roles, browser origins, rate limit per address |
+//! | `events` | the event log: ring, live feed, JSON-lines files with rotation |
+//! | `stream` | Server-Sent Events and JSON lines, bounded by time or count, with counted losses |
+//! | `routes` | the table of every operation, the router, the handlers |
+//! | `openapi` | the OpenAPI document, built from the same table |
+//! | `http` | connections over TCP or TLS |
+//! | `settings_view`, `environment`, `hints` | what some resources show |
+
+mod access;
+mod api;
+mod environment;
+mod events;
+mod hints;
+mod http;
+mod openapi;
+mod routes;
+mod settings_view;
+mod stream;
+
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, PoisonError, RwLock};
+use std::time::{Duration, Instant, SystemTime};
+
+use microrti_fedpro::{ServerTls, SessionId};
+use serde::Serialize;
+use serde_json::{Value, json};
+use tokio::runtime::Runtime;
+use tokio::sync::watch;
+use tracing::info;
+
+pub(crate) use events::{EventDraft, EventKind, EventLog, FederateRef};
+pub(crate) use hints::for_exception as exception_hint;
+
+use crate::service::{EngineService, StatusSnapshot};
+use crate::settings::{AdminListen, ServerSettings, SettingsError};
+use access::{Access, Role};
+use api::Stamp;
+
+/// How long [`AdminServer::stop`] lets the runtime of the API finish.
+const STOP_WAIT: Duration = Duration::from_secs(3);
+
+/// The id of a session in the API: the 64-bit session identifier of the Federate Protocol as 16 lowercase
+/// hexadecimal digits, the form the log of the server uses too.
+pub(crate) fn session_id(session: SessionId) -> String {
+    format!("{:016x}", session.get())
+}
+
+/// Changes the log filter of the process while it runs, for `PUT /v1/server/log`. The `microrti` binary
+/// gives one ([`crate::RunningServer::set_log_control`]); an application that embeds the server may give its
+/// own. Without one, that operation answers `501 not_implemented`.
+pub trait LogControl: Send + Sync {
+    /// The filter in force, in the syntax of `RUST_LOG`.
+    fn filter(&self) -> String;
+
+    /// Replaces the filter until the process ends; the error says why the text is not a filter.
+    fn set_filter(&self, filter: &str) -> Result<(), String>;
+}
+
+type StopHandler = Arc<dyn Fn(Duration) + Send + Sync>;
+
+/// What the administration API asks of the program that hosts the server: a log filter to change, a stop to
+/// carry out. Shared by [`crate::RunningServer`], which receives them, and the API, which uses them.
+#[derive(Default)]
+pub(crate) struct Controls {
+    log: RwLock<Option<Arc<dyn LogControl>>>,
+    stop: RwLock<Option<StopHandler>>,
+}
+
+impl Controls {
+    pub(crate) fn set_log_control(&self, control: Arc<dyn LogControl>) {
+        *self.log.write().unwrap_or_else(PoisonError::into_inner) = Some(control);
+    }
+
+    pub(crate) fn log_control(&self) -> Option<Arc<dyn LogControl>> {
+        self.log.read().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    pub(crate) fn set_stop_handler(&self, handler: StopHandler) {
+        *self.stop.write().unwrap_or_else(PoisonError::into_inner) = Some(handler);
+    }
+
+    pub(crate) fn stop_handler(&self) -> Option<StopHandler> {
+        self.stop.read().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+}
+
+/// A listener of the server as the API reports it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct Endpoint {
+    /// `tcp`, `tls`, `ws`, `wss`, `admin` or `admin-tls`.
+    pub(crate) transport: String,
+    /// The URL form, for example `tcp://127.0.0.1:15164`.
+    pub(crate) endpoint: String,
+}
+
+/// What the handlers share.
+pub(crate) struct AdminState {
+    pub(crate) settings: ServerSettings,
+    pub(crate) service: Arc<EngineService>,
+    pub(crate) events: Arc<EventLog>,
+    pub(crate) started_at: SystemTime,
+    pub(crate) started: Instant,
+    pub(crate) listeners: Vec<Endpoint>,
+    /// The addresses every listener is bound to.
+    pub(crate) bound: Vec<SocketAddr>,
+    pub(crate) access: Access,
+    pub(crate) controls: Arc<Controls>,
+    /// Turns true when the server stops: the streams end.
+    pub(crate) shutdown: watch::Receiver<bool>,
+    /// The log filter was changed through the API.
+    log_changed: AtomicBool,
+}
+
+impl AdminState {
+    /// The moment and the revision of a response that reads nothing of the engine.
+    pub(crate) fn stamp(&self) -> Stamp {
+        Stamp { as_of: SystemTime::now(), revision: self.service.revision() }
+    }
+
+    /// The numbers of the server, with the revision they belong to.
+    pub(crate) fn status(&self) -> (StatusSnapshot, Stamp) {
+        let (status, revision) = self.service.stamped_snapshot();
+        (status, Stamp { as_of: SystemTime::now(), revision })
+    }
+
+    /// The log filter in force, and whether the API changed it.
+    pub(crate) fn log_filter(&self) -> (String, bool) {
+        let filter = match self.controls.log_control() {
+            Some(control) => control.filter(),
+            None => self.settings.log_level.as_str().to_owned(),
+        };
+        (filter, self.log_changed.load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn mark_log_changed(&self) {
+        self.log_changed.store(true, Ordering::Relaxed);
+    }
+
+    /// Records a successful administration action.
+    pub(crate) fn record_action(&self, action: &str, target: &str, role: Role, extra: Option<Value>) {
+        let mut draft =
+            EventDraft::new(EventKind::AdminAction, format!("administration action {action} on {target}"))
+                .detail("action", action)
+                .detail("target", target)
+                .detail("role", role.as_str());
+        if let Some(Value::Object(extra)) = extra {
+            draft.details.extend(extra);
+        }
+        self.events.record(draft);
+    }
+}
+
+/// What [`prepare`] made ready before the Federate Protocol listeners are bound: the administration
+/// listener is bound first so that an address in use stops the start before anything serves.
+pub(crate) struct Prepared {
+    listener: std::net::TcpListener,
+    listen: AdminListen,
+    tls: Option<tokio_rustls::TlsAcceptor>,
+    access: Access,
+    events: Arc<EventLog>,
+}
+
+impl Prepared {
+    /// The event log, which the engine service feeds.
+    pub(crate) fn events(&self) -> Arc<EventLog> {
+        Arc::clone(&self.events)
+    }
+
+    /// The listener with the port the system chose.
+    pub(crate) fn listen(&self) -> AdminListen {
+        self.listen
+    }
+}
+
+/// Why the administration API could not start.
+#[derive(Debug)]
+pub(crate) enum StartError {
+    Settings(SettingsError),
+    Other(String),
+}
+
+/// Binds the listener, builds the TLS configuration, the token checks and the event log. `None` when the
+/// API is off.
+pub(crate) fn prepare(
+    settings: &ServerSettings,
+    tls: Option<&ServerTls>,
+    started_at: SystemTime,
+) -> Result<Option<Prepared>, StartError> {
+    let admin = &settings.admin;
+    let Some(listen) = admin.listen else { return Ok(None) };
+    let tls = match (listen.https, tls) {
+        (false, _) => None,
+        (true, Some(tls)) => Some(http::tls_acceptor(tls).map_err(|error| {
+            StartError::Settings(SettingsError::Invalid {
+                key: "admin.listen".to_owned(),
+                message: format!("the certificate cannot serve HTTPS: {error}"),
+            })
+        })?),
+        (true, None) => {
+            return Err(StartError::Settings(SettingsError::Invalid {
+                key: "admin.listen".to_owned(),
+                message: format!("{listen} needs the certificate of the tls and wss listeners"),
+            }));
+        }
+    };
+    let listener = std::net::TcpListener::bind(listen.address)
+        .map_err(|error| StartError::Other(format!("cannot listen on {listen}: {error}")))?;
+    listener.set_nonblocking(true).map_err(|error| StartError::Other(error.to_string()))?;
+    let bound = listener.local_addr().map_err(|error| StartError::Other(error.to_string()))?;
+    let access = Access::new(admin).map_err(StartError::Other)?;
+    let files = match &admin.event_log_directory {
+        Some(directory) => Some(
+            events::FileSink::start(
+                directory,
+                started_at,
+                admin.event_log_max_file_size_mb.saturating_mul(1024 * 1024),
+                admin.event_log_files_to_keep,
+            )
+            .map_err(|message| {
+                StartError::Settings(SettingsError::Invalid {
+                    key: "admin.event_log_directory".to_owned(),
+                    message,
+                })
+            })?,
+        ),
+        None => None,
+    };
+    let events = Arc::new(EventLog::new(admin.event_log_capacity, files));
+    Ok(Some(Prepared {
+        listener,
+        listen: AdminListen { address: bound, https: listen.https },
+        tls,
+        access,
+        events,
+    }))
+}
+
+/// The running administration API.
+pub(crate) struct AdminServer {
+    listen: AdminListen,
+    events: Arc<EventLog>,
+    shutdown: watch::Sender<bool>,
+    runtime: Option<Runtime>,
+}
+
+impl AdminServer {
+    /// Serves the API on the prepared listener, on a runtime of its own.
+    pub(crate) fn start(
+        prepared: Prepared,
+        settings: ServerSettings,
+        service: Arc<EngineService>,
+        listeners: Vec<Endpoint>,
+        bound: Vec<SocketAddr>,
+        controls: Arc<Controls>,
+        started_at: SystemTime,
+    ) -> Result<AdminServer, String> {
+        let Prepared { listener, listen, tls, access, events } = prepared;
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(4)
+            .thread_name("microrti-admin")
+            .enable_all()
+            .build()
+            .map_err(|error| format!("cannot start the runtime of the administration API: {error}"))?;
+        let (shutdown, stopped) = watch::channel(false);
+        let state = Arc::new(AdminState {
+            settings,
+            service,
+            events: Arc::clone(&events),
+            started_at,
+            started: Instant::now(),
+            listeners,
+            bound,
+            access,
+            controls,
+            shutdown: stopped.clone(),
+            log_changed: AtomicBool::new(false),
+        });
+        let router = routes::router(state);
+        let listener = {
+            let _entered = runtime.enter();
+            tokio::net::TcpListener::from_std(listener)
+                .map_err(|error| format!("cannot serve the administration API: {error}"))?
+        };
+        runtime.spawn(http::serve(listener, tls, router, stopped));
+        info!(endpoint = %listen, "administration API listening");
+        Ok(AdminServer { listen, events, shutdown, runtime: Some(runtime) })
+    }
+
+    /// The listener with its bound address.
+    pub(crate) fn listen(&self) -> AdminListen {
+        self.listen
+    }
+
+    /// Ends the streams and the connections, then the runtime; writes what the event files have waiting.
+    pub(crate) fn stop(&mut self) {
+        let Some(runtime) = self.runtime.take() else { return };
+        self.shutdown.send_replace(true);
+        if tokio::runtime::Handle::try_current().is_ok() {
+            runtime.shutdown_background();
+        } else {
+            runtime.shutdown_timeout(STOP_WAIT);
+        }
+        self.events.close_file();
+    }
+}
+
+impl Drop for AdminServer {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// The `server_started` and `server_stopping` events.
+pub(crate) fn server_event(events: &EventLog, kind: EventKind, listeners: &[Endpoint]) {
+    let message = match kind {
+        EventKind::ServerStarted => "server started",
+        _ => "server stopping",
+    };
+    events.record(
+        EventDraft::new(kind, message)
+            .detail("version", env!("CARGO_PKG_VERSION"))
+            .detail("listeners", json!(listeners)),
+    );
+}

@@ -1,0 +1,416 @@
+//! What every resource of the administration API shares: the envelope, the coded errors, timestamps,
+//! query parameters and cursor pagination (docs/ADMIN-API.md, 2.3).
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use axum::body::Body;
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use serde::Serialize;
+use serde_json::{Value, json};
+
+/// Default page size.
+pub(crate) const DEFAULT_LIMIT: usize = 100;
+
+/// Largest page size.
+pub(crate) const MAX_LIMIT: usize = 1000;
+
+/// The moment and the revision of the server a response describes.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Stamp {
+    pub(crate) as_of: SystemTime,
+    pub(crate) revision: u64,
+}
+
+/// A JSON response: `{"as_of": ..., "revision": ..., "data": ...}`, serialized when the response is built,
+/// after every lock is released.
+pub(crate) fn envelope(stamp: Stamp, data: impl Serialize) -> Response {
+    enveloped(StatusCode::OK, stamp, data)
+}
+
+/// [`envelope`] with another status (`202 Accepted`).
+pub(crate) fn enveloped(status: StatusCode, stamp: Stamp, data: impl Serialize) -> Response {
+    #[derive(Serialize)]
+    struct Envelope<T> {
+        as_of: String,
+        revision: u64,
+        data: T,
+    }
+    let body = Envelope { as_of: rfc3339(stamp.as_of), revision: stamp.revision, data };
+    match serde_json::to_vec(&body) {
+        Ok(bytes) => json_response(status, bytes),
+        Err(error) => {
+            ApiError::internal(format!("the response cannot be written as JSON: {error}")).into_response()
+        }
+    }
+}
+
+/// A JSON document as it is, without envelope (the health probe, the OpenAPI document).
+pub(crate) fn plain_json(value: &Value) -> Response {
+    match serde_json::to_vec(value) {
+        Ok(bytes) => json_response(StatusCode::OK, bytes),
+        Err(error) => {
+            ApiError::internal(format!("the response cannot be written as JSON: {error}")).into_response()
+        }
+    }
+}
+
+fn json_response(status: StatusCode, bytes: Vec<u8>) -> Response {
+    let mut response = Response::new(Body::from(bytes));
+    *response.status_mut() = status;
+    response.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+/// An error of the API: a status, a stable snake-case code, a message and a hint.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ApiError {
+    pub(crate) status: StatusCode,
+    pub(crate) code: &'static str,
+    pub(crate) message: String,
+    pub(crate) hint: Option<String>,
+}
+
+impl ApiError {
+    pub(crate) fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> ApiError {
+        ApiError { status, code, message: message.into(), hint: None }
+    }
+
+    pub(crate) fn with_hint(mut self, hint: impl Into<String>) -> ApiError {
+        self.hint = Some(hint.into());
+        self
+    }
+
+    pub(crate) fn bad_request(message: impl Into<String>) -> ApiError {
+        ApiError::new(StatusCode::BAD_REQUEST, "bad_request", message)
+    }
+
+    pub(crate) fn invalid_parameter(name: &str, message: impl Into<String>) -> ApiError {
+        let message = message.into();
+        ApiError::new(StatusCode::BAD_REQUEST, "invalid_parameter", format!("`{name}`: {message}"))
+    }
+
+    pub(crate) fn unauthenticated(message: impl Into<String>) -> ApiError {
+        ApiError::new(StatusCode::UNAUTHORIZED, "unauthenticated", message)
+            .with_hint("send the header `Authorization: Bearer <token>` with the reader or the admin token")
+    }
+
+    pub(crate) fn forbidden(message: impl Into<String>) -> ApiError {
+        ApiError::new(StatusCode::FORBIDDEN, "forbidden", message)
+    }
+
+    pub(crate) fn origin_not_allowed(origin: &str) -> ApiError {
+        ApiError::new(
+            StatusCode::FORBIDDEN,
+            "origin_not_allowed",
+            format!("the origin `{}` is not allowed to call the API", printable(origin)),
+        )
+        .with_hint("add the origin to allowed_origins in the [admin] table of the RID")
+    }
+
+    pub(crate) fn not_found(code: &'static str, message: impl Into<String>) -> ApiError {
+        ApiError::new(StatusCode::NOT_FOUND, code, message)
+    }
+
+    pub(crate) fn rate_limited(limit: u32) -> ApiError {
+        ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            format!("more than {limit} requests per second from this address"),
+        )
+        .with_hint("slow down; poll less often or follow a stream instead")
+    }
+
+    pub(crate) fn internal(message: impl Into<String>) -> ApiError {
+        ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", message)
+            .with_hint("see the log of the server")
+    }
+
+    pub(crate) fn not_implemented(message: impl Into<String>) -> ApiError {
+        ApiError::new(StatusCode::NOT_IMPLEMENTED, "not_implemented", message)
+    }
+
+    pub(crate) fn method_not_allowed() -> ApiError {
+        ApiError::new(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "method_not_allowed",
+            "this method is not allowed on this path",
+        )
+        .with_hint("GET /v1/openapi.json lists the operations of every path")
+    }
+
+    /// The JSON body: `{"error": {"code", "message", "hint"}}`.
+    pub(crate) fn body(&self) -> Value {
+        json!({ "error": { "code": self.code, "message": self.message, "hint": self.hint } })
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let bytes = serde_json::to_vec(&self.body()).unwrap_or_default();
+        json_response(self.status, bytes)
+    }
+}
+
+/// A text from a request, made safe to quote in a message: control characters replaced, at most 200
+/// characters.
+pub(crate) fn printable(text: &str) -> String {
+    let mut shown: String =
+        text.chars().take(200).map(|c| if c.is_control() { '\u{fffd}' } else { c }).collect();
+    if text.chars().count() > 200 {
+        shown.push_str("...");
+    }
+    shown
+}
+
+/// RFC 3339 in UTC with milliseconds, for example `2026-12-08T10:15:30.123Z`.
+pub(crate) fn rfc3339(time: SystemTime) -> String {
+    let since = time.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let seconds = since.as_secs();
+    let (year, month, day) = civil_from_days((seconds / 86_400) as i64);
+    let rest = seconds % 86_400;
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}Z",
+        rest / 3600,
+        rest % 3600 / 60,
+        rest % 60,
+        since.subsec_millis()
+    )
+}
+
+/// The same instant in a form that fits in a file name: `20261208T101530Z`.
+pub(crate) fn compact_utc(time: SystemTime) -> String {
+    let seconds = time.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+    let (year, month, day) = civil_from_days((seconds / 86_400) as i64);
+    let rest = seconds % 86_400;
+    format!("{year:04}{month:02}{day:02}T{:02}{:02}{:02}Z", rest / 3600, rest % 3600 / 60, rest % 60)
+}
+
+/// Days since 1970-01-01 to a date of the proleptic Gregorian calendar (the algorithm of H. Hinnant).
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    (year, month, day)
+}
+
+/// The query parameters of a request, decoded, in their order.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Params {
+    pairs: Vec<(String, String)>,
+}
+
+impl Params {
+    /// Decodes a query string (`a=1&b=x%20y`). Text that is not UTF-8 once decoded is an error.
+    pub(crate) fn parse(query: Option<&str>) -> Result<Params, ApiError> {
+        let mut pairs = Vec::new();
+        for piece in query.unwrap_or_default().split('&').filter(|piece| !piece.is_empty()) {
+            let (name, value) = piece.split_once('=').unwrap_or((piece, ""));
+            let name =
+                percent_decode(name).ok_or_else(|| ApiError::bad_request("the query string is not valid"))?;
+            let value = percent_decode(value).ok_or_else(|| {
+                ApiError::invalid_parameter(&name, "the value is not valid percent-encoded UTF-8")
+            })?;
+            pairs.push((name, value));
+        }
+        Ok(Params { pairs })
+    }
+
+    /// Refuses a parameter that is not in `known`, so that a misspelt filter is not silently ignored.
+    pub(crate) fn allow(&self, known: &[&str]) -> Result<(), ApiError> {
+        for (name, _) in &self.pairs {
+            if !known.contains(&name.as_str()) {
+                let expected = if known.is_empty() { "none".to_owned() } else { known.join(", ") };
+                return Err(ApiError::invalid_parameter(
+                    &printable(name),
+                    format!("unknown parameter (accepted: {expected})"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// The value of a parameter given once; an error when it is given twice.
+    pub(crate) fn get(&self, name: &str) -> Result<Option<&str>, ApiError> {
+        let mut values = self.pairs.iter().filter(|(key, _)| key == name).map(|(_, value)| value.as_str());
+        let first = values.next();
+        if values.next().is_some() {
+            return Err(ApiError::invalid_parameter(name, "given more than once"));
+        }
+        Ok(first)
+    }
+
+    /// Every value of a repeatable parameter, each split at commas.
+    pub(crate) fn all(&self, name: &str) -> Vec<&str> {
+        self.pairs
+            .iter()
+            .filter(|(key, _)| key == name)
+            .flat_map(|(_, value)| value.split(','))
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .collect()
+    }
+
+    /// A non-negative integer.
+    pub(crate) fn u64(&self, name: &str) -> Result<Option<u64>, ApiError> {
+        self.get(name)?
+            .map(|value| {
+                value.trim().parse::<u64>().map_err(|_| {
+                    ApiError::invalid_parameter(
+                        name,
+                        format!("`{}` is not a non-negative integer", printable(value)),
+                    )
+                })
+            })
+            .transpose()
+    }
+
+    /// A number of seconds greater than zero, fractions accepted.
+    pub(crate) fn seconds(&self, name: &str) -> Result<Option<f64>, ApiError> {
+        self.get(name)?
+            .map(|value| match value.trim().parse::<f64>() {
+                Ok(seconds) if seconds.is_finite() && seconds > 0.0 => Ok(seconds),
+                _ => Err(ApiError::invalid_parameter(
+                    name,
+                    format!("`{}` is not a number of seconds greater than zero", printable(value)),
+                )),
+            })
+            .transpose()
+    }
+
+    /// `?limit=`: default [`DEFAULT_LIMIT`], from 1 to [`MAX_LIMIT`].
+    pub(crate) fn limit(&self) -> Result<usize, ApiError> {
+        match self.u64("limit")? {
+            None => Ok(DEFAULT_LIMIT),
+            Some(limit) if (1..=MAX_LIMIT as u64).contains(&limit) => Ok(limit as usize),
+            Some(limit) => Err(ApiError::invalid_parameter(
+                "limit",
+                format!("{limit} is out of range: 1 to {MAX_LIMIT}"),
+            )),
+        }
+    }
+}
+
+/// Decodes `%XX` and `+` (a space, as in HTML forms); `None` for a broken escape or text that is not UTF-8.
+fn percent_decode(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'%' => {
+                let hex = text.get(index + 1..index + 3)?;
+                decoded.push(u8::from_str_radix(hex, 16).ok()?);
+                index += 3;
+            }
+            b'+' => {
+                decoded.push(b' ');
+                index += 1;
+            }
+            byte => {
+                decoded.push(byte);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8(decoded).ok()
+}
+
+/// One page of a list: `{"items": [...], "next_cursor": null | "...", "total": n}`.
+#[derive(Debug, Serialize)]
+pub(crate) struct Page<T> {
+    pub(crate) items: Vec<T>,
+    pub(crate) next_cursor: Option<String>,
+    pub(crate) total: usize,
+}
+
+/// The opaque cursor of a list ordered by a number (a sequence number, a handle): the page after it starts
+/// past that number. Written so that clients do not take it for the number itself.
+pub(crate) fn cursor_after(key: u64) -> String {
+    format!("c{key:x}")
+}
+
+/// Reads `?cursor=`.
+pub(crate) fn parse_cursor(params: &Params) -> Result<Option<u64>, ApiError> {
+    params
+        .get("cursor")?
+        .map(|text| {
+            text.strip_prefix('c').and_then(|hex| u64::from_str_radix(hex, 16).ok()).ok_or_else(|| {
+                ApiError::invalid_parameter(
+                    "cursor",
+                    "not a cursor of this API: pass the next_cursor of a page",
+                )
+            })
+        })
+        .transpose()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn timestamps_are_rfc_3339_in_utc() {
+        assert_eq!(rfc3339(UNIX_EPOCH), "1970-01-01T00:00:00.000Z");
+        let time = UNIX_EPOCH + Duration::from_millis(1_796_724_930_123);
+        assert_eq!(rfc3339(time), "2026-12-08T10:15:30.123Z");
+        assert_eq!(compact_utc(time), "20261208T101530Z");
+        // A leap day, and the end of a century that is not a leap year.
+        assert_eq!(rfc3339(UNIX_EPOCH + Duration::from_secs(951_782_400)), "2000-02-29T00:00:00.000Z");
+        assert_eq!(rfc3339(UNIX_EPOCH + Duration::from_secs(4_107_542_400)), "2100-03-01T00:00:00.000Z");
+    }
+
+    #[test]
+    fn query_parameters_are_decoded_and_checked() {
+        let params = Params::parse(Some("kind=a,b&kind=c&federation=Lunch%20Room&x=1+2&limit=5")).unwrap();
+        assert_eq!(params.all("kind"), ["a", "b", "c"]);
+        assert_eq!(params.get("federation").unwrap(), Some("Lunch Room"));
+        assert_eq!(params.get("x").unwrap(), Some("1 2"));
+        assert_eq!(params.limit().unwrap(), 5);
+        assert_eq!(params.get("kind").unwrap_err().code, "invalid_parameter");
+        let unknown = params.allow(&["kind", "federation", "limit"]).unwrap_err();
+        assert_eq!((unknown.status, unknown.code), (StatusCode::BAD_REQUEST, "invalid_parameter"));
+        assert!(unknown.message.contains("`x`"), "{}", unknown.message);
+        assert!(Params::parse(Some("a=%zz")).is_err());
+        assert!(Params::parse(Some("a=%ff")).is_err(), "not UTF-8");
+        assert_eq!(Params::parse(None).unwrap().limit().unwrap(), DEFAULT_LIMIT);
+        for wrong in ["limit=0", "limit=1001", "limit=-1", "limit=x"] {
+            assert_eq!(Params::parse(Some(wrong)).unwrap().limit().unwrap_err().code, "invalid_parameter");
+        }
+        let seconds = Params::parse(Some("max_seconds=0.5&bad=0")).unwrap();
+        assert_eq!(seconds.seconds("max_seconds").unwrap(), Some(0.5));
+        assert!(seconds.seconds("bad").is_err());
+    }
+
+    #[test]
+    fn cursors_round_trip_and_refuse_anything_else() {
+        let params = Params::parse(Some(&format!("cursor={}", cursor_after(17)))).unwrap();
+        assert_eq!(parse_cursor(&params).unwrap(), Some(17));
+        for wrong in ["cursor=17", "cursor=c", "cursor=czz"] {
+            assert_eq!(
+                parse_cursor(&Params::parse(Some(wrong)).unwrap()).unwrap_err().code,
+                "invalid_parameter"
+            );
+        }
+    }
+
+    #[test]
+    fn errors_have_a_code_a_message_and_a_hint() {
+        let error = ApiError::origin_not_allowed("https://evil.example\n");
+        assert_eq!(error.status, StatusCode::FORBIDDEN);
+        let body = error.body();
+        assert_eq!(body["error"]["code"], "origin_not_allowed");
+        assert!(body["error"]["message"].as_str().unwrap().contains("https://evil.example\u{fffd}"));
+        assert!(body["error"]["hint"].as_str().unwrap().contains("allowed_origins"));
+        assert_eq!(ApiError::bad_request("x").body()["error"]["hint"], Value::Null);
+    }
+}

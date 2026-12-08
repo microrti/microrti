@@ -65,6 +65,8 @@ fn member(federate: &str) -> Membership {
         federation: "Lunch".to_owned(),
         federate: federate.to_owned(),
         federate_type: "Cook".to_owned(),
+        handle: None,
+        join_milliseconds: None,
     }
 }
 
@@ -113,11 +115,15 @@ fn the_books_follow_what_passes_through() {
     let expected = [
         Event::Connected,
         Event::Joined(member("Chef")),
-        Event::Resigned { member: member("Chef"), by_rti: false },
+        Event::Resigned {
+            member: member("Chef"),
+            by_rti: false,
+            action: Some("unconditionally_divest_attributes"),
+        },
         Event::Joined(member("Waiter")),
-        Event::Resigned { member: member("Waiter"), by_rti: true },
+        Event::Resigned { member: member("Waiter"), by_rti: true, action: None },
         Event::Joined(member("Guest")),
-        Event::FederateLost(member("Guest")),
+        Event::FederateLost { member: member("Guest"), cause: None },
         Event::ConnectionLost,
         Event::Connected,
         Event::Disconnected,
@@ -148,7 +154,8 @@ fn federation_executions_are_tracked_by_name() {
     assert_eq!(registry.federations.iter().collect::<Vec<_>>(), ["Dinner", "Lunch"]);
     registry.apply(session, destroy("Lunch"), &mut events);
     assert_eq!(registry.federations.iter().collect::<Vec<_>>(), ["Dinner"]);
-    assert_eq!(events.last(), Some(&(session, Event::FederationDestroyed("Lunch".to_owned()))));
+    let last = events.last().map(|(origin, event)| (origin.session, event));
+    assert_eq!(last, Some((session, &Event::FederationDestroyed("Lunch".to_owned()))));
     assert_eq!(events.len(), 3);
 }
 
@@ -181,7 +188,7 @@ fn a_join_is_observed_with_the_name_and_the_type_it_gives() {
     });
     assert!(matches!(
         observe(&unnamed),
-        Observed::Join { federation, federate, federate_type }
+        Observed::Join { federation, federate, federate_type, handle: None, join_milliseconds: None }
             if federation == "Lunch" && federate.is_empty() && federate_type == "Cook"
     ));
     assert!(matches!(
@@ -218,7 +225,7 @@ fn an_abandoned_call_is_not_executed() {
 
     let (session, callbacks) = protocol_session();
     let service =
-        EngineService::start(Rti::new(microrti_engine::RtiConfig::default()), FomUrlReader::default());
+        EngineService::start(Rti::new(microrti_engine::RtiConfig::default()), FomUrlReader::default(), None);
     service.session_opened(session, callbacks);
     let connected =
         service.call(session, CallRequest { call_request: Some(Request::ConnectRequest(ConnectRequest {})) });
@@ -232,7 +239,7 @@ fn an_abandoned_call_is_not_executed() {
             Some(alternative) => (observe(alternative), meta::meta_of(alternative).name),
             None => unreachable!("a request"),
         };
-        Call { session, conn, observed, service: name, request }
+        Call { session, conn, observed, service: name, request, started: Instant::now(), urls: Vec::new() }
     };
 
     let response = service.complete(pending(create("Lunch", by_url.clone())), read(), &AtomicBool::new(true));
