@@ -217,7 +217,7 @@ pub fn wait_for_event(api: &Api, query: &str, condition: impl Fn(&Value) -> bool
 /// A raw Federate Protocol session to a TCP listener that has called Connect, with its protocol session
 /// identifier in 16 hexadecimal digits.
 pub fn raw_session(address: std::net::SocketAddr) -> (blocking::ClientSession, String) {
-    let config = ClientConfig::new(Endpoint::tcp(&address.ip().to_string(), address.port()));
+    let config = ClientConfig::new(Endpoint::tcp(address.ip().to_string(), address.port()));
     let session = blocking::ClientSession::connect(config).expect("open a session");
     let connect = CallRequest { call_request: Some(Request::ConnectRequest(ConnectRequest {})) };
     session.call(connect).expect("Connect");
