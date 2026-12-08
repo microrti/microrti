@@ -235,11 +235,20 @@ fn an_abandoned_call_is_not_executed() {
     let read = || -> FomUrlContents { [(url, Ok(TINY.as_bytes().to_vec()))].into_iter().collect() };
     let pending = |request: CallRequest| {
         let conn = service.lock_registry().sessions[&session].conn;
-        let (observed, name) = match &request.call_request {
-            Some(alternative) => (observe(alternative), meta::meta_of(alternative).name),
+        let (observed, meta) = match &request.call_request {
+            Some(alternative) => (observe(alternative), meta::meta_of(alternative)),
             None => unreachable!("a request"),
         };
-        Call { session, conn, observed, service: name, request, started: Instant::now(), urls: Vec::new() }
+        Call {
+            session,
+            conn,
+            observed,
+            service: meta.name,
+            method: meta.java_method,
+            request,
+            started: Instant::now(),
+            urls: Vec::new(),
+        }
     };
 
     let response = service.complete(pending(create("Lunch", by_url.clone())), read(), &AtomicBool::new(true));

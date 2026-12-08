@@ -254,6 +254,8 @@ pub(crate) struct AdminServer {
     events: Arc<EventLog>,
     shutdown: watch::Sender<bool>,
     runtime: Option<Runtime>,
+    /// The accept loop, which lets the open connections finish their response when it stops.
+    serving: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl AdminServer {
@@ -295,9 +297,9 @@ impl AdminServer {
             tokio::net::TcpListener::from_std(listener)
                 .map_err(|error| format!("cannot serve the administration API: {error}"))?
         };
-        runtime.spawn(http::serve(listener, tls, router, stopped));
+        let serving = runtime.spawn(http::serve(listener, tls, router, stopped));
         info!(endpoint = %listen, "administration API listening");
-        Ok(AdminServer { listen, events, shutdown, runtime: Some(runtime) })
+        Ok(AdminServer { listen, events, shutdown, runtime: Some(runtime), serving: Some(serving) })
     }
 
     /// The listener with its bound address.
@@ -305,14 +307,20 @@ impl AdminServer {
         self.listen
     }
 
-    /// Ends the streams and the connections, then the runtime; writes what the event files have waiting.
+    /// Ends the streams and the connections (each finishes the response it is writing), then the runtime;
+    /// writes what the event files have waiting.
     pub(crate) fn stop(&mut self) {
         let Some(runtime) = self.runtime.take() else { return };
         self.shutdown.send_replace(true);
         if tokio::runtime::Handle::try_current().is_ok() {
+            // Inside an asynchronous task: waiting is not possible here.
             runtime.shutdown_background();
         } else {
-            runtime.shutdown_timeout(STOP_WAIT);
+            if let Some(serving) = self.serving.take() {
+                // Dropping the runtime would cut the connections in the middle of a response.
+                let _ = runtime.block_on(async { tokio::time::timeout(STOP_WAIT, serving).await });
+            }
+            runtime.shutdown_timeout(Duration::from_millis(500));
         }
         self.events.close_file();
     }

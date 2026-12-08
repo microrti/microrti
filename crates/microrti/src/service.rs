@@ -241,6 +241,7 @@ enum Event {
         member: Option<Membership>,
         /// The federation execution the call is about, when it names one.
         federation: Option<String>,
+        /// The method of the Java API.
         service: &'static str,
         exception: String,
         details: String,
@@ -386,11 +387,12 @@ impl Event {
             .detail("reason", reason.clone())
             .member(member),
             Event::ServiceException { member, federation, service, exception, details } => {
+                let service = api_service_name(service);
                 let mut draft = EventDraft::new(
                     EventKind::ServiceException,
                     format!("{service} raised {exception}: {details}"),
                 )
-                .detail("service", *service)
+                .detail("service", service.clone())
                 .detail("exception", exception.clone())
                 .detail("message", details.clone())
                 .hinted(exception_hint(exception));
@@ -446,6 +448,15 @@ impl Event {
         draft.host = origin.peer.map(|peer| peer.ip().to_string());
         Some(draft)
     }
+}
+
+/// The name of a service in the API: its method in the Java API with a capital, `JoinFederationExecution`,
+/// the same for all its overloads.
+fn api_service_name(method: &str) -> String {
+    let mut characters = method.chars();
+    characters
+        .next()
+        .map_or_else(String::new, |first| first.to_ascii_uppercase().to_string() + characters.as_str())
 }
 
 trait DraftExt {
@@ -766,6 +777,8 @@ struct Call {
     conn: ConnId,
     observed: Observed,
     service: &'static str,
+    /// The method of the service in the Java API (`joinFederationExecution`), the same for its overloads.
+    method: &'static str,
     request: CallRequest,
     /// When the call reached the server.
     started: Instant,
@@ -850,12 +863,23 @@ impl EngineService {
         let Some(conn) = self.lock_registry().sessions.get(&session).map(|entry| entry.conn) else {
             return Begun::Done(internal_error("the session is not known to the RTI"));
         };
-        let (observed, service) = match &request.call_request {
-            Some(request) => (observe(request), meta::meta_of(request).name),
-            None => (Observed::Other, "(no service)"),
+        let (observed, service, method) = match &request.call_request {
+            Some(request) => {
+                let meta = meta::meta_of(request);
+                (observe(request), meta.name, meta.java_method)
+            }
+            None => (Observed::Other, "(no service)", "(no service)"),
         };
-        let call =
-            Call { session, conn, observed, service, request, started: Instant::now(), urls: Vec::new() };
+        let call = Call {
+            session,
+            conn,
+            observed,
+            service,
+            method,
+            request,
+            started: Instant::now(),
+            urls: Vec::new(),
+        };
         let rti = self.lock_rti();
         let urls = rti.fom_urls_to_read(conn, &call.request);
         if urls.is_empty() {
@@ -908,7 +932,7 @@ impl EngineService {
         call: Call,
         contents: Option<FomUrlContents>,
     ) -> CallResponse {
-        let Call { session, conn, mut observed, service, request, started, urls } = call;
+        let Call { session, conn, mut observed, service, method, request, started, urls } = call;
         let mut events = Vec::new();
         // The federation execution the call names, for the events of a failure.
         let named_federation = match &observed {
@@ -957,7 +981,7 @@ impl EngineService {
                     Event::ServiceException {
                         member,
                         federation: named_federation.clone(),
-                        service,
+                        service: method,
                         exception: name.clone(),
                         details: details.clone(),
                     }

@@ -1,0 +1,269 @@
+//! End-to-end: the event log of the administration API: what a federate does is recorded with its session,
+//! host, federation and federate; the filters, the pagination, one event; the streams (Server-Sent Events
+//! and JSON lines, from a sequence number or `Last-Event-ID`, ended by count, time or the server); the
+//! records no longer kept reported as dropped; the event files.
+
+mod common;
+
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use common::admin::{self, Api, read_records, wait_for_event};
+use common::{Federate, TempFile, WAIT};
+use microrti::{LogControl, TransportKind};
+use microrti_client::{ExceptionKind, FomModule, ResignAction};
+use serde_json::Value;
+
+fn restaurant() -> FomModule {
+    FomModule::file(concat!(env!("CARGO_MANIFEST_DIR"), "/../../fom/RestaurantFOMmodule-2025.xml"))
+}
+
+/// Every event kept, newest first, following the cursors with pages of `limit`.
+fn all_events(api: &Api, query: &str, limit: usize) -> (Vec<Value>, usize) {
+    let mut events = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut total = None;
+    loop {
+        let mut path = format!("/v1/events?limit={limit}&{query}");
+        if let Some(cursor) = &cursor {
+            path.push_str(&format!("&cursor={cursor}"));
+        }
+        let page = api.get(&path).data();
+        let items = page["items"].as_array().unwrap();
+        assert!(items.len() <= limit);
+        events.extend(items.iter().cloned());
+        let page_total = page["total"].as_u64().unwrap() as usize;
+        assert_eq!(*total.get_or_insert(page_total), page_total, "the total does not depend on the page");
+        match page["next_cursor"].as_str() {
+            Some(next) => cursor = Some(next.to_owned()),
+            None => return (events, page_total),
+        }
+    }
+}
+
+#[test]
+fn the_life_of_a_federate_is_in_the_event_log() {
+    let (rti, api) = admin::start(|_| {});
+    let federate = Federate::connect(&rti.address(TransportKind::Tcp));
+    federate.rti.create_federation_execution("Lunch", &restaurant()).unwrap();
+    federate.rti.join_federation_execution_with_name("Waiter", "Waiter", "Lunch").unwrap();
+    let twice = federate.rti.join_federation_execution_with_name("Waiter2", "Waiter", "Lunch").unwrap_err();
+    assert_eq!(twice.kind, ExceptionKind::FederateAlreadyExecutionMember);
+    federate.rti.resign_federation_execution(ResignAction::NoAction).unwrap();
+    federate.rti.destroy_federation_execution("Lunch").unwrap();
+    federate.disconnect();
+    let closed = wait_for_event(&api, "kind=session_closed", |_| true);
+
+    let (events, total) = all_events(&api, "", 3);
+    assert_eq!(events.len(), total);
+    let seqs: Vec<u64> = events.iter().map(|event| event["seq"].as_u64().unwrap()).collect();
+    assert!(seqs.windows(2).all(|pair| pair[0] > pair[1]), "newest first: {seqs:?}");
+    let kinds: Vec<&str> = events.iter().rev().map(|event| event["kind"].as_str().unwrap()).collect();
+    assert_eq!(
+        kinds,
+        [
+            "server_started",
+            "session_opened",
+            "federation_created",
+            "federate_joined",
+            "service_exception",
+            "federate_resigned",
+            "federation_destroyed",
+            "session_closed"
+        ]
+    );
+    let of = |kind: &str| events.iter().find(|event| event["kind"] == kind).unwrap().clone();
+    let started = of("server_started");
+    assert_eq!(started["seq"], 1);
+    assert_eq!(started["details"]["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(started["details"]["listeners"].as_array().unwrap().len(), 5);
+
+    let opened = of("session_opened");
+    let session = opened["session"].as_str().unwrap().to_owned();
+    assert_eq!(session.len(), 16, "16 hexadecimal digits: {session}");
+    assert!(session.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()));
+    assert_eq!(opened["host"], "127.0.0.1");
+    assert!(opened["details"]["peer"].as_str().unwrap().starts_with("127.0.0.1:"));
+    assert_eq!(closed["session"], session.as_str());
+    assert_eq!(closed["details"]["reason"], "terminated by the federate");
+
+    let created = of("federation_created");
+    assert_eq!(created["federation"], "Lunch");
+    assert_eq!(created["details"]["time_representation"], "HLAfloat64Time");
+    let modules = created["details"]["modules"].as_array().unwrap();
+    assert!(modules.len() == 1 && modules[0].as_str().unwrap().contains("Restaurant"), "{modules:?}");
+
+    let joined = of("federate_joined");
+    assert_eq!(joined["level"], "info");
+    assert_eq!(joined["federation"], "Lunch");
+    assert_eq!(joined["session"], session.as_str());
+    assert_eq!(joined["host"], "127.0.0.1");
+    assert_eq!(joined["federate"]["name"], "Waiter");
+    let handle = joined["federate"]["handle"].as_u64().expect("the handle of the federate");
+    assert_eq!(joined["details"]["federate_type"], "Waiter");
+    assert!(joined["details"]["join_milliseconds"].is_u64());
+    assert_eq!(joined["message"], "federate Waiter (type Waiter) joined Lunch");
+
+    let exception = of("service_exception");
+    assert_eq!(exception["level"], "warn");
+    assert_eq!(exception["details"]["service"], "JoinFederationExecution");
+    assert_eq!(exception["details"]["exception"], "FederateAlreadyExecutionMember");
+    assert!(!exception["details"]["message"].as_str().unwrap().is_empty());
+    assert!(exception["hint"].as_str().unwrap().contains("resign"), "{exception}");
+    assert_eq!(
+        (exception["federation"].as_str(), exception["federate"]["handle"].as_u64()),
+        (Some("Lunch"), Some(handle))
+    );
+
+    let resigned = of("federate_resigned");
+    assert_eq!(resigned["federate"]["handle"], handle);
+    assert_eq!(
+        resigned["details"],
+        serde_json::json!({ "resign_action": "no_action", "by_rti": false, "by_admin": false })
+    );
+    assert_eq!(of("federation_destroyed")["federation"], "Lunch");
+
+    // One event, by its number.
+    let seq = joined["seq"].as_u64().unwrap();
+    assert_eq!(api.get(&format!("/v1/events/{seq}")).data(), joined);
+
+    // The filters.
+    let kinds_of = |query: &str| -> Vec<String> {
+        let (events, total) = all_events(&api, query, 100);
+        assert_eq!(events.len(), total);
+        events.iter().rev().map(|event| event["kind"].as_str().unwrap().to_owned()).collect()
+    };
+    assert_eq!(kinds_of("kind=federate_joined,federate_resigned"), ["federate_joined", "federate_resigned"]);
+    assert_eq!(kinds_of("kind=federate_joined&kind=session_closed"), ["federate_joined", "session_closed"]);
+    assert_eq!(kinds_of("level=warn"), ["service_exception"]);
+    assert_eq!(
+        kinds_of(&format!("federate={handle}")),
+        ["federate_joined", "service_exception", "federate_resigned"]
+    );
+    assert_eq!(kinds_of(&format!("session={session}")).len(), 7, "all but server_started");
+    assert_eq!(kinds_of(&format!("session={}", session.to_ascii_uppercase())).len(), 7, "the same id");
+    assert_eq!(kinds_of("host=127.0.0.1").len(), 7);
+    assert_eq!(kinds_of("federation=Lunch").len(), 5);
+    assert_eq!(
+        kinds_of(&format!("since={seq}&federation=Lunch")),
+        ["service_exception", "federate_resigned", "federation_destroyed"]
+    );
+    assert!(kinds_of("session=0123456789abcdef").is_empty());
+    rti.shutdown();
+}
+
+/// A log control that accepts every filter: each change records two events.
+struct AnyFilter(Mutex<String>);
+
+impl LogControl for AnyFilter {
+    fn filter(&self) -> String {
+        self.0.lock().unwrap().clone()
+    }
+
+    fn set_filter(&self, filter: &str) -> Result<(), String> {
+        *self.0.lock().unwrap() = filter.to_owned();
+        Ok(())
+    }
+}
+
+#[test]
+fn streams_start_from_now_or_from_a_number_and_end_when_told() {
+    let (rti, api) = admin::start(|_| {});
+    // From the start, as JSON lines, ended after one record.
+    let (status, content_type, mut reader) =
+        api.stream("/v1/events/stream?since=0&max_records=1", &[("accept", "application/x-ndjson")]);
+    assert_eq!((status, content_type.as_str()), (200, "application/x-ndjson"));
+    let records = read_records(&mut reader, false);
+    assert_eq!(records.len(), 1);
+    assert_eq!((records[0]["seq"].as_u64(), records[0]["kind"].as_str()), (Some(1), Some("server_started")));
+
+    // Live, as Server-Sent Events: the stream is subscribed once its headers are received.
+    let (status, content_type, mut live) =
+        api.stream("/v1/events/stream?kind=session_opened&max_records=1", &[]);
+    assert_eq!((status, content_type.as_str()), (200, "text/event-stream"));
+    let reading = std::thread::spawn(move || read_records(&mut live, true));
+    let federate = Federate::connect(&rti.address(TransportKind::Tcp));
+    let records = reading.join().unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0]["kind"], "session_opened");
+    let opened = records[0]["seq"].as_u64().unwrap();
+
+    // A reconnecting client gives the last number it saw.
+    let (_, _, mut reader) = api.stream("/v1/events/stream?max_records=1", &[("last-event-id", "1")]);
+    let records = read_records(&mut reader, true);
+    assert_eq!(records[0]["seq"], 2);
+    // `since` wins over Last-Event-ID.
+    let (_, _, mut reader) = api
+        .stream(&format!("/v1/events/stream?since={}&max_records=1", opened - 1), &[("last-event-id", "0")]);
+    assert_eq!(read_records(&mut reader, true)[0]["seq"], opened);
+
+    // Ended by its time limit, with nothing to say.
+    let started = Instant::now();
+    let (_, _, mut reader) = api.stream("/v1/events/stream?kind=federation_destroyed&max_seconds=0.3", &[]);
+    assert!(read_records(&mut reader, true).is_empty());
+    let elapsed = started.elapsed();
+    assert!(elapsed >= Duration::from_millis(300) && elapsed < WAIT, "{elapsed:?}");
+
+    // Ended by the end of the server.
+    let (_, _, mut endless) = api.stream("/v1/events/stream?kind=federation_destroyed", &[]);
+    let reading = std::thread::spawn(move || read_records(&mut endless, true));
+    federate.disconnect();
+    rti.shutdown();
+    assert!(reading.join().unwrap().is_empty(), "the stream ends with the server");
+}
+
+#[test]
+fn records_no_longer_kept_are_reported_as_dropped() {
+    let (rti, api) = admin::start(|settings| settings.admin.event_log_capacity = 3);
+    rti.server().set_log_control(Arc::new(AnyFilter(Mutex::new("info".to_owned()))));
+    for filter in ["debug", "info", "warn"] {
+        let reply = api.send("PUT", "/v1/server/log", &[], Some(&format!("{{\"filter\": \"{filter}\"}}")));
+        assert_eq!(reply.status, 200);
+    }
+    // server_started, then two events per change: 7 events, the last 3 kept.
+    let kept = api.get("/v1/events").data();
+    assert_eq!(kept["total"], 3);
+    let (_, _, mut reader) =
+        api.stream("/v1/events/stream?since=0&max_records=3", &[("accept", "application/x-ndjson")]);
+    let records = read_records(&mut reader, false);
+    assert_eq!(records[0], serde_json::json!({ "kind": "dropped", "count": 4 }));
+    let seqs: Vec<u64> = records[1..].iter().map(|record| record["seq"].as_u64().unwrap()).collect();
+    assert_eq!(seqs, [5, 6, 7], "every event is either delivered or counted as dropped");
+    // The same as Server-Sent Events: the drop has no id.
+    let (_, _, mut reader) = api.stream("/v1/events/stream?since=2&max_records=1", &[]);
+    let records = read_records(&mut reader, true);
+    assert_eq!(records[0], serde_json::json!({ "kind": "dropped", "count": 2 }));
+    assert_eq!(records[1]["seq"], 5);
+    let gone = api.get("/v1/events/1");
+    assert_eq!((gone.status, gone.error()), (404, "event_not_found".to_owned()));
+    rti.shutdown();
+}
+
+#[test]
+fn events_are_written_to_files() {
+    let base = TempFile::new("event-files", "");
+    std::fs::remove_file(&base.path).unwrap();
+    let directory = base.path.join("events");
+    let target = directory.clone();
+    let (rti, api) = admin::start(move |settings| settings.admin.event_log_directory = Some(target));
+    let federate = Federate::connect(&rti.address(TransportKind::Tcp));
+    wait_for_event(&api, "kind=session_opened", |_| true);
+    federate.disconnect();
+    // The end of the session is recorded when the session layer reports it.
+    wait_for_event(&api, "kind=session_closed", |_| true);
+    rti.shutdown();
+    let files: Vec<_> = std::fs::read_dir(&directory).unwrap().map(|entry| entry.unwrap().path()).collect();
+    assert_eq!(files.len(), 1, "{files:?}");
+    let name = files[0].file_name().unwrap().to_string_lossy().into_owned();
+    assert!(name.starts_with("events-") && name.ends_with("-1.jsonl"), "{name}");
+    let text = std::fs::read_to_string(&files[0]).unwrap();
+    let events: Vec<Value> = text.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    let kinds: Vec<&str> = events.iter().map(|event| event["kind"].as_str().unwrap()).collect();
+    assert_eq!(kinds.first(), Some(&"server_started"));
+    assert_eq!(kinds.last(), Some(&"server_stopping"), "written until the server stops");
+    assert!(kinds.contains(&"session_opened") && kinds.contains(&"session_closed"), "{kinds:?}");
+    let seqs: BTreeSet<u64> = events.iter().map(|event| event["seq"].as_u64().unwrap()).collect();
+    assert_eq!(seqs.len(), events.len());
+    let _ = std::fs::remove_dir_all(&base.path);
+}

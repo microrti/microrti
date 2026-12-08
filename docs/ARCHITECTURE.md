@@ -423,8 +423,26 @@ listeners and serves on its own threads; `RunningServer` gives `local_addrs()`, 
   `log` join the log, those of rustls one level lower (`debug`, its own `debug` records at `trace`): the
   failed handshakes are logged by `microrti-fedpro`, and some of its warnings are harmless, such as the
   `user_canceled` alert some clients send before closing. SIGINT / SIGTERM shut down in an orderly way.
+* Administration API (`admin`, docs/ADMIN-API.md): off unless the RID has `[admin]` with `listen`
+  (`--admin-listen`); then `RtiServer::start` binds an HTTP or HTTPS listener (the certificate of the
+  `tls` and `wss` listeners) before anything serves, and serves it with axum over hyper on a runtime of
+  its own (`microrti-admin`, two workers), reported by `RunningServer::admin_listener` and on the last
+  `listening on` line of the binary. One table of operations (`admin/routes.rs`) builds both the router
+  and the OpenAPI document (`GET /v1/openapi.json`); an operation declared but not served yet answers
+  `501 not_implemented`. Every request goes through the rate limit of its client address (50 per
+  second), the check of its browser `Origin`, then its bearer token (the HMAC-SHA-256 of each token under
+  a key drawn at start, verified in constant time with `ring`), and the role of its operation. JSON
+  responses are an envelope `{as_of, revision, data}`; `EngineService` counts the revision (every engine
+  call, tick and session end, changed with both of its locks held). The event log (`admin/events.rs`) is
+  fed by the bookkeeping of `service.rs` after the locks are released: a bounded ring, a live
+  `tokio::sync::broadcast` feed for the streams (a slow reader loses records and is told how many), and,
+  with `event_log_directory`, JSON lines written by a thread of its own behind a bounded queue. The
+  binary gives the API its log filter (`LogControl`, a `tracing_subscriber` reload handle) and takes its
+  stop requests (`RunningServer::on_stop_request`); an application that embeds the server may give its
+  own, and without them those two operations answer `501`.
 * End-to-end tests: `crates/microrti/tests/`, helpers in `tests/common/mod.rs` (`TestRti`,
-  `Connect`, `Federate`, `TcpProxy`, `basic_scenario`).
+  `Connect`, `Federate`, `TcpProxy`, `basic_scenario`) and `tests/common/admin.rs` (a client of the
+  administration API, `tests/admin_*.rs`).
 
 ## 9. Quality gates
 

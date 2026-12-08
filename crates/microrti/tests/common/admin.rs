@@ -1,0 +1,212 @@
+//! A client of the administration API for the end-to-end tests: an HTTP client (ureq) that returns every
+//! status as a value, and a server with the API on.
+
+use std::io::{BufRead, BufReader};
+use std::sync::Arc;
+use std::time::Duration;
+
+use microrti::{AdminListen, ServerSettings};
+use serde_json::Value;
+use ureq::tls::{Certificate, PemItem, RootCerts, TlsConfig, TlsProvider};
+
+use super::{TestRti, WAIT};
+
+/// A response.
+pub struct Reply {
+    pub status: u16,
+    pub headers: ureq::http::HeaderMap,
+    pub text: String,
+}
+
+impl Reply {
+    /// The body as JSON; panics when it is not.
+    pub fn json(&self) -> Value {
+        serde_json::from_str(&self.text).unwrap_or_else(|error| panic!("not JSON ({error}): {}", self.text))
+    }
+
+    /// `data` of the envelope, after checking the envelope.
+    pub fn data(&self) -> Value {
+        assert_eq!(self.status, 200, "{}", self.text);
+        let json = self.json();
+        assert!(
+            json["as_of"].as_str().is_some_and(|time| time.ends_with('Z') && time.contains('T')),
+            "{json}"
+        );
+        assert!(json["revision"].is_u64(), "{json}");
+        json["data"].clone()
+    }
+
+    /// The code of an error, after checking the shape of the error.
+    pub fn error(&self) -> String {
+        let json = self.json();
+        let error = &json["error"];
+        assert!(error["message"].as_str().is_some_and(|message| !message.is_empty()), "{json}");
+        assert!(error["hint"].is_null() || error["hint"].is_string(), "{json}");
+        error["code"].as_str().unwrap_or_else(|| panic!("no error code: {json}")).to_owned()
+    }
+
+    pub fn header(&self, name: &str) -> Option<String> {
+        self.headers.get(name).and_then(|value| value.to_str().ok()).map(str::to_owned)
+    }
+}
+
+/// A client of one server.
+#[derive(Clone)]
+pub struct Api {
+    base: String,
+    agent: ureq::Agent,
+    token: Option<String>,
+}
+
+fn agent(roots: Option<&str>) -> ureq::Agent {
+    let mut config = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .timeout_global(Some(WAIT))
+        .proxy(None)
+        .max_idle_connections(0);
+    if let Some(pem) = roots {
+        let certificates: Vec<Certificate<'static>> = ureq::tls::parse_pem(pem.as_bytes())
+            .filter_map(|item| match item {
+                Ok(PemItem::Certificate(certificate)) => Some(certificate.to_owned()),
+                _ => None,
+            })
+            .collect();
+        let tls = TlsConfig::builder()
+            .provider(TlsProvider::Rustls)
+            .root_certs(RootCerts::Specific(Arc::new(certificates)))
+            .unversioned_rustls_crypto_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .build();
+        config = config.tls_config(tls);
+    }
+    ureq::Agent::new_with_config(config.build())
+}
+
+impl Api {
+    /// A client of `base`, for example `http://127.0.0.1:15170`.
+    pub fn new(base: &str) -> Api {
+        Api { base: base.trim_end_matches('/').to_owned(), agent: agent(None), token: None }
+    }
+
+    /// A client of an HTTPS server whose certificate is `root_pem`.
+    pub fn https(base: &str, root_pem: &str) -> Api {
+        Api { base: base.trim_end_matches('/').to_owned(), agent: agent(Some(root_pem)), token: None }
+    }
+
+    /// The same client, sending this bearer token.
+    pub fn token(&self, token: &str) -> Api {
+        Api { token: Some(token.to_owned()), ..self.clone() }
+    }
+
+    pub fn get(&self, path: &str) -> Reply {
+        self.send("GET", path, &[], None)
+    }
+
+    pub fn send(&self, method: &str, path: &str, headers: &[(&str, &str)], body: Option<&str>) -> Reply {
+        let response = self.run(method, path, headers, body);
+        let status = response.status().as_u16();
+        let headers = response.headers().clone();
+        let text =
+            response.into_body().read_to_string().unwrap_or_else(|error| panic!("{method} {path}: {error}"));
+        Reply { status, headers, text }
+    }
+
+    /// Opens a stream: its status and a reader of its body.
+    pub fn stream(
+        &self,
+        path: &str,
+        headers: &[(&str, &str)],
+    ) -> (u16, String, BufReader<ureq::BodyReader<'static>>) {
+        let response = self.run("GET", path, headers, None);
+        let status = response.status().as_u16();
+        let content_type = response
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        (status, content_type, BufReader::new(response.into_body().into_reader()))
+    }
+
+    fn run(
+        &self,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: Option<&str>,
+    ) -> ureq::http::Response<ureq::Body> {
+        let mut request = ureq::http::Request::builder().method(method).uri(format!("{}{path}", self.base));
+        if let Some(token) = &self.token {
+            request = request.header("authorization", format!("Bearer {token}"));
+        }
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let outcome = match body {
+            Some(body) => self
+                .agent
+                .run(request.header("content-type", "application/json").body(body.to_owned()).unwrap()),
+            None => self.agent.run(request.body(()).unwrap()),
+        };
+        outcome.unwrap_or_else(|error| panic!("{method} {path}: {error}"))
+    }
+}
+
+/// Reads the records of a stream until it ends: JSON lines, or the `data:` of Server-Sent Events (with
+/// the `id:` and `event:` of each, checked against the record).
+pub fn read_records(reader: &mut impl BufRead, sse: bool) -> Vec<Value> {
+    let mut records = Vec::new();
+    let mut id = None;
+    let mut event = None;
+    for line in reader.lines() {
+        let line = line.expect("read the stream");
+        if !sse {
+            if !line.is_empty() {
+                records.push(serde_json::from_str(&line).unwrap_or_else(|error| panic!("{error}: {line}")));
+            }
+            continue;
+        }
+        if let Some(value) = line.strip_prefix("id: ") {
+            id = Some(value.to_owned());
+        } else if let Some(value) = line.strip_prefix("event: ") {
+            event = Some(value.to_owned());
+        } else if let Some(value) = line.strip_prefix("data: ") {
+            let record: Value = serde_json::from_str(value).unwrap();
+            assert_eq!(event.take().as_deref(), record["kind"].as_str(), "event: matches the kind");
+            match id.take() {
+                Some(id) => assert_eq!(Some(id.parse::<u64>().unwrap()), record["seq"].as_u64()),
+                None => assert_eq!(record["kind"], "dropped", "only a drop has no id"),
+            }
+            records.push(record);
+        }
+    }
+    records
+}
+
+/// A server with the administration API on the loopback interface; `customize` may change the settings.
+pub fn start(customize: impl FnOnce(&mut ServerSettings)) -> (TestRti, Api) {
+    let rti = TestRti::with(|settings| {
+        settings.admin.listen = Some(AdminListen::loopback());
+        customize(settings);
+    });
+    let endpoint = rti.server().admin_endpoint().expect("the administration API is on");
+    let api = if endpoint.starts_with("https") {
+        Api::https(&endpoint, &rti.certificate.certificate_pem)
+    } else {
+        Api::new(&endpoint)
+    };
+    (rti, api)
+}
+
+/// Waits until the event log holds an event that satisfies `condition`, and returns it.
+pub fn wait_for_event(api: &Api, query: &str, condition: impl Fn(&Value) -> bool) -> Value {
+    let deadline = std::time::Instant::now() + WAIT;
+    loop {
+        let page = api.get(&format!("/v1/events?{query}")).data();
+        if let Some(found) = page["items"].as_array().unwrap().iter().find(|event| condition(event)) {
+            return found.clone();
+        }
+        assert!(std::time::Instant::now() < deadline, "no such event for {query}: {page}");
+        // Well below the rate limit of the API.
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
