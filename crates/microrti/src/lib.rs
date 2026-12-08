@@ -11,6 +11,10 @@
 //! * [`RtiServer::start`] validates the settings, creates the engine, binds the listeners and serves on
 //!   its own threads; [`RunningServer`] reports the bound addresses, gives a [`ServerStatus`] and shuts
 //!   the server down.
+//! * The HTTP administration API, when the RID has an `[admin]` table with `listen` ([`AdminSettings`]):
+//!   JSON resources, an event log and live streams for operators and agents, served by the same
+//!   [`RunningServer`] on a listener of its own ([`RunningServer::admin_endpoint`]); `GET /v1/openapi.json`
+//!   describes every operation. Without it, no port is opened.
 //!
 //! ```
 //! use microrti::{RtiServer, ServerSettings, TransportKind};
