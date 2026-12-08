@@ -21,6 +21,49 @@ for what counts as a breaking change.
   (`AuthorizationConfig::federation_passwords`): Create, Destroy and Join Federation Execution for such a
   federation execution need its password; Connect accepts the global password and every federation
   password. `Rti::inspect_authorization` tells which federation executions have one, without the passwords.
+- The server has an HTTP administration API ([`docs/ADMIN-API.md`](docs/ADMIN-API.md)), off unless the RID
+  has an `[admin]` table with `listen` (or `--admin-listen`): JSON over HTTP or HTTPS (the certificate of
+  the `tls` and `wss` listeners), a reader token and an admin token (`--admin-token-file`,
+  `--admin-reader-token-file`; without a token the listener must be on a loopback address), browser
+  origins, 50 requests per second per address, an OpenAPI document of every operation
+  (`GET /v1/openapi.json`). It shows the server, its effective settings with the source of each, its host,
+  its event log (in memory and in JSON-lines files with rotation, followed live as Server-Sent Events or
+  JSON lines), the sessions with their counters, every federation execution with its FOM, time,
+  synchronization points, objects with the last value of each attribute decoded with the FOM, federates
+  with their declarations, regions, performance over 1, 10 and 60 seconds and last exceptions; it traces
+  the calls and callbacks of a federate and streams the traffic of a federation execution, decoded; it
+  diagnoses joins; and it changes the log filter, closes a session, resigns a federate, destroys a
+  federation execution and stops the server. It is not a federate and never slows a federation down:
+  reads copy under the engine lock and serialize after it, every stream has a bounded feed that drops
+  and counts what a slow reader misses. `RtiServer` serves it too; `RunningServer::admin_endpoint`,
+  `set_log_control` and `on_stop_request` tie it to the program that embeds the server.
+- The RID takes `name` (the name the API shows) and `[authorization.federation_passwords]` (a password of
+  their own for some federation executions, in the RID, a file or an environment variable).
+- `microrti-fedpro` gives statistics of every session (`ServerHandle::session_infos`, `take_peaks`), ends
+  a session for the operator (`ServerHandle::terminate`), reports the events of the session layer
+  (`subscribe_events`) and lets the server name sessions in its log (`ServerConfig::session_labels`).
+
+### Changed
+
+- The log of the server, its event log and its administration API name a session by a public id (16
+  hexadecimal digits derived from the session identifier with a key of the process), never by the session
+  identifier of the Federate Protocol, which is enough to resume a session. `StatusSnapshot::session_ids`
+  holds these public ids.
+- `microrti-cli` is now a client of the administration API of the server, for people and for agents:
+  `--rti` is the URL of the API (`http://127.0.0.1:15170` by default, `MICRORTI_RTI`), `--token-file`,
+  `--json` (the data of the API unchanged), exit statuses 0 to 6, streams bounded by `--seconds` and
+  `--count`, no prompt (`--yes` for actions), `describe` (every command and the OpenAPI document as JSON)
+  and `api` (any operation). Commands: `server`, `health`, `events`, `sessions`, `federations`,
+  `federation`, `federates`, `federate`, `ping`. It never joins a federation execution; `ping --fedpro`
+  opens a Federate Protocol session without joining.
+- The modules `model` and `observer` moved from the library of `microrti-cli` to `microrti-examples`, the
+  only crate that uses them (`microrti_examples::model` and `observer` stay where they were).
+
+### Removed
+
+- `microrti-cli send`, and `monitor`, `list` and `members`, which joined federation executions as a
+  federate: `federation watch`, `federations list` and `federates list` read the same through the
+  administration API.
 
 ## [0.5.1] - 2026-12-03
 

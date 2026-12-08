@@ -26,7 +26,7 @@ microrti-client = { workspace = true, features = ["embedded"] }
 # `fom`: the FOM-driven codec that decodes and encodes values by their FOM data type.
 microrti-encoding = { workspace = true, features = ["fom"] }
 microrti-fom.workspace = true
-# The library of the operator tool: `session`, `model` and `observer`, re-exported by this crate.
+# The connection options and the session of a federate (`session`), re-exported by this crate.
 microrti-cli.workspace = true
 serde_json.workspace = true
 

@@ -975,7 +975,6 @@ dependencies = [
  "microrti",
  "microrti-client",
  "microrti-encoding",
- "microrti-fom",
  "rcgen",
  "rustls",
  "serde",

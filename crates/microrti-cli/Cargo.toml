@@ -24,9 +24,8 @@ anyhow.workspace = true
 clap.workspace = true
 ctrlc.workspace = true
 microrti-client.workspace = true
-# `fom`: the FOM-driven codec that decodes and encodes values by their FOM data type.
+# `fom`: the `Value` of the FOM-driven codec, whose text form shows the decoded values the server sends.
 microrti-encoding = { workspace = true, features = ["fom"] }
-microrti-fom.workspace = true
 serde_json.workspace = true
 # At most once a day, whether a newer release exists (see `src/update.rs`), with an HTTP client of its own.
 rustls.workspace = true

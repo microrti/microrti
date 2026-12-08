@@ -45,15 +45,18 @@ fn the_rid_of_the_readme_is_accepted_by_the_server() {
     );
     assert_eq!(rid.authorization.enabled, Some(true));
     assert_eq!(rid.authorization.password_env.as_deref(), Some("MICRORTI_PASSWORD"));
+    assert_eq!(rid.admin.listen.as_deref(), Some("https://0.0.0.0:15170"));
+    assert!(microrti::AdminListen::parse(rid.admin.listen.as_deref().unwrap_or_default()).is_ok());
 }
 
 #[test]
 fn the_quick_start_names_what_exists() {
     for command in [
-        "cargo run -p microrti --bin microrti -- --listen tcp://127.0.0.1:15164",
+        "cargo run -p microrti --bin microrti -- --listen tcp://127.0.0.1:15164 --admin-listen 127.0.0.1:15170",
         "cargo run -p microrti-examples --bin chat -- --name alice",
         "cargo run -p microrti-examples --bin chat -- --name bob",
-        "cargo run -p microrti-cli -- monitor Chat",
+        "cargo run -p microrti-cli -- federation watch Chat",
+        "docs/ADMIN-API.md",
         "cargo run -p microrti-examples --example minimal_federate",
         "docs/COMPLIANCE.md",
         "NOTICE",

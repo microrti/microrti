@@ -67,8 +67,10 @@ microrti-fedpro    Federate Protocol: framing, session layer (both roles), trans
 microrti-engine    the RTI itself: a synchronous, deterministic state machine, no I/O
 microrti    binary `microrti`: hosts the engine behind Federate Protocol listeners
 microrti-client    federate side: RtiAmbassador + FederateAmbassador in Rust
-microrti-cli       the operator tool microrti-cli and its library (connection options, FOM codec, observer)
-microrti-examples  example federates (chat, restaurant), the interoperability scenario; uses microrti-cli's library
+microrti-cli       the operator tool microrti-cli: a client of the administration API of the server, and
+                   its library (API client, connection options of a federate for ping --fedpro)
+microrti-examples  example federates (chat, restaurant), the interoperability scenario, their FOM model
+                   and observer; uses the connection options of microrti-cli
 ```
 
 Dependency direction (no cycles): `proto <- core <- {encoding, fom} <- engine <- server` and
@@ -76,8 +78,10 @@ Dependency direction (no cycles): `proto <- core <- {encoding, fom} <- engine <-
 `proto` and `core`, on `fedpro` with its default feature `fedpro`, and on `engine` and `fom` (feature
 `url-reader`) with the optional feature `embedded`. It does not depend on `encoding`, uses `fom` only to
 read the FOM modules named by URL for its embedded RTI, and re-exports neither (it re-exports `proto`): a
-federate that encodes values with them or reads FOM modules depends on them itself, as `microrti-cli`
-does; `microrti-examples` depends on `microrti-cli` for its library. `fom` reaches the network (ureq, rustls) only with its feature `url-reader`, which the server and the
+federate that encodes values with them or reads FOM modules depends on them itself, as `microrti-examples`
+does; `microrti-examples` depends on `microrti-cli` for its connection options. The server depends on
+`encoding` (feature `fom`) to decode the values of the traces, the traffic and the last values of its
+administration API. `fom` reaches the network (ureq, rustls) only with its feature `url-reader`, which the server and the
 embedded RTI enable and the engine does not.
 `encoding` depends on `fom` only with its optional feature `fom` (module `microrti_encoding::fom`: the
 FOM-driven codec `FomCodec` and its `Value` tree, used for MOM values and by tools).
@@ -299,7 +303,9 @@ offers `call(CallRequest) -> CallResponse` plus a stream of `CallbackRequest`.
   queue times (count, sum, maximum; `take_peaks` gives the maxima per interval), and the configuration of
   the last Connect call without the credential data. `terminate(SessionId)` ends a session as a purge does
   (`LossCause::ClosedByRti`). `subscribe_events` delivers on a bounded broadcast channel the sessions that
-  became inactive or resumed, failed TLS handshakes, protocol errors and refused requests.
+  became inactive or resumed, failed TLS handshakes, protocol errors and refused requests. The log names a
+  session by what `ServerConfig::session_labels` gives (by default its identifier; the server gives its
+  public id, see section 8).
 * Federate side: `ClientSession` (async) and `blocking::ClientSession`. A connection fault is repaired
   by reconnecting and resuming for up to `FED_TIMEOUT_RECONNECT`; pending calls wait and are neither lost
   nor executed twice. Responses are matched with their calls by the sequence number of the request, so
@@ -463,8 +469,7 @@ listeners and serves on its own threads; `RunningServer` gives `local_addrs()`, 
   `tls` and `wss` listeners) before anything serves, and serves it with axum over hyper on a runtime of
   its own (`microrti-admin`, two workers), reported by `RunningServer::admin_listener` and on the last
   `listening on` line of the binary. One table of operations (`admin/routes.rs`) builds both the router
-  and the OpenAPI document (`GET /v1/openapi.json`); an operation declared but not served yet answers
-  `501 not_implemented`. Every request goes through the rate limit of its client address (50 per
+  and the OpenAPI document (`GET /v1/openapi.json`). Every request goes through the rate limit of its client address (50 per
   second), the check of its browser `Origin`, then its bearer token (the HMAC-SHA-256 of each token under
   a key drawn at start, verified in constant time with `ring`), and the role of its operation. JSON
   responses are an envelope `{as_of, revision, data}`; `EngineService` counts the revision (every engine
@@ -475,6 +480,28 @@ listeners and serves on its own threads; `RunningServer` gives `local_addrs()`, 
   binary gives the API its log filter (`LogControl`, a `tracing_subscriber` reload handle) and takes its
   stop requests (`RunningServer::on_stop_request`); an application that embeds the server may give its
   own, and without them those two operations answer `501`.
+  - Reads (`admin/engine.rs`, `admin/sessions.rs`): `EngineService::read` copies, under the engine lock
+    and the lock of its books, the inspection views of the engine (`microrti_engine::inspect`) and what
+    the server books itself (creation of a federation execution, join time, Time Advance Grants counted,
+    lost federates, the last 100 exceptions of a federate, the readings of FOM modules by URL in progress),
+    with the revision; the JSON is built after both locks are released, on a blocking thread. Sessions
+    come from the statistics of the session layer (`ServerHandle::session_infos`); a sampler reads them
+    once a second for the performance windows (1, 10 and 60 seconds); the events of the session layer
+    (`subscribe_events`) are relayed to the event log. Actions (`admin/actions.rs`) run the
+    administration actions of the engine (`admin_resign`, `admin_destroy`) and deliver their callbacks as
+    after a call; `DELETE /v1/sessions/{id}` is `ServerHandle::terminate`.
+  - Traces, traffic and last values (`admin/taps.rs`): the service hands them what they need under the
+    engine lock and no more, after a check of a few atomics when nobody wants anything: a copy of the
+    protobuf messages of a traced federate into a bounded channel, a record into a broadcast that only
+    exists while a traffic stream reads, the octets of an update into a map bounded by `last_values`
+    (the entry updated longest ago goes first). Names and decoded values come later, from a digest of
+    the FDD of each federation execution (`admin/digest.rs`: names, time representation, `FomCodec`),
+    on the trace thread or in the streams.
+  - Sessions are named by a public id everywhere (the log, the API, the event log and its files): the
+    first 64 bits of the HMAC-SHA-256 of the session identifier of the protocol under a key drawn at
+    start (`session_ids.rs`), handed to `microrti-fedpro` for its own log lines
+    (`ServerConfig::session_labels`). The protocol identifier, enough to resume a session or to have it
+    deleted (12.13.4.6), never leaves the session layer.
 * End-to-end tests: `crates/microrti/tests/`, helpers in `tests/common/mod.rs` (`TestRti`,
   `Connect`, `Federate`, `TcpProxy`, `basic_scenario`) and `tests/common/admin.rs` (a client of the
   administration API, `tests/admin_*.rs`).

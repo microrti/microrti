@@ -46,8 +46,9 @@ a script (standard output or error not a terminal), when `CI` is set, or when `M
 is set to anything but an empty string or `0`. `microrti-cli --help` and `microrti-cli <command> --help`
 describe every option.
 
-The library of this crate holds the client of the administration API (`admin`) and what the example
-federates of `microrti-examples` use (`session`, `model`, `observer`).
+The library of this crate holds the client of the administration API (`admin`) and the connection options
+and session of a federate (`session`, for `ping --fedpro`), which the example federates of
+`microrti-examples` use too.
 
 Part of [MicroRTI](https://github.com/microrti/microrti), an implementation of HLA 4 (IEEE Std
 1516-2025, 1516.1-2025 and 1516.2-2025) in Rust. Licensed under Apache-2.0.

@@ -89,13 +89,16 @@ jobs:
       - name: The server starts and microrti-cli reaches it
         run: |
           bin=target/debug
-          "$bin/microrti" --listen tcp://127.0.0.1:0 > server.out 2> server.err &
+          "$bin/microrti" --listen tcp://127.0.0.1:0 --admin-listen 127.0.0.1:0 > server.out 2> server.err &
           server=$!
-          for _ in $(seq 1 150); do grep -q "listening on" server.out && break; sleep 0.2; done
-          address=$(sed -n 's/^listening on //p' server.out | tr -d '\r' | head -1)
-          if [ -z "$address" ]; then cat server.err; exit 1; fi
-          "$bin/microrti-cli" --rti "$address" ping
-          listed=$("$bin/microrti-cli" --rti "$address" --json list)
-          if [ -n "$listed" ]; then echo "a fresh RTI listed: $listed"; exit 1; fi
-          kill "$server"
+          for _ in $(seq 1 150); do [ "$(grep -c "listening on" server.out)" -ge 2 ] && break; sleep 0.2; done
+          address=$(sed -n 's/^listening on //p' server.out | tr -d '\r' | grep '^tcp://' | head -1)
+          api=$(sed -n 's/^listening on //p' server.out | tr -d '\r' | grep '^http://' | head -1)
+          if [ -z "$address" ] || [ -z "$api" ]; then cat server.err; exit 1; fi
+          "$bin/microrti-cli" ping --fedpro "$address"
+          "$bin/microrti-cli" --rti "$api" health
+          total=$("$bin/microrti-cli" --rti "$api" --json federations list | sed -n 's/.*"total":\([0-9]*\).*/\1/p')
+          if [ "$total" != "0" ]; then echo "a fresh RTI listed federation executions: $total"; exit 1; fi
+          "$bin/microrti-cli" --rti "$api" server shutdown --yes
+          wait "$server"
 
