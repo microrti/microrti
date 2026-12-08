@@ -273,6 +273,18 @@ impl SyncPoints {
     pub(crate) fn is_federation_wide(&self, label: &str) -> Option<bool> {
         self.points.get(label).map(|point| point.federation_wide)
     }
+
+    /// The synchronization set of a label in ascending handle order, each member with `None` while it
+    /// moves to the point and with its synchronization-success indicator once it achieved it (4.17);
+    /// `None` when the label is not registered.
+    pub(crate) fn members(&self, label: &str) -> Option<Vec<(FederateHandle, Option<bool>)>> {
+        let point = self.points.get(label)?;
+        let achieved = |member: &SyncMember| match member {
+            SyncMember::Moving => None,
+            SyncMember::Achieved { successfully } => Some(*successfully),
+        };
+        Some(point.members.iter().map(|(handle, member)| (*handle, achieved(member))).collect())
+    }
 }
 
 fn member_status(member: SyncMember) -> SyncPointStatus {

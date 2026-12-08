@@ -168,6 +168,32 @@ cannot be opened. All state of a federation execution derives
 Callback model (EVOKED / IMMEDIATE), Evoke Callback, Evoke Multiple Callbacks, Enable Callbacks and
 Disable Callbacks are implemented in the client library (12.13.3.2), not in the engine.
 
+For the administration interface of a host the engine has a read-only view and two actions. The view
+(module `inspect`) is a set of copies taken under `&self`, `serde::Serialize`, in handle or name order:
+`Rti::inspect_federations`, `inspect_federation` (identity, modules in load order, switches, federates with
+their host and connection, save and restore), `inspect_time` (one row per federate, `TimeValue` an integer
+or a float by representation, `None` for an undefined or unbounded GALT or LITS), `inspect_sync_points`,
+`inspect_objects` / `inspect_object` (attributes with owner and ownership state, `known_by`),
+`inspect_federates` / `inspect_federate` (MOM counters, switches, save, restore and synchronization point
+states), `inspect_declarations` (scope `user`, `mom` or `all`), `inspect_ddm`, `inspect_known_objects`,
+`inspect_all`, `inspect_authorization` (no password), `federation_fdd`, `current_fdd_document`
+(`HLAcurrentFDD`), `fom_module` (a module as received), and the look-ups `federate_of(conn)`,
+`object_class_of` and the names of classes, attributes and parameters. Nothing is kept for the view and
+nothing of it is saved: join times, rates, lost federates and every other wall-clock fact belong to the
+host. The actions (module `admin`, `AdminError`) have the semantics of the service they stand for:
+`Rti::admin_resign` is Resign Federation Execution (4.12) on behalf of a joined federate, along the path of
+the MOM interaction `HLAresignFederationExecution` (the federate gets Federate Resigned † and stays
+connected), and `Rti::admin_destroy` is Destroy Federation Execution (4.6), refused while federates are
+joined unless `force` names a resign action: every joined federate is then resigned with it, in handle
+order, after its preconditions were checked for all of them. No authorization service is asked: the host
+decides who may act.
+
+The predefined `HLAauthorizer` takes, besides the global password of 12.6, optional passwords of their own
+for some federation executions (`AuthorizationConfig::federation_passwords`), an extension: Create,
+Destroy and Join Federation Execution for such a federation execution accept its password and no other;
+Connect, which names no federation execution, accepts the global password and every federation password.
+Without that table the service is the one of 12.6.
+
 The bytes of a federation save that the engine hands to the `SnapshotStore` are the magic `MRTISNAP`, the
 number of the snapshot format (8, `FORMAT` in `src/coordination/snapshot.rs`), the postcard encoding of
 the snapshot, then the CRC-32 of all three in little-endian order. Request Federation Restore compares the
@@ -186,6 +212,8 @@ src/meta.rs           ServiceMeta table: one row per service (name, clause, serv
 src/handles.rs        handle newtypes and wire codecs
 src/convert.rs        helpers between protobuf values and engine values (sets, maps, times, regions)
 src/auth.rs           Authorizer trait, the predefined "HLAauthorizer" (12.5, 12.6)
+src/inspect/          read-only view of the engine for the administration interface of a host
+src/admin.rs          administration actions: resign a federate (4.12), destroy a federation (4.6)
 src/services/federation.rs   clause 4 handlers       src/services/time.rs      clause 8 handlers
 src/services/declaration.rs  clause 5 handlers       src/services/ddm.rs       clause 9 handlers
 src/services/object.rs       clause 6 handlers       src/services/support.rs   clause 10 handlers

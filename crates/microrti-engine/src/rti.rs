@@ -50,8 +50,17 @@ impl RtiConfig {
         if auth::authorizer_factory(&authorization.authorizer, &authorization.password).is_none() {
             return Err(ConfigError::UnknownAuthorizer(authorization.authorizer.clone()));
         }
-        if authorization.authorizer == auth::HLA_AUTHORIZER_NAME && authorization.password.is_empty() {
-            return Err(ConfigError::EmptyPassword);
+        if authorization.authorizer == auth::HLA_AUTHORIZER_NAME {
+            if let Some((federation, _)) =
+                authorization.federation_passwords.iter().find(|(_, password)| password.is_empty())
+            {
+                return Err(ConfigError::EmptyFederationPassword(federation.clone()));
+            }
+            // Without a global password only the federation executions with a password of their own
+            // can be reached; without any password nothing can.
+            if authorization.password.is_empty() && authorization.federation_passwords.is_empty() {
+                return Err(ConfigError::EmptyPassword);
+            }
         }
         Ok(())
     }
@@ -67,21 +76,45 @@ pub struct AuthorizationConfig {
     pub authorizer: String,
     /// Global plain text password of the `HLAauthorizer`. Default: empty, which authorizes nobody.
     pub password: String,
+    /// Passwords of their own for some federation executions, by federation execution name (names are
+    /// case sensitive). Default: none.
+    ///
+    /// An extension of the `HLAauthorizer`, which 12.6 gives one global password: Create, Destroy and
+    /// Join Federation Execution (4.5, 4.6, 4.11) for a federation execution named here accept its own
+    /// password and no other; for every other federation execution the global password applies.
+    /// Connect (4.2) names no federation execution: it accepts the global password and every password
+    /// of this table, so that a federate that knows only the password of its federation execution can
+    /// connect. Without entries the `HLAauthorizer` is exactly the one of 12.6.
+    pub federation_passwords: BTreeMap<String, String>,
+}
+
+impl AuthorizationConfig {
+    /// The federation executions that have a password of their own, in the order of their names. The
+    /// passwords themselves are never shown.
+    pub fn federations_with_own_password(&self) -> Vec<&str> {
+        self.federation_passwords.keys().map(String::as_str).collect()
+    }
 }
 
 impl Default for AuthorizationConfig {
     fn default() -> Self {
-        Self { enabled: false, authorizer: auth::HLA_AUTHORIZER_NAME.to_owned(), password: String::new() }
+        Self {
+            enabled: false,
+            authorizer: auth::HLA_AUTHORIZER_NAME.to_owned(),
+            password: String::new(),
+            federation_passwords: BTreeMap::new(),
+        }
     }
 }
 
 impl std::fmt::Debug for AuthorizationConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // The password stays out of logs.
+        // The passwords stay out of logs; the names of the federation executions do not.
         f.debug_struct("AuthorizationConfig")
             .field("enabled", &self.enabled)
             .field("authorizer", &self.authorizer)
             .field("password", &if self.password.is_empty() { "<empty>" } else { "<redacted>" })
+            .field("federation_passwords", &self.federations_with_own_password())
             .finish()
     }
 }
@@ -93,9 +126,13 @@ pub enum ConfigError {
     /// Authorization is enabled with a service this RTI does not have.
     #[error("unknown authorization service '{0}' (available: HLAauthorizer)")]
     UnknownAuthorizer(String),
-    /// Authorization is enabled with the predefined service but without a password.
+    /// Authorization is enabled with the predefined service but without any password: neither the
+    /// global one nor one of a federation execution.
     #[error("authorization is enabled but the global password of the HLAauthorizer is empty")]
     EmptyPassword,
+    /// A federation execution has an empty password of its own.
+    #[error("the password of the federation execution '{0}' is empty")]
+    EmptyFederationPassword(String),
 }
 
 /// The RTI: all federation executions and all connections.
@@ -106,6 +143,8 @@ pub struct Rti {
     config: RtiConfig,
     /// The configured authorization service; `None` when the RTI does not perform authorization.
     authorizer: Option<Box<dyn Authorizer>>,
+    /// The federation executions the configured `HLAauthorizer` has a password of their own for.
+    own_password_federations: Vec<String>,
     connections: BTreeMap<ConnId, Connection>,
     last_conn: ConnId,
     /// Connections with callbacks waiting since the last `take_ready`.
@@ -142,15 +181,22 @@ impl Rti {
     /// operation that needs authorization (see [`RtiConfig::validate`]).
     pub fn new(config: RtiConfig) -> Self {
         let authorization = &config.authorization;
-        let authorizer: Option<Box<dyn Authorizer>> = if authorization.enabled {
+        let mut own_password_federations = Vec::new();
+        let authorizer: Option<Box<dyn Authorizer>> = if !authorization.enabled {
+            None
+        } else if authorization.authorizer == auth::HLA_AUTHORIZER_NAME {
+            let passwords = authorization.federation_passwords.clone();
+            own_password_federations = passwords.keys().cloned().collect();
+            Some(Box::new(auth::HlaAuthorizer::with_federation_passwords(&authorization.password, passwords)))
+        } else {
             Some(match auth::authorizer_factory(&authorization.authorizer, &authorization.password) {
                 Some(factory) => factory.authorizer(),
                 None => Box::new(UnavailableAuthorizer::new(authorization.authorizer.clone())),
             })
-        } else {
-            None
         };
-        Self::build(config, authorizer)
+        let mut rti = Self::build(config, authorizer);
+        rti.own_password_federations = own_password_federations;
+        rti
     }
 
     /// Creates an RTI that performs authorization with the given authorization service, whatever the
@@ -163,6 +209,7 @@ impl Rti {
         Self {
             config,
             authorizer,
+            own_password_federations: Vec::new(),
             connections: BTreeMap::new(),
             last_conn: 0,
             ready: BTreeSet::new(),
@@ -178,6 +225,22 @@ impl Rti {
     /// The configuration the RTI was created with.
     pub fn config(&self) -> &RtiConfig {
         &self.config
+    }
+
+    /// The authorization settings in effect, without any password: whether the RTI performs
+    /// authorization, with which service, and which federation executions have a password of their own
+    /// ([`AuthorizationConfig::federation_passwords`]; always none for an RTI created with
+    /// [`Rti::with_authorizer`]).
+    pub fn inspect_authorization(&self) -> crate::inspect::AuthorizationView {
+        let authorizer = match &self.authorizer {
+            Some(authorizer) => authorizer.name().to_owned(),
+            None => self.config.authorization.authorizer.clone(),
+        };
+        crate::inspect::AuthorizationView {
+            enabled: self.authorizer.is_some(),
+            authorizer,
+            federations_with_own_password: self.own_password_federations.clone(),
+        }
     }
 
     /// A federate session appeared (before the HLA Connect service is called). Nothing is known about

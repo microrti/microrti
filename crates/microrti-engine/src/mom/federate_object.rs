@@ -416,6 +416,28 @@ pub(super) fn attribute_value(
 }
 
 impl Federation {
+    /// The counters of the HLAfederate object of a federate, as the administration inspection shows
+    /// them: the values of the periodic attributes, without the 32-bit limit of `HLAcount`.
+    pub(crate) fn mom_counters(&self, federate: FederateHandle) -> crate::inspect::FederateCounters {
+        let empty = FederateRecord::default();
+        let record = self.mom_federates.get(federate).unwrap_or(&empty);
+        crate::inspect::FederateCounters {
+            updates_sent: record.updates_sent,
+            reflections_received: record.reflections_received,
+            interactions_sent: total(&record.interactions_sent),
+            interactions_received: total(&record.interactions_received),
+            directed_interactions_sent: total(&record.directed_sent),
+            directed_interactions_received: total(&record.directed_received),
+            objects_registered: record.registered,
+            objects_discovered: record.discovered,
+            objects_updated: record.instances_updated.len() as u64,
+            objects_reflected: record.instances_reflected.len() as u64,
+            objects_deleted: record.deleted,
+            objects_removed: record.removed,
+            objects_deletable: self.deletable_instances(federate).values().sum(),
+        }
+    }
+
     /// The object instances whose `HLAprivilegeToDeleteObject` the federate owns, counted by registered
     /// class.
     pub(super) fn deletable_instances(&self, federate: FederateHandle) -> BTreeMap<ObjectClassHandle, u64> {

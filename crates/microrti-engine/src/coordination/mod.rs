@@ -200,7 +200,7 @@ pub(crate) use self::host::{
 use self::restore::{FederationRestore, plan_assignments};
 pub(crate) use self::roster::{Member, Roster};
 use self::save::FederationSave;
-pub(crate) use self::save::SaveRecord;
+pub(crate) use self::save::{SaveProgress, SaveRecord};
 pub use self::snapshot::{MemorySnapshotStore, SnapshotError, SnapshotStore};
 pub(crate) use self::snapshot::{SavedFederate, Snapshot};
 pub(crate) use self::sync::{SyncPointStatus, SyncPoints};
@@ -642,6 +642,21 @@ impl Coordination {
     /// Label of the federation restore under way.
     pub(crate) fn restore_label(&self) -> Option<&str> {
         self.restore.label()
+    }
+
+    /// The requested or running federation save, for the administration inspection.
+    pub(crate) fn save_progress(&self) -> Option<SaveProgress<'_>> {
+        self.save.progress()
+    }
+
+    /// Save status of one federate (4.26).
+    pub(crate) fn federate_save_status(&self, federate: FederateHandle) -> SaveStatus {
+        self.save.status_of(federate)
+    }
+
+    /// The first reason for which the federation restore under way cannot succeed any more.
+    pub(crate) fn restore_failure(&self) -> Option<RestoreFailureReason> {
+        self.restore.failure()
     }
 
     /// The registered synchronization points.

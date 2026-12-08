@@ -207,6 +207,17 @@ impl Region {
     }
 }
 
+/// The range of a region on one of its specified dimensions, read for the administration inspection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Extent {
+    /// The specified dimension.
+    pub(crate) dimension: DimensionHandle,
+    /// The committed range; `None` while the region is a template.
+    pub(crate) committed: Option<Range>,
+    /// The range of the last Set Range Bounds since the creation or the last commit, if any.
+    pub(crate) pending: Option<Range>,
+}
+
 /// All regions of one federation execution.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct RegionStore {
@@ -661,6 +672,21 @@ impl RegionStore {
     /// True when the region exists and has been committed at least once (9.1.3.1 a).
     pub(crate) fn is_specification(&self, region: RegionHandle) -> bool {
         self.regions.get(&region).is_some_and(|entry| entry.specification)
+    }
+
+    /// The specified dimensions of a region, ascending, each with its committed and its pending range.
+    /// `None` for a region that does not exist.
+    pub(crate) fn extents(&self, region: RegionHandle) -> Option<Vec<Extent>> {
+        let entry = self.regions.get(&region)?;
+        let committed = |dimension: DimensionHandle| {
+            entry.committed.iter().find(|(specified, _)| *specified == dimension).map(|(_, range)| *range)
+        };
+        let extent = |(dimension, pending): &(DimensionHandle, Option<Range>)| Extent {
+            dimension: *dimension,
+            committed: committed(*dimension),
+            pending: *pending,
+        };
+        Some(entry.pending.iter().map(extent).collect())
     }
 
     /// The region when it exists and was created by the federate, `InvalidRegion` otherwise: the rule
