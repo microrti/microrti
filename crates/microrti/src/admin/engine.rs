@@ -151,10 +151,14 @@ fn list(stamp: Stamp, items: Vec<Value>, next_cursor: Option<String>, total: usi
     envelope(stamp, Page { items, next_cursor, total })
 }
 
-/// A list that is not paginated (one row per federate, per module, per point).
-fn all(stamp: Stamp, items: Vec<Value>) -> Response {
-    let total = items.len();
-    list(stamp, items, None, total)
+/// A list in its order (one row per federate, per module, per point...), paginated by position.
+fn all(stamp: Stamp, params: &Params, items: Vec<Value>) -> Result<Response, ApiError> {
+    let (limit, after) = (params.limit()?, parse_cursor(params)?);
+    let numbered: Vec<(u64, Value)> =
+        items.into_iter().enumerate().map(|(index, item)| (index as u64, item)).collect();
+    let (page, next, total) =
+        page_of(numbered, |(index, _)| *index, after, limit, |(index, _)| cursor_after(*index));
+    Ok(list(stamp, page.into_iter().map(|(_, item)| item).collect(), next, total))
 }
 
 pub(crate) async fn federations(
@@ -385,14 +389,15 @@ pub(crate) async fn modules(
     args: Args,
     RawQuery(query): RawQuery,
 ) -> Result<Response, ApiError> {
-    Params::parse(query.as_deref())?.allow(&[])?;
+    let params = Params::parse(query.as_deref())?;
+    params.allow(&["limit", "cursor"])?;
     let name = args.federation();
     let lookup = name.clone();
     let (view, stamp) = read(&state, move |rti, _| rti.inspect_federation(&lookup)).await?;
     let view = view.ok_or_else(|| federation_not_found(&name))?;
     let items =
         view.modules.iter().map(|module| serde_json::to_value(module).unwrap_or(Value::Null)).collect();
-    Ok(all(stamp, items))
+    all(stamp, &params, items)
 }
 
 pub(crate) async fn module(
@@ -427,7 +432,8 @@ pub(crate) async fn time_rows(
     args: Args,
     RawQuery(query): RawQuery,
 ) -> Result<Response, ApiError> {
-    Params::parse(query.as_deref())?.allow(&[])?;
+    let params = Params::parse(query.as_deref())?;
+    params.allow(&["limit", "cursor"])?;
     let name = args.federation();
     let lookup = name.clone();
     let (rows, stamp) = read(&state, move |rti, books| {
@@ -443,7 +449,7 @@ pub(crate) async fn time_rows(
     })
     .await?;
     let rows = rows.ok_or_else(|| federation_not_found(&name))?;
-    Ok(all(stamp, rows.iter().map(|(row, book)| time_row(row, book.as_ref())).collect()))
+    all(stamp, &params, rows.iter().map(|(row, book)| time_row(row, book.as_ref())).collect())
 }
 
 pub(crate) async fn sync_points(
@@ -451,12 +457,17 @@ pub(crate) async fn sync_points(
     args: Args,
     RawQuery(query): RawQuery,
 ) -> Result<Response, ApiError> {
-    Params::parse(query.as_deref())?.allow(&[])?;
+    let params = Params::parse(query.as_deref())?;
+    params.allow(&["limit", "cursor"])?;
     let name = args.federation();
     let lookup = name.clone();
     let (points, stamp) = read(&state, move |rti, _| rti.inspect_sync_points(&lookup)).await?;
     let points = points.ok_or_else(|| federation_not_found(&name))?;
-    Ok(all(stamp, points.iter().map(|point| serde_json::to_value(point).unwrap_or(Value::Null)).collect()))
+    all(
+        stamp,
+        &params,
+        points.iter().map(|point| serde_json::to_value(point).unwrap_or(Value::Null)).collect(),
+    )
 }
 
 /// The class a filter names: a handle, or a qualified name with or without `HLAobjectRoot.`.
@@ -570,7 +581,8 @@ pub(crate) async fn lost_federates(
     args: Args,
     RawQuery(query): RawQuery,
 ) -> Result<Response, ApiError> {
-    Params::parse(query.as_deref())?.allow(&[])?;
+    let params = Params::parse(query.as_deref())?;
+    params.allow(&["limit", "cursor"])?;
     let name = args.federation();
     let lookup = name.clone();
     let (found, stamp) =
@@ -597,7 +609,7 @@ pub(crate) async fn lost_federates(
                 .collect()
         })
         .unwrap_or_default();
-    Ok(all(stamp, items))
+    all(stamp, &params, items)
 }
 
 pub(crate) async fn federates(
@@ -806,7 +818,8 @@ pub(crate) async fn exceptions(
     args: Args,
     RawQuery(query): RawQuery,
 ) -> Result<Response, ApiError> {
-    Params::parse(query.as_deref())?.allow(&[])?;
+    let params = Params::parse(query.as_deref())?;
+    params.allow(&["limit", "cursor"])?;
     let (_, records, _, stamp) = federate_books(&state, &args).await?;
     let items = records
         .iter()
@@ -820,5 +833,5 @@ pub(crate) async fn exceptions(
             })
         })
         .collect();
-    Ok(all(stamp, items))
+    all(stamp, &params, items)
 }
