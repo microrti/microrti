@@ -1,587 +1,775 @@
-//! `microrti-cli`: an operator tool for a running HLA 4 RTI.
+//! `microrti-cli`: the administration and supervision tool of the MicroRTI server, a client of its
+//! administration API.
+
+mod commands;
+mod describe;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow, bail};
-use clap::{Args, Parser, Subcommand};
-use microrti_cli::model::{FomModel, split_assignment};
-use microrti_cli::observer::Observer;
-use microrti_cli::session::{
-    ANSWER_TIMEOUT, ConnectOptions, LEAVE_GRACE, Session, counted, finish, print_error, print_line,
-    shutdown_flag,
-};
+use clap::error::ErrorKind;
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use microrti_cli::admin::client::DEFAULT_URL;
+use microrti_cli::admin::{Exit, Failure};
+use microrti_cli::session::print_error;
 use microrti_cli::update::UpdateCheck;
-use microrti_client::{
-    AttributeHandleSet, Bytes, Callback, CallbackModel, ExceptionKind, ParameterHandleValueMap, ResignAction,
-};
-use microrti_encoding::{HLAunicodeString, decode_from_slice_strict};
-use serde_json::json;
 
-const ABOUT: &str = "Operator tool for an HLA 4 RTI: list, inspect, monitor and poke federation executions";
+const ABOUT: &str = "Administration and supervision of a MicroRTI server, through its administration API";
 
 const LONG_ABOUT: &str = "\
-Operator tool for an HLA 4 (IEEE 1516.1-2025) RTI, speaking the standard Federate Protocol.
+Administration and supervision of a MicroRTI server (HLA 4, IEEE 1516.1-2025), through the
+administration API of the server: an HTTP listener that the RID turns on ([admin] listen, or
+--admin-listen). The tool reads the state of the server, its sessions, federation executions and
+federates, follows its event log and the traffic of a federation, and runs a few actions. It never
+joins a federation and cannot slow one down: what it reads is a snapshot taken by the server.
 
-  list      the federation executions with their logical time representation
-  members   the federates joined to a federation execution
-  destroy   destroy a federation execution without joined federates
-  monitor   join as an observer and print every discover, reflect, interaction and remove
-  send      join, send one interaction and resign
-  ping      connect and disconnect; the exit status tells whether the RTI answers
+  server       identity, settings, environment, authorization, log filter, dump, shutdown
+  health       whether the API answers (exit status 0 or 5)
+  events       the event log of the server; --follow streams new events
+  sessions     the Federate Protocol sessions; close one
+  federations  the federation executions
+  federation   one federation: details, FOM and modules, time, sync points, objects, lost federates,
+               join diagnosis, live traffic (watch); destroy
+  federates    the federates of a federation
+  federate     one federate: details, declarations, DDM, known objects, performance, exceptions,
+               trace; resign
+  ping         how fast the API answers; --fedpro checks a Federate Protocol listener instead
+  api          call any operation of the API (METHOD PATH) and print the answer
+  describe     every command, argument and option, and the OpenAPI document of the API, as JSON
 
-Exit status: 0 success, 1 failure (the reason is on the standard error), 2 wrong command line.
+The API in a few words: everything is under /v1 of --rti (GET /healthz needs no token). A JSON
+answer is {\"as_of\": ..., \"revision\": ..., \"data\": ...}; a list is {\"items\", \"next_cursor\", \"total\"};
+an error is {\"error\": {\"code\", \"message\", \"hint\"}}. Federations are named, every other object is
+addressed by its numeric handle. Attribute and parameter values are {\"raw\", \"decoded\", \"error\"}:
+the text output shows them decoded by their FOM data type. `microrti-cli describe` prints the
+OpenAPI document of the server.
 
-UPDATES. At a terminal, at most once a day, the tool asks GitHub for the latest release of MicroRTI and
-says on the standard error when a newer one exists, with the command that updates it. It never asks with
---json, in a script (standard output or error not a terminal), when CI is set, or when
-MICRORTI_NO_UPDATE_CHECK is set to anything but an empty string or 0.
+OUTPUT. Text by default: aligned tables for lists, `key: value` blocks for records. With --json (or
+MICRORTI_CLI_FORMAT=json) the standard output is the `data` of the API unchanged, on one line; a
+stream or a repeated poll prints one JSON object per line. Commands that list follow every page,
+except `events` and `federation objects`, which show one page (--limit, --cursor).
 
-`monitor` runs until Ctrl-C, SIGTERM or SIGHUP, then resigns and disconnects. When it cannot reach the RTI
-any more (the connection is being resumed) it quits two seconds after the signal without resigning; an RTI
-that answers slowly is waited for. A second signal ends it at once.
+ERRORS. On the standard error: `microrti-cli: <message>`, then `hint: <hint>` when there is one.
+With --json, the error object of the API, {\"error\": {...}}, on one line instead; failures found by
+the tool use the same shape with the codes usage, unreachable, invalid_response, io, unauthorized
+and fedpro_error.
 
-FOM MODULES. The RTI moves attribute and parameter values as opaque octets. To show them decoded, and
-to encode what `send` is given, `monitor` and `send` need the data types of the federation execution.
-Once joined, they read the current FDD from the RTI: the MOM attribute HLAcurrentFDD of the object
-HLAmanager.HLAfederation (IEEE 1516.1-2025, 4.1.4.2). With --fom they use the FOM module files given
-instead, and nothing is read from the RTI (repeat --fom for every module; the standard MIM is built in):
-for an RTI that does not give out the current FDD, or to decode with other modules. `monitor` reads the
-FDD once, when it joins: classes that a federate adds later, by joining with more FOM modules, are not
-watched.
+EXIT STATUS.
+  0  success
+  1  failure: server error, unreadable answer, output not written
+  2  bad command line, or a value the API refused (bad_request, invalid_parameter)
+  3  not found (not_found, federation_not_found, federate_not_found, object_not_found, ...)
+  4  refused (unauthenticated, forbidden, origin_not_allowed)
+  5  the server cannot be reached, or the connection broke
+  6  conflict (federates_currently_joined, conflict)
 
-VALUES. `send` takes parameters as NAME=VALUE. VALUE is JSON or plain text:
-  numbers                3, 12.5               integer and float data types
-  true, false                                  HLAboolean
-  plain text, \"quoted\"   hello, \"42\"           strings (plain text that is not JSON is a string)
-  an enumerator          Cola, 101             by name or by number
-  a JSON array           [\"salt\",\"pepper\"]     arrays
-  a JSON object          {\"EntreeOk\":true,\"Veggy1Ok\":false,\"Veggy2Ok\":true}
-                                               fixed records, fields in any order
-  {\"$variant\":{\"discriminant\":{\"name\":\"Trainee\"},\"value\":true}}
-                                               variant records
-  {\"$bytes\":\"0a0b\"}                            opaque octets
-`monitor --json` prints values in the same shapes; an enumerator is
-{\"$enum\":{\"name\":\"Cola\",\"value\":101}} and octets that cannot be decoded are
-{\"$raw\":\"<hex>\",\"$error\":\"<reason>\"}.";
+STREAMS. `events --follow`, `federation watch` and `federate trace` stream; `federation time
+--follow` and `federate perf --follow` poll every --interval seconds. They stop after --seconds N,
+after --count N records, at the end of the stream, or on Ctrl-C (or SIGTERM, SIGHUP), with exit
+status 0. Without a bound they run until Ctrl-C. A second signal quits at once. Records the server
+dropped because the reader was too slow are reported as {\"kind\": \"dropped\", \"count\": n}.
+
+SECURITY. The server may require a bearer token: the reader token reads, the admin token also acts.
+The token comes from --token-file FILE or from the environment variable MICRORTI_TOKEN (the token
+itself); it is never put on the command line, never printed, and sent only to --rti (the client
+follows no redirection). Use https:// for a server that is not on this host. Actions refuse to run
+without --yes: `server shutdown`, `sessions close`, `federation destroy`, `federate resign`; the
+tool never prompts. A destroyed federation, a resigned federate or a closed session cannot be
+brought back.
+
+UPDATES. At a terminal, at most once a day, the tool asks GitHub for the latest release of MicroRTI
+and says on the standard error when a newer one exists, with the command that updates it. It never
+asks with --json, in a script (standard output or error not a terminal), when CI is set, or when
+MICRORTI_NO_UPDATE_CHECK is set to anything but an empty string or 0.";
 
 const EXAMPLES: &str = "\
 Examples:
-  microrti-cli list
-  microrti-cli --rti tls://rti.example --tls-trust-anchors ca.pem --password secret members Restaurant
-  microrti-cli monitor Restaurant
-  microrti-cli monitor Restaurant --class Food.Drink --json
-  microrti-cli monitor Restaurant --fom fom/RestaurantFOMmodule-2025.xml
-  microrti-cli send Restaurant CustomerTransactions.FoodServed.MainCourseServed TimelinessOk=true \\
-      'TemperatureOk={\"EntreeOk\":true,\"Veggy1Ok\":true,\"Veggy2Ok\":false}'
-  microrti-cli ping --rti ws://rti.example:8080 && echo the RTI is up";
+  microrti-cli health && echo the API answers
+  microrti-cli federations list
+  microrti-cli --json federation show Restaurant
+  microrti-cli federates list Restaurant
+  microrti-cli federate show Restaurant Waiter --by-name
+  microrti-cli federation object Restaurant 101           # attribute values, decoded
+  microrti-cli federation watch Restaurant --class Food.Drink --count 20 --json
+  microrti-cli events --level warn --federation Restaurant
+  microrti-cli events --follow --kind federate_joined,federate_lost --seconds 60
+  microrti-cli federation time Restaurant --follow --interval 0.5 --count 10
+  microrti-cli federate trace Restaurant 2 --services group:time_management --seconds 5
+  microrti-cli --token-file admin.token federation destroy Restaurant --yes \\
+      --force --resign-action cancel_then_delete_then_divest
+  microrti-cli --rti https://rti.example:15170 --tls-trust-anchors ca.pem server info
+  microrti-cli api GET '/v1/events?level=error&limit=5'
+  microrti-cli ping --fedpro tcp://localhost:15164
+  microrti-cli describe > microrti-cli.json             # for a program or an agent";
 
+const EVENTS_HELP: &str = "\
+The event log of the server, newest first (GET /v1/events): one page, --limit and --cursor for the
+next ones. With --follow, the events that come next, as they come (GET /v1/events/stream), from
+--since SEQ when the server still has it.
+
+Kinds of events, with their level:
+  server_started, server_stopping                       info
+  session_opened, session_closed, session_resumed       info
+  session_inactive, session_lost, connect_refused       warn
+  tls_handshake_failed, protocol_error                  warn
+  federation_created, federation_destroyed              info
+  federate_joined, federate_resigned                    info
+  federate_lost                                         warn
+  fom_url_read                                          info
+  fom_url_failed                                        warn
+  save_requested, save_completed                        info
+  restore_requested, restore_completed                  info
+  save_failed, restore_failed                           warn
+  service_exception (an exception raised to a call)     warn
+  diagnostic_report (federation diagnose-join)          info
+  log_filter_changed, admin_action                      info";
+
+const WATCH_HELP: &str = "\
+What the federates of a federation execution send, live, as the server accepted it (GET
+/v1/federations/{f}/traffic/stream): Update Attribute Values, Send Interaction, Register Object
+Instance and Delete Object Instance. The server decodes the values by the data types of the FOM;
+the text output shows them decoded, --json prints the records as the server sends them, values as
+{\"raw\", \"decoded\", \"error\"}.
+
+This replaces the old `monitor`: nothing joins the federation, nothing subscribes, and a slow
+reader loses records (reported as dropped) instead of slowing the federation down.";
+
+/// The command line.
 #[derive(Parser, Debug)]
-#[command(name = "microrti-cli", version, about = ABOUT, long_about = LONG_ABOUT, after_help = EXAMPLES)]
-struct Cli {
+#[command(name = "microrti-cli", version, about = ABOUT, long_about = LONG_ABOUT, after_long_help = EXAMPLES)]
+pub struct Cli {
     #[command(flatten)]
-    connect: ConnectOptions,
-
-    /// Print one JSON object per line instead of text
-    #[arg(long, global = true)]
-    json: bool,
+    pub global: Global,
 
     #[command(subcommand)]
-    command: Command,
+    pub command: Command,
 }
 
+/// The options every command takes.
+#[derive(Args, Debug, Clone)]
+pub struct Global {
+    /// URL of the administration API of the server: http://HOST:PORT or https://HOST:PORT ([admin]
+    /// listen of its RID)
+    #[arg(long, global = true, value_name = "URL", env = "MICRORTI_RTI", default_value = DEFAULT_URL)]
+    pub rti: String,
+
+    /// File that holds the bearer token, reader or admin [default: the token in the environment
+    /// variable MICRORTI_TOKEN, if it is set]
+    #[arg(long, global = true, value_name = "FILE")]
+    pub token_file: Option<PathBuf>,
+
+    /// Print JSON: the data of the API unchanged, one object per line for streams (or set
+    /// MICRORTI_CLI_FORMAT=json)
+    #[arg(long, global = true)]
+    pub json: bool,
+
+    /// Seconds to wait for an answer (for a stream: for its start)
+    #[arg(long, global = true, value_name = "SECONDS", default_value_t = 10.0)]
+    pub timeout: f64,
+
+    /// PEM file with the certificates the certificate of the server must chain to (https://, and
+    /// tls:// or wss:// with ping --fedpro) [default: the trust store of the system]
+    #[arg(long, global = true, value_name = "FILE", conflicts_with = "tls_insecure")]
+    pub tls_trust_anchors: Option<PathBuf>,
+
+    /// Accept any certificate of an https:// server: for self-signed certificates on test benches only
+    #[arg(long, global = true)]
+    pub tls_insecure: bool,
+}
+
+/// The commands.
 #[derive(Subcommand, Debug)]
-enum Command {
-    /// List the federation executions of the RTI with their logical time representation
+pub enum Command {
+    /// The server: identity, settings, environment, authorization, log filter, dump, shutdown
+    #[command(subcommand)]
+    Server(ServerCommand),
+    /// Whether the administration API answers (GET /healthz): exit status 0, or 5 when it does not
+    Health,
+    /// The event log of the server, newest first (GET /v1/events); --follow streams new events
+    #[command(long_about = EVENTS_HELP)]
+    Events(EventsArgs),
+    /// The Federate Protocol sessions of the server
+    #[command(subcommand)]
+    Sessions(SessionsCommand),
+    /// The federation executions of the server
+    #[command(subcommand)]
+    Federations(FederationsCommand),
+    /// One federation execution: details, FOM, time, sync points, objects, traffic; destroy
+    #[command(subcommand)]
+    Federation(FederationCommand),
+    /// The federates joined to a federation execution
+    #[command(subcommand)]
+    Federates(FederatesCommand),
+    /// One federate: details, declarations, DDM, objects, performance, exceptions, trace; resign
+    #[command(subcommand)]
+    Federate(FederateCommand),
+    /// How fast the API answers (GET /healthz and GET /v1/server); --fedpro checks a Federate
+    /// Protocol listener instead
+    Ping(PingArgs),
+    /// Call any operation of the API and print its answer: the whole body, envelope included
+    Api(ApiArgs),
+    /// Every command, argument and option with its help, and the OpenAPI document of the API, as JSON
+    Describe(DescribeArgs),
+}
+
+/// `server ...`
+#[derive(Subcommand, Debug)]
+pub enum ServerCommand {
+    /// Name, version, listeners, counts, totals, log level (GET /v1/server)
+    Info,
+    /// Every effective setting with its source; passwords and tokens are redacted (GET
+    /// /v1/server/settings)
+    Settings,
+    /// Host, process and build (GET /v1/server/environment); environment variables are never shown
+    Env,
+    /// Whether authorization is on, and which federations have a password of their own (GET
+    /// /v1/server/authorization)
+    Auth,
+    /// Change the log filter of the server until it stops (PUT /v1/server/log; admin token)
+    Log {
+        /// The filter, in the syntax of RUST_LOG: info, debug, microrti_fedpro=trace,info
+        filter: String,
+    },
+    /// The whole inspection view in one JSON document, for diagnosis (GET /v1/server/dump; admin
+    /// token); the text output is that JSON, indented
+    Dump,
+    /// Stop the server as SIGTERM does (POST /v1/server/shutdown; admin token; needs --yes)
+    Shutdown {
+        /// Confirm the action
+        #[arg(long)]
+        yes: bool,
+        /// Seconds the server gives its sessions before it stops [default: the choice of the server]
+        #[arg(long, value_name = "SECONDS")]
+        grace: Option<u64>,
+    },
+}
+
+/// The level of an event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, ValueEnum)]
+pub enum Level {
+    /// Information.
+    Info,
+    /// Something went wrong for a federate or a session.
+    Warn,
+    /// Something went wrong for the server.
+    Error,
+}
+
+/// `events ...`
+#[derive(Args, Debug)]
+#[command(args_conflicts_with_subcommands = true)]
+pub struct EventsArgs {
+    #[command(subcommand)]
+    pub command: Option<EventsCommand>,
+
+    /// Only events of this level and above
+    #[arg(long, value_enum)]
+    pub level: Option<Level>,
+
+    /// Only events of these kinds, comma-separated or repeated (the kinds are listed above)
+    #[arg(long, value_name = "KIND", value_delimiter = ',')]
+    pub kind: Vec<String>,
+
+    /// Only events about this federation execution
+    #[arg(long, value_name = "NAME")]
+    pub federation: Option<String>,
+
+    /// Only events about this federate: its handle, or its name with --by-name and --federation
+    #[arg(long, value_name = "H")]
+    pub federate: Option<String>,
+
+    /// --federate is a federate name (looked up in --federation)
+    #[arg(long, requires = "federate")]
+    pub by_name: bool,
+
+    /// Only events of this session (its id: 16 hex digits)
+    #[arg(long, value_name = "ID", value_parser = session_id)]
+    pub session: Option<String>,
+
+    /// Only events about this host (an IP address)
+    #[arg(long, value_name = "HOST")]
+    pub host: Option<String>,
+
+    /// Only events after this sequence number (with --follow: start from there while the server
+    /// still has them)
+    #[arg(long, value_name = "SEQ")]
+    pub since: Option<u64>,
+
+    /// Events in the page [default: 100, at most 1000, as the API decides]
+    #[arg(long, value_name = "N", conflicts_with = "follow")]
+    pub limit: Option<u32>,
+
+    /// The page that follows the one whose next_cursor this is
+    #[arg(long, value_name = "CURSOR", conflicts_with = "follow")]
+    pub cursor: Option<String>,
+
+    #[command(flatten)]
+    pub follow: Follow,
+}
+
+/// `events show`
+#[derive(Subcommand, Debug)]
+pub enum EventsCommand {
+    /// One event, by its sequence number (GET /v1/events/{seq})
+    Show {
+        /// The sequence number of the event
+        seq: u64,
+    },
+}
+
+/// `--follow` with its bounds.
+#[derive(Args, Debug, Clone, Copy)]
+pub struct Follow {
+    /// Go on, printing new records as they come, until --seconds, --count or Ctrl-C
+    #[arg(long)]
+    pub follow: bool,
+
+    /// With --follow: stop after this many seconds
+    #[arg(long, value_name = "N", requires = "follow")]
+    pub seconds: Option<f64>,
+
+    /// With --follow: stop after this many records
+    #[arg(long, value_name = "N", requires = "follow")]
+    pub count: Option<u64>,
+}
+
+/// `sessions ...`
+#[derive(Subcommand, Debug)]
+pub enum SessionsCommand {
+    /// The sessions, with their peer, state and federate (GET /v1/sessions)
+    List {
+        /// Only sessions from this host (an IP address)
+        #[arg(long, value_name = "HOST")]
+        host: Option<String>,
+        /// Only sessions of federates joined to this federation execution
+        #[arg(long, value_name = "NAME")]
+        federation: Option<String>,
+    },
+    /// One session, with its counters, queue and configuration (GET /v1/sessions/{id})
+    Show {
+        /// The session id: 16 hex digits, as `sessions list` gives it
+        #[arg(value_parser = session_id)]
+        id: String,
+    },
+    /// End a session as RTI_TIMEOUT_PURGE would: a federate still joined is lost (DELETE
+    /// /v1/sessions/{id}; admin token; needs --yes)
+    Close {
+        /// The session id: 16 hex digits, as `sessions list` gives it
+        #[arg(value_parser = session_id)]
+        id: String,
+        /// Confirm the action
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+/// `federations ...`
+#[derive(Subcommand, Debug)]
+pub enum FederationsCommand {
+    /// The federation executions, with their time representation and number of federates (GET
+    /// /v1/federations)
     List,
-    /// List the federates joined to a federation execution, with their federate type
-    Members {
+}
+
+/// The resign actions of Resign Federation Execution (4.12).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+#[value(rename_all = "snake_case")]
+pub enum ResignAction {
+    /// Divest every attribute the federate owns.
+    UnconditionallyDivestAttributes,
+    /// Delete the objects the federate may delete.
+    DeleteObjects,
+    /// Cancel the pending ownership acquisitions.
+    CancelPendingOwnershipAcquisitions,
+    /// Delete the objects, then divest the rest.
+    DeleteObjectsThenDivest,
+    /// Cancel the acquisitions, delete the objects, then divest the rest.
+    CancelThenDeleteThenDivest,
+    /// Nothing.
+    NoAction,
+}
+
+/// The kinds of records of the traffic stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum TrafficKind {
+    /// Update Attribute Values.
+    Update,
+    /// Send Interaction.
+    Interaction,
+    /// Register Object Instance.
+    Register,
+    /// Delete Object Instance.
+    Delete,
+}
+
+/// `federation ...`
+#[derive(Subcommand, Debug)]
+pub enum FederationCommand {
+    /// Details: time representation, modules, switches, federates, save and restore state (GET
+    /// /v1/federations/{f})
+    Show {
         /// Name of the federation execution
         federation: String,
     },
-    /// Destroy a federation execution that has no joined federates
+    /// Destroy the federation execution (Destroy Federation Execution, 4.6; DELETE
+    /// /v1/federations/{f}; admin token; needs --yes). With joined federates it is refused (exit
+    /// status 6) unless --force resigns them first with --resign-action
     Destroy {
         /// Name of the federation execution
         federation: String,
+        /// Confirm the action
+        #[arg(long)]
+        yes: bool,
+        /// Resign every joined federate first, in handle order, with --resign-action
+        #[arg(long, requires = "resign_action")]
+        force: bool,
+        /// With --force: the resign action of the federates (4.12)
+        #[arg(long, value_enum, value_name = "ACTION", requires = "force")]
+        resign_action: Option<ResignAction>,
     },
-    /// Join as an observer and print every discover, reflect, interaction and remove, decoded
-    Monitor(MonitorArgs),
-    /// Join, send one interaction and resign
-    Send(SendArgs),
-    /// Connect and disconnect; prints how long the RTI takes to answer
-    Ping {
-        /// Number of connections to make
-        #[arg(long, value_name = "COUNT", default_value_t = 1)]
-        count: u32,
+    /// The merged FDD: a tree of classes in text, the JSON of the API with --json, the XML document
+    /// (the value of HLAcurrentFDD) with --xml (GET /v1/federations/{f}/fom)
+    Fom {
+        /// Name of the federation execution
+        federation: String,
+        /// The FDD as an XML document
+        #[arg(long)]
+        xml: bool,
+        /// Write the document (XML, or the JSON of the API) to this file instead of the standard output
+        #[arg(long, value_name = "FILE")]
+        out: Option<PathBuf>,
+    },
+    /// The FOM modules, with who brought them (GET /v1/federations/{f}/fom/modules)
+    Modules {
+        /// Name of the federation execution
+        federation: String,
+    },
+    /// One FOM module, as the server received it (GET /v1/federations/{f}/fom/modules/{index})
+    Module {
+        /// Name of the federation execution
+        federation: String,
+        /// Index of the module, as `federation modules` gives it
+        index: u32,
+        /// Write the module to this file instead of the standard output
+        #[arg(long, value_name = "FILE")]
+        out: Option<PathBuf>,
+    },
+    /// Logical time of every joined federate: time, lookahead, GALT, LITS, pending request (GET
+    /// /v1/federations/{f}/time)
+    Time {
+        /// Name of the federation execution
+        federation: String,
+        #[command(flatten)]
+        follow: Follow,
+        /// With --follow: seconds between two polls
+        #[arg(long, value_name = "SECONDS", default_value_t = 1.0)]
+        interval: f64,
+    },
+    /// Synchronization points, achieved and pending (GET /v1/federations/{f}/sync-points)
+    SyncPoints {
+        /// Name of the federation execution
+        federation: String,
+    },
+    /// Object instances, one page (GET /v1/federations/{f}/objects)
+    Objects {
+        /// Name of the federation execution
+        federation: String,
+        /// Only instances of this object class (handle or qualified name), subclasses included
+        #[arg(long, value_name = "C")]
+        class: Option<String>,
+        /// Only instances registered by this federate: its handle, or its name with --by-name
+        #[arg(long, value_name = "H")]
+        registered_by: Option<String>,
+        /// --registered-by is a federate name
+        #[arg(long, requires = "registered_by")]
+        by_name: bool,
+        /// Instances in the page [default: 100, at most 1000, as the API decides]
+        #[arg(long, value_name = "N")]
+        limit: Option<u32>,
+        /// The page that follows the one whose next_cursor this is
+        #[arg(long, value_name = "CURSOR")]
+        cursor: Option<String>,
+    },
+    /// One object instance: attributes with owner and last value, decoded, and the federates that
+    /// know it (GET /v1/federations/{f}/objects/{o})
+    Object {
+        /// Name of the federation execution
+        federation: String,
+        /// Handle of the object instance
+        object: u64,
+    },
+    /// Federates the server lost, with when and why (GET /v1/federations/{f}/lost-federates)
+    Lost {
+        /// Name of the federation execution
+        federation: String,
+    },
+    /// Why a join may hang or fail: FOM URLs being read, save or restore in progress, authorization,
+    /// last refusals (POST /v1/federations/{f}/diagnose-join)
+    DiagnoseJoin {
+        /// Name of the federation execution
+        federation: String,
+    },
+    /// What the federates send, live and decoded: updates, interactions, registrations, deletions
+    /// (GET /v1/federations/{f}/traffic/stream); runs until --seconds, --count or Ctrl-C
+    #[command(long_about = WATCH_HELP)]
+    Watch {
+        /// Name of the federation execution
+        federation: String,
+        /// Only this class, by qualified name, subclasses included (may be repeated)
+        #[arg(long, value_name = "C")]
+        class: Vec<String>,
+        /// Only these kinds of records, comma-separated or repeated
+        #[arg(long, value_enum, value_name = "K", value_delimiter = ',')]
+        kind: Vec<TrafficKind>,
+        /// Stop after this many seconds
+        #[arg(long, value_name = "N")]
+        seconds: Option<f64>,
+        /// Stop after this many records
+        #[arg(long, value_name = "N")]
+        count: Option<u64>,
     },
 }
 
-#[derive(Args, Debug)]
-struct MonitorArgs {
+/// `federates ...`
+#[derive(Subcommand, Debug)]
+pub enum FederatesCommand {
+    /// The joined federates, with type, host, session and time status (GET
+    /// /v1/federations/{f}/federates)
+    List {
+        /// Name of the federation execution
+        federation: String,
+    },
+}
+
+/// A federate of a federation execution.
+#[derive(Args, Debug, Clone)]
+pub struct FederateRef {
     /// Name of the federation execution
-    federation: String,
+    pub federation: String,
 
-    /// FOM module file to decode with, instead of the current FDD of the federation execution (repeat
-    /// for every module; the MIM is built in) [default: the current FDD, read from the RTI]
-    #[arg(long, value_name = "FILE")]
-    fom: Vec<PathBuf>,
+    /// The federate: its handle, or its name with --by-name
+    #[arg(value_name = "H")]
+    pub federate: String,
 
-    /// Subscribe to this object class or interaction class only (may be repeated); the leading
-    /// HLAobjectRoot. or HLAinteractionRoot. is optional. Subclasses are received as this class
-    /// [default: every class of the FDD, each as itself]
-    #[arg(long, value_name = "NAME")]
-    class: Vec<String>,
-
-    /// Also subscribe to the classes of the Management Object Model (HLAmanager) and to the two roots
+    /// H is a federate name
     #[arg(long)]
-    mom: bool,
-
-    /// Federate name of the observer [default: chosen by the RTI]
-    #[arg(long, value_name = "NAME")]
-    name: Option<String>,
-
-    /// Stop after this many seconds [default: run until Ctrl-C]
-    #[arg(long, value_name = "SECONDS")]
-    seconds: Option<f64>,
-
-    /// Stop after this many events
-    #[arg(long, value_name = "COUNT")]
-    events: Option<u64>,
+    pub by_name: bool,
 }
 
+/// The declaration scopes of `federate declarations`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum Scope {
+    /// The classes of the FOM modules.
+    User,
+    /// The classes of the MOM (HLAmanager).
+    Mom,
+    /// Both.
+    All,
+}
+
+/// Where a trace goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum Destination {
+    /// To this command, live.
+    Stream,
+    /// To files of the server (its trace_directory).
+    File,
+    /// Both.
+    Both,
+}
+
+/// `federate ...`
+#[derive(Subcommand, Debug)]
+pub enum FederateCommand {
+    /// Details: peer, modules, MOM counters, time, switches, save and restore state, sync points (GET
+    /// …/federates/{h})
+    Show(FederateRef),
+    /// What the federate publishes and subscribes (GET …/federates/{h}/declarations)
+    Declarations {
+        #[command(flatten)]
+        at: FederateRef,
+        /// The classes of the FOM modules (user), of the MOM (mom), or both
+        #[arg(long, value_enum, default_value = "all")]
+        scope: Scope,
+    },
+    /// Regions, subscriptions and update associations of data distribution management (GET
+    /// …/federates/{h}/ddm)
+    Ddm(FederateRef),
+    /// The object instances the federate knows, with the attributes it owns (GET
+    /// …/federates/{h}/known-objects)
+    Objects(FederateRef),
+    /// Calls and callbacks per second, callback response times and queue, measured by the server (GET
+    /// …/federates/{h}/performance)
+    Perf {
+        #[command(flatten)]
+        at: FederateRef,
+        #[command(flatten)]
+        follow: Follow,
+        /// With --follow: seconds between two polls
+        #[arg(long, value_name = "SECONDS", default_value_t = 1.0)]
+        interval: f64,
+    },
+    /// The last exceptions raised to the calls of the federate, with a hint (GET
+    /// …/federates/{h}/exceptions)
+    Exceptions(FederateRef),
+    /// Trace the calls and callbacks of the federate (PUT …/federates/{h}/trace, then GET
+    /// …/trace/stream for a stream destination). With --to stream, the trace configuration in force
+    /// before is put back when the command ends; --to file or both lasts until --off
+    Trace {
+        #[command(flatten)]
+        at: FederateRef,
+        /// Only these services, or groups such as group:time_management, comma-separated or repeated
+        /// [default: every service]
+        #[arg(long = "services", value_name = "S", value_delimiter = ',')]
+        services: Vec<String>,
+        /// Leave the callbacks out
+        #[arg(long)]
+        no_callbacks: bool,
+        /// Where the trace goes
+        #[arg(long = "to", value_enum, value_name = "DESTINATION", default_value = "stream")]
+        to: Destination,
+        /// Turn the trace of the federate off, and print the configuration
+        #[arg(long, conflicts_with_all = ["services", "no_callbacks", "seconds", "count"])]
+        off: bool,
+        /// Stop the stream after this many seconds
+        #[arg(long, value_name = "N")]
+        seconds: Option<f64>,
+        /// Stop the stream after this many records
+        #[arg(long, value_name = "N")]
+        count: Option<u64>,
+    },
+    /// Resign the federate (Resign Federation Execution, 4.12, as the MOM interaction
+    /// HLAresignFederationExecution does; POST …/federates/{h}/resign; admin token; needs --yes).
+    /// Its session stays connected
+    Resign {
+        #[command(flatten)]
+        at: FederateRef,
+        /// The resign action (4.12)
+        #[arg(long, value_enum, value_name = "ACTION")]
+        resign_action: ResignAction,
+        /// Confirm the action
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+/// `ping`
 #[derive(Args, Debug)]
-struct SendArgs {
-    /// Name of the federation execution
-    federation: String,
+pub struct PingArgs {
+    /// Number of rounds
+    #[arg(long, value_name = "N", default_value_t = 1)]
+    pub count: u32,
 
-    /// Name of the interaction class; the leading HLAinteractionRoot. is optional
-    class: String,
+    /// Check a Federate Protocol listener instead of the API: one session per round at this address
+    /// (tcp://, tls://, ws:// or wss://), Connect and Disconnect, no join
+    #[arg(long, value_name = "ADDRESS")]
+    pub fedpro: Option<String>,
 
-    /// Parameters as NAME=VALUE (see VALUES in --help)
-    #[arg(value_name = "NAME=VALUE")]
-    parameters: Vec<String>,
+    /// With --fedpro: password sent as HLAplainTextPassword credentials; an RTI that does not require
+    /// authorization refuses any password
+    #[arg(long, value_name = "PASSWORD", env = "MICRORTI_PASSWORD", hide_env_values = true)]
+    pub password: Option<String>,
 
-    /// FOM module file to encode parameters with, instead of the current FDD of the federation
-    /// execution (repeat for every module) [default: the current FDD, read from the RTI]
-    #[arg(long, value_name = "FILE")]
-    fom: Vec<PathBuf>,
+    /// With --fedpro: additional setting of the connection, for example FED_TIMEOUT_CONNECT=3 (may be
+    /// repeated) [default: FED_TIMEOUT_CONNECT is --timeout]
+    #[arg(long = "setting", value_name = "KEY=VALUE", requires = "fedpro")]
+    pub settings: Vec<String>,
+}
 
-    /// User-supplied tag of the interaction
-    #[arg(long, value_name = "TEXT", default_value = "")]
-    tag: String,
+/// `api`
+#[derive(Args, Debug)]
+pub struct ApiArgs {
+    /// HTTP method: GET, POST, PUT or DELETE
+    pub method: String,
+
+    /// Path of the operation with its query string, from /v1 (or /healthz): /v1/events?level=warn
+    pub path: String,
+
+    /// Request body: JSON text, @FILE for a file, @- for the standard input
+    #[arg(long, value_name = "JSON|@FILE")]
+    pub data: Option<String>,
+
+    /// For a stream (a path that ends with /stream): stop after this many seconds
+    #[arg(long, value_name = "N")]
+    pub seconds: Option<f64>,
+
+    /// For a stream: stop after this many records
+    #[arg(long, value_name = "N")]
+    pub count: Option<u64>,
+}
+
+/// `describe`
+#[derive(Args, Debug)]
+pub struct DescribeArgs {
+    /// Do not ask the server for its OpenAPI document
+    #[arg(long)]
+    pub offline: bool,
+}
+
+/// A session id: a 64-bit number written as 16 hex digits, given in lowercase as the API wants it.
+fn session_id(text: &str) -> Result<String, String> {
+    if text.len() == 16 && text.bytes().all(|octet| octet.is_ascii_hexdigit()) {
+        Ok(text.to_ascii_lowercase())
+    } else {
+        Err("a session id is 16 hex digits, such as 5f0c2a9b13d4e877 (see `microrti-cli sessions list`)"
+            .into())
+    }
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
-    let update = UpdateCheck::start(cli.json);
-    let outcome = match &cli.command {
-        Command::List => list(&cli),
-        Command::Members { federation } => members(&cli, federation),
-        Command::Destroy { federation } => destroy(&cli, federation),
-        Command::Monitor(arguments) => monitor(&cli, arguments),
-        Command::Send(arguments) => send(&cli, arguments),
-        Command::Ping { count } => ping(&cli, *count),
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(error) => return usage_error(error),
     };
+    let json = match output_format(cli.global.json) {
+        Ok(json) => json,
+        Err(failure) => return commands::report(&failure, false),
+    };
+    let update = UpdateCheck::start(json);
+    let outcome = commands::run(&cli, json);
     if let Some(notice) = update.finish() {
-        eprintln!("{notice}");
+        print_error(notice);
     }
-    finish("microrti-cli", outcome)
-}
-
-fn list(cli: &Cli) -> Result<()> {
-    let session = cli.connect.connect(CallbackModel::Evoked)?;
-    session.rti.list_federation_executions().context("List Federation Executions")?;
-    let report =
-        session.wait_for(
-            "report of the federation executions",
-            ANSWER_TIMEOUT,
-            |callback| match callback {
-                Callback::ReportFederationExecutions { report } => Some(report.clone()),
-                _ => None,
-            },
-        )?;
-    session.disconnect()?;
-    for execution in &report {
-        let (name, time) =
-            (&execution.federation_execution_name, &execution.logical_time_implementation_name);
-        if cli.json {
-            print_line(json!({ "federation": name, "time": time }))?;
-        } else {
-            print_line(format!("{name}\t{time}"))?;
-        }
-    }
-    if report.is_empty() && !cli.json {
-        print_error(format!("microrti-cli: the RTI at {} has no federation executions", cli.connect.rti));
-    }
-    Ok(())
-}
-
-fn members(cli: &Cli, federation: &str) -> Result<()> {
-    let session = cli.connect.connect(CallbackModel::Evoked)?;
-    session.rti.list_federation_execution_members(federation).context("List Federation Execution Members")?;
-    let report =
-        session.wait_for("report of the federation execution members", ANSWER_TIMEOUT, |callback| {
-            match callback {
-                Callback::ReportFederationExecutionMembers { federation_name, report }
-                    if federation_name == federation =>
-                {
-                    Some(Some(report.clone()))
-                }
-                Callback::ReportFederationExecutionDoesNotExist { federation_name }
-                    if federation_name == federation =>
-                {
-                    Some(None)
-                }
-                _ => None,
-            }
-        })?;
-    session.disconnect()?;
-    let Some(report) = report else {
-        bail!("federation execution {federation} does not exist at {}", cli.connect.rti);
-    };
-    for member in &report {
-        if cli.json {
-            let (name, kind) = (&member.federate_name, &member.federate_type);
-            print_line(json!({ "federation": federation, "federate": name, "type": kind }))?;
-        } else {
-            print_line(format!("{}\t{}", member.federate_name, member.federate_type))?;
-        }
-    }
-    if report.is_empty() && !cli.json {
-        print_error(format!("microrti-cli: federation execution {federation} has no joined federates"));
-    }
-    Ok(())
-}
-
-fn destroy(cli: &Cli, federation: &str) -> Result<()> {
-    let session = cli.connect.connect(CallbackModel::Evoked)?;
-    let destroyed = session.rti.destroy_federation_execution(federation);
-    session.disconnect()?;
-    match destroyed {
-        Ok(()) if cli.json => print_line(json!({ "federation": federation, "destroyed": true })),
-        Ok(()) => print_line(format!("federation execution {federation} destroyed")),
-        Err(error) if error.kind == ExceptionKind::FederatesCurrentlyJoined => {
-            Err(anyhow!(error).context(format!(
-                "federation execution {federation} still has joined federates (see `members {federation}`)"
-            )))
-        }
-        Err(error) => {
-            Err(anyhow!(error).context(format!("cannot destroy federation execution {federation}")))
-        }
+    match outcome {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(failure) => commands::report(&failure, json),
     }
 }
 
-/// Joins as a federate of type `microrti-cli`.
-fn join(session: &Session, federation: &str, name: Option<&str>) -> Result<()> {
-    let joined = match name {
-        Some(name) => session.rti.join_federation_execution_with_name(name, "microrti-cli", federation),
-        None => session.rti.join_federation_execution("microrti-cli", federation),
-    };
-    joined.map(|_| ()).with_context(|| format!("cannot join federation execution {federation}"))
-}
+/// The environment variable that chooses the output format: `json` or `text`.
+const FORMAT_VARIABLE: &str = "MICRORTI_CLI_FORMAT";
 
-/// Resigns and disconnects after `outcome`; the first failure is the one reported.
-fn leave(session: Session, outcome: Result<()>) -> Result<()> {
-    let resigned = session.rti.resign_federation_execution(ResignAction::NoAction);
-    outcome?;
-    resigned.context("Resign Federation Execution")?;
-    session.disconnect()
-}
-
-/// The object class of the MOM that describes the federation execution (11.2 b), and its attribute with
-/// the current FDD (4.1.4.2 a 3, Table 8 of 11.6).
-const FEDERATION_OBJECT: &str = "HLAmanager.HLAfederation";
-const CURRENT_FDD: &str = "HLAcurrentFDD";
-
-/// Reads the current FDD of the joined federation execution from the RTI.
-///
-/// The RTI registers one HLAmanager.HLAfederation object per federation execution (11.2 b) and publishes
-/// its attribute `HLAcurrentFDD`, an `HLAunicodeString` with the FDD as an XML document. The tool
-/// subscribes to that attribute, waits for the discovery, asks for the value (Request Attribute Value
-/// Update, 6.21) and reads the reflection. Then it forgets the object again (Unsubscribe Object Class
-/// Attributes, 5.9, and Local Delete Object Instance, 6.18): what it subscribes to afterwards behaves as
-/// if it had never looked, and `monitor --mom` discovers the object like any other.
-///
-/// The callbacks that arrive meanwhile are dropped: nothing else is subscribed yet.
-fn read_current_fdd(session: &Session) -> Result<FomModel> {
-    let read = || -> Result<FomModel> {
-        let rti = &session.rti;
-        let class = rti.get_object_class_handle(FEDERATION_OBJECT).context("object class of the MOM")?;
-        let attribute = rti.get_attribute_handle(&class, CURRENT_FDD).context("attribute of the MOM")?;
-        let attributes = AttributeHandleSet::from([attribute.clone()]);
-        rti.subscribe_object_class_attributes(&class, &attributes)
-            .with_context(|| format!("cannot subscribe to {FEDERATION_OBJECT}"))?;
-        let object =
-            session.wait_for("discovery of the HLAfederation object", ANSWER_TIMEOUT, |callback| {
-                match callback {
-                    Callback::DiscoverObjectInstance { object_instance, object_class, .. }
-                        if *object_class == class =>
-                    {
-                        Some(object_instance.clone())
-                    }
-                    _ => None,
-                }
-            })?;
-        rti.request_instance_attribute_value_update(&object, &attributes, b"")
-            .context("Request Attribute Value Update")?;
-        let octets =
-            session.wait_for("value of HLAcurrentFDD", ANSWER_TIMEOUT, |callback| match callback {
-                Callback::ReflectAttributeValues { object_instance, attribute_values, .. }
-                    if *object_instance == object =>
-                {
-                    attribute_values.get(&attribute).cloned()
-                }
-                _ => None,
-            })?;
-        rti.unsubscribe_object_class_attributes(&class, &attributes)
-            .with_context(|| format!("cannot unsubscribe from {FEDERATION_OBJECT}"))?;
-        rti.local_delete_object_instance(&object).context("Local Delete Object Instance")?;
-        let document = decode_from_slice_strict::<HLAunicodeString>(&octets)
-            .map_err(|error| anyhow!("the value of {CURRENT_FDD} is not an HLAunicodeString: {error}"))?;
-        FomModel::from_current_fdd(&document.into_string())
-    };
-    read().context(format!(
-        "cannot read the current FDD of the federation execution from the RTI (MOM attribute \
-         {CURRENT_FDD}); the FOM modules can be given with --fom FILE instead"
-    ))
-}
-
-/// The object classes and interaction classes to subscribe to, by fully qualified name.
-fn selection(model: &FomModel, arguments: &MonitorArgs) -> Result<(Vec<String>, Vec<String>)> {
-    let fdd = model.fdd();
-    let (mut object_classes, mut interaction_classes) = (Vec::new(), Vec::new());
-    if arguments.class.is_empty() {
-        // Every class is subscribed, so each instance and interaction arrives as its own class. The roots
-        // would only catch what belongs to the MOM.
-        let wanted = |name: &str, root: bool| arguments.mom || !(root || name.contains(".HLAmanager"));
-        for class in fdd.object_classes() {
-            if wanted(&class.qualified_name, class.id == fdd.object_root()) {
-                object_classes.push(class.qualified_name.clone());
-            }
-        }
-        for class in fdd.interaction_classes() {
-            if wanted(&class.qualified_name, class.id == fdd.interaction_root()) {
-                interaction_classes.push(class.qualified_name.clone());
-            }
-        }
+/// Whether the output is JSON: `--json`, or `MICRORTI_CLI_FORMAT=json`.
+fn output_format(flag: bool) -> Result<bool, Failure> {
+    if flag {
+        return Ok(true);
     }
-    for name in &arguments.class {
-        let object_class = fdd.object_class_by_name(name).and_then(|id| fdd.object_class_name(id));
-        let interaction_class =
-            fdd.interaction_class_by_name(name).and_then(|id| fdd.interaction_class_name(id));
-        if object_class.is_none() && interaction_class.is_none() {
-            let defines_no = model.origin().defines_no();
-            bail!("{defines_no} object class and no interaction class named {name}");
-        }
-        object_classes.extend(object_class.map(str::to_owned));
-        interaction_classes.extend(interaction_class.map(str::to_owned));
-    }
-    if object_classes.is_empty() && interaction_classes.is_empty() {
-        bail!("{} class to subscribe to", model.origin().defines_no());
-    }
-    // Subclasses first. An object instance that exists already is discovered by the first subscription
-    // that covers it and keeps that class afterwards (6.9): subscribing to Employee before
-    // Employee.Server would show a server as an Employee for good.
-    let depth = |name: &String| std::cmp::Reverse(name.matches('.').count());
-    object_classes.sort_by_key(depth);
-    interaction_classes.sort_by_key(depth);
-    Ok((object_classes, interaction_classes))
-}
-
-fn monitor(cli: &Cli, arguments: &MonitorArgs) -> Result<()> {
-    let limit = match arguments.seconds {
-        Some(seconds) => Some(
-            Duration::try_from_secs_f64(seconds)
-                .map_err(|_| anyhow!("`{seconds}` is not a number of seconds"))?,
-        ),
-        None => None,
-    };
-    // FOM module files and the classes chosen from them are checked before the RTI is involved.
-    let given = if arguments.fom.is_empty() {
-        None
-    } else {
-        let model = FomModel::from_files(&arguments.fom)?;
-        let classes = selection(&model, arguments)?;
-        Some((model, classes))
-    };
-    let stop = shutdown_flag("microrti-cli", Some(LEAVE_GRACE))?;
-    let session = cli.connect.connect(CallbackModel::Evoked)?;
-    join(&session, &arguments.federation, arguments.name.as_deref())?;
-
-    let watch = |session: &Session| -> Result<()> {
-        let rti = &session.rti;
-        let (model, (object_classes, interaction_classes)) = match given {
-            Some(given) => given,
-            None => {
-                let model = read_current_fdd(session)?;
-                let classes = selection(&model, arguments)?;
-                (model, classes)
-            }
-        };
-        let origin = model.origin();
-        let mut observer = Observer::new(model);
-        // With an explicit selection a class the RTI does not know is an error; with the whole FOM it is
-        // a module the federation execution does not use, worth a warning.
-        let strict = !arguments.class.is_empty();
-        let mut subscribed = (0u32, 0u32);
-        for class in &interaction_classes {
-            match observer.subscribe_interaction_class(rti, class) {
-                Ok(()) => subscribed.1 += 1,
-                Err(error) if !strict && error.kind == ExceptionKind::NameNotFound => {
-                    print_error(format!(
-                        "microrti-cli: the federation execution has no interaction class {class}: skipped"
-                    ));
-                }
-                Err(error) => return Err(anyhow!(error).context(format!("cannot subscribe to {class}"))),
-            }
-        }
-        for class in &object_classes {
-            match observer.subscribe_object_class(rti, class) {
-                Ok(_) => subscribed.0 += 1,
-                Err(error) if !strict && error.kind == ExceptionKind::NameNotFound => {
-                    print_error(format!(
-                        "microrti-cli: the federation execution has no object class {class}: skipped"
-                    ));
-                }
-                Err(error) => return Err(anyhow!(error).context(format!("cannot subscribe to {class}"))),
-            }
-        }
-        if subscribed == (0, 0) {
-            bail!("the federation execution has none of the classes of {}", origin.describe());
-        }
-        let federation = &arguments.federation;
-        if cli.json {
-            print_line(json!({
-                "event": "monitoring",
-                "federation": federation,
-                "object_classes": subscribed.0,
-                "interaction_classes": subscribed.1,
-            }))?;
-        } else {
-            let objects = counted(subscribed.0, "object class", "object classes");
-            let interactions = counted(subscribed.1, "interaction class", "interaction classes");
-            print_line(format!("monitoring {federation}: {objects}, {interactions}"))?;
-        }
-
-        let start = Instant::now();
-        let mut events = 0u64;
-        while !stop.load(Ordering::SeqCst)
-            && limit.is_none_or(|limit| start.elapsed() < limit)
-            && arguments.events.is_none_or(|count| events < count)
-        {
-            let Some(callback) = session.next_callback(Duration::from_millis(50))? else { continue };
-            let Some(event) = observer.explain(rti, callback) else { continue };
-            events += 1;
-            let printed = if cli.json { print_line(event.to_json()) } else { print_line(event) };
-            if printed.is_err() {
-                // Nobody reads the output any more (`... | head`): time to leave, without complaint.
-                break;
-            }
-        }
-        Ok(())
-    };
-    let outcome = watch(&session);
-    leave(session, outcome)
-}
-
-/// Encodes the parameters of `send` by the data types of `model`.
-fn encode_parameters(
-    model: &FomModel,
-    class: &str,
-    assignments: &[(&str, &str)],
-) -> Result<Vec<(String, Bytes)>> {
-    let defines_no = model.origin().defines_no();
-    if model.fdd().interaction_class_by_name(class).is_none() {
-        bail!("{defines_no} interaction class named {class}");
-    }
-    let mut encoded = Vec::with_capacity(assignments.len());
-    for (name, text) in assignments {
-        let Some(data_type) = model.parameter_type(class, name) else {
-            bail!("{defines_no} parameter {name} for interaction class {class}");
-        };
-        let octets = model.encode_text(data_type, text).with_context(|| format!("parameter {name}"))?;
-        encoded.push(((*name).to_owned(), Bytes::from(octets)));
-    }
-    Ok(encoded)
-}
-
-fn send(cli: &Cli, arguments: &SendArgs) -> Result<()> {
-    // Everything that can be wrong with the command line is found before the RTI is involved; with FOM
-    // module files, the values as well.
-    let assignments = arguments
-        .parameters
-        .iter()
-        .map(|parameter| split_assignment(parameter))
-        .collect::<Result<Vec<_>>>()?;
-    let given = if assignments.is_empty() || arguments.fom.is_empty() {
-        None
-    } else {
-        let model = FomModel::from_files(&arguments.fom)?;
-        Some(encode_parameters(&model, &arguments.class, &assignments)?)
-    };
-
-    let session = cli.connect.connect(CallbackModel::Evoked)?;
-    join(&session, &arguments.federation, None)?;
-    let deliver = |session: &Session| -> Result<(String, usize)> {
-        let encoded = match given {
-            Some(encoded) => encoded,
-            None if assignments.is_empty() => Vec::new(),
-            None => encode_parameters(&read_current_fdd(session)?, &arguments.class, &assignments)?,
-        };
-        let rti = &session.rti;
-        let class = rti
-            .get_interaction_class_handle(&arguments.class)
-            .with_context(|| format!("interaction class {}", arguments.class))?;
-        let class_name = rti.get_interaction_class_name(&class).context("Get Interaction Class Name")?;
-        let mut values = ParameterHandleValueMap::new();
-        for (name, octets) in &encoded {
-            let parameter = rti
-                .get_parameter_handle(&class, name)
-                .with_context(|| format!("parameter {name} of interaction class {class_name}"))?;
-            values.insert(parameter, octets.clone());
-        }
-        rti.publish_interaction_class(&class).with_context(|| format!("publish {class_name}"))?;
-        rti.send_interaction(&class, &values, arguments.tag.as_bytes()).context("Send Interaction")?;
-        Ok((class_name, encoded.len()))
-    };
-    let sent = deliver(&session);
-    let done = sent.as_ref().ok().cloned();
-    leave(session, sent.map(|_| ()))?;
-    let (class_name, count) = done.unwrap_or_default();
-    if cli.json {
-        print_line(json!({ "sent": class_name, "parameters": count }))
-    } else {
-        print_line(format!("sent {class_name} with {}", counted(count as u64, "parameter", "parameters")))
+    match std::env::var(FORMAT_VARIABLE) {
+        Err(_) => Ok(false),
+        Ok(value) => match value.trim().to_ascii_lowercase().as_str() {
+            "json" => Ok(true),
+            "" | "text" => Ok(false),
+            _ => Err(Failure::usage(format!("{FORMAT_VARIABLE}={value} is neither json nor text"))),
+        },
     }
 }
 
-fn ping(cli: &Cli, count: u32) -> Result<()> {
-    let milliseconds = |duration: Duration| (duration.as_secs_f64() * 1e6).round() / 1e3;
-    for _ in 0..count {
-        let start = Instant::now();
-        let session = cli.connect.connect(CallbackModel::Evoked)?;
-        let connect = start.elapsed();
-        // One service round trip on the open connection.
-        let asked = Instant::now();
-        session.rti.list_federation_executions().context("the RTI does not answer a service request")?;
-        let round_trip = asked.elapsed();
-        session.disconnect()?;
-        let total = start.elapsed();
-        let (connect, round_trip, total) =
-            (milliseconds(connect), milliseconds(round_trip), milliseconds(total));
-        if cli.json {
-            let rti = &cli.connect.rti;
-            print_line(
-                json!({ "rti": rti, "connect_ms": connect, "round_trip_ms": round_trip, "total_ms": total }),
-            )?;
-        } else {
-            print_line(format!(
-                "{}: connected in {connect} ms, service round trip {round_trip} ms, {total} ms in all",
-                cli.connect.rti
-            ))?;
-        }
+/// A command line the parser refused: its message, as JSON when JSON output is wanted, and exit status
+/// 2; help and version are printed as asked.
+fn usage_error(error: clap::Error) -> ExitCode {
+    if matches!(error.kind(), ErrorKind::DisplayHelp | ErrorKind::DisplayVersion) {
+        let _ = error.print();
+        return ExitCode::SUCCESS;
     }
-    Ok(())
+    let json =
+        std::env::args_os().any(|argument| argument == "--json") || output_format(false).unwrap_or(false);
+    if json && error.kind() != ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand {
+        let message = error.render().to_string();
+        let message = message.trim().trim_start_matches("error: ").to_owned();
+        let failure =
+            Failure::usage(message).with_hint("microrti-cli describe lists every command and option");
+        return commands::report(&failure, true);
+    }
+    let _ = error.print();
+    Exit::Usage.into()
 }

@@ -5,7 +5,9 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use common::{CHAT, Process, RtiProcess, TestCertificate, TestRti, WAIT, cli, run};
+use common::{
+    CHAT, Process, RtiProcess, TestCertificate, TestRti, WAIT, federation_executions, federation_members, run,
+};
 use microrti::{RtiConfig, TransportKind};
 use microrti_examples::session::LEAVE_GRACE;
 
@@ -62,11 +64,9 @@ fn two_chat_processes_talk_through_the_real_microrti_binary() {
         );
     }
 
-    // The operator sees the room and its two participants.
-    let listed = run(cli(), &["--rti", &tcp, "list"]).success();
-    assert_eq!(listed.stdout, ["Lobby\tHLAfloat64Time"]);
-    let members = run(cli(), &["--rti", &tcp, "members", "Lobby"]).success();
-    assert_eq!(members.stdout, ["alice\tchat", "bob\tchat"]);
+    // The RTI reports the room and its two participants.
+    assert_eq!(federation_executions(&tcp), ["Lobby\tHLAfloat64Time"]);
+    assert_eq!(federation_members(&tcp, "Lobby"), ["alice\tchat", "bob\tchat"]);
 
     // Bob leaves at the end of his input; Alice is told and stays.
     bob.close_input();
@@ -79,9 +79,8 @@ fn two_chat_processes_talk_through_the_real_microrti_binary() {
     let alice = alice.finish().success();
     assert_eq!(alice.stdout.last().map(String::as_str), Some("* left Lobby; the room is closed"));
     assert_eq!(alice.stderr, "");
-    let listed = run(cli(), &["--rti", &tcp, "list"]).success();
-    assert!(listed.stdout.is_empty(), "{:?}", listed.stdout);
-    assert!(listed.stderr.contains("has no federation executions"), "{}", listed.stderr);
+    let listed = federation_executions(&tcp);
+    assert!(listed.is_empty(), "{listed:?}");
 
     rti.stop();
 }
@@ -151,8 +150,7 @@ fn a_chat_federate_killed_with_sigkill_is_removed_for_the_others() {
     let noticed = killed.elapsed();
     assert!(noticed < WAIT, "{noticed:?}");
     println!("the RTI removed the killed federate's object after {noticed:?}");
-    let members = run(cli(), &["--rti", &tcp, "members", "Cliff"]).success();
-    assert_eq!(members.stdout, ["alice\tchat"]);
+    assert_eq!(federation_members(&tcp, "Cliff"), ["alice\tchat"]);
 
     // The RTI is healthy: the name is free again and the newcomer is heard.
     let mut bob = enter(&["--rti", &tcp], "bob", "Cliff");
@@ -227,8 +225,8 @@ fn chat_leaves_in_order_after_a_signal_when_the_rti_answers_late() {
         assert!(left.has_line(|line| line.starts_with("* left Slow")), "{:?}", left.stdout);
         assert_eq!(left.stderr, "");
     }
-    let listed = run(cli(), &["--rti", &tcp, "list"]).success();
-    assert!(listed.stdout.is_empty(), "the last one closed the room: {:?}", listed.stdout);
+    let listed = federation_executions(&tcp);
+    assert!(listed.is_empty(), "the last one closed the room: {listed:?}");
     rti.stop();
 }
 

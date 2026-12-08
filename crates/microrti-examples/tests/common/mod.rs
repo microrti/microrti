@@ -17,6 +17,7 @@ use microrti::{
     RtiServer, RunningServer, ServerSettings, ServerTls, StatusSnapshot, TlsSettings, TransportKind,
 };
 use microrti_client::{Callback, CallbackFn, CallbackModel, RtiAmbassador, RtiConfiguration};
+use microrti_examples::session::ConnectOptions;
 
 /// Upper bound of every wait. Generous: it only matters when something is broken.
 pub const WAIT: Duration = Duration::from_secs(30);
@@ -33,6 +34,45 @@ pub fn cli() -> &'static str {
             .to_string_lossy()
             .into_owned()
     })
+}
+
+/// The federation executions of the RTI at `address`, as `name<TAB>time representation`, from the report of
+/// List Federation Executions (4.7, 4.8).
+pub fn federation_executions(address: &str) -> Vec<String> {
+    let session = ConnectOptions::to(address).connect(CallbackModel::Evoked).expect("connect");
+    session.rti.list_federation_executions().expect("List Federation Executions");
+    let report = session
+        .wait_for("the report of the federation executions", WAIT, |callback| match callback {
+            Callback::ReportFederationExecutions { report } => Some(report.clone()),
+            _ => None,
+        })
+        .expect("Report Federation Executions");
+    session.disconnect().expect("disconnect");
+    report
+        .iter()
+        .map(|execution| {
+            format!("{}\t{}", execution.federation_execution_name, execution.logical_time_implementation_name)
+        })
+        .collect()
+}
+
+/// The federates joined to `federation`, as `name<TAB>type`, from the report of List Federation Execution
+/// Members (4.9, 4.10).
+pub fn federation_members(address: &str, federation: &str) -> Vec<String> {
+    let session = ConnectOptions::to(address).connect(CallbackModel::Evoked).expect("connect");
+    session.rti.list_federation_execution_members(federation).expect("List Federation Execution Members");
+    let report = session
+        .wait_for("the report of the members", WAIT, |callback| match callback {
+            Callback::ReportFederationExecutionMembers { federation_name, report }
+                if federation_name == federation =>
+            {
+                Some(report.clone())
+            }
+            _ => None,
+        })
+        .expect("Report Federation Execution Members");
+    session.disconnect().expect("disconnect");
+    report.iter().map(|member| format!("{}\t{}", member.federate_name, member.federate_type)).collect()
 }
 
 /// The Restaurant FOM module file of the repository.
