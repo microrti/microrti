@@ -265,6 +265,13 @@ offers `call(CallRequest) -> CallResponse` plus a stream of `CallbackRequest`.
   `CallbackSender` are sent in order; those pushed during a call of the same session follow its response.
   `callback_response(session, callback, response)` names the callback request it answers by its position
   among those pushed for the session, from zero; the wire carries only the sequence number.
+* Inspection, RTI side (`stats`): `ServerHandle::session_infos` reads what each session counts with
+  relaxed atomics, without a lock per message: messages and bytes both ways, heartbeats, resumes, calls,
+  callbacks and their responses, the callbacks and bytes waiting to be written, callback response and
+  queue times (count, sum, maximum; `take_peaks` gives the maxima per interval), and the configuration of
+  the last Connect call without the credential data. `terminate(SessionId)` ends a session as a purge does
+  (`LossCause::ClosedByRti`). `subscribe_events` delivers on a bounded broadcast channel the sessions that
+  became inactive or resumed, failed TLS handshakes, protocol errors and refused requests.
 * Federate side: `ClientSession` (async) and `blocking::ClientSession`. A connection fault is repaired
   by reconnecting and resuming for up to `FED_TIMEOUT_RECONNECT`; pending calls wait and are neither lost
   nor executed twice. Responses are matched with their calls by the sequence number of the request, so
