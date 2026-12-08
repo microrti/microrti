@@ -185,3 +185,52 @@ fn without_the_server_the_tree_is_still_described() {
     assert_eq!(description["openapi_error"]["code"], "unreachable");
     assert!(description["commands"].as_array().is_some_and(|commands| !commands.is_empty()));
 }
+
+#[test]
+fn the_help_describes_the_api_the_exit_statuses_security_and_examples() {
+    let help = run(&["--help"]).success().stdout;
+    for expected in [
+        "administration API",
+        "never",
+        "joins a federation",
+        "/v1",
+        "{\"as_of\"",
+        "{\"raw\", \"decoded\", \"error\"}",
+        "OUTPUT.",
+        "--json",
+        "MICRORTI_CLI_FORMAT=json",
+        "ERRORS.",
+        "EXIT STATUS.",
+        "6  conflict",
+        "STREAMS.",
+        "--seconds N",
+        "--count N",
+        "Ctrl-C",
+        "SECURITY.",
+        "--token-file FILE",
+        "MICRORTI_TOKEN",
+        "without --yes",
+        "never prompts",
+        "UPDATES.",
+        "MICRORTI_NO_UPDATE_CHECK",
+        "Examples:",
+        "microrti-cli describe",
+        "--rti <URL>",
+        "--tls-trust-anchors <FILE>",
+        "--tls-insecure",
+        "--timeout <SECONDS>",
+    ] {
+        assert!(help.contains(expected), "`{expected}` is missing in the help:\n{help}");
+    }
+    // The federate-like commands are gone, and so is the password of the old connection options.
+    for gone in ["monitor", "members", "--password", "--fom"] {
+        assert!(!help.contains(gone), "`{gone}` is still in the help:\n{help}");
+    }
+    // The commands have their own help, with the kinds of events and the old monitor explained.
+    let events = run(&["events", "--help"]).success().stdout;
+    assert!(events.contains("federate_lost") && events.contains("service_exception"), "{events}");
+    let watch = run(&["federation", "watch", "--help"]).success().stdout;
+    assert!(watch.contains("replaces the old `monitor`") && watch.contains("dropped"), "{watch}");
+    let ping = run(&["ping", "--help"]).success().stdout;
+    assert!(ping.contains("--fedpro <ADDRESS>") && ping.contains("--password <PASSWORD>"), "{ping}");
+}
