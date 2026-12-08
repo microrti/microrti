@@ -20,6 +20,7 @@
 
 mod access;
 mod api;
+mod digest;
 mod engine;
 mod environment;
 mod events;
@@ -27,10 +28,13 @@ mod hints;
 mod http;
 mod openapi;
 mod performance;
+mod render;
 mod routes;
 mod sessions;
 mod settings_view;
 mod stream;
+mod taps;
+mod trace;
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -46,6 +50,7 @@ use tracing::info;
 
 pub(crate) use events::{EventDraft, EventKind, EventLog, FederateRef};
 pub(crate) use hints::for_exception as exception_hint;
+pub(crate) use taps::Taps;
 
 use crate::service::{EngineService, StatusSnapshot};
 use crate::settings::{AdminListen, ServerSettings, SettingsError};
@@ -119,6 +124,9 @@ pub(crate) struct AdminState {
     pub(crate) sessions: ServerHandle,
     /// The samples of the session statistics, for the performance of the federates.
     pub(crate) performance: Arc<performance::Performance>,
+    /// What the service captures for the traces, the traffic and the last values.
+    pub(crate) taps: Arc<Taps>,
+    pub(crate) traces: Arc<trace::Traces>,
     /// Turns true when the server stops: the streams end.
     pub(crate) shutdown: watch::Receiver<bool>,
     /// The log filter was changed through the API.
@@ -147,14 +155,38 @@ impl AdminState {
     }
 
     /// The last values of the attributes of an object instance, by attribute handle, as the API shows
-    /// them (`{value, updated_at, producer, timestamp}`).
+    /// them (`{value, updated_at, producer, timestamp}`), decoded now with the FOM.
     pub(crate) fn last_values(
         &self,
-        _federation: &str,
-        _object: u64,
-        _view: &microrti_engine::inspect::ObjectView,
+        federation: &str,
+        object: u64,
     ) -> std::collections::BTreeMap<u64, Value> {
-        std::collections::BTreeMap::new()
+        let values = self.taps.last_values(federation, object);
+        if values.is_empty() {
+            return std::collections::BTreeMap::new();
+        }
+        let attributes: Vec<u32> = values.iter().map(|(attribute, _)| *attribute).collect();
+        let digest = self.taps.digests.get(&self.service, federation, &attributes, &[]);
+        values
+            .into_iter()
+            .map(|(attribute, last)| {
+                let value = match &digest {
+                    Some(digest) => digest.attribute_value(attribute, &last.value),
+                    None => json!({ "raw": digest::hex(&last.value), "decoded": null, "error": "no FOM" }),
+                };
+                let timestamp = match (&digest, &last.timestamp) {
+                    (Some(digest), Some(bytes)) => digest.time(bytes),
+                    _ => Value::Null,
+                };
+                let shown = json!({
+                    "value": value,
+                    "updated_at": api::rfc3339(last.updated_at),
+                    "producer": last.producer,
+                    "timestamp": timestamp,
+                });
+                (u64::from(attribute), shown)
+            })
+            .collect()
     }
 
     pub(crate) fn mark_log_changed(&self) {
@@ -183,12 +215,19 @@ pub(crate) struct Prepared {
     tls: Option<tokio_rustls::TlsAcceptor>,
     access: Access,
     events: Arc<EventLog>,
+    taps: Arc<Taps>,
+    captures: std::sync::mpsc::Receiver<taps::TraceCapture>,
 }
 
 impl Prepared {
     /// The event log, which the engine service feeds.
     pub(crate) fn events(&self) -> Arc<EventLog> {
         Arc::clone(&self.events)
+    }
+
+    /// What the service captures for the API.
+    pub(crate) fn taps(&self) -> Arc<Taps> {
+        Arc::clone(&self.taps)
     }
 
     /// The listener with the port the system chose.
@@ -251,13 +290,10 @@ pub(crate) fn prepare(
         None => None,
     };
     let events = Arc::new(EventLog::new(admin.event_log_capacity, files));
-    Ok(Some(Prepared {
-        listener,
-        listen: AdminListen { address: bound, https: listen.https },
-        tls,
-        access,
-        events,
-    }))
+    let (trace, captures) = std::sync::mpsc::sync_channel(taps::TRACE_QUEUE);
+    let taps = Arc::new(Taps::new(admin.last_values, Some(trace)));
+    let listen = AdminListen { address: bound, https: listen.https };
+    Ok(Some(Prepared { listener, listen, tls, access, events, taps, captures }))
 }
 
 /// What the server gives the administration API to serve.
@@ -281,12 +317,15 @@ pub(crate) struct AdminServer {
     runtime: Option<Runtime>,
     /// The accept loop, which lets the open connections finish their response when it stops.
     serving: Option<tokio::task::JoinHandle<()>>,
+    taps: Arc<Taps>,
+    traces: Arc<trace::Traces>,
+    trace_writer: Option<std::thread::JoinHandle<()>>,
 }
 
 impl AdminServer {
     /// Serves the API on the prepared listener, on a runtime of its own.
     pub(crate) fn start(prepared: Prepared, server: ServedBy) -> Result<AdminServer, String> {
-        let Prepared { listener, listen, tls, access, events } = prepared;
+        let Prepared { listener, listen, tls, access, events, taps, captures } = prepared;
         let ServedBy { settings, service, listeners, bound, controls, sessions, started_at } = server;
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -296,6 +335,9 @@ impl AdminServer {
             .build()
             .map_err(|error| format!("cannot start the runtime of the administration API: {error}"))?;
         let (shutdown, stopped) = watch::channel(false);
+        let traces = Arc::new(trace::Traces::new(settings.admin.trace_directory.clone(), started_at));
+        let trace_writer =
+            trace::start_writer(Arc::clone(&traces), Arc::clone(&taps), Arc::clone(&service), captures)?;
         let state = Arc::new(AdminState {
             settings,
             service,
@@ -308,6 +350,8 @@ impl AdminServer {
             controls,
             sessions,
             performance: Arc::new(performance::Performance::default()),
+            taps: Arc::clone(&taps),
+            traces: Arc::clone(&traces),
             shutdown: stopped.clone(),
             log_changed: AtomicBool::new(false),
         });
@@ -329,7 +373,16 @@ impl AdminServer {
         runtime.spawn(sampler);
         let serving = runtime.spawn(http::serve(listener, tls, router, stopped));
         info!(endpoint = %listen, "administration API listening");
-        Ok(AdminServer { listen, events, shutdown, runtime: Some(runtime), serving: Some(serving) })
+        Ok(AdminServer {
+            listen,
+            events,
+            shutdown,
+            runtime: Some(runtime),
+            serving: Some(serving),
+            taps,
+            traces,
+            trace_writer: Some(trace_writer),
+        })
     }
 
     /// The listener with its bound address.
@@ -352,6 +405,12 @@ impl AdminServer {
             }
             runtime.shutdown_timeout(Duration::from_millis(500));
         }
+        // The trace thread ends once the taps let go of its channel and it has rendered what it had.
+        self.taps.close_trace();
+        if let Some(writer) = self.trace_writer.take() {
+            let _ = writer.join();
+        }
+        self.traces.close();
         self.events.close_file();
     }
 }

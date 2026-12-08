@@ -39,7 +39,7 @@ use microrti_proto::{CallRequest, CallResponse, CallbackRequest, CallbackRespons
 use serde_json::Value;
 use tracing::{debug, info, warn};
 
-use crate::admin::{EventDraft, EventKind, EventLog, FederateRef, exception_hint};
+use crate::admin::{EventDraft, EventKind, EventLog, FederateRef, Taps, exception_hint};
 use crate::outbox::Outbox;
 use crate::session_ids::{PublicSession, SessionIds};
 
@@ -461,7 +461,7 @@ impl Event {
 
 /// The name of a service in the API: its method in the Java API with a capital, `JoinFederationExecution`,
 /// the same for all its overloads.
-fn api_service_name(method: &str) -> String {
+pub(crate) fn api_service_name(method: &str) -> String {
     let mut characters = method.chars();
     characters
         .next()
@@ -490,6 +490,8 @@ impl DraftExt for EventDraft {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Origin {
     session: SessionId,
+    /// The engine connection of the session, while it is known.
+    conn: Option<ConnId>,
     peer: Option<std::net::SocketAddr>,
 }
 
@@ -597,6 +599,7 @@ pub(crate) struct LostFederate {
 pub(crate) struct SessionBook {
     pub(crate) session: SessionId,
     pub(crate) public: PublicSession,
+    pub(crate) conn: ConnId,
     pub(crate) peer: Option<SocketAddr>,
     pub(crate) connected: bool,
     /// The federation, handle and name of the federate joined on the session.
@@ -619,6 +622,7 @@ impl Books<'_> {
         SessionBook {
             session,
             public: entry.public,
+            conn: entry.conn,
             peer: entry.callbacks.peer_addr(),
             connected: entry.connected,
             federate: entry
@@ -689,7 +693,12 @@ struct Registry {
 impl Registry {
     /// Where the events of a session come from.
     fn origin(&self, session: SessionId) -> Origin {
-        Origin { session, peer: self.sessions.get(&session).and_then(|entry| entry.callbacks.peer_addr()) }
+        let entry = self.sessions.get(&session);
+        Origin {
+            session,
+            conn: entry.map(|entry| entry.conn),
+            peer: entry.and_then(|entry| entry.callbacks.peer_addr()),
+        }
     }
 
     /// Books the effect of a service that succeeded.
@@ -863,6 +872,8 @@ pub(crate) struct EngineService {
     ids: Arc<SessionIds>,
     /// The session layer, for what the events say of a session (its transport).
     sessions: Option<ServerHandle>,
+    /// The traces, the traffic and the last values of the administration API, when it is on.
+    taps: Option<Arc<Taps>>,
     /// When the last `service_exception` event of each session, service and exception was recorded, and
     /// how many of the same failure were not.
     exception_events: Mutex<BTreeMap<FailureKey, (Instant, u64)>>,
@@ -884,6 +895,7 @@ impl EngineService {
         events: Option<Arc<EventLog>>,
         ids: Arc<SessionIds>,
         sessions: Option<ServerHandle>,
+        taps: Option<Arc<Taps>>,
     ) -> Arc<Self> {
         Arc::new_cyclic(|me| EngineService {
             rti: Arc::new(Mutex::new(rti)),
@@ -896,6 +908,7 @@ impl EngineService {
             events,
             ids,
             sessions,
+            taps,
             exception_events: Mutex::new(BTreeMap::new()),
         })
     }
@@ -978,6 +991,9 @@ impl EngineService {
     fn collect(&self, rti: &mut Rti, registry: &mut Registry, events: &mut Noted) {
         for conn in rti.take_ready() {
             let callbacks = rti.take_callbacks(conn);
+            if let Some(taps) = &self.taps {
+                taps.callbacks(rti, conn, &callbacks);
+            }
             let Some(session) = registry.by_conn.get(&conn).copied() else { continue };
             // Set before the callbacks leave, so before any of them can be answered.
             if rti.awaits_callback_response(conn) && registry.awaited.insert(conn) {
@@ -1007,6 +1023,18 @@ impl EngineService {
     fn finish(&self, events: Noted) {
         self.outbox.flush();
         for (origin, event) in events {
+            if let Some(taps) = &self.taps {
+                match &event {
+                    // The trace of a federate ends with its membership.
+                    Event::Resigned { .. } | Event::FederateLost { .. } => {
+                        if let Some(conn) = origin.conn {
+                            taps.forget_connection(conn);
+                        }
+                    }
+                    Event::FederationDestroyed(federation) => taps.federation_gone(federation),
+                    _ => {}
+                }
+            }
             let public = self.ids.public(origin.session);
             event.log(public);
             if let Some(log) = &self.events
@@ -1223,10 +1251,19 @@ impl EngineService {
             _ => None,
         };
         let (response, detail) = {
+            let interest = match (&self.taps, &request.call_request) {
+                (Some(taps), Some(alternative)) => {
+                    taps.before_call(&rti, conn, &request, method, meta::meta_of(alternative).group)
+                }
+                _ => None,
+            };
             let response = match contents {
                 None => rti.call(conn, request),
                 Some(contents) => rti.call_with_fom_urls(conn, request, contents),
             };
+            if let (Some(taps), Some(interest)) = (&self.taps, interest) {
+                taps.after_call(interest, &response, api_service_name(method));
+            }
             // The full message of an exception about a module read by URL, which the federate got
             // without a quote of the module: for the log only.
             let detail = rti.fom_url_detail().map(str::to_owned);
@@ -1446,6 +1483,9 @@ impl RtiService for EngineService {
             let Some(entry) = registry.sessions.remove(&session) else { return };
             registry.by_conn.remove(&entry.conn);
             registry.by_public.remove(&entry.public);
+            if let Some(taps) = &self.taps {
+                taps.forget_connection(entry.conn);
+            }
             self.advance();
             self.no_outcome_awaited(&mut registry, entry.conn);
             if let CloseReason::Lost(cause) = &reason {

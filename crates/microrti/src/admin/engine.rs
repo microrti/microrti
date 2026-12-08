@@ -552,7 +552,7 @@ pub(crate) async fn object(
         (true, Some(view)) => view,
     };
     let mut data = serde_json::to_value(&view).unwrap_or(Value::Null);
-    let last_values = state.last_values(&name, handle.0, &view);
+    let last_values = state.last_values(&name, handle.0);
     if let Some(attributes) = data.get_mut("attributes").and_then(Value::as_array_mut) {
         for attribute in attributes.iter_mut() {
             let id = attribute["handle"].as_u64().unwrap_or(u64::MAX);

@@ -232,6 +232,7 @@ fn an_abandoned_call_is_not_executed() {
         None,
         Arc::new(ids()),
         None,
+        None,
     );
     service.session_opened(session, callbacks);
     let connected =

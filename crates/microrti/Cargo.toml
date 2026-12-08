@@ -29,6 +29,8 @@ hyper.workspace = true
 hyper-util.workspace = true
 # The `log` records of rustls go to the log of the binary at `debug` (`src/main.rs`).
 log.workspace = true
+# The values of the traces, the traffic and the last values, decoded with the FOM of their federation.
+microrti-encoding = { workspace = true, features = ["fom"] }
 microrti-engine.workspace = true
 microrti-fedpro.workspace = true
 # The reader of the FOM modules and MIMs that federates name by URL.

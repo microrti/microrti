@@ -1,0 +1,630 @@
+//! What the service hands to the traces, the traffic stream and the last-value cache (docs/ADMIN-API.md,
+//! 3.4 and 3.5). Everything here runs under the engine lock, so it only copies: a few protobuf messages
+//! into a bounded channel, a record into a broadcast that only exists while someone streams, bytes into a
+//! bounded map. Names, decoding and JSON come later, on other threads.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{SyncSender, TrySendError};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::time::{Duration, SystemTime};
+
+use axum::body::Bytes;
+use microrti_engine::meta::ServiceGroup;
+use microrti_engine::{ConnId, Rti};
+use microrti_proto::call_request::CallRequest as Request;
+use microrti_proto::call_response::CallResponse as Response;
+use microrti_proto::callback_request::CallbackRequest as Callback;
+use microrti_proto::{CallRequest, CallResponse, CallbackRequest};
+use tokio::sync::broadcast;
+
+use super::digest::Digests;
+use super::stream::StreamRecord;
+
+/// Records a traffic stream may fall behind before it loses some.
+const TRAFFIC_BUFFER: usize = 4096;
+
+/// Captures waiting for the trace thread before new ones are dropped.
+pub(crate) const TRACE_QUEUE: usize = 8192;
+
+/// What a traced federate has traced: every service, or these.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TraceFilter {
+    /// The names of services and callbacks (`UpdateAttributeValues`, `ReflectAttributeValues`); empty with no
+    /// group: every one.
+    pub(crate) services: BTreeSet<String>,
+    /// Service groups, for the calls.
+    pub(crate) groups: BTreeSet<ServiceGroup>,
+    /// Callbacks are traced too.
+    pub(crate) callbacks: bool,
+}
+
+impl TraceFilter {
+    fn everything(&self) -> bool {
+        self.services.is_empty() && self.groups.is_empty()
+    }
+
+    fn call(&self, name: &str, group: ServiceGroup) -> bool {
+        self.everything() || self.groups.contains(&group) || self.services.contains(name)
+    }
+
+    fn callback(&self, name: &str) -> bool {
+        self.callbacks && (self.everything() || self.services.contains(name))
+    }
+}
+
+/// A traced call or callback, as captured.
+#[derive(Debug)]
+pub(crate) enum TraceCapture {
+    Call {
+        time: SystemTime,
+        federation: String,
+        federate: u32,
+        service: String,
+        request: CallRequest,
+        response: CallResponse,
+        duration: Duration,
+        /// The class of the object instance the call names, looked up before it ran.
+        object_class: Option<u32>,
+    },
+    Callback {
+        time: SystemTime,
+        federation: String,
+        federate: u32,
+        callback: CallbackRequest,
+        object_class: Option<u32>,
+    },
+}
+
+/// One record of the traffic of a federation execution, before rendering.
+#[derive(Clone, Debug)]
+pub(crate) struct TrafficRecord {
+    pub(crate) seq: u64,
+    pub(crate) kind: &'static str,
+    pub(crate) time: SystemTime,
+    pub(crate) federation: String,
+    pub(crate) federate: u32,
+    pub(crate) object: Option<u64>,
+    /// The handle of the class (object or interaction).
+    pub(crate) class: Option<u32>,
+    pub(crate) name: Option<String>,
+    pub(crate) timestamp: Option<Bytes>,
+    pub(crate) tag: Option<Bytes>,
+    /// Attribute or parameter handles and their values.
+    pub(crate) values: Vec<(u32, Bytes)>,
+}
+
+impl serde::Serialize for TrafficRecord {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        // Rendered by the stream with the FOM ([`super::render::traffic`]); this form is a fallback.
+        serializer.collect_map([("seq", self.seq.to_string()), ("kind", self.kind.to_owned())])
+    }
+}
+
+impl StreamRecord for TrafficRecord {
+    fn seq(&self) -> u64 {
+        self.seq
+    }
+
+    fn kind(&self) -> &str {
+        self.kind
+    }
+}
+
+/// The last value of one attribute of one instance.
+#[derive(Clone, Debug)]
+pub(crate) struct LastValue {
+    pub(crate) value: Bytes,
+    pub(crate) updated_at: SystemTime,
+    pub(crate) producer: u32,
+    pub(crate) timestamp: Option<Bytes>,
+    /// Order of the update among all the cached ones, for the eviction.
+    order: u64,
+}
+
+/// Federation execution, object instance, attribute.
+type ValueKey = (String, u64, u32);
+
+/// The last values of the attributes: at most `capacity` entries; when it is full, the entry updated longest
+/// ago goes. The values of an instance go when it is deleted through the RTI, those of a federation
+/// execution when it is destroyed.
+struct LastValues {
+    capacity: usize,
+    entries: BTreeMap<ValueKey, LastValue>,
+    by_order: BTreeMap<u64, ValueKey>,
+    next: u64,
+}
+
+impl LastValues {
+    fn put(&mut self, key: ValueKey, mut value: LastValue) {
+        if self.capacity == 0 {
+            return;
+        }
+        value.order = self.next;
+        self.next += 1;
+        if let Some(old) = self.entries.insert(key.clone(), value) {
+            self.by_order.remove(&old.order);
+        }
+        self.by_order.insert(self.next - 1, key);
+        while self.entries.len() > self.capacity {
+            let Some((_, oldest)) = self.by_order.pop_first() else { break };
+            self.entries.remove(&oldest);
+        }
+    }
+
+    fn remove_range(&mut self, first: ValueKey, last: ValueKey) {
+        let removed: Vec<ValueKey> = self.entries.range(first..=last).map(|(key, _)| key.clone()).collect();
+        for key in removed {
+            if let Some(value) = self.entries.remove(&key) {
+                self.by_order.remove(&value.order);
+            }
+        }
+    }
+}
+
+/// The taps of one server.
+pub(crate) struct Taps {
+    traced: RwLock<BTreeMap<ConnId, (String, u32, TraceFilter)>>,
+    any_traced: AtomicBool,
+    trace: Mutex<Option<SyncSender<TraceCapture>>>,
+    /// Captures dropped because the trace thread was behind.
+    pub(crate) trace_dropped: AtomicU64,
+    traffic: broadcast::Sender<Arc<TrafficRecord>>,
+    traffic_seq: AtomicU64,
+    last_values: Mutex<LastValues>,
+    /// The digests of the FOMs, forgotten with their federation executions.
+    pub(crate) digests: Digests,
+}
+
+/// What a call needs of the taps, decided before it runs.
+pub(crate) struct Interest {
+    federation: String,
+    federate: u32,
+    trace: bool,
+    traffic: bool,
+    last_values: bool,
+    object_class: Option<u32>,
+    request: CallRequest,
+    started: std::time::Instant,
+}
+
+/// The kinds of calls the traffic stream and the last values see.
+fn traffic_kind(request: &Request) -> Option<&'static str> {
+    match request {
+        Request::UpdateAttributeValuesRequest(_) | Request::UpdateAttributeValuesWithTimeRequest(_) => {
+            Some("update")
+        }
+        Request::SendInteractionRequest(_) | Request::SendInteractionWithTimeRequest(_) => {
+            Some("interaction")
+        }
+        Request::RegisterObjectInstanceRequest(_) | Request::RegisterObjectInstanceWithNameRequest(_) => {
+            Some("register")
+        }
+        Request::DeleteObjectInstanceRequest(_) | Request::DeleteObjectInstanceWithTimeRequest(_) => {
+            Some("delete")
+        }
+        _ => None,
+    }
+}
+
+/// The object instance a call names.
+fn object_of(request: &Request) -> Option<u64> {
+    let handle = match request {
+        Request::UpdateAttributeValuesRequest(r) => r.object_instance.as_ref(),
+        Request::UpdateAttributeValuesWithTimeRequest(r) => r.object_instance.as_ref(),
+        Request::DeleteObjectInstanceRequest(r) => r.object_instance.as_ref(),
+        Request::DeleteObjectInstanceWithTimeRequest(r) => r.object_instance.as_ref(),
+        _ => None,
+    }?;
+    Some(u64::from_be_bytes(handle.data.as_ref().try_into().ok()?))
+}
+
+/// The object instance a callback names.
+pub(crate) fn callback_object(callback: &Callback) -> Option<u64> {
+    let handle = match callback {
+        Callback::ReflectAttributeValues(c) => c.object_instance.as_ref(),
+        Callback::ReflectAttributeValuesWithTime(c) => c.object_instance.as_ref(),
+        Callback::RemoveObjectInstance(c) => c.object_instance.as_ref(),
+        Callback::RemoveObjectInstanceWithTime(c) => c.object_instance.as_ref(),
+        Callback::DiscoverObjectInstance(c) => c.object_instance.as_ref(),
+        _ => None,
+    }?;
+    Some(u64::from_be_bytes(handle.data.as_ref().try_into().ok()?))
+}
+
+fn handle4(data: Option<&Bytes>) -> Option<u32> {
+    Some(u32::from_be_bytes(data?.as_ref().try_into().ok()?))
+}
+
+fn handle8(data: Option<&Bytes>) -> Option<u64> {
+    Some(u64::from_be_bytes(data?.as_ref().try_into().ok()?))
+}
+
+/// The name of a callback: its protobuf alternative.
+pub(crate) fn callback_name(callback: &Callback) -> String {
+    let debug = format!("{callback:?}");
+    debug.split(['(', ' ', '{']).next().unwrap_or("Callback").to_owned()
+}
+
+impl Taps {
+    pub(crate) fn new(last_values: usize, trace: Option<SyncSender<TraceCapture>>) -> Taps {
+        let (traffic, _) = broadcast::channel(TRAFFIC_BUFFER);
+        Taps {
+            traced: RwLock::new(BTreeMap::new()),
+            any_traced: AtomicBool::new(false),
+            trace: Mutex::new(trace),
+            trace_dropped: AtomicU64::new(0),
+            traffic,
+            traffic_seq: AtomicU64::new(1),
+            last_values: Mutex::new(LastValues {
+                capacity: last_values,
+                entries: BTreeMap::new(),
+                by_order: BTreeMap::new(),
+                next: 0,
+            }),
+            digests: Digests::default(),
+        }
+    }
+
+    /// Traces the calls (and callbacks) of a federate on its connection, or stops.
+    pub(crate) fn set_trace(
+        &self,
+        conn: ConnId,
+        federation: &str,
+        federate: u32,
+        filter: Option<TraceFilter>,
+    ) {
+        let mut traced = self.traced.write().unwrap_or_else(PoisonError::into_inner);
+        match filter {
+            Some(filter) => {
+                traced.insert(conn, (federation.to_owned(), federate, filter));
+            }
+            None => {
+                traced.remove(&conn);
+            }
+        }
+        self.any_traced.store(!traced.is_empty(), Ordering::Release);
+    }
+
+    /// Stops the traces of a connection that ended or whose federate left.
+    pub(crate) fn forget_connection(&self, conn: ConnId) {
+        if self.any_traced.load(Ordering::Acquire) {
+            self.set_trace(conn, "", 0, None);
+        }
+    }
+
+    pub(crate) fn subscribe_traffic(&self) -> broadcast::Receiver<Arc<TrafficRecord>> {
+        self.traffic.subscribe()
+    }
+
+    /// Stops the trace thread once what it has is written.
+    pub(crate) fn close_trace(&self) {
+        self.trace.lock().unwrap_or_else(PoisonError::into_inner).take();
+    }
+
+    fn traced(&self, conn: ConnId) -> Option<(String, u32, TraceFilter)> {
+        if !self.any_traced.load(Ordering::Acquire) {
+            return None;
+        }
+        self.traced.read().unwrap_or_else(PoisonError::into_inner).get(&conn).cloned()
+    }
+
+    fn push_trace(&self, capture: TraceCapture) {
+        if let Some(sender) = self.trace.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
+            match sender.try_send(capture) {
+                Ok(()) | Err(TrySendError::Disconnected(_)) => {}
+                Err(TrySendError::Full(_)) => {
+                    self.trace_dropped.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
+    /// Before a call runs, under the engine lock: what it needs of the taps. `None`, the common case,
+    /// costs a few atomic reads.
+    pub(crate) fn before_call(
+        &self,
+        rti: &Rti,
+        conn: ConnId,
+        request: &CallRequest,
+        service: &str,
+        group: ServiceGroup,
+    ) -> Option<Interest> {
+        let alternative = request.call_request.as_ref()?;
+        let kind = traffic_kind(alternative);
+        let traffic = kind.is_some() && self.traffic.receiver_count() > 0;
+        let last_values = matches!(kind, Some("update" | "delete")) && self.last_values_on();
+        let traced = self.traced(conn);
+        let trace = traced
+            .as_ref()
+            .is_some_and(|(_, _, filter)| filter.call(&crate::service::api_service_name(service), group));
+        if !(trace || traffic || last_values) {
+            return None;
+        }
+        let (federation, federate) = match traced {
+            Some((federation, federate, _)) => (federation, federate),
+            None => {
+                let joined = rti.federate_of(conn)?;
+                (joined.federation, joined.handle.0)
+            }
+        };
+        let object_class = object_of(alternative)
+            .and_then(|object| {
+                rti.object_class_of(&federation, microrti_engine::handles::ObjectInstanceHandle(object))
+            })
+            .map(|(class, _)| class.0);
+        Some(Interest {
+            federation,
+            federate,
+            trace,
+            traffic,
+            last_values,
+            object_class,
+            request: request.clone(),
+            started: std::time::Instant::now(),
+        })
+    }
+
+    fn last_values_on(&self) -> bool {
+        self.last_values.lock().unwrap_or_else(PoisonError::into_inner).capacity > 0
+    }
+
+    /// After the call, still under the engine lock: the trace, the traffic, the last values.
+    pub(crate) fn after_call(&self, interest: Interest, response: &CallResponse, service: String) {
+        let Interest { federation, federate, trace, traffic, last_values, object_class, request, started } =
+            interest;
+        let accepted = !matches!(response.call_response, Some(Response::ExceptionData(_)) | None);
+        let now = SystemTime::now();
+        if accepted && (traffic || last_values) {
+            self.traffic_and_values(
+                &federation,
+                federate,
+                object_class,
+                &request,
+                response,
+                now,
+                traffic,
+                last_values,
+            );
+        }
+        if trace {
+            self.push_trace(TraceCapture::Call {
+                time: now,
+                federation,
+                federate,
+                service,
+                request,
+                response: response.clone(),
+                duration: started.elapsed(),
+                object_class,
+            });
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn traffic_and_values(
+        &self,
+        federation: &str,
+        federate: u32,
+        object_class: Option<u32>,
+        request: &CallRequest,
+        response: &CallResponse,
+        time: SystemTime,
+        traffic: bool,
+        last_values: bool,
+    ) {
+        let Some(alternative) = &request.call_request else { return };
+        let mut record = TrafficRecord {
+            seq: 0,
+            kind: "",
+            time,
+            federation: federation.to_owned(),
+            federate,
+            object: object_of(alternative),
+            class: object_class,
+            name: None,
+            timestamp: None,
+            tag: None,
+            values: Vec::new(),
+        };
+        let attribute_values = |map: Option<&microrti_proto::AttributeHandleValueMap>| -> Vec<(u32, Bytes)> {
+            map.map(|map| {
+                map.attribute_handle_value
+                    .iter()
+                    .filter_map(|pair| {
+                        Some((handle4(pair.attribute_handle.as_ref().map(|h| &h.data))?, pair.value.clone()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+        };
+        let parameter_values = |map: Option<&microrti_proto::ParameterHandleValueMap>| -> Vec<(u32, Bytes)> {
+            map.map(|map| {
+                map.parameter_handle_value
+                    .iter()
+                    .filter_map(|pair| {
+                        Some((handle4(pair.parameter_handle.as_ref().map(|h| &h.data))?, pair.value.clone()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+        };
+        match alternative {
+            Request::UpdateAttributeValuesRequest(r) => {
+                record.kind = "update";
+                record.tag = Some(r.user_supplied_tag.clone());
+                record.values = attribute_values(r.attribute_values.as_ref());
+            }
+            Request::UpdateAttributeValuesWithTimeRequest(r) => {
+                record.kind = "update";
+                record.tag = Some(r.user_supplied_tag.clone());
+                record.timestamp = r.time.as_ref().map(|time| time.data.clone());
+                record.values = attribute_values(r.attribute_values.as_ref());
+            }
+            Request::SendInteractionRequest(r) => {
+                record.kind = "interaction";
+                record.class = handle4(r.interaction_class.as_ref().map(|h| &h.data));
+                record.tag = Some(r.user_supplied_tag.clone());
+                record.values = parameter_values(r.parameter_values.as_ref());
+            }
+            Request::SendInteractionWithTimeRequest(r) => {
+                record.kind = "interaction";
+                record.class = handle4(r.interaction_class.as_ref().map(|h| &h.data));
+                record.tag = Some(r.user_supplied_tag.clone());
+                record.timestamp = r.time.as_ref().map(|time| time.data.clone());
+                record.values = parameter_values(r.parameter_values.as_ref());
+            }
+            Request::RegisterObjectInstanceRequest(r) => {
+                record.kind = "register";
+                record.class = handle4(r.object_class.as_ref().map(|h| &h.data));
+                record.object = match &response.call_response {
+                    Some(Response::RegisterObjectInstanceResponse(r)) => {
+                        handle8(r.result.as_ref().map(|h| &h.data))
+                    }
+                    _ => None,
+                };
+            }
+            Request::RegisterObjectInstanceWithNameRequest(r) => {
+                record.kind = "register";
+                record.class = handle4(r.object_class.as_ref().map(|h| &h.data));
+                record.name = Some(r.object_instance_name.clone());
+                record.object = match &response.call_response {
+                    Some(Response::RegisterObjectInstanceWithNameResponse(r)) => {
+                        handle8(r.result.as_ref().map(|h| &h.data))
+                    }
+                    _ => None,
+                };
+            }
+            Request::DeleteObjectInstanceRequest(r) => {
+                record.kind = "delete";
+                record.tag = Some(r.user_supplied_tag.clone());
+            }
+            Request::DeleteObjectInstanceWithTimeRequest(r) => {
+                record.kind = "delete";
+                record.tag = Some(r.user_supplied_tag.clone());
+                record.timestamp = r.time.as_ref().map(|time| time.data.clone());
+            }
+            _ => return,
+        }
+        if last_values && let Some(object) = record.object {
+            let mut cache = self.last_values.lock().unwrap_or_else(PoisonError::into_inner);
+            match record.kind {
+                "update" => {
+                    for (attribute, value) in &record.values {
+                        let entry = LastValue {
+                            value: value.clone(),
+                            updated_at: time,
+                            producer: federate,
+                            timestamp: record.timestamp.clone(),
+                            order: 0,
+                        };
+                        cache.put((federation.to_owned(), object, *attribute), entry);
+                    }
+                }
+                "delete" => cache.remove_range(
+                    (federation.to_owned(), object, 0),
+                    (federation.to_owned(), object, u32::MAX),
+                ),
+                _ => {}
+            }
+        }
+        if traffic {
+            record.seq = self.traffic_seq.fetch_add(1, Ordering::Relaxed);
+            let _ = self.traffic.send(Arc::new(record));
+        }
+    }
+
+    /// The callbacks handed to a connection, under the engine lock: traced when its federate is.
+    pub(crate) fn callbacks(&self, rti: &Rti, conn: ConnId, callbacks: &[CallbackRequest]) {
+        let Some((federation, federate, filter)) = self.traced(conn) else { return };
+        for callback in callbacks {
+            let Some(alternative) = &callback.callback_request else { continue };
+            if !filter.callback(&callback_name(alternative)) {
+                continue;
+            }
+            let object_class = callback_object(alternative)
+                .and_then(|object| {
+                    rti.object_class_of(&federation, microrti_engine::handles::ObjectInstanceHandle(object))
+                })
+                .map(|(class, _)| class.0);
+            self.push_trace(TraceCapture::Callback {
+                time: SystemTime::now(),
+                federation: federation.clone(),
+                federate,
+                callback: callback.clone(),
+                object_class,
+            });
+        }
+    }
+
+    /// The last values of an object instance, by attribute handle.
+    pub(crate) fn last_values(&self, federation: &str, object: u64) -> Vec<(u32, LastValue)> {
+        let cache = self.last_values.lock().unwrap_or_else(PoisonError::into_inner);
+        cache
+            .entries
+            .range((federation.to_owned(), object, 0)..=(federation.to_owned(), object, u32::MAX))
+            .map(|((_, _, attribute), value)| (*attribute, value.clone()))
+            .collect()
+    }
+
+    /// A federation execution is gone: its last values and the digest of its FOM go.
+    pub(crate) fn federation_gone(&self, federation: &str) {
+        self.digests.forget(federation);
+        let mut cache = self.last_values.lock().unwrap_or_else(PoisonError::into_inner);
+        cache.remove_range((federation.to_owned(), 0, 0), (federation.to_owned(), u64::MAX, u32::MAX));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn value(byte: u8) -> LastValue {
+        LastValue {
+            value: Bytes::from(vec![byte]),
+            updated_at: SystemTime::UNIX_EPOCH,
+            producer: 1,
+            timestamp: None,
+            order: 0,
+        }
+    }
+
+    #[test]
+    fn the_cache_evicts_the_entry_updated_longest_ago() {
+        let taps = Taps::new(2, None);
+        let mut cache = taps.last_values.lock().unwrap();
+        cache.put(("F".to_owned(), 1, 1), value(1));
+        cache.put(("F".to_owned(), 1, 2), value(2));
+        cache.put(("F".to_owned(), 1, 1), value(3));
+        cache.put(("F".to_owned(), 2, 1), value(4));
+        let keys: Vec<_> = cache.entries.keys().cloned().collect();
+        assert_eq!(keys, [("F".to_owned(), 1, 1), ("F".to_owned(), 2, 1)], "(1, 2) was updated longest ago");
+        assert_eq!(cache.entries[&("F".to_owned(), 1, 1)].value.as_ref(), [3]);
+        assert_eq!(cache.by_order.len(), 2);
+        cache.remove_range(("F".to_owned(), 1, 0), ("F".to_owned(), 1, u32::MAX));
+        assert_eq!(cache.entries.len(), 1);
+        drop(cache);
+        taps.federation_gone("F");
+        assert!(taps.last_values("F", 2).is_empty());
+        let off = Taps::new(0, None);
+        off.last_values.lock().unwrap().put(("F".to_owned(), 1, 1), value(1));
+        assert!(off.last_values("F", 1).is_empty(), "0: no cache");
+    }
+
+    #[test]
+    fn trace_filters() {
+        let all = TraceFilter { callbacks: true, ..TraceFilter::default() };
+        assert!(
+            all.call("Anything", ServiceGroup::SupportServices) && all.callback("ReflectAttributeValues")
+        );
+        let time = TraceFilter {
+            groups: [ServiceGroup::TimeManagement].into_iter().collect(),
+            services: ["UpdateAttributeValues".to_owned()].into_iter().collect(),
+            callbacks: false,
+        };
+        assert!(time.call("TimeAdvanceRequest", ServiceGroup::TimeManagement));
+        assert!(time.call("UpdateAttributeValues", ServiceGroup::ObjectManagement));
+        assert!(!time.call("SendInteraction", ServiceGroup::ObjectManagement));
+        assert!(!time.callback("TimeAdvanceGrant"), "callbacks off");
+    }
+}

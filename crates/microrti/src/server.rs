@@ -189,7 +189,8 @@ impl RtiServer {
             .collect();
         let handle = server.handle();
         let events = prepared.as_ref().map(admin::Prepared::events);
-        let service = EngineService::start(rti, fom_urls, events.clone(), ids, Some(handle.clone()));
+        let taps = prepared.as_ref().map(admin::Prepared::taps);
+        let service = EngineService::start(rti, fom_urls, events.clone(), ids, Some(handle.clone()), taps);
         let controls = Arc::new(Controls::default());
         let mut endpoints: Vec<Endpoint> = listeners
             .iter()

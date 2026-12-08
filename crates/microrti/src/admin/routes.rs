@@ -20,7 +20,7 @@ use super::access::{Role, require};
 use super::api::{self, ApiError, Page, Params, cursor_after, envelope, enveloped, parse_cursor, plain_json};
 use super::events::{EventDraft, EventFilter, EventKind, Level};
 use super::stream::{self, Format, Limits};
-use super::{AdminState, engine, environment, openapi, sessions};
+use super::{AdminState, engine, environment, openapi, sessions, trace};
 use crate::session_ids::PublicSession;
 
 /// Longest grace period `POST /v1/server/shutdown` accepts.
@@ -66,6 +66,10 @@ pub(crate) enum Op {
     Dump,
     Performance,
     Exceptions,
+    GetTrace,
+    PutTrace,
+    TraceStream,
+    TrafficStream,
     /// Declared, with its role, but not served by this version: what it needs.
     Later(&'static str),
 }
@@ -199,8 +203,6 @@ const STREAM_ONLY: [Param; 3] = [
 ];
 
 const ENGINE: &str = "the inspection view of the engine";
-const SERVER_BOOKS: &str =
-    "records the server keeps of federates (lost federates, exceptions, traces, values)";
 
 macro_rules! route {
     ($method:ident $path:literal, $role:expr, $op:expr, $id:literal, $tag:literal, $summary:literal,
@@ -251,7 +253,7 @@ pub(crate) const ROUTES: &[Route] = &[
     route!(GET "/v1/federations/{federation}/objects/{object}", R, Op::Object, "getObject", "federations", "One object instance, with attributes, owners and last values.", &[], None, Answer::Data("Object")),
     route!(GET "/v1/federations/{federation}/lost-federates", R, Op::LostFederates, "listLostFederates", "federations", "The federates lost, at most 1000 per federation execution.", &[], None, Answer::List("LostFederate")),
     route!(POST "/v1/federations/{federation}/diagnose-join", R, Op::Later(ENGINE), "diagnoseJoin", "federations", "Why joins may be refused or slow.", &[], None, Answer::Data("DiagnosticReport")),
-    route!(GET "/v1/federations/{federation}/traffic/stream", R, Op::Later(SERVER_BOOKS), "streamTraffic", "federations", "Updates, interactions, registrations and deletions, live.", &TRAFFIC_PARAMS, None, Answer::Stream("Traffic")),
+    route!(GET "/v1/federations/{federation}/traffic/stream", R, Op::TrafficStream, "streamTraffic", "federations", "Updates, interactions, registrations and deletions, live.", &TRAFFIC_PARAMS, None, Answer::Stream("Traffic")),
     route!(GET "/v1/federations/{federation}/federates", R, Op::Federates, "listFederates", "federates", "The joined federates.", &PAGE, None, Answer::List("FederateSummary")),
     route!(GET "/v1/federations/{federation}/federates/{federate}", R, Op::Federate, "getFederate", "federates", "One federate: counters, time, switches, save and sync states.", &[], None, Answer::Data("Federate")),
     route!(GET "/v1/federations/{federation}/federates/{federate}/declarations", R, Op::Declarations, "getDeclarations", "federates", "Publications and subscriptions.", &[query("scope", "string", "user, mom or all (default all).")], None, Answer::Data("Declarations")),
@@ -259,9 +261,9 @@ pub(crate) const ROUTES: &[Route] = &[
     route!(GET "/v1/federations/{federation}/federates/{federate}/known-objects", R, Op::KnownObjects, "listKnownObjects", "federates", "The object instances the federate knows.", &PAGE, None, Answer::List("KnownObject")),
     route!(GET "/v1/federations/{federation}/federates/{federate}/performance", R, Op::Performance, "getPerformance", "federates", "Rates, response times and queues over 1, 10 and 60 seconds.", &[], None, Answer::Data("Performance")),
     route!(GET "/v1/federations/{federation}/federates/{federate}/exceptions", R, Op::Exceptions, "listExceptions", "federates", "The last 100 exceptions raised to the calls of the federate.", &[], None, Answer::List("ServiceException")),
-    route!(GET "/v1/federations/{federation}/federates/{federate}/trace", R, Op::Later(SERVER_BOOKS), "getTrace", "federates", "The trace configuration of the federate.", &[], None, Answer::Data("Trace")),
-    route!(PUT "/v1/federations/{federation}/federates/{federate}/trace", A, Op::Later(SERVER_BOOKS), "setTrace", "federates", "Change the trace configuration of the federate.", &[], Some("Trace"), Answer::Data("Trace")),
-    route!(GET "/v1/federations/{federation}/federates/{federate}/trace/stream", R, Op::Later(SERVER_BOOKS), "streamTrace", "federates", "The calls and callbacks of the federate, live.", &STREAM_ONLY, None, Answer::Stream("TraceRecord")),
+    route!(GET "/v1/federations/{federation}/federates/{federate}/trace", R, Op::GetTrace, "getTrace", "federates", "The trace configuration of the federate.", &[], None, Answer::Data("Trace")),
+    route!(PUT "/v1/federations/{federation}/federates/{federate}/trace", A, Op::PutTrace, "setTrace", "federates", "Change the trace configuration of the federate.", &[], Some("Trace"), Answer::Data("Trace")),
+    route!(GET "/v1/federations/{federation}/federates/{federate}/trace/stream", R, Op::TraceStream, "streamTrace", "federates", "The calls and callbacks of the federate, live.", &STREAM_ONLY, None, Answer::Stream("TraceRecord")),
     route!(POST "/v1/federations/{federation}/federates/{federate}/resign", A, Op::Later(ENGINE), "resignFederate", "federates", "Resign Federation Execution (4.12) on behalf of the federate.", &[], Some("Resign"), Answer::Data("Resigned")),
     route!(GET "/v1/openapi.json", R, Op::OpenApi, "getOpenApi", "server", "This document.", &[], None, Answer::Plain("OpenApi")),
 ];
@@ -326,6 +328,10 @@ fn method_router(route: &Route, filter: MethodFilter) -> MethodRouter<Arc<AdminS
         Op::Dump => on(filter, sessions::dump),
         Op::Performance => on(filter, engine::performance),
         Op::Exceptions => on(filter, engine::exceptions),
+        Op::GetTrace => on(filter, trace::get_trace),
+        Op::PutTrace => on(filter, trace::put_trace),
+        Op::TraceStream => on(filter, trace::trace_stream),
+        Op::TrafficStream => on(filter, trace::traffic_stream),
         Op::Later(needs) => {
             let (method, path) = (route.method.clone(), route.path);
             on(filter, move || async move { later(&method, path, needs) })
@@ -680,7 +686,7 @@ async fn event_stream(
     let subscription = state.events.subscribe(since);
     Ok(stream::respond(
         subscription,
-        move |record| filter.matches(record),
+        stream::serialized(move |record| filter.matches(record)),
         Format::of(&headers),
         limits,
         state.shutdown.clone(),

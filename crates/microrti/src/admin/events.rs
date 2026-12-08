@@ -285,12 +285,12 @@ struct Ring {
 pub(crate) struct EventLog {
     ring: Mutex<Ring>,
     live: broadcast::Sender<Arc<EventRecord>>,
-    file: Mutex<Option<FileSink>>,
+    file: Mutex<Option<FileSink<EventRecord>>>,
 }
 
 impl EventLog {
     /// A log that keeps `capacity` events in memory, and writes them to `files` when given.
-    pub(crate) fn new(capacity: usize, files: Option<FileSink>) -> EventLog {
+    pub(crate) fn new(capacity: usize, files: Option<FileSink<EventRecord>>) -> EventLog {
         let (live, _) = broadcast::channel(LIVE_BUFFER);
         EventLog {
             ring: Mutex::new(Ring { records: VecDeque::new(), capacity, next_seq: 1 }),
@@ -368,27 +368,42 @@ impl EventLog {
     }
 }
 
-/// The event files: `events-<start time>-<n>.jsonl` in a directory, written by a thread of its own.
-pub(crate) struct FileSink {
-    queue: SyncSender<Arc<EventRecord>>,
+/// Files of JSON lines with rotation, `<family><start time>-<n>.jsonl` in a directory, written by a thread
+/// of its own behind a bounded queue: the event files (`events-`) and the trace files of a federate.
+pub(crate) struct FileSink<T> {
+    queue: SyncSender<Arc<T>>,
     dropped: Arc<AtomicU64>,
     writer: JoinHandle<()>,
 }
 
-impl FileSink {
-    /// Creates the directory when it is missing and starts the writer. A file is closed and the next one
-    /// started beyond `max_file_bytes`; only the `files_to_keep` newest files of the directory are kept.
+impl FileSink<EventRecord> {
+    /// The event files: `events-<start time>-<n>.jsonl`.
     pub(crate) fn start(
         directory: &Path,
         started: SystemTime,
         max_file_bytes: u64,
         files_to_keep: usize,
-    ) -> Result<FileSink, String> {
+    ) -> Result<FileSink<EventRecord>, String> {
+        FileSink::start_family(directory, "events-", started, max_file_bytes, files_to_keep)
+    }
+}
+
+impl<T: Serialize + Send + Sync + 'static> FileSink<T> {
+    /// Creates the directory when it is missing and starts the writer. A file is closed and the next one
+    /// started beyond `max_file_bytes`; only the `files_to_keep` newest files of the family are kept.
+    pub(crate) fn start_family(
+        directory: &Path,
+        family: &str,
+        started: SystemTime,
+        max_file_bytes: u64,
+        files_to_keep: usize,
+    ) -> Result<FileSink<T>, String> {
         fs::create_dir_all(directory)
             .map_err(|error| format!("cannot create {}: {error}", directory.display()))?;
         let mut writer = Rotation {
             directory: directory.to_owned(),
-            prefix: format!("events-{}-", compact_utc(started)),
+            family: family.to_owned(),
+            prefix: format!("{family}{}-", compact_utc(started)),
             max_file_bytes,
             files_to_keep: files_to_keep.max(1),
             index: 0,
@@ -397,17 +412,17 @@ impl FileSink {
             failed: false,
         };
         writer.open_next().map_err(|error| format!("cannot write in {}: {error}", directory.display()))?;
-        let (queue, lines) = mpsc::sync_channel::<Arc<EventRecord>>(FILE_QUEUE);
+        let (queue, lines) = mpsc::sync_channel::<Arc<T>>(FILE_QUEUE);
         let dropped = Arc::new(AtomicU64::new(0));
         let counted = Arc::clone(&dropped);
         let writer = std::thread::Builder::new()
-            .name("microrti-events".to_owned())
+            .name("microrti-files".to_owned())
             .spawn(move || writer.run(&lines, &counted))
-            .map_err(|error| format!("cannot start the writer of the event files: {error}"))?;
+            .map_err(|error| format!("cannot start the writer of the files: {error}"))?;
         Ok(FileSink { queue, dropped, writer })
     }
 
-    fn write(&self, record: Arc<EventRecord>) {
+    pub(crate) fn write(&self, record: Arc<T>) {
         match self.queue.try_send(record) {
             Ok(()) => {}
             Err(TrySendError::Full(_)) => {
@@ -417,7 +432,7 @@ impl FileSink {
         }
     }
 
-    fn close(self) {
+    pub(crate) fn close(self) {
         drop(self.queue);
         let _ = self.writer.join();
     }
@@ -425,6 +440,8 @@ impl FileSink {
 
 struct Rotation {
     directory: PathBuf,
+    /// What every file of the family starts with, `events-` for example.
+    family: String,
     prefix: String,
     max_file_bytes: u64,
     files_to_keep: usize,
@@ -436,17 +453,17 @@ struct Rotation {
 }
 
 impl Rotation {
-    fn run(&mut self, lines: &Receiver<Arc<EventRecord>>, dropped: &AtomicU64) {
+    fn run<T: Serialize>(&mut self, lines: &Receiver<Arc<T>>, dropped: &AtomicU64) {
         let mut reported = 0;
         while let Ok(record) = lines.recv() {
-            self.write(&record);
+            self.write(record.as_ref());
             // What else is waiting, then one flush.
             while let Ok(record) = lines.try_recv() {
-                self.write(&record);
+                self.write(record.as_ref());
             }
             let lost = dropped.load(Ordering::Relaxed);
             if lost > reported {
-                warn!(lost, "event lines were not written to the event files: the disk was too slow");
+                warn!(lost, family = %self.family, "lines were not written to the files: the disk was too slow");
                 reported = lost;
             }
             self.flush();
@@ -454,7 +471,7 @@ impl Rotation {
         self.flush();
     }
 
-    fn write(&mut self, record: &EventRecord) {
+    fn write<T: Serialize>(&mut self, record: &T) {
         let Ok(mut line) = serde_json::to_vec(record) else { return };
         line.push(b'\n');
         if self.written > 0 && self.written + line.len() as u64 > self.max_file_bytes {
@@ -482,7 +499,7 @@ impl Rotation {
     fn fail(&mut self, error: &std::io::Error) {
         if !self.failed {
             self.failed = true;
-            warn!(directory = %self.directory.display(), %error, "cannot write the event files");
+            warn!(directory = %self.directory.display(), family = %self.family, %error, "cannot write the files");
         }
     }
 
@@ -503,7 +520,7 @@ impl Rotation {
             .filter_map(Result::ok)
             .filter_map(|entry| {
                 let name = entry.file_name().into_string().ok()?;
-                let stem = name.strip_prefix("events-")?.strip_suffix(".jsonl")?;
+                let stem = name.strip_prefix(self.family.as_str())?.strip_suffix(".jsonl")?;
                 let (start, number) = stem.rsplit_once('-')?;
                 Some((start.to_owned(), number.parse().ok()?, entry.path()))
             })

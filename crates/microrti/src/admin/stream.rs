@@ -136,16 +136,17 @@ pub(crate) fn since(params: &Params, headers: &HeaderMap) -> Result<Option<u64>,
     }
 }
 
-/// The response of a stream: the records of `subscription` that pass `filter`, in `format`, until a limit,
-/// the end of the server (`shutdown` turns true or goes away) or the departure of the reader.
+/// The response of a stream: the records of `subscription` that `select` keeps, as it renders them, in
+/// `format`, until a limit, the end of the server (`shutdown` turns true or goes away) or the departure of
+/// the reader.
 pub(crate) fn respond<T: StreamRecord>(
     subscription: Subscription<T>,
-    filter: impl Fn(&T) -> bool + Send + Sync + 'static,
+    select: impl Fn(&T) -> Option<String> + Send + Sync + 'static,
     format: Format,
     limits: Limits,
     shutdown: watch::Receiver<bool>,
 ) -> Response {
-    let stream = frames(subscription, filter, format, limits, shutdown, KEEP_ALIVE);
+    let stream = frames(subscription, select, format, limits, shutdown, KEEP_ALIVE);
     let mut response = Response::new(Body::from_stream(stream));
     let headers = response.headers_mut();
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(format.content_type()));
@@ -155,9 +156,16 @@ pub(crate) fn respond<T: StreamRecord>(
     response
 }
 
+/// The selection of the records that are their own JSON form: those `filter` keeps.
+pub(crate) fn serialized<T: StreamRecord>(
+    filter: impl Fn(&T) -> bool + Send + Sync + 'static,
+) -> impl Fn(&T) -> Option<String> + Send + Sync + 'static {
+    move |record| filter(record).then(|| serde_json::to_string(record).unwrap_or_else(|_| "{}".to_owned()))
+}
+
 struct State<T, F> {
     subscription: Subscription<T>,
-    filter: F,
+    select: F,
     format: Format,
     deadline: Option<tokio::time::Instant>,
     remaining: Option<u64>,
@@ -169,7 +177,7 @@ struct State<T, F> {
 /// The frames of a stream, as bytes to send.
 fn frames<T: StreamRecord>(
     subscription: Subscription<T>,
-    filter: impl Fn(&T) -> bool + Send + Sync + 'static,
+    select: impl Fn(&T) -> Option<String> + Send + Sync + 'static,
     format: Format,
     limits: Limits,
     shutdown: watch::Receiver<bool>,
@@ -177,7 +185,7 @@ fn frames<T: StreamRecord>(
 ) -> impl futures_util::Stream<Item = Result<Bytes, Infallible>> + Send + 'static {
     let state = State {
         subscription,
-        filter,
+        select,
         format,
         deadline: limits.max_seconds.map(|limit| tokio::time::Instant::now() + limit),
         remaining: limits.max_records,
@@ -191,7 +199,7 @@ fn frames<T: StreamRecord>(
     })
 }
 
-async fn next_frame<T: StreamRecord, F: Fn(&T) -> bool>(state: &mut State<T, F>) -> Option<String> {
+async fn next_frame<T: StreamRecord, F: Fn(&T) -> Option<String>>(state: &mut State<T, F>) -> Option<String> {
     loop {
         if state.finished {
             return None;
@@ -201,8 +209,8 @@ async fn next_frame<T: StreamRecord, F: Fn(&T) -> bool>(state: &mut State<T, F>)
             return Some(dropped_frame(state.format, count));
         }
         if let Some(record) = state.subscription.backlog.pop_front() {
-            if (state.filter)(&record) {
-                return Some(record_frame(state, &record));
+            if let Some(json) = (state.select)(&record) {
+                return Some(record_frame(state, &record, &json));
             }
             continue;
         }
@@ -233,8 +241,8 @@ async fn next_frame<T: StreamRecord, F: Fn(&T) -> bool>(state: &mut State<T, F>)
                 return None;
             }
             Woke::Record(record) => {
-                if (state.filter)(&record) {
-                    return Some(record_frame(state, &record));
+                if let Some(json) = (state.select)(&record) {
+                    return Some(record_frame(state, &record, &json));
                 }
             }
             Woke::Lost(count) => state.subscription.missed += count,
@@ -258,14 +266,13 @@ async fn sleep_until(deadline: Option<tokio::time::Instant>) {
     }
 }
 
-fn record_frame<T: StreamRecord, F>(state: &mut State<T, F>, record: &T) -> String {
+fn record_frame<T: StreamRecord, F>(state: &mut State<T, F>, record: &T, json: &str) -> String {
     if let Some(remaining) = &mut state.remaining {
         *remaining = remaining.saturating_sub(1);
         if *remaining == 0 {
             state.finished = true;
         }
     }
-    let json = serde_json::to_string(record).unwrap_or_else(|_| "{}".to_owned());
     match state.format {
         Format::Sse => format!("id: {}\nevent: {}\ndata: {json}\n\n", record.seq(), record.kind()),
         Format::Ndjson => format!("{json}\n"),
@@ -312,7 +319,8 @@ mod tests {
         limits: Limits,
         shutdown: watch::Receiver<bool>,
     ) -> String {
-        let stream = frames(subscription, filter, format, limits, shutdown, Duration::from_millis(20));
+        let stream =
+            frames(subscription, serialized(filter), format, limits, shutdown, Duration::from_millis(20));
         let chunks: Vec<Result<Bytes, Infallible>> = stream.collect().await;
         chunks.into_iter().map(|chunk| String::from_utf8(chunk.unwrap().to_vec()).unwrap()).collect()
     }

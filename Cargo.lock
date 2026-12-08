@@ -941,6 +941,7 @@ dependencies = [
  "log",
  "microrti-client",
  "microrti-core",
+ "microrti-encoding",
  "microrti-engine",
  "microrti-fedpro",
  "microrti-fom",
