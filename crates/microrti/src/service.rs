@@ -252,6 +252,8 @@ enum Event {
         service: &'static str,
         exception: String,
         details: String,
+        /// The same failure of the same session since the last event about it, this one included.
+        count: u64,
     },
     FomUrlRead {
         service: &'static str,
@@ -392,7 +394,7 @@ impl Event {
             .detail("label", label.clone())
             .detail("reason", reason.clone())
             .member(member),
-            Event::ServiceException { member, federation, service, exception, details } => {
+            Event::ServiceException { member, federation, service, exception, details, count } => {
                 let service = api_service_name(service);
                 let mut draft = EventDraft::new(
                     EventKind::ServiceException,
@@ -401,6 +403,7 @@ impl Event {
                 .detail("service", service.clone())
                 .detail("exception", exception.clone())
                 .detail("message", details.clone())
+                .detail("count", *count)
                 .hinted(exception_hint(exception));
                 if let Some(member) = member {
                     draft = draft.member(member);
@@ -518,6 +521,22 @@ struct SessionEntry {
     joined_at: Option<SystemTime>,
     /// Time Advance Grant callbacks sent to the federate of the membership.
     grants: u64,
+    /// The last exceptions raised to the calls of the federate of the membership, oldest first, and how
+    /// many in all.
+    exceptions: VecDeque<ExceptionRecord>,
+    exception_count: u64,
+}
+
+/// Exceptions kept per federate.
+const EXCEPTIONS_KEPT: usize = 100;
+
+/// One exception raised to a call of a joined federate.
+#[derive(Clone, Debug)]
+pub(crate) struct ExceptionRecord {
+    pub(crate) time: SystemTime,
+    pub(crate) service: String,
+    pub(crate) exception: String,
+    pub(crate) message: String,
 }
 
 impl SessionEntry {
@@ -530,7 +549,22 @@ impl SessionEntry {
             membership: None,
             joined_at: None,
             grants: 0,
+            exceptions: VecDeque::new(),
+            exception_count: 0,
         }
+    }
+
+    fn note_exception(&mut self, service: String, exception: &str, message: &str) {
+        if self.exceptions.len() == EXCEPTIONS_KEPT {
+            self.exceptions.pop_front();
+        }
+        self.exceptions.push_back(ExceptionRecord {
+            time: SystemTime::now(),
+            service,
+            exception: exception.to_owned(),
+            message: message.to_owned(),
+        });
+        self.exception_count += 1;
     }
 }
 
@@ -618,6 +652,15 @@ impl Books<'_> {
         Some(self.book(*session, self.registry.sessions.get(session)?))
     }
 
+    /// The last exceptions of a joined federate, newest first, and how many it got in all.
+    pub(crate) fn exceptions(&self, federation: &str, handle: u32) -> Option<(Vec<ExceptionRecord>, u64)> {
+        self.registry.sessions.values().find_map(|entry| {
+            let member = entry.membership.as_ref()?;
+            (member.federation == federation && member.handle == Some(handle))
+                .then(|| (entry.exceptions.iter().rev().cloned().collect(), entry.exception_count))
+        })
+    }
+
     /// The session of a joined federate.
     pub(crate) fn of_federate(&self, federation: &str, handle: u32) -> Option<SessionBook> {
         self.registry.sessions.iter().find_map(|(session, entry)| {
@@ -697,6 +740,8 @@ impl Registry {
                         entry.membership = Some(member.clone());
                         entry.joined_at = Some(SystemTime::now());
                         entry.grants = 0;
+                        entry.exceptions.clear();
+                        entry.exception_count = 0;
                         note(Event::Joined(member));
                     }
                     Observed::Resign(action) => {
@@ -818,7 +863,19 @@ pub(crate) struct EngineService {
     ids: Arc<SessionIds>,
     /// The session layer, for what the events say of a session (its transport).
     sessions: Option<ServerHandle>,
+    /// When the last `service_exception` event of each session, service and exception was recorded, and
+    /// how many of the same failure were not.
+    exception_events: Mutex<BTreeMap<FailureKey, (Instant, u64)>>,
 }
+
+/// A failure, for the throttling of `service_exception` events: the session, the service, the exception.
+type FailureKey = (PublicSession, &'static str, String);
+
+/// One `service_exception` event per session, service and exception in this time; the others are counted.
+const EXCEPTION_EVENT_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Failures tracked for the throttling of `service_exception` events before the old ones are forgotten.
+const EXCEPTION_EVENT_KEYS: usize = 10_000;
 
 impl EngineService {
     pub(crate) fn start(
@@ -839,6 +896,7 @@ impl EngineService {
             events,
             ids,
             sessions,
+            exception_events: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -859,6 +917,37 @@ impl EngineService {
         let registry = self.lock_registry();
         let value = read(&rti, &Books { registry: &registry });
         (value, self.revision())
+    }
+
+    /// Whether a `service_exception` event is due for this failure, and then how many it stands for; the
+    /// event log gets at most one per session, service and exception every ten seconds.
+    fn exception_event_due(
+        &self,
+        session: PublicSession,
+        service: &'static str,
+        exception: &str,
+    ) -> Option<u64> {
+        let now = Instant::now();
+        let mut throttles = self.exception_events.lock().unwrap_or_else(PoisonError::into_inner);
+        if throttles.len() >= EXCEPTION_EVENT_KEYS {
+            throttles.retain(|_, (last, _)| now.duration_since(*last) < EXCEPTION_EVENT_INTERVAL);
+        }
+        let key = (session, service, exception.to_owned());
+        match throttles.get_mut(&key) {
+            Some((last, held)) if now.duration_since(*last) < EXCEPTION_EVENT_INTERVAL => {
+                *held += 1;
+                None
+            }
+            Some((last, held)) => {
+                let count = *held + 1;
+                (*last, *held) = (now, 0);
+                Some(count)
+            }
+            None => {
+                throttles.insert(key, (now, 0));
+                Some(1)
+            }
+        }
     }
 
     /// The id the server shows for a session.
@@ -1166,20 +1255,36 @@ impl EngineService {
             {
                 // For the event log only: what failed, and for whom.
                 let origin = registry.origin(session);
-                let member = registry.sessions.get(&session).and_then(|entry| entry.membership.clone());
                 let (name, details) = (exception.exception_name.clone(), exception.details.clone());
-                let event = if matches!(observed, Observed::Connect) && is_authorization_refusal(&name) {
-                    Event::ConnectRefused { exception: name.clone(), details: details.clone() }
-                } else {
-                    Event::ServiceException {
-                        member,
-                        federation: named_federation.clone(),
-                        service: method,
-                        exception: name.clone(),
-                        details: details.clone(),
+                let member = match registry.sessions.get_mut(&session) {
+                    Some(entry) => {
+                        // The last exceptions of a joined federate (`…/exceptions`).
+                        if entry.membership.is_some() {
+                            entry.note_exception(api_service_name(method), &name, &details);
+                        }
+                        entry.membership.clone()
                     }
+                    None => None,
                 };
-                events.push((origin, event));
+                if matches!(observed, Observed::Connect) && is_authorization_refusal(&name) {
+                    events.push((
+                        origin,
+                        Event::ConnectRefused { exception: name.clone(), details: details.clone() },
+                    ));
+                } else if let Some(count) = self.exception_event_due(self.ids.public(session), method, &name)
+                {
+                    events.push((
+                        origin,
+                        Event::ServiceException {
+                            member,
+                            federation: named_federation.clone(),
+                            service: method,
+                            exception: name.clone(),
+                            details: details.clone(),
+                            count,
+                        },
+                    ));
+                }
                 if !urls.is_empty() && (name.starts_with("CouldNotOpen") || name.starts_with("ErrorReading"))
                 {
                     // What the federate was told, never the full message of the log, which may quote the

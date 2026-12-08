@@ -26,6 +26,7 @@ mod events;
 mod hints;
 mod http;
 mod openapi;
+mod performance;
 mod routes;
 mod sessions;
 mod settings_view;
@@ -116,6 +117,8 @@ pub(crate) struct AdminState {
     pub(crate) controls: Arc<Controls>,
     /// The session layer: statistics, termination, session events.
     pub(crate) sessions: ServerHandle,
+    /// The samples of the session statistics, for the performance of the federates.
+    pub(crate) performance: Arc<performance::Performance>,
     /// Turns true when the server stops: the streams end.
     pub(crate) shutdown: watch::Receiver<bool>,
     /// The log filter was changed through the API.
@@ -304,6 +307,7 @@ impl AdminServer {
             access,
             controls,
             sessions,
+            performance: Arc::new(performance::Performance::default()),
             shutdown: stopped.clone(),
             log_changed: AtomicBool::new(false),
         });
@@ -313,6 +317,8 @@ impl AdminServer {
             Arc::clone(&state.events),
             stopped.clone(),
         );
+        let sampler =
+            performance::sampler(Arc::clone(&state.performance), state.sessions.clone(), stopped.clone());
         let router = routes::router(state);
         let listener = {
             let _entered = runtime.enter();
@@ -320,6 +326,7 @@ impl AdminServer {
                 .map_err(|error| format!("cannot serve the administration API: {error}"))?
         };
         runtime.spawn(relay);
+        runtime.spawn(sampler);
         let serving = runtime.spawn(http::serve(listener, tls, router, stopped));
         info!(endpoint = %listen, "administration API listening");
         Ok(AdminServer { listen, events, shutdown, runtime: Some(runtime), serving: Some(serving) })

@@ -215,3 +215,63 @@ fn a_server_without_federations_lists_none() {
     assert_eq!((list["total"].as_u64(), list["items"].as_array().map(Vec::len)), (Some(0), Some(0)));
     rti.shutdown();
 }
+
+#[test]
+fn performance_and_exceptions_of_a_federate() {
+    use microrti_client::{AttributeHandleValueMap, Bytes, ExceptionKind};
+    let (rti, api) = admin::start(|_| {});
+    let lunch = Lunch::start(&rti);
+    let waiter = handle_of(&api, "Waiter");
+    let cook = handle_of(&api, "Cook");
+
+    // The sampler reads the session statistics once a second: calls made while it samples show as a rate.
+    let deadline = std::time::Instant::now() + common::WAIT;
+    let performance = loop {
+        lunch.waiter.rti.query_galt().unwrap();
+        let performance = api.get(&format!("/v1/federations/Lunch/federates/{waiter}/performance")).data();
+        if performance["windows"]["10s"]["calls_per_second"].as_f64().unwrap() > 0.0 {
+            break performance;
+        }
+        assert!(std::time::Instant::now() < deadline, "no rate measured: {performance}");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
+    for window in ["1s", "10s", "60s"] {
+        let values = &performance["windows"][window];
+        assert!(values["callbacks_per_second"].is_number(), "{window}: {values}");
+        assert!(values.get("queue_ms_avg").is_some() && values.get("callback_response_ms_max").is_some());
+    }
+    assert!(performance["totals"]["calls"].as_u64().unwrap() >= 5);
+    assert_eq!(performance["totals"]["exceptions"], 0);
+    assert_eq!(
+        performance["status"],
+        serde_json::json!({ "connection": "ok", "performance": "ok", "reason": null })
+    );
+    assert!(performance["queue"]["callbacks_waiting"].is_u64());
+
+    // The cook updates an attribute it does not own, three times.
+    let values = AttributeHandleValueMap::from([(lunch.flavor.clone(), Bytes::from_static(&[0, 0, 0, 102]))]);
+    for _ in 0..3 {
+        let refused = lunch.cook.rti.update_attribute_values(&lunch.soda, &values, b"").unwrap_err();
+        assert_eq!(refused.kind, ExceptionKind::AttributeNotOwned);
+    }
+    let exceptions = api.get(&format!("/v1/federations/Lunch/federates/{cook}/exceptions")).data();
+    assert_eq!(exceptions["total"], 3);
+    let last = &exceptions["items"][0];
+    assert_eq!(
+        (last["service"].as_str(), last["exception"].as_str()),
+        (Some("UpdateAttributeValues"), Some("AttributeNotOwned"))
+    );
+    assert!(last["hint"].as_str().unwrap().contains("owns"));
+    assert!(last["time"].as_str().unwrap().ends_with('Z') && !last["message"].as_str().unwrap().is_empty());
+    let performance = api.get(&format!("/v1/federations/Lunch/federates/{cook}/performance")).data();
+    assert_eq!(performance["totals"]["exceptions"], 3);
+    // One event for the three: the event log is not flooded.
+    let events = api.get("/v1/events?kind=service_exception").data();
+    assert_eq!(events["total"], 1, "{events}");
+    assert_eq!(events["items"][0]["details"]["count"], 1);
+    assert_eq!(events["items"][0]["federate"]["name"], "Cook");
+    assert_eq!(api.get("/v1/federations/Lunch/federates/99/exceptions").error(), "federate_not_found");
+    assert_eq!(api.get(&format!("/v1/federations/Lunch/federates/{waiter}/exceptions")).data()["total"], 0);
+    lunch.end();
+    rti.shutdown();
+}

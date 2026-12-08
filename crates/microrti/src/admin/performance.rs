@@ -1,0 +1,241 @@
+//! `GET …/federates/{h}/performance` (docs/ADMIN-API.md, 3.5): rates, callback response times and queue
+//! times over 1, 10 and 60 seconds, measured by a sampler that reads the statistics of the session layer
+//! once a second, and two indicators.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use microrti_fedpro::{ServerHandle, SessionId, SessionInfo, SessionPhase};
+use serde_json::{Value, json};
+use tokio::sync::watch;
+
+/// Samples kept per session: one a second, a minute and one more.
+const SAMPLES: usize = 61;
+
+/// Callbacks waiting beyond which the performance indicator warns.
+pub(crate) const WAITING_LIMIT: u64 = 1000;
+
+/// Mean time in queue over 10 s beyond which the performance indicator warns.
+pub(crate) const QUEUE_LIMIT: Duration = Duration::from_secs(1);
+
+/// What the sampler read of one session at one instant.
+#[derive(Clone, Copy, Debug)]
+struct Sample {
+    at: Instant,
+    calls: u64,
+    callbacks: u64,
+    responses: u64,
+    response_total: Duration,
+    queued: u64,
+    queue_total: Duration,
+    /// The largest times since the sample before.
+    response_peak: Duration,
+    queue_peak: Duration,
+}
+
+/// The samples of every session.
+#[derive(Default)]
+pub(crate) struct Performance {
+    sessions: Mutex<BTreeMap<SessionId, VecDeque<Sample>>>,
+}
+
+impl Performance {
+    /// Takes one sample of every session; forgets the sessions that are gone.
+    pub(crate) fn sample(&self, handle: &ServerHandle) {
+        let now = Instant::now();
+        let peaks: BTreeMap<SessionId, (Duration, Duration)> = handle
+            .take_peaks()
+            .into_iter()
+            .map(|peak| (peak.session, (peak.callback_response_time, peak.queue_time)))
+            .collect();
+        let infos = handle.session_infos();
+        let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        sessions.retain(|session, _| infos.iter().any(|info| info.id == *session));
+        for info in infos {
+            let (response_peak, queue_peak) = peaks.get(&info.id).copied().unwrap_or_default();
+            let sample = Sample {
+                at: now,
+                calls: info.counters.calls,
+                callbacks: info.counters.callbacks,
+                responses: info.callback_response_time.count,
+                response_total: info.callback_response_time.total,
+                queued: info.queue_time.count,
+                queue_total: info.queue_time.total,
+                response_peak,
+                queue_peak,
+            };
+            let samples = sessions.entry(info.id).or_default();
+            if samples.len() == SAMPLES {
+                samples.pop_front();
+            }
+            samples.push_back(sample);
+        }
+    }
+
+    /// The windows of one session, from its samples; zeros before the first sample.
+    pub(crate) fn windows(&self, session: SessionId) -> Value {
+        let sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        let samples = sessions.get(&session);
+        let window = |seconds: u64| samples.map_or_else(empty_window, |samples| window(samples, seconds));
+        json!({ "1s": window(1), "10s": window(10), "60s": window(60) })
+    }
+
+    /// The mean time in queue over the last 10 seconds, when something was queued.
+    pub(crate) fn queue_mean_10s(&self, session: SessionId) -> Option<Duration> {
+        let sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        let samples = sessions.get(&session)?;
+        let (first, last) = bounds(samples, 10)?;
+        let count = last.queued.checked_sub(first.queued).filter(|count| *count > 0)?;
+        Some(last.queue_total.saturating_sub(first.queue_total) / u32::try_from(count).unwrap_or(u32::MAX))
+    }
+}
+
+fn empty_window() -> Value {
+    json!({
+        "calls_per_second": 0.0,
+        "callbacks_per_second": 0.0,
+        "callback_response_ms_avg": Value::Null,
+        "callback_response_ms_max": Value::Null,
+        "queue_ms_avg": Value::Null,
+        "queue_ms_max": Value::Null,
+    })
+}
+
+/// The newest sample and the one `seconds` before it (or the oldest kept).
+fn bounds(samples: &VecDeque<Sample>, seconds: u64) -> Option<(&Sample, &Sample)> {
+    let last = samples.back()?;
+    let since = last.at.checked_sub(Duration::from_secs(seconds));
+    let first = samples
+        .iter()
+        .find(|sample| since.is_none_or(|since| sample.at >= since))
+        .filter(|sample| sample.at < last.at)
+        .or_else(|| samples.iter().rev().nth(1))?;
+    Some((first, last))
+}
+
+fn milliseconds(duration: Duration) -> f64 {
+    duration.as_secs_f64() * 1000.0
+}
+
+fn window(samples: &VecDeque<Sample>, seconds: u64) -> Value {
+    let Some((first, last)) = bounds(samples, seconds) else { return empty_window() };
+    let elapsed = last.at.duration_since(first.at).as_secs_f64();
+    let rate =
+        |to: u64, from: u64| if elapsed > 0.0 { to.saturating_sub(from) as f64 / elapsed } else { 0.0 };
+    let mean = |count: u64, total: Duration| {
+        u32::try_from(count).ok().filter(|count| *count > 0).map(|count| milliseconds(total / count))
+    };
+    // The peaks of the samples after the first cover the window.
+    let in_window = samples.iter().filter(|sample| sample.at > first.at);
+    let (response_max, queue_max) = in_window
+        .fold((Duration::ZERO, Duration::ZERO), |(response, queue), sample| {
+            (response.max(sample.response_peak), queue.max(sample.queue_peak))
+        });
+    let responses = last.responses.saturating_sub(first.responses);
+    let queued = last.queued.saturating_sub(first.queued);
+    json!({
+        "calls_per_second": rate(last.calls, first.calls),
+        "callbacks_per_second": rate(last.callbacks, first.callbacks),
+        "callback_response_ms_avg": mean(responses, last.response_total.saturating_sub(first.response_total)),
+        "callback_response_ms_max": (responses > 0).then(|| milliseconds(response_max)),
+        "queue_ms_avg": mean(queued, last.queue_total.saturating_sub(first.queue_total)),
+        "queue_ms_max": (queued > 0).then(|| milliseconds(queue_max)),
+    })
+}
+
+/// The two indicators: the connection (`ok` or `inactive`) and the performance (`ok` or `warn`, with why).
+pub(crate) fn status(info: Option<&SessionInfo>, queue_mean: Option<Duration>) -> Value {
+    let connection = match info.map(|info| info.phase) {
+        Some(SessionPhase::Active) => "ok",
+        _ => "inactive",
+    };
+    let waiting = info.map_or(0, |info| info.queue.callbacks_waiting);
+    let reason = if waiting > WAITING_LIMIT {
+        Some(format!("{waiting} callbacks wait to be sent (more than {WAITING_LIMIT})"))
+    } else {
+        queue_mean.filter(|mean| *mean > QUEUE_LIMIT).map(|mean| {
+            format!("callbacks waited {:.0} ms on average over 10 s (more than 1 s)", milliseconds(mean))
+        })
+    };
+    json!({
+        "connection": connection,
+        "performance": if reason.is_some() { "warn" } else { "ok" },
+        "reason": reason,
+    })
+}
+
+/// Samples every session once a second until the server stops.
+pub(crate) async fn sampler(
+    performance: Arc<Performance>,
+    handle: ServerHandle,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let mut ticks = tokio::time::interval(Duration::from_secs(1));
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = shutdown.changed() => return,
+            _ = ticks.tick() => {}
+        }
+        let (performance, handle) = (Arc::clone(&performance), handle.clone());
+        let _ = tokio::task::spawn_blocking(move || performance.sample(&handle)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample(at: Instant, seconds: u64, calls: u64, queued: u64, queue_ms: u64, peak_ms: u64) -> Sample {
+        Sample {
+            at: at + Duration::from_secs(seconds),
+            calls,
+            callbacks: calls * 2,
+            responses: queued,
+            response_total: Duration::from_millis(queue_ms / 2),
+            queued,
+            queue_total: Duration::from_millis(queue_ms),
+            response_peak: Duration::from_millis(peak_ms / 2),
+            queue_peak: Duration::from_millis(peak_ms),
+        }
+    }
+
+    #[test]
+    fn windows_are_differences_of_samples() {
+        let start = Instant::now();
+        let samples: VecDeque<Sample> = (0..=20)
+            .map(|second| {
+                sample(
+                    start,
+                    second,
+                    second * 10,
+                    second * 4,
+                    second * 40,
+                    if second == 15 { 90 } else { 10 },
+                )
+            })
+            .collect();
+        let one = window(&samples, 1);
+        assert_eq!(one["calls_per_second"], 10.0);
+        assert_eq!(one["callbacks_per_second"], 20.0);
+        assert_eq!(one["queue_ms_avg"], 10.0);
+        assert_eq!(one["queue_ms_max"], 10.0);
+        let ten = window(&samples, 10);
+        assert_eq!(ten["queue_ms_max"], 90.0, "the peak of second 15 is in the last 10 s");
+        assert_eq!(ten["callback_response_ms_avg"], 5.0);
+        let sixty = window(&samples, 60);
+        assert_eq!(sixty["calls_per_second"], 10.0, "from the oldest sample kept");
+        assert_eq!(window(&VecDeque::from([samples[0]]), 1), empty_window(), "one sample says nothing yet");
+        let idle: VecDeque<Sample> = (0..3).map(|second| sample(start, second, 5, 2, 8, 0)).collect();
+        assert_eq!(window(&idle, 1)["queue_ms_avg"], Value::Null, "nothing queued in the window");
+    }
+
+    #[test]
+    fn the_indicators_warn_on_a_long_queue() {
+        assert_eq!(status(None, None)["connection"], "inactive");
+        assert_eq!(status(None, Some(Duration::from_millis(1500)))["performance"], "warn");
+        assert_eq!(status(None, Some(Duration::from_millis(500)))["performance"], "ok");
+        assert_eq!(status(None, Some(Duration::from_millis(500)))["reason"], Value::Null);
+    }
+}

@@ -64,6 +64,8 @@ pub(crate) enum Op {
     Session,
     CloseSession,
     Dump,
+    Performance,
+    Exceptions,
     /// Declared, with its role, but not served by this version: what it needs.
     Later(&'static str),
 }
@@ -197,7 +199,6 @@ const STREAM_ONLY: [Param; 3] = [
 ];
 
 const ENGINE: &str = "the inspection view of the engine";
-const SESSIONS: &str = "the session statistics of the Federate Protocol layer";
 const SERVER_BOOKS: &str =
     "records the server keeps of federates (lost federates, exceptions, traces, values)";
 
@@ -256,8 +257,8 @@ pub(crate) const ROUTES: &[Route] = &[
     route!(GET "/v1/federations/{federation}/federates/{federate}/declarations", R, Op::Declarations, "getDeclarations", "federates", "Publications and subscriptions.", &[query("scope", "string", "user, mom or all (default all).")], None, Answer::Data("Declarations")),
     route!(GET "/v1/federations/{federation}/federates/{federate}/ddm", R, Op::Ddm, "getDdm", "federates", "Regions, subscriptions with regions and update associations.", &[], None, Answer::Data("Ddm")),
     route!(GET "/v1/federations/{federation}/federates/{federate}/known-objects", R, Op::KnownObjects, "listKnownObjects", "federates", "The object instances the federate knows.", &PAGE, None, Answer::List("KnownObject")),
-    route!(GET "/v1/federations/{federation}/federates/{federate}/performance", R, Op::Later(SESSIONS), "getPerformance", "federates", "Rates, response times and queues over 1, 10 and 60 seconds.", &[], None, Answer::Data("Performance")),
-    route!(GET "/v1/federations/{federation}/federates/{federate}/exceptions", R, Op::Later(SERVER_BOOKS), "listExceptions", "federates", "The last 100 exceptions raised to the calls of the federate.", &[], None, Answer::List("ServiceException")),
+    route!(GET "/v1/federations/{federation}/federates/{federate}/performance", R, Op::Performance, "getPerformance", "federates", "Rates, response times and queues over 1, 10 and 60 seconds.", &[], None, Answer::Data("Performance")),
+    route!(GET "/v1/federations/{federation}/federates/{federate}/exceptions", R, Op::Exceptions, "listExceptions", "federates", "The last 100 exceptions raised to the calls of the federate.", &[], None, Answer::List("ServiceException")),
     route!(GET "/v1/federations/{federation}/federates/{federate}/trace", R, Op::Later(SERVER_BOOKS), "getTrace", "federates", "The trace configuration of the federate.", &[], None, Answer::Data("Trace")),
     route!(PUT "/v1/federations/{federation}/federates/{federate}/trace", A, Op::Later(SERVER_BOOKS), "setTrace", "federates", "Change the trace configuration of the federate.", &[], Some("Trace"), Answer::Data("Trace")),
     route!(GET "/v1/federations/{federation}/federates/{federate}/trace/stream", R, Op::Later(SERVER_BOOKS), "streamTrace", "federates", "The calls and callbacks of the federate, live.", &STREAM_ONLY, None, Answer::Stream("TraceRecord")),
@@ -323,6 +324,8 @@ fn method_router(route: &Route, filter: MethodFilter) -> MethodRouter<Arc<AdminS
         Op::Session => on(filter, sessions::show),
         Op::CloseSession => on(filter, sessions::close),
         Op::Dump => on(filter, sessions::dump),
+        Op::Performance => on(filter, engine::performance),
+        Op::Exceptions => on(filter, engine::exceptions),
         Op::Later(needs) => {
             let (method, path) = (route.method.clone(), route.path);
             on(filter, move || async move { later(&method, path, needs) })

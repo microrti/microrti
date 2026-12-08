@@ -746,3 +746,79 @@ pub(crate) async fn known_objects(
         total,
     ))
 }
+
+/// Reads what the books and the engine tell of one federate: whether the federation and the federate exist,
+/// its session and its exceptions.
+async fn federate_books(
+    state: &Arc<AdminState>,
+    args: &Args,
+) -> Result<(SessionBook, Vec<crate::service::ExceptionRecord>, u64, Stamp), ApiError> {
+    let name = args.federation();
+    let handle = args.federate()?;
+    let lookup = name.clone();
+    let (found, stamp) = read(state, move |rti, books| {
+        let joined = rti.inspect_federate(&lookup, handle).is_some();
+        (
+            exists(rti, &lookup),
+            joined,
+            books.of_federate(&lookup, handle.0),
+            books.exceptions(&lookup, handle.0),
+        )
+    })
+    .await?;
+    match found {
+        (false, ..) => Err(federation_not_found(&name)),
+        (true, true, Some(book), exceptions) => {
+            let (records, count) = exceptions.unwrap_or_default();
+            Ok((book, records, count, stamp))
+        }
+        _ => Err(federate_not_found(&name, handle)),
+    }
+}
+
+pub(crate) async fn performance(
+    State(state): State<Arc<AdminState>>,
+    args: Args,
+    RawQuery(query): RawQuery,
+) -> Result<Response, ApiError> {
+    Params::parse(query.as_deref())?.allow(&[])?;
+    let (book, _, exceptions, stamp) = federate_books(&state, &args).await?;
+    let info = state.sessions.session_info(book.session);
+    let queue_mean = state.performance.queue_mean_10s(book.session);
+    let data = json!({
+        "windows": state.performance.windows(book.session),
+        "queue": {
+            "callbacks_waiting": info.as_ref().map(|info| info.queue.callbacks_waiting),
+            "callbacks_awaiting_response": info.as_ref().map(|info| info.queue.callbacks_awaiting_response),
+        },
+        "totals": {
+            "calls": info.as_ref().map(|info| info.counters.calls),
+            "callbacks": info.as_ref().map(|info| info.counters.callbacks),
+            "exceptions": exceptions,
+        },
+        "status": super::performance::status(info.as_ref(), queue_mean),
+    });
+    Ok(envelope(stamp, data))
+}
+
+pub(crate) async fn exceptions(
+    State(state): State<Arc<AdminState>>,
+    args: Args,
+    RawQuery(query): RawQuery,
+) -> Result<Response, ApiError> {
+    Params::parse(query.as_deref())?.allow(&[])?;
+    let (_, records, _, stamp) = federate_books(&state, &args).await?;
+    let items = records
+        .iter()
+        .map(|record| {
+            json!({
+                "time": rfc3339(record.time),
+                "service": record.service,
+                "exception": record.exception,
+                "message": record.message,
+                "hint": super::exception_hint(&record.exception),
+            })
+        })
+        .collect();
+    Ok(all(stamp, items))
+}
