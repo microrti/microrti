@@ -120,10 +120,11 @@ fn the_books_follow_what_passes_through() {
         Event::Resigned {
             member: member("Chef"),
             by_rti: false,
+            by_admin: false,
             action: Some("unconditionally_divest_attributes"),
         },
         Event::Joined(member("Waiter")),
-        Event::Resigned { member: member("Waiter"), by_rti: true, action: None },
+        Event::Resigned { member: member("Waiter"), by_rti: true, by_admin: false, action: None },
         Event::Joined(member("Guest")),
         Event::FederateLost { member: member("Guest"), cause: None },
         Event::ConnectionLost,

@@ -19,6 +19,7 @@
 //! | `settings_view`, `environment`, `hints` | what some resources show |
 
 mod access;
+mod actions;
 mod api;
 mod digest;
 mod engine;

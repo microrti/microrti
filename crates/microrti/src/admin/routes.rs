@@ -20,7 +20,7 @@ use super::access::{Role, require};
 use super::api::{self, ApiError, Page, Params, cursor_after, envelope, enveloped, parse_cursor, plain_json};
 use super::events::{EventDraft, EventFilter, EventKind, Level};
 use super::stream::{self, Format, Limits};
-use super::{AdminState, engine, environment, openapi, sessions, trace};
+use super::{AdminState, actions, engine, environment, openapi, sessions, trace};
 use crate::session_ids::PublicSession;
 
 /// Longest grace period `POST /v1/server/shutdown` accepts.
@@ -70,6 +70,8 @@ pub(crate) enum Op {
     PutTrace,
     TraceStream,
     TrafficStream,
+    Resign,
+    Destroy,
     /// Declared, with its role, but not served by this version: what it needs.
     Later(&'static str),
 }
@@ -243,7 +245,7 @@ pub(crate) const ROUTES: &[Route] = &[
     route!(DELETE "/v1/sessions/{id}", A, Op::CloseSession, "closeSession", "sessions", "End a session as RTI_TIMEOUT_PURGE would; a joined federate is lost.", &[], None, Answer::Data("Closed")),
     route!(GET "/v1/federations", R, Op::Federations, "listFederations", "federations", "The federation executions.", &PAGE, None, Answer::List("FederationSummary")),
     route!(GET "/v1/federations/{federation}", R, Op::Federation, "getFederation", "federations", "One federation execution.", &[], None, Answer::Data("Federation")),
-    route!(DELETE "/v1/federations/{federation}", A, Op::Later(ENGINE), "destroyFederation", "federations", "Destroy Federation Execution (4.6); with force, resign every federate first.", &[query("force", "boolean", "Resign the joined federates first."), query("resign_action", "string", "The resign action, mandatory with force.")], None, Answer::Data("Destroyed")),
+    route!(DELETE "/v1/federations/{federation}", A, Op::Destroy, "destroyFederation", "federations", "Destroy Federation Execution (4.6); with force, resign every federate first.", &[query("force", "boolean", "Resign the joined federates first."), query("resign_action", "string", "The resign action, mandatory with force.")], None, Answer::Data("Destroyed")),
     route!(GET "/v1/federations/{federation}/fom", R, Op::Fom, "getFom", "federations", "The merged FDD, as JSON or as the XML of HLAcurrentFDD.", &[query("format", "string", "xml for the FDD document.")], None, Answer::DataOrXml("Fdd")),
     route!(GET "/v1/federations/{federation}/fom/modules", R, Op::FomModules, "listFomModules", "federations", "The FOM modules in merge order.", &[], None, Answer::List("FomModule")),
     route!(GET "/v1/federations/{federation}/fom/modules/{index}", R, Op::FomModule, "getFomModule", "federations", "One FOM module as received.", &[], None, Answer::Xml),
@@ -264,7 +266,7 @@ pub(crate) const ROUTES: &[Route] = &[
     route!(GET "/v1/federations/{federation}/federates/{federate}/trace", R, Op::GetTrace, "getTrace", "federates", "The trace configuration of the federate.", &[], None, Answer::Data("Trace")),
     route!(PUT "/v1/federations/{federation}/federates/{federate}/trace", A, Op::PutTrace, "setTrace", "federates", "Change the trace configuration of the federate.", &[], Some("Trace"), Answer::Data("Trace")),
     route!(GET "/v1/federations/{federation}/federates/{federate}/trace/stream", R, Op::TraceStream, "streamTrace", "federates", "The calls and callbacks of the federate, live.", &STREAM_ONLY, None, Answer::Stream("TraceRecord")),
-    route!(POST "/v1/federations/{federation}/federates/{federate}/resign", A, Op::Later(ENGINE), "resignFederate", "federates", "Resign Federation Execution (4.12) on behalf of the federate.", &[], Some("Resign"), Answer::Data("Resigned")),
+    route!(POST "/v1/federations/{federation}/federates/{federate}/resign", A, Op::Resign, "resignFederate", "federates", "Resign Federation Execution (4.12) on behalf of the federate.", &[], Some("Resign"), Answer::Data("Resigned")),
     route!(GET "/v1/openapi.json", R, Op::OpenApi, "getOpenApi", "server", "This document.", &[], None, Answer::Plain("OpenApi")),
 ];
 
@@ -332,6 +334,8 @@ fn method_router(route: &Route, filter: MethodFilter) -> MethodRouter<Arc<AdminS
         Op::PutTrace => on(filter, trace::put_trace),
         Op::TraceStream => on(filter, trace::trace_stream),
         Op::TrafficStream => on(filter, trace::traffic_stream),
+        Op::Resign => on(filter, actions::resign),
+        Op::Destroy => on(filter, actions::destroy),
         Op::Later(needs) => {
             let (method, path) = (route.method.clone(), route.path);
             on(filter, move || async move { later(&method, path, needs) })

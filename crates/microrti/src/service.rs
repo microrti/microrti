@@ -216,7 +216,9 @@ enum Event {
     Resigned {
         member: Membership,
         by_rti: bool,
-        /// The resign action the federate asked for; `None` when the RTI resigned it.
+        /// Resigned by the administrator through the administration API.
+        by_admin: bool,
+        /// The resign action the federate (or the administrator) asked for; `None` when the RTI resigned it.
         action: Option<&'static str>,
     },
     /// `cause`: why, when the RTI knows.
@@ -373,13 +375,13 @@ impl Event {
             .detail("federate_type", member.federate_type.clone())
             .detail("join_milliseconds", member.join_milliseconds)
             .member(member),
-            Event::Resigned { member, by_rti, action } => EventDraft::new(
+            Event::Resigned { member, by_rti, by_admin, action } => EventDraft::new(
                 EventKind::FederateResigned,
                 format!("federate {} resigned from {}", member.federate, member.federation),
             )
             .detail("resign_action", *action)
             .detail("by_rti", *by_rti)
-            .detail("by_admin", false)
+            .detail("by_admin", *by_admin)
             .member(member),
             Event::FederateLost { member, cause } => EventDraft::new(
                 EventKind::FederateLost,
@@ -682,6 +684,8 @@ struct Registry {
     by_public: BTreeMap<PublicSession, SessionId>,
     federations: BTreeSet<String>,
     federation_books: BTreeMap<String, FederationBook>,
+    /// The connections whose federate the administrator is resigning, with the resign action.
+    admin_resigns: BTreeMap<ConnId, &'static str>,
     /// Connections for which the engine waits for the outcome of a callback (MOM service reports).
     awaited: BTreeSet<ConnId>,
     sessions_opened: u64,
@@ -737,7 +741,7 @@ impl Registry {
                     }
                     Observed::Disconnect => {
                         if let Some(member) = entry.membership.take() {
-                            note(Event::Resigned { member, by_rti: true, action: None });
+                            note(Event::Resigned { member, by_rti: true, by_admin: false, action: None });
                         }
                         if std::mem::take(&mut entry.connected) {
                             note(Event::Disconnected);
@@ -755,7 +759,7 @@ impl Registry {
                     }
                     Observed::Resign(action) => {
                         if let Some(member) = entry.membership.take() {
-                            note(Event::Resigned { member, by_rti: false, action });
+                            note(Event::Resigned { member, by_rti: false, by_admin: false, action });
                         }
                     }
                     Observed::Save(label) => {
@@ -820,7 +824,11 @@ impl Registry {
                 Some(Callback::TimeAdvanceGrant(_)) => entry.grants += 1,
                 Some(Callback::FederateResigned(_)) => {
                     if let Some(member) = entry.membership.take() {
-                        events.push((origin, Event::Resigned { member, by_rti: true, action: None }));
+                        // Resigned by the administrator, with this action, or by the RTI on its own.
+                        let action = self.admin_resigns.remove(&entry.conn);
+                        let event =
+                            Event::Resigned { member, by_rti: true, by_admin: action.is_some(), action };
+                        events.push((origin, event));
                     }
                 }
                 Some(Callback::ConnectionLost(lost)) => {
@@ -961,6 +969,85 @@ impl EngineService {
                 Some(1)
             }
         }
+    }
+
+    /// Resign Federation Execution (4.12) on behalf of a federate, for the administrator; the callbacks
+    /// it produces leave as after a call, and the event says `by_admin`.
+    pub(crate) fn admin_resign(
+        &self,
+        federation: &str,
+        federate: u32,
+        action: microrti_engine::admin::ResignAction,
+    ) -> Result<(), microrti_engine::AdminError> {
+        let name = microrti_engine::admin::resign_action_name(action);
+        self.administer(federation, Some(federate), name, |rti| {
+            rti.admin_resign(federation, microrti_engine::handles::FederateHandle(federate), action)
+        })
+    }
+
+    /// Destroy Federation Execution (4.6) for the administrator, with `force` resigning every joined
+    /// federate first; the handles of the federates resigned.
+    pub(crate) fn admin_destroy(
+        &self,
+        federation: &str,
+        force: Option<microrti_engine::admin::ResignAction>,
+    ) -> Result<Vec<u32>, microrti_engine::AdminError> {
+        let name = force.map_or("no_action", microrti_engine::admin::resign_action_name);
+        let resigned = self.administer(federation, None, name, |rti| rti.admin_destroy(federation, force))?;
+        {
+            let mut registry = self.lock_registry();
+            registry.federations.remove(federation);
+            registry.federation_books.remove(federation);
+        }
+        if let Some(taps) = &self.taps {
+            taps.federation_gone(federation);
+        }
+        info!(%federation, "federation execution destroyed by the administrator");
+        Ok(resigned.into_iter().map(|handle| handle.0).collect())
+    }
+
+    /// Runs an action of the administrator on the engine, the federates it may resign marked (those of
+    /// `federation`, or the one with handle `federate`), then delivers and books what it produced.
+    fn administer<T>(
+        &self,
+        federation: &str,
+        federate: Option<u32>,
+        action: &'static str,
+        run: impl FnOnce(&mut Rti) -> T,
+    ) -> T {
+        let mut events = Vec::new();
+        let outcome = {
+            let mut rti = self.lock_rti();
+            let marked: Vec<ConnId> = {
+                let mut registry = self.lock_registry();
+                let conns: Vec<ConnId> = registry
+                    .sessions
+                    .values()
+                    .filter(|entry| {
+                        entry.membership.as_ref().is_some_and(|member| {
+                            member.federation == federation
+                                && federate.is_none_or(|handle| member.handle == Some(handle))
+                        })
+                    })
+                    .map(|entry| entry.conn)
+                    .collect();
+                for conn in &conns {
+                    registry.admin_resigns.insert(*conn, action);
+                }
+                conns
+            };
+            let outcome = run(&mut rti);
+            let mut registry = self.lock_registry();
+            self.advance();
+            self.collect(&mut rti, &mut registry, &mut events);
+            // What the action did not resign is not marked any more.
+            for conn in marked {
+                registry.admin_resigns.remove(&conn);
+            }
+            outcome
+        };
+        self.finish(events);
+        outcome
     }
 
     /// The id the server shows for a session.
