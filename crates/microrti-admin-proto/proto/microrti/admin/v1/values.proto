@@ -27,7 +27,10 @@ message FederateRef {
   string name = 2;
 }
 
-// A floating-point number that is not finite: ProtoJSON cannot carry these in a `double` field.
+// A floating-point number that is not finite. ProtoJSON writes such a `double` as the string "NaN",
+// "Infinity" or "-Infinity", but pbjson 0.9, which writes the Rust types of this schema, writes `null`
+// instead (https://github.com/influxdata/pbjson/issues/106), which no reader takes back. Until it is fixed,
+// this schema never puts such a number in a `double` field: it has a field of this type of its own.
 enum NonFinite {
   non_finite_unspecified = 0;
   nan = 1;

@@ -134,7 +134,9 @@ Command-line overrides: `--admin-listen`, `--admin-token-file`, `--admin-reader-
 - **Exact numbers.** Integers of 64 bits are strings, so that a reader that holds numbers as doubles
   (JavaScript, exact up to 2^53) loses nothing; this covers handles, logical times, counters, sequence
   numbers and the revision. Floating-point numbers are numbers, written exactly; a value that is not finite
-  has a field of its own (`float_non_finite`: `nan`, `infinity`, `negative_infinity`).
+  has a field of its own (`float_non_finite`: `nan`, `infinity`, `negative_infinity`), because pbjson, the
+  ProtoJSON writer of the server, writes such a `double` as `null` instead of `"NaN"` or `"Infinity"`
+  ([influxdata/pbjson#106](https://github.com/influxdata/pbjson/issues/106)).
 - **Logical time.** The message `LogicalTime`: `{"integer": "10"}` for `HLAinteger64Time` (and its
   intervals), `{"float": 10.5}` for `HLAfloat64Time`. The field is absent for an undefined or infinite bound
   (for example GALT when no federate is regulating). The representation is given once per federation, as
