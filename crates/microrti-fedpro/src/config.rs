@@ -11,6 +11,7 @@ use microrti_core::{DEFAULT_PORT_TCP, DEFAULT_PORT_TLS, DEFAULT_PORT_WS, DEFAULT
 use crate::error::FedProError;
 use crate::frame::DEFAULT_MAX_MESSAGE_SIZE;
 use crate::history::DEFAULT_HISTORY_LIMIT;
+use crate::server::SessionId;
 
 /// Default of `RTI_TIMEOUT_HEART` (Table 31): silence after which the RTI declares a session inactive.
 pub const RTI_TIMEOUT_HEART: Duration = Duration::from_secs(180);
@@ -461,7 +462,44 @@ pub struct ServerConfig {
     /// A literal reading of 12.13.4.6 a) 8) makes such a request a bad message, but a widely used
     /// open-source federate library sends exactly that, and the number has no use on a new connection.
     pub lenient_resume_sequence_number: bool,
+    /// How the log of the server names a session (default: its session identifier).
+    pub session_labels: SessionLabels,
 }
+
+/// How the log of the server names a session. The session identifier is enough to resume a session
+/// (12.13.4.6); a server that shows its log to others may name sessions by an id of its own instead.
+/// Presentation only: two settings that differ only here compare equal.
+#[derive(Clone, Default)]
+pub struct SessionLabels(Option<std::sync::Arc<dyn Fn(SessionId) -> String + Send + Sync>>);
+
+impl SessionLabels {
+    /// Names each session by what `label` gives for it.
+    pub fn new(label: impl Fn(SessionId) -> String + Send + Sync + 'static) -> SessionLabels {
+        SessionLabels(Some(std::sync::Arc::new(label)))
+    }
+
+    /// The name of a session in the log.
+    pub fn label(&self, session: SessionId) -> String {
+        match &self.0 {
+            Some(label) => label(session),
+            None => session.to_string(),
+        }
+    }
+}
+
+impl fmt::Debug for SessionLabels {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(if self.0.is_some() { "SessionLabels(custom)" } else { "SessionLabels(identifier)" })
+    }
+}
+
+impl PartialEq for SessionLabels {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for SessionLabels {}
 
 impl ServerConfig {
     /// The default settings with the given listeners.
@@ -476,6 +514,7 @@ impl ServerConfig {
             max_message_size: DEFAULT_MAX_MESSAGE_SIZE,
             close_linger: Duration::from_secs(2),
             lenient_resume_sequence_number: true,
+            session_labels: SessionLabels::default(),
         }
     }
 

@@ -37,8 +37,14 @@
 //!   without holding the engine (`microrti_fom::FomUrlReader` with the feature `url-reader` of
 //!   `microrti-fom`) and hands the result to [`Rti::call_with_fom_urls`] ([`FomUrlContents`]). [`Rti::call`]
 //!   answers every URL as a module that cannot be opened.
+//! * [`inspect`]: a read-only, deterministic view of the engine for the administration interface of a
+//!   host (`Rti::inspect_*`, [`Rti::inspect_all`], the look-ups [`Rti::federate_of`] and the names of
+//!   the FDD); [`admin`]: the administration actions [`Rti::admin_resign`] (Resign Federation Execution
+//!   on behalf of a federate, 4.12) and [`Rti::admin_destroy`] (Destroy Federation Execution, 4.6, with
+//!   an optional forced resignation of the joined federates), with [`AdminError`].
 #![warn(missing_docs)]
 
+pub mod admin;
 pub mod auth;
 mod conn;
 pub mod convert;
@@ -46,6 +52,7 @@ mod coordination;
 mod dispatch;
 mod federation;
 pub mod handles;
+pub mod inspect;
 pub mod meta;
 mod mom;
 mod ownership;
@@ -54,6 +61,7 @@ mod rti;
 mod services;
 mod timemgmt;
 
+pub use admin::AdminError;
 pub use conn::ConnId;
 pub use coordination::{MemorySnapshotStore, SnapshotError, SnapshotStore};
 pub use meta::{ServiceGroup, ServiceMeta, ServiceRequest};

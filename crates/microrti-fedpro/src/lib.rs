@@ -14,6 +14,7 @@
 //! | [`client`] | the federate side: [`ClientSession`] with calls, callbacks, heartbeats and resume |
 //! | [`blocking`] | the federate side for callers that are not asynchronous |
 //! | [`server`] | the RTI side: [`Server`], the session registry and the [`RtiService`] trait |
+//! | [`stats`] | what the RTI side tells its operator: statistics and events of the sessions |
 //!
 //! # Federate side
 //!
@@ -65,6 +66,7 @@ pub mod history;
 mod link;
 pub mod seq;
 pub mod server;
+pub mod stats;
 pub mod transport;
 #[cfg(test)]
 mod wrap_tests;
@@ -74,7 +76,8 @@ pub use client::{
 };
 pub use config::{
     ClientConfig, Endpoint, FED_INT_HEART, FED_TIMEOUT_HEART, FED_TIMEOUT_RECONNECT, ListenerConfig,
-    RTI_TIMEOUT_HEART, RTI_TIMEOUT_PURGE, ServerConfig, ServerTls, TlsMode, TransportKind, TrustAnchors,
+    RTI_TIMEOUT_HEART, RTI_TIMEOUT_PURGE, ServerConfig, ServerTls, SessionLabels, TlsMode, TransportKind,
+    TrustAnchors,
 };
 pub use error::FedProError;
 pub use frame::{Frame, FrameError, Message, MessageType, NewSessionStatus, ResumeStatus};
@@ -82,5 +85,9 @@ pub use history::{HistoryBuffer, HistoryError};
 pub use seq::{SequenceCounter, SequenceNumber};
 pub use server::{
     CallOutcome, CallbackSender, CloseReason, LossCause, PendingResponse, RtiService, Server, ServerHandle,
-    SessionId,
+    SessionEnded, SessionId,
+};
+pub use stats::{
+    ConnectConfiguration, DurationTotals, InactiveCause, Refusal, SessionCounters, SessionEvent,
+    SessionEventKind, SessionInfo, SessionPeaks, SessionPhase, SessionQueue,
 };

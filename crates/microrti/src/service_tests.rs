@@ -48,6 +48,10 @@ fn protocol_session() -> (SessionId, CallbackSender) {
     opened
 }
 
+fn ids() -> SessionIds {
+    SessionIds::new().expect("random bytes")
+}
+
 fn join(federate: &str, federation: &str) -> Observed {
     observe(&Request::JoinFederationExecutionWithNameRequest(JoinFederationExecutionWithNameRequest {
         federate_name: federate.to_owned(),
@@ -65,6 +69,8 @@ fn member(federate: &str) -> Membership {
         federation: "Lunch".to_owned(),
         federate: federate.to_owned(),
         federate_type: "Cook".to_owned(),
+        handle: None,
+        join_milliseconds: None,
     }
 }
 
@@ -72,9 +78,7 @@ fn member(federate: &str) -> Membership {
 fn the_books_follow_what_passes_through() {
     let (session, callbacks) = protocol_session();
     let mut registry = Registry::default();
-    registry
-        .sessions
-        .insert(session, SessionEntry { conn: 7, callbacks, connected: false, membership: None });
+    registry.sessions.insert(session, SessionEntry::new(7, ids().public(session), callbacks));
     registry.by_conn.insert(7, session);
     let mut events = Vec::new();
     let connect = || observe(&Request::ConnectRequest(ConnectRequest {}));
@@ -113,11 +117,16 @@ fn the_books_follow_what_passes_through() {
     let expected = [
         Event::Connected,
         Event::Joined(member("Chef")),
-        Event::Resigned { member: member("Chef"), by_rti: false },
+        Event::Resigned {
+            member: member("Chef"),
+            by_rti: false,
+            by_admin: false,
+            action: Some("unconditionally_divest_attributes"),
+        },
         Event::Joined(member("Waiter")),
-        Event::Resigned { member: member("Waiter"), by_rti: true },
+        Event::Resigned { member: member("Waiter"), by_rti: true, by_admin: false, action: None },
         Event::Joined(member("Guest")),
-        Event::FederateLost(member("Guest")),
+        Event::FederateLost { member: member("Guest"), cause: None },
         Event::ConnectionLost,
         Event::Connected,
         Event::Disconnected,
@@ -148,7 +157,8 @@ fn federation_executions_are_tracked_by_name() {
     assert_eq!(registry.federations.iter().collect::<Vec<_>>(), ["Dinner", "Lunch"]);
     registry.apply(session, destroy("Lunch"), &mut events);
     assert_eq!(registry.federations.iter().collect::<Vec<_>>(), ["Dinner"]);
-    assert_eq!(events.last(), Some(&(session, Event::FederationDestroyed("Lunch".to_owned()))));
+    let last = events.last().map(|(origin, event)| (origin.session, event));
+    assert_eq!(last, Some((session, &Event::FederationDestroyed("Lunch".to_owned()))));
     assert_eq!(events.len(), 3);
 }
 
@@ -181,7 +191,7 @@ fn a_join_is_observed_with_the_name_and_the_type_it_gives() {
     });
     assert!(matches!(
         observe(&unnamed),
-        Observed::Join { federation, federate, federate_type }
+        Observed::Join { federation, federate, federate_type, handle: None, join_milliseconds: None }
             if federation == "Lunch" && federate.is_empty() && federate_type == "Cook"
     ));
     assert!(matches!(
@@ -217,8 +227,14 @@ fn an_abandoned_call_is_not_executed() {
     use microrti_proto::fom_module::FomModule as Form;
 
     let (session, callbacks) = protocol_session();
-    let service =
-        EngineService::start(Rti::new(microrti_engine::RtiConfig::default()), FomUrlReader::default());
+    let service = EngineService::start(
+        Rti::new(microrti_engine::RtiConfig::default()),
+        FomUrlReader::default(),
+        None,
+        Arc::new(ids()),
+        None,
+        None,
+    );
     service.session_opened(session, callbacks);
     let connected =
         service.call(session, CallRequest { call_request: Some(Request::ConnectRequest(ConnectRequest {})) });
@@ -228,11 +244,20 @@ fn an_abandoned_call_is_not_executed() {
     let read = || -> FomUrlContents { [(url, Ok(TINY.as_bytes().to_vec()))].into_iter().collect() };
     let pending = |request: CallRequest| {
         let conn = service.lock_registry().sessions[&session].conn;
-        let (observed, name) = match &request.call_request {
-            Some(alternative) => (observe(alternative), meta::meta_of(alternative).name),
+        let (observed, meta) = match &request.call_request {
+            Some(alternative) => (observe(alternative), meta::meta_of(alternative)),
             None => unreachable!("a request"),
         };
-        Call { session, conn, observed, service: name, request }
+        Call {
+            session,
+            conn,
+            observed,
+            service: meta.name,
+            method: meta.java_method,
+            request,
+            started: Instant::now(),
+            urls: Vec::new(),
+        }
     };
 
     let response = service.complete(pending(create("Lunch", by_url.clone())), read(), &AtomicBool::new(true));

@@ -1,6 +1,6 @@
 [package]
 name = "microrti-cli"
-description = "microrti-cli, an operator tool for any HLA 4 RTI that serves the Federate Protocol (IEEE 1516.1-2025): list federation executions and members, watch the traffic decoded with the FOM, send an interaction, ping."
+description = "microrti-cli, the administration and supervision tool of the MicroRTI server (HLA 4, IEEE 1516.1-2025), a client of its administration API: server, sessions, federations, federates, events, live traffic decoded, actions, for people and AI agents."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -24,9 +24,11 @@ anyhow.workspace = true
 clap.workspace = true
 ctrlc.workspace = true
 microrti-client.workspace = true
-# `fom`: the FOM-driven codec that decodes and encodes values by their FOM data type.
+# The schema of the administration API: the messages it reads as ProtoJSON, and the .proto files `describe`
+# prints.
+microrti-admin-proto.workspace = true
+# `fom`: the `Value` of the FOM-driven codec, whose text form shows the decoded values the server sends.
 microrti-encoding = { workspace = true, features = ["fom"] }
-microrti-fom.workspace = true
 serde_json.workspace = true
 # At most once a day, whether a newer release exists (see `src/update.rs`), with an HTTP client of its own.
 rustls.workspace = true
@@ -35,8 +37,10 @@ update-informer.workspace = true
 ureq.workspace = true
 
 [dev-dependencies]
-# The tests start a real RTI server.
+# The tests start a real RTI server (ping --fedpro).
 microrti.workspace = true
+# The certificate of the HTTPS test server of the administration API.
+rcgen.workspace = true
 
 [lints]
 workspace = true

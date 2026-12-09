@@ -187,7 +187,8 @@ impl Session {
         self.model
     }
 
-    /// The next callback, waiting for one for at most `wait`. A lost connection (4.4) is an error.
+    /// The next callback, waiting for one for at most `wait`. A lost connection (4.4) is an error, and so
+    /// is Federate Resigned (4.13): [`ResignedByRti`].
     pub fn next_callback(&self, wait: Duration) -> Result<Option<Callback>> {
         let mut next = self.callbacks.try_recv().ok();
         if next.is_none() {
@@ -203,7 +204,58 @@ impl Session {
             Some(Callback::ConnectionLost { fault_description }) => {
                 bail!("the connection to the RTI is lost: {fault_description}")
             }
+            Some(Callback::FederateResigned { reason_for_resign_description }) => {
+                Err(ResignedByRti { reason: reason_for_resign_description }.into())
+            }
             other => Ok(other),
+        }
+    }
+
+    /// Ends the work of a tool on this session: disconnects (4.3) and returns `outcome`.
+    ///
+    /// * After `Ok`, a failure to disconnect is the error.
+    /// * After the RTI resigned the federate (4.13), it is still connected: it disconnects, and the error
+    ///   says why it ended. A call the federate made before it took the callback fails with
+    ///   `FederateNotExecutionMember`; when the notice is waiting among the callbacks, the error is the
+    ///   notice.
+    /// * After another failure, the connection may be gone: the error is returned as it is.
+    pub fn end<T>(self, outcome: Result<T>) -> Result<T> {
+        match outcome {
+            Ok(value) => {
+                self.disconnect()?;
+                Ok(value)
+            }
+            Err(error) => {
+                let notice = if error.downcast_ref::<ResignedByRti>().is_some() {
+                    Ok(error)
+                } else if not_a_member(&error) {
+                    self.resign_notice().map(anyhow::Error::from).ok_or(error)
+                } else {
+                    Err(error)
+                };
+                match notice {
+                    Ok(resigned) => {
+                        // The federate leaves anyway; the reason it ends is what matters.
+                        let _ = self.disconnect();
+                        Err(resigned)
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+        }
+    }
+
+    /// The Federate Resigned notice among the callbacks not taken yet, if there is one. The other
+    /// callbacks are dropped: the federate is no longer joined.
+    fn resign_notice(&self) -> Option<ResignedByRti> {
+        let deadline = Instant::now() + RESIGN_NOTICE_WAIT;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.next_callback(left) {
+                Err(error) => return error.downcast::<ResignedByRti>().ok(),
+                Ok(_) if left.is_zero() => return None,
+                Ok(_) => {}
+            }
         }
     }
 
@@ -264,6 +316,40 @@ impl Session {
         self.rti.disconnect().context("Disconnect")
     }
 }
+
+/// How long [`Session::end`] waits for the notice of a resignation that a failed call revealed: the RTI
+/// sends the notice when it resigns the federate, before it answers any later call.
+const RESIGN_NOTICE_WAIT: Duration = Duration::from_millis(500);
+
+/// Whether a failure is the exception `FederateNotExecutionMember`.
+fn not_a_member(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<microrti_client::RtiError>()
+            .is_some_and(|error| error.kind == ExceptionKind::FederateNotExecutionMember)
+    })
+}
+
+/// The RTI resigned the federate of a [`Session`] with Federate Resigned (IEEE 1516.1-2025, 4.13): the
+/// MOM interaction `HLAresignFederationExecution` did it, or the administrator of the RTI. The federate is
+/// no longer joined but stays connected; [`Session::end`] disconnects it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResignedByRti {
+    /// The reason the RTI gave.
+    pub reason: String,
+}
+
+impl std::fmt::Display for ResignedByRti {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the RTI resigned this federate from its federation execution (Federate Resigned, 4.13)")?;
+        if !self.reason.is_empty() {
+            write!(f, ": {}", self.reason)?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for ResignedByRti {}
 
 /// The Federate Protocol links the tools of this process opened with [`ConnectOptions::connect`].
 static LINKS: Mutex<Vec<Weak<FedProLink>>> = Mutex::new(Vec::new());

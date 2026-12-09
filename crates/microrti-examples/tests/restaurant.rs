@@ -5,8 +5,8 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use common::{Process, RESTAURANT, RtiProcess, TestRti, WAIT, run};
-use microrti::TransportKind;
+use common::{Process, RESTAURANT, RtiProcess, TestRti, WAIT, cli, run};
+use microrti::{AdminListen, TransportKind};
 use microrti_examples::restaurant::{FlavorType, round_state};
 
 /// The number of rounds the demo reports.
@@ -146,6 +146,70 @@ fn a_waiter_and_a_guest_in_two_processes_show_decoded_values() {
     assert!(!text.contains("0x"), "a value was not decoded:\n{text}");
     let end = rti.wait_until("the guest destroyed the federation execution", |status| status.sessions == 0);
     assert_eq!((end.federates, end.federations.len()), (0, 0), "{end:?}");
+}
+
+#[test]
+fn a_waiter_resigned_by_the_rti_says_why_and_disconnects() {
+    // The RTI tells a federate it resigned on its behalf with Federate Resigned (4.13): here the
+    // administrator does it, through the administration API.
+    let rti = TestRti::with(|settings| settings.admin.listen = Some(AdminListen::loopback()));
+    let (tcp, admin) = (rti.address(TransportKind::Tcp), rti.admin_endpoint());
+    let told = "restaurant: the RTI resigned this federate from its federation execution (Federate Resigned, \
+                4.13): resigned by the administrator of the RTI";
+    for (model, federation) in [("evoked", "Evoked"), ("immediate", "Immediate")] {
+        let mut guest = Process::spawn(
+            RESTAURANT,
+            &["guest", "--rti", &tcp, "--federation", federation, "--callback-model", model, "--verbose"],
+        );
+        guest.expect_line("the guest subscribing", |line| line.ends_with("and subscribed"));
+        let mut waiter = Process::spawn(
+            RESTAURANT,
+            &[
+                "waiter",
+                "--rti",
+                &tcp,
+                "--federation",
+                federation,
+                "--callback-model",
+                model,
+                "--period-ms",
+                "20",
+                "--verbose",
+            ],
+        );
+        waiter.expect_line("a first round", |line| line.starts_with("[Waiter] round 1:"));
+        let resign = [
+            "--rti",
+            &admin,
+            "federate",
+            "resign",
+            federation,
+            "Waiter",
+            "--by-name",
+            "--resign-action",
+            "delete_objects",
+            "--yes",
+        ];
+        run(cli(), &resign).success();
+        assert!(waiter.exits_within(WAIT), "the waiter goes on after it was resigned ({model})");
+        let waiter = waiter.finish();
+        assert_eq!(waiter.code(), Some(1), "{model}: {}", waiter.stderr);
+        assert_eq!(waiter.stderr.trim(), told, "{model}");
+        assert!(!waiter.has_line(|line| line.starts_with("[Waiter] left")), "it did not resign itself");
+
+        // The guest, which only takes callbacks, too.
+        let resign_guest: Vec<&str> =
+            resign.iter().map(|argument| if *argument == "Waiter" { "Guest" } else { argument }).collect();
+        run(cli(), &resign_guest).success();
+        assert!(guest.exits_within(WAIT), "the guest goes on after it was resigned ({model})");
+        let guest = guest.finish();
+        assert_eq!((guest.code(), guest.stderr.trim()), (Some(1), told), "{model}");
+        assert!(!guest.has_line(|line| line.starts_with("[Guest] left")), "it did not resign itself");
+
+        // Both disconnected (4.3): their sessions ended, and none was lost.
+        let end = rti.wait_until("the federates disconnected", |status| status.sessions == 0);
+        assert_eq!((end.sessions_lost, end.federates), (0, 0), "{model}: {end:?}");
+    }
 }
 
 #[test]

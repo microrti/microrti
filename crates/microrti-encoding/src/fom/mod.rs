@@ -44,6 +44,12 @@
 //! | `HLAvariantRecord`, `HLAextendableVariantRecord` | `Variant` |
 //! | user-defined encodings, unsupported or missing definitions | `Raw` |
 //!
+//! A `Value` keeps no width: `Integer(7)` may come from an `HLAinteger16BE` or an
+//! `HLAunsignedInteger64BE`. [`FomCodec::resolved`], [`FomCodec::resolved_attribute`] and
+//! [`FomCodec::resolved_parameter`] give the data type as the codec resolved it ([`ResolvedType`]); its
+//! [`Shape`] gives the size and sign of an integer, and leads to the elements, fields and alternatives of
+//! constructed data types.
+//!
 //! Basic representations that are not predefined are classified by their size, their endianness (big
 //! when absent) and the words of their interpretation: an integer up to 64 bits (a float for 32 and 64
 //! bits), the octets as they travel (`Bytes`) above. A size that is no multiple of 8 bits takes the next
@@ -97,10 +103,12 @@ mod codec;
 mod decode;
 mod encode;
 mod error;
+mod resolved;
 mod serde_impl;
 mod types;
 mod value;
 
 pub use codec::FomCodec;
 pub use error::{CodecError, Failure, Reason};
+pub use resolved::{ResolvedType, Shape};
 pub use value::{Enumerator, Value, VariantValue};

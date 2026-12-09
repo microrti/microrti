@@ -21,25 +21,41 @@ doc = false
 include = ["microrti.example.toml", "NOTICE"]
 
 [dependencies]
+# The HTTP administration API (`src/admin`): routing, HTTP/1.1 connections, the `Service` trait.
+axum.workspace = true
 clap.workspace = true
+futures-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
 # The `log` records of rustls go to the log of the binary at `debug` (`src/main.rs`).
 log.workspace = true
+# The values of the traces, the traffic and the last values, decoded with the FOM of their federation.
+microrti-encoding = { workspace = true, features = ["fom"] }
 microrti-engine.workspace = true
 microrti-fedpro.workspace = true
 # The reader of the FOM modules and MIMs that federates name by URL.
 microrti-fom = { workspace = true, features = ["url-reader"] }
+microrti-admin-proto.workspace = true
 microrti-proto.workspace = true
 rcgen.workspace = true
 ring.workspace = true
 rustls-pemfile.workspace = true
+# HTTPS of the administration API, with the certificate of the tls and wss listeners.
+rustls.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-rustls.workspace = true
 toml.workspace = true
+tower.workspace = true
 tracing.workspace = true
 tracing-appender.workspace = true
 tracing-log.workspace = true
 tracing-subscriber.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
 
 [dev-dependencies]
 # Damaged save files get their checksum computed again, as a deliberate edit would (snapshot format 8).
@@ -47,8 +63,8 @@ crc32fast.workspace = true
 # The end-to-end tests run real federates, over the network and embedded.
 microrti-client = { workspace = true, features = ["embedded"] }
 microrti-core.workspace = true
-# The HTTPS server that serves FOM modules to the tests of modules named by URL.
-rustls.workspace = true
+# The HTTP client of the tests of the administration API (already the HTTP client of microrti-fom).
+ureq.workspace = true
 
 [lints]
 workspace = true

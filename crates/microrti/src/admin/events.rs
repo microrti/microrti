@@ -1,0 +1,716 @@
+//! The event log of the server (docs/ADMIN-API.md, 3.2): what happened, numbered, kept in a bounded ring in
+//! memory, offered live to the streams, and written as JSON lines to files with rotation when the RID
+//! names a directory.
+//!
+//! Recording never waits: the ring and the live feed take a short lock, and the file is written by a thread
+//! of its own behind a bounded queue (a line that does not fit is counted and reported, never waited for).
+
+use std::collections::VecDeque;
+use std::fs::{self, File};
+use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
+use std::time::SystemTime;
+
+use microrti_admin_proto::v1;
+use serde::Serialize;
+use serde_json::{Map, Value};
+use tokio::sync::broadcast;
+use tracing::warn;
+
+use super::api::{compact_utc, rfc3339};
+use super::stream::{StreamRecord, Subscription};
+
+/// Records a live stream may fall behind before it loses some.
+pub(crate) const LIVE_BUFFER: usize = 1024;
+
+/// Lines waiting for the event file before new ones are dropped.
+const FILE_QUEUE: usize = 4096;
+
+/// How serious an event is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Level {
+    Info,
+    Warn,
+    Error,
+}
+
+impl Level {
+    pub(crate) fn parse(text: &str) -> Option<Level> {
+        match text {
+            "info" => Some(Level::Info),
+            "warn" => Some(Level::Warn),
+            "error" => Some(Level::Error),
+            _ => None,
+        }
+    }
+}
+
+/// The kinds of event of the contract, with their level.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum EventKind {
+    ServerStarted,
+    ServerStopping,
+    SessionOpened,
+    SessionClosed,
+    SessionInactive,
+    SessionResumed,
+    SessionLost,
+    ConnectRefused,
+    TlsHandshakeFailed,
+    ProtocolError,
+    FederationCreated,
+    FederationDestroyed,
+    FederateJoined,
+    FederateResigned,
+    FederateLost,
+    FomUrlRead,
+    FomUrlFailed,
+    SaveRequested,
+    SaveCompleted,
+    SaveFailed,
+    RestoreRequested,
+    RestoreCompleted,
+    RestoreFailed,
+    ServiceException,
+    DiagnosticReport,
+    LogFilterChanged,
+    AdminAction,
+}
+
+impl EventKind {
+    /// Every kind, for the filters and the documentation.
+    pub(crate) const ALL: [EventKind; 27] = [
+        EventKind::ServerStarted,
+        EventKind::ServerStopping,
+        EventKind::SessionOpened,
+        EventKind::SessionClosed,
+        EventKind::SessionInactive,
+        EventKind::SessionResumed,
+        EventKind::SessionLost,
+        EventKind::ConnectRefused,
+        EventKind::TlsHandshakeFailed,
+        EventKind::ProtocolError,
+        EventKind::FederationCreated,
+        EventKind::FederationDestroyed,
+        EventKind::FederateJoined,
+        EventKind::FederateResigned,
+        EventKind::FederateLost,
+        EventKind::FomUrlRead,
+        EventKind::FomUrlFailed,
+        EventKind::SaveRequested,
+        EventKind::SaveCompleted,
+        EventKind::SaveFailed,
+        EventKind::RestoreRequested,
+        EventKind::RestoreCompleted,
+        EventKind::RestoreFailed,
+        EventKind::ServiceException,
+        EventKind::DiagnosticReport,
+        EventKind::LogFilterChanged,
+        EventKind::AdminAction,
+    ];
+
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            EventKind::ServerStarted => "server_started",
+            EventKind::ServerStopping => "server_stopping",
+            EventKind::SessionOpened => "session_opened",
+            EventKind::SessionClosed => "session_closed",
+            EventKind::SessionInactive => "session_inactive",
+            EventKind::SessionResumed => "session_resumed",
+            EventKind::SessionLost => "session_lost",
+            EventKind::ConnectRefused => "connect_refused",
+            EventKind::TlsHandshakeFailed => "tls_handshake_failed",
+            EventKind::ProtocolError => "protocol_error",
+            EventKind::FederationCreated => "federation_created",
+            EventKind::FederationDestroyed => "federation_destroyed",
+            EventKind::FederateJoined => "federate_joined",
+            EventKind::FederateResigned => "federate_resigned",
+            EventKind::FederateLost => "federate_lost",
+            EventKind::FomUrlRead => "fom_url_read",
+            EventKind::FomUrlFailed => "fom_url_failed",
+            EventKind::SaveRequested => "save_requested",
+            EventKind::SaveCompleted => "save_completed",
+            EventKind::SaveFailed => "save_failed",
+            EventKind::RestoreRequested => "restore_requested",
+            EventKind::RestoreCompleted => "restore_completed",
+            EventKind::RestoreFailed => "restore_failed",
+            EventKind::ServiceException => "service_exception",
+            EventKind::DiagnosticReport => "diagnostic_report",
+            EventKind::LogFilterChanged => "log_filter_changed",
+            EventKind::AdminAction => "admin_action",
+        }
+    }
+
+    /// The level of the contract: warnings for what went wrong, information otherwise.
+    pub(crate) const fn level(self) -> Level {
+        match self {
+            EventKind::SessionInactive
+            | EventKind::SessionLost
+            | EventKind::ConnectRefused
+            | EventKind::TlsHandshakeFailed
+            | EventKind::ProtocolError
+            | EventKind::FederateLost
+            | EventKind::FomUrlFailed
+            | EventKind::SaveFailed
+            | EventKind::RestoreFailed
+            | EventKind::ServiceException => Level::Warn,
+            _ => Level::Info,
+        }
+    }
+
+    pub(crate) fn parse(text: &str) -> Option<EventKind> {
+        EventKind::ALL.into_iter().find(|kind| kind.as_str() == text)
+    }
+}
+
+/// A federate as an event names it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FederateRef {
+    /// The handle the engine gave it; `None` only when the response of the join could not tell.
+    pub(crate) handle: Option<u32>,
+    pub(crate) name: String,
+}
+
+/// An event before it is numbered.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct EventDraft {
+    pub(crate) kind: EventKind,
+    pub(crate) message: String,
+    pub(crate) host: Option<String>,
+    /// The session id in the form of the API: 16 lowercase hexadecimal digits.
+    pub(crate) session: Option<String>,
+    pub(crate) federation: Option<String>,
+    pub(crate) federate: Option<FederateRef>,
+    pub(crate) details: Map<String, Value>,
+    pub(crate) hint: Option<String>,
+}
+
+impl EventDraft {
+    pub(crate) fn new(kind: EventKind, message: impl Into<String>) -> EventDraft {
+        EventDraft {
+            kind,
+            message: message.into(),
+            host: None,
+            session: None,
+            federation: None,
+            federate: None,
+            details: Map::new(),
+            hint: None,
+        }
+    }
+
+    pub(crate) fn detail(mut self, name: &str, value: impl Into<Value>) -> EventDraft {
+        self.details.insert(name.to_owned(), value.into());
+        self
+    }
+}
+
+/// An event of the log.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct EventRecord {
+    pub(crate) seq: u64,
+    pub(crate) time: SystemTime,
+    pub(crate) level: Level,
+    pub(crate) draft: EventDraft,
+    /// The details as the schema declares them for the kind, read once from `draft.details`.
+    pub(crate) details: v1::EventDetails,
+}
+
+impl EventRecord {
+    /// The event as the API shows it: the message `Event`.
+    pub(crate) fn message(&self) -> v1::Event {
+        let draft = &self.draft;
+        let level = match self.level {
+            Level::Info => v1::event::Level::Info,
+            Level::Warn => v1::event::Level::Warn,
+            Level::Error => v1::event::Level::Error,
+        };
+        v1::Event {
+            seq: self.seq,
+            time: rfc3339(self.time),
+            level: level.into(),
+            kind: v1::event::Kind::from_str_name(draft.kind.as_str()).map_or(0, Into::into),
+            message: draft.message.clone(),
+            host: draft.host.clone(),
+            session: draft.session.clone(),
+            federation: draft.federation.clone(),
+            federate: draft
+                .federate
+                .as_ref()
+                .map(|federate| v1::EventFederate { handle: federate.handle, name: federate.name.clone() }),
+            details: Some(self.details.clone()),
+            hint: draft.hint.clone(),
+        }
+    }
+}
+
+impl Serialize for EventRecord {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.message().serialize(serializer)
+    }
+}
+
+/// The details of an event as the message of its kind. The emitters write them as a map whose keys are
+/// the fields of that message; a key or a value the message does not take is a bug of the server, caught
+/// by the tests (debug builds stop on it) and, in a release build, logged and left out.
+pub(crate) fn typed_details(kind: EventKind, details: &Map<String, Value>) -> v1::EventDetails {
+    use v1::event_details::Details as D;
+    fn read<T: serde::de::DeserializeOwned + Default>(kind: EventKind, details: &Map<String, Value>) -> T {
+        match serde_json::from_value(Value::Object(details.clone())) {
+            Ok(message) => message,
+            Err(error) => {
+                debug_assert!(false, "the details of {} do not fit the schema: {error}", kind.as_str());
+                warn!(kind = kind.as_str(), %error, "event details that do not fit the schema are left out");
+                T::default()
+            }
+        }
+    }
+    let details = match kind {
+        EventKind::ServerStarted => D::ServerStarted(read(kind, details)),
+        EventKind::ServerStopping => D::ServerStopping(read(kind, details)),
+        EventKind::SessionOpened => D::SessionOpened(read(kind, details)),
+        EventKind::SessionClosed => D::SessionClosed(read(kind, details)),
+        EventKind::SessionInactive => D::SessionInactive(read(kind, details)),
+        EventKind::SessionResumed => D::SessionResumed(read(kind, details)),
+        EventKind::SessionLost => D::SessionLost(read(kind, details)),
+        EventKind::ConnectRefused => D::ConnectRefused(read(kind, details)),
+        EventKind::TlsHandshakeFailed => D::TlsHandshakeFailed(read(kind, details)),
+        EventKind::ProtocolError => D::ProtocolError(read(kind, details)),
+        EventKind::FederationCreated => D::FederationCreated(read(kind, details)),
+        EventKind::FederationDestroyed => D::FederationDestroyed(read(kind, details)),
+        EventKind::FederateJoined => D::FederateJoined(read(kind, details)),
+        EventKind::FederateResigned => D::FederateResigned(read(kind, details)),
+        EventKind::FederateLost => D::FederateLost(read(kind, details)),
+        EventKind::FomUrlRead => D::FomUrlRead(read(kind, details)),
+        EventKind::FomUrlFailed => D::FomUrlFailed(read(kind, details)),
+        EventKind::SaveRequested => D::SaveRequested(read(kind, details)),
+        EventKind::SaveCompleted => D::SaveCompleted(read(kind, details)),
+        EventKind::SaveFailed => D::SaveFailed(read(kind, details)),
+        EventKind::RestoreRequested => D::RestoreRequested(read(kind, details)),
+        EventKind::RestoreCompleted => D::RestoreCompleted(read(kind, details)),
+        EventKind::RestoreFailed => D::RestoreFailed(read(kind, details)),
+        EventKind::ServiceException => D::ServiceException(read(kind, details)),
+        EventKind::DiagnosticReport => D::DiagnosticReport(read(kind, details)),
+        EventKind::LogFilterChanged => D::LogFilterChanged(read(kind, details)),
+        EventKind::AdminAction => D::AdminAction(read(kind, details)),
+    };
+    v1::EventDetails { details: Some(details) }
+}
+
+impl StreamRecord for EventRecord {
+    fn seq(&self) -> u64 {
+        self.seq
+    }
+
+    fn kind(&self) -> &str {
+        self.draft.kind.as_str()
+    }
+}
+
+/// What `GET /v1/events` and its stream may select.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct EventFilter {
+    pub(crate) since: Option<u64>,
+    pub(crate) level: Option<Level>,
+    pub(crate) kinds: Vec<EventKind>,
+    pub(crate) federation: Option<String>,
+    pub(crate) federate: Option<u32>,
+    pub(crate) session: Option<String>,
+    pub(crate) host: Option<String>,
+}
+
+impl EventFilter {
+    pub(crate) fn matches(&self, record: &EventRecord) -> bool {
+        let draft = &record.draft;
+        self.since.is_none_or(|since| record.seq > since)
+            && self.level.is_none_or(|level| record.level >= level)
+            && (self.kinds.is_empty() || self.kinds.contains(&draft.kind))
+            && self.federation.as_ref().is_none_or(|name| draft.federation.as_ref() == Some(name))
+            && self
+                .federate
+                .is_none_or(|handle| draft.federate.as_ref().and_then(|f| f.handle) == Some(handle))
+            && self.session.as_ref().is_none_or(|session| draft.session.as_ref() == Some(session))
+            && self.host.as_ref().is_none_or(|host| draft.host.as_ref() == Some(host))
+    }
+}
+
+struct Ring {
+    records: VecDeque<Arc<EventRecord>>,
+    capacity: usize,
+    next_seq: u64,
+}
+
+/// The event log of one server.
+pub(crate) struct EventLog {
+    ring: Mutex<Ring>,
+    live: broadcast::Sender<Arc<EventRecord>>,
+    file: Mutex<Option<FileSink<EventRecord>>>,
+}
+
+impl EventLog {
+    /// A log that keeps `capacity` events in memory, and writes them to `files` when given.
+    pub(crate) fn new(capacity: usize, files: Option<FileSink<EventRecord>>) -> EventLog {
+        let (live, _) = broadcast::channel(LIVE_BUFFER);
+        EventLog {
+            ring: Mutex::new(Ring { records: VecDeque::new(), capacity, next_seq: 1 }),
+            live,
+            file: Mutex::new(files),
+        }
+    }
+
+    fn lock_ring(&self) -> MutexGuard<'_, Ring> {
+        self.ring.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Numbers an event, keeps it, hands it to the live streams and to the file. Returns its number.
+    pub(crate) fn record(&self, draft: EventDraft) -> u64 {
+        let record = {
+            let mut ring = self.lock_ring();
+            let seq = ring.next_seq;
+            ring.next_seq += 1;
+            let details = typed_details(draft.kind, &draft.details);
+            let record = Arc::new(EventRecord {
+                seq,
+                time: SystemTime::now(),
+                level: draft.kind.level(),
+                draft,
+                details,
+            });
+            if ring.capacity > 0 {
+                if ring.records.len() == ring.capacity {
+                    ring.records.pop_front();
+                }
+                ring.records.push_back(Arc::clone(&record));
+            }
+            // Under the lock: a subscription taken under it neither misses nor repeats a record.
+            let _ = self.live.send(Arc::clone(&record));
+            record
+        };
+        if let Some(file) = self.file.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
+            file.write(Arc::clone(&record));
+        }
+        record.seq
+    }
+
+    /// One event, while it is still kept.
+    pub(crate) fn get(&self, seq: u64) -> Option<Arc<EventRecord>> {
+        let ring = self.lock_ring();
+        let first = ring.records.front()?.seq;
+        let index = usize::try_from(seq.checked_sub(first)?).ok()?;
+        ring.records.get(index).cloned()
+    }
+
+    /// Every event kept, oldest first: a copy taken under the lock, to filter without it.
+    pub(crate) fn kept(&self) -> Vec<Arc<EventRecord>> {
+        self.lock_ring().records.iter().cloned().collect()
+    }
+
+    /// The number the next event will have.
+    #[cfg(test)]
+    pub(crate) fn next_seq(&self) -> u64 {
+        self.lock_ring().next_seq
+    }
+
+    /// A live subscription: the kept events after `since` first (and how many after it are no longer
+    /// kept), then every new one.
+    pub(crate) fn subscribe(&self, since: Option<u64>) -> Subscription<EventRecord> {
+        let ring = self.lock_ring();
+        let live = self.live.subscribe();
+        let Some(since) = since else { return Subscription::new(VecDeque::new(), 0, live) };
+        let backlog: VecDeque<Arc<EventRecord>> =
+            ring.records.iter().filter(|record| record.seq > since).cloned().collect();
+        let first_kept = backlog.front().map_or(ring.next_seq, |record| record.seq);
+        let missed = first_kept.saturating_sub(since.saturating_add(1));
+        Subscription::new(backlog, missed, live)
+    }
+
+    /// Writes what the file has waiting, then closes it. Later events stay in memory only.
+    pub(crate) fn close_file(&self) {
+        let file = self.file.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(file) = file {
+            file.close();
+        }
+    }
+}
+
+/// Files of JSON lines with rotation, `<family><start time>-<n>.jsonl` in a directory, written by a thread
+/// of its own behind a bounded queue: the event files (`events-`) and the trace files of a federate.
+pub(crate) struct FileSink<T> {
+    queue: SyncSender<Arc<T>>,
+    dropped: Arc<AtomicU64>,
+    writer: JoinHandle<()>,
+}
+
+impl FileSink<EventRecord> {
+    /// The event files: `events-<start time>-<n>.jsonl`.
+    pub(crate) fn start(
+        directory: &Path,
+        started: SystemTime,
+        max_file_bytes: u64,
+        files_to_keep: usize,
+    ) -> Result<FileSink<EventRecord>, String> {
+        FileSink::start_family(directory, "events-", started, max_file_bytes, files_to_keep)
+    }
+}
+
+impl<T: Serialize + Send + Sync + 'static> FileSink<T> {
+    /// Creates the directory when it is missing and starts the writer. A file is closed and the next one
+    /// started beyond `max_file_bytes`; only the `files_to_keep` newest files of the family are kept.
+    pub(crate) fn start_family(
+        directory: &Path,
+        family: &str,
+        started: SystemTime,
+        max_file_bytes: u64,
+        files_to_keep: usize,
+    ) -> Result<FileSink<T>, String> {
+        fs::create_dir_all(directory)
+            .map_err(|error| format!("cannot create {}: {error}", directory.display()))?;
+        let mut writer = Rotation {
+            directory: directory.to_owned(),
+            family: family.to_owned(),
+            prefix: format!("{family}{}-", compact_utc(started)),
+            max_file_bytes,
+            files_to_keep: files_to_keep.max(1),
+            index: 0,
+            current: None,
+            written: 0,
+            failed: false,
+        };
+        writer.open_next().map_err(|error| format!("cannot write in {}: {error}", directory.display()))?;
+        let (queue, lines) = mpsc::sync_channel::<Arc<T>>(FILE_QUEUE);
+        let dropped = Arc::new(AtomicU64::new(0));
+        let counted = Arc::clone(&dropped);
+        let writer = std::thread::Builder::new()
+            .name("microrti-files".to_owned())
+            .spawn(move || writer.run(&lines, &counted))
+            .map_err(|error| format!("cannot start the writer of the files: {error}"))?;
+        Ok(FileSink { queue, dropped, writer })
+    }
+
+    pub(crate) fn write(&self, record: Arc<T>) {
+        match self.queue.try_send(record) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(TrySendError::Disconnected(_)) => {}
+        }
+    }
+
+    pub(crate) fn close(self) {
+        drop(self.queue);
+        let _ = self.writer.join();
+    }
+}
+
+struct Rotation {
+    directory: PathBuf,
+    /// What every file of the family starts with, `events-` for example.
+    family: String,
+    prefix: String,
+    max_file_bytes: u64,
+    files_to_keep: usize,
+    index: u64,
+    current: Option<BufWriter<File>>,
+    written: u64,
+    /// A write failed: said once in the log.
+    failed: bool,
+}
+
+impl Rotation {
+    fn run<T: Serialize>(&mut self, lines: &Receiver<Arc<T>>, dropped: &AtomicU64) {
+        let mut reported = 0;
+        while let Ok(record) = lines.recv() {
+            self.write(record.as_ref());
+            // What else is waiting, then one flush.
+            while let Ok(record) = lines.try_recv() {
+                self.write(record.as_ref());
+            }
+            let lost = dropped.load(Ordering::Relaxed);
+            if lost > reported {
+                warn!(lost, family = %self.family, "lines were not written to the files: the disk was too slow");
+                reported = lost;
+            }
+            self.flush();
+        }
+        self.flush();
+    }
+
+    fn write<T: Serialize>(&mut self, record: &T) {
+        let Ok(mut line) = serde_json::to_vec(record) else { return };
+        line.push(b'\n');
+        if self.written > 0 && self.written + line.len() as u64 > self.max_file_bytes {
+            self.flush();
+            if let Err(error) = self.open_next() {
+                self.fail(&error);
+            }
+        }
+        if let Some(file) = &mut self.current {
+            match file.write_all(&line) {
+                Ok(()) => self.written += line.len() as u64,
+                Err(error) => self.fail(&error),
+            }
+        }
+    }
+
+    fn flush(&mut self) {
+        if let Some(file) = &mut self.current
+            && let Err(error) = file.flush()
+        {
+            self.fail(&error);
+        }
+    }
+
+    fn fail(&mut self, error: &std::io::Error) {
+        if !self.failed {
+            self.failed = true;
+            warn!(directory = %self.directory.display(), family = %self.family, %error, "cannot write the files");
+        }
+    }
+
+    /// Starts the next file and deletes the oldest beyond the number to keep.
+    fn open_next(&mut self) -> std::io::Result<()> {
+        self.index += 1;
+        let path = self.directory.join(format!("{}{}.jsonl", self.prefix, self.index));
+        self.current = Some(BufWriter::new(File::create(path)?));
+        self.written = 0;
+        self.prune();
+        Ok(())
+    }
+
+    /// The event files of the directory, oldest first: by start time, then by number.
+    fn prune(&self) {
+        let Ok(entries) = fs::read_dir(&self.directory) else { return };
+        let mut files: Vec<(String, u64, PathBuf)> = entries
+            .filter_map(Result::ok)
+            .filter_map(|entry| {
+                let name = entry.file_name().into_string().ok()?;
+                let stem = name.strip_prefix(self.family.as_str())?.strip_suffix(".jsonl")?;
+                let (start, number) = stem.rsplit_once('-')?;
+                Some((start.to_owned(), number.parse().ok()?, entry.path()))
+            })
+            .collect();
+        files.sort();
+        let excess = files.len().saturating_sub(self.files_to_keep);
+        for (_, _, path) in files.into_iter().take(excess) {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicU32;
+
+    use super::*;
+
+    fn draft(kind: EventKind, federation: Option<&str>) -> EventDraft {
+        let mut draft = EventDraft::new(kind, format!("{} happened", kind.as_str()));
+        draft.federation = federation.map(str::to_owned);
+        draft
+    }
+
+    #[test]
+    fn events_are_numbered_kept_and_selected() {
+        let log = EventLog::new(3, None);
+        for index in 0..5 {
+            let kind = if index % 2 == 0 { EventKind::FederateJoined } else { EventKind::FederateLost };
+            log.record(draft(kind, Some(if index < 3 { "Lunch" } else { "Dinner" })));
+        }
+        assert_eq!(log.next_seq(), 6);
+        assert!(log.get(2).is_none(), "beyond the capacity");
+        assert_eq!(log.get(3).unwrap().seq, 3);
+        assert!(log.get(6).is_none());
+        let select = |filter: &EventFilter| -> Vec<u64> {
+            log.kept().iter().filter(|record| filter.matches(record)).map(|record| record.seq).collect()
+        };
+        assert_eq!(select(&EventFilter::default()), [3, 4, 5]);
+        let warnings = EventFilter { level: Some(Level::Warn), ..EventFilter::default() };
+        assert_eq!(select(&warnings), [4]);
+        let dinner =
+            EventFilter { federation: Some("Dinner".to_owned()), since: Some(3), ..EventFilter::default() };
+        assert_eq!(select(&dinner), [4, 5]);
+        let lost = EventFilter { kinds: vec![EventKind::FederateLost], ..EventFilter::default() };
+        assert_eq!(select(&lost), [4]);
+        assert_eq!(EventKind::parse("federate_lost"), Some(EventKind::FederateLost));
+        assert_eq!(EventKind::FederateLost.level(), Level::Warn);
+        let json = serde_json::to_value(&*log.get(5).unwrap()).unwrap();
+        assert_eq!(json["kind"], "federate_joined");
+        assert_eq!(json["level"], "info");
+        assert_eq!(json["seq"], "5", "an integer of 64 bits is a string");
+        // Fields without presence are always written; those with presence only when they have a value.
+        for field in ["time", "message", "federation", "details"] {
+            assert!(json.get(field).is_some(), "{field} in {json}");
+        }
+        for field in ["host", "session", "federate", "hint"] {
+            assert!(json.get(field).is_none(), "no {field} in {json}");
+        }
+        assert!(json["details"]["federate_joined"].is_object(), "the details of the kind: {json}");
+    }
+
+    #[test]
+    fn a_subscription_reports_what_is_no_longer_kept() {
+        let log = EventLog::new(2, None);
+        for _ in 0..5 {
+            log.record(draft(EventKind::AdminAction, None));
+        }
+        let subscription = log.subscribe(Some(1));
+        assert_eq!(subscription.missed(), 2, "2 and 3 are no longer kept");
+        assert_eq!(subscription.backlog_seqs(), [4, 5]);
+        let from_now = log.subscribe(None);
+        assert_eq!((from_now.missed(), from_now.backlog_seqs().len()), (0, 0));
+        let up_to_date = log.subscribe(Some(5));
+        assert_eq!((up_to_date.missed(), up_to_date.backlog_seqs().len()), (0, 0));
+        let nothing_kept = EventLog::new(0, None);
+        nothing_kept.record(draft(EventKind::AdminAction, None));
+        assert_eq!(nothing_kept.subscribe(Some(0)).missed(), 1);
+    }
+
+    #[test]
+    fn event_files_rotate_and_only_the_newest_are_kept() {
+        static COUNTER: AtomicU32 = AtomicU32::new(0);
+        let directory = std::env::temp_dir().join(format!(
+            "microrti-events-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        // An older file of another start, and something that is not an event file.
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(directory.join("events-20000101T000000Z-1.jsonl"), "old\n").unwrap();
+        fs::write(directory.join("notes.txt"), "kept").unwrap();
+        let started = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_796_724_930);
+        let sink = FileSink::start(&directory, started, 600, 2).unwrap();
+        let log = EventLog::new(10, Some(sink));
+        for _ in 0..12 {
+            log.record(draft(EventKind::AdminAction, Some("Lunch")));
+        }
+        log.close_file();
+        log.record(draft(EventKind::AdminAction, None));
+        let mut names: Vec<String> = fs::read_dir(&directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names.len(), 3, "{names:?}");
+        assert_eq!(names[2], "notes.txt");
+        assert!(names[..2].iter().all(|name| name.starts_with("events-20261208T101530Z-")), "{names:?}");
+        let mut seqs = Vec::new();
+        for name in &names[..2] {
+            let text = fs::read_to_string(directory.join(name)).unwrap();
+            assert!(text.len() <= 600, "{name} holds {} bytes", text.len());
+            for line in text.lines() {
+                let event: Value = serde_json::from_str(line).unwrap();
+                assert_eq!(event["federation"], "Lunch");
+                seqs.push(event["seq"].as_str().unwrap().parse::<u64>().unwrap());
+            }
+        }
+        seqs.sort_unstable();
+        assert_eq!(seqs.last(), Some(&12), "the newest events are in the files kept");
+        assert!(seqs.windows(2).all(|pair| pair[1] == pair[0] + 1), "{seqs:?}");
+        let _ = fs::remove_dir_all(&directory);
+    }
+}

@@ -21,7 +21,8 @@ that speaks the protocol.
 | `microrti-engine` | the RTI itself: a synchronous, deterministic state machine without I/O |
 | `microrti` | the binary `microrti`: the engine behind Federate Protocol listeners |
 | `microrti-client` | the federate side: `RtiAmbassador` and `FederateAmbassador` in Rust; the feature `embedded` adds an RTI inside the federate's process |
-| `microrti-cli` | the operator tool `microrti-cli` (`cargo install microrti-cli`) and the library it is made of, for any RTI that serves the Federate Protocol |
+| `microrti-admin-proto` | the schema of the administration API of the server (protobuf, written and read as ProtoJSON) and its Rust types |
+| `microrti-cli` | the operator tool `microrti-cli` (`cargo install microrti-cli`): a client of the administration API of the server, made for people and for agents |
 | `microrti-examples` | example federates (`chat`, `restaurant`) and the interoperability scenario |
 
 `docs/ARCHITECTURE.md` describes how they fit together, `docs/CONTRIBUTING.md` the rules of the
@@ -32,37 +33,36 @@ repository.
 Rust 1.88 or later is needed. Four terminals:
 
 ```sh
-# 1. the RTI, on the default Federate Protocol port
-cargo run -p microrti --bin microrti -- --listen tcp://127.0.0.1:15164
+# 1. the RTI, on the default Federate Protocol port, with its administration API on the loopback interface
+cargo run -p microrti --bin microrti -- --listen tcp://127.0.0.1:15164 --admin-listen 127.0.0.1:15170
 
 # 2. and 3. two chat federates: type a line in one, read it in the other; Ctrl-D or Ctrl-C leaves
 cargo run -p microrti-examples --bin chat -- --name alice
 cargo run -p microrti-examples --bin chat -- --name bob
 
-# 4. the monitor: who joins and leaves, and every line said, decoded with the FOM the RTI gives out
-cargo run -p microrti-cli -- monitor Chat
+# 4. every line said, live, decoded by the server with the FOM of the federation execution
+cargo run -p microrti-cli -- federation watch Chat
 ```
 
 The chat federates create the federation execution with the FOM module
-`crates/microrti-examples/fom/Chat.xml`. The tools read the FOM back from the RTI (the MOM attribute
-`HLAcurrentFDD`), or from the files given with `--fom`.
+`crates/microrti-examples/fom/Chat.xml`.
 
 More to try, each with `--help`:
 
 ```sh
 cargo run -p microrti-examples --bin restaurant -- demo         # self-checking run of the Restaurant sample FOM
-cargo run -p microrti-cli -- list                              # federation executions of the RTI
-cargo run -p microrti-cli -- members Chat
-cargo run -p microrti-cli -- send Chat Communication \
-    Sender=operator 'Message=lunch is ready'
-cargo run -p microrti-cli -- ping && echo the RTI is up
+cargo run -p microrti-cli -- federations list                   # federation executions of the RTI
+cargo run -p microrti-cli -- federates list Chat                # who is joined, since when, from where
+cargo run -p microrti-cli -- events --follow                    # the event log of the server, live
+cargo run -p microrti-cli -- ping --fedpro tcp://127.0.0.1:15164 && echo the RTI is up
+cargo run -p microrti-cli -- describe                           # every command and the API, as JSON
 ```
 
-The RTI address of every tool is `--rti`: `tcp://host[:port]` (default `tcp://localhost:15164`),
-`tls://`, `ws://host[:port][/path]` or `wss://`. `--tls-trust-anchors FILE` validates the certificate of
-the RTI, `--password` sends `HLAplainTextPassword` credentials (the tools also read `MICRORTI_PASSWORD`).
-An RTI that does not require authorization refuses any password (IEEE 1516.1-2025, 12.5): leave both out
-for such an RTI.
+`microrti-cli` is a client of the administration API of the server ([`docs/ADMIN-API.md`](docs/ADMIN-API.md)):
+`--rti http://host:port` (default `http://127.0.0.1:15170`, or `MICRORTI_RTI`), `--token-file` for a
+server that requires a token, `--json` for scripts and agents. It never joins a federation execution, so
+it cannot disturb one. `ping --fedpro` checks a Federate Protocol listener instead: `tcp://host[:port]`,
+`tls://`, `ws://host[:port][/path]` or `wss://`, with `--tls-trust-anchors FILE` and `--password`.
 
 ## Configuring the RTI
 
@@ -105,6 +105,13 @@ address = "0.0.0.0:8443"
 [authorization]
 enabled = true
 password_env = "MICRORTI_PASSWORD"
+
+# The administration API (docs/ADMIN-API.md), here over HTTPS with the certificate above: the reader
+# token reads, the admin token acts. Off without `listen`.
+[admin]
+listen = "https://0.0.0.0:15170"
+reader_token_file = "/etc/microrti/reader.token"
+admin_token_file = "/etc/microrti/admin.token"
 ```
 
 ## A federate in thirty lines

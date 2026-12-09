@@ -10,11 +10,11 @@
 //! and two examples, `minimal_federate` and `interop_scenario`. The operator tool `microrti-cli` is in the
 //! crate of the same name.
 //!
-//! This library holds what the binaries share. Three of its modules come from the library of
-//! `microrti-cli` and are re-exported here:
+//! This library holds what the binaries share:
 //!
-//! * [`session`]: the command line options every tool has in common, the connection to the RTI with its
-//!   queue of callbacks, signal handling and exit codes;
+//! * [`session`], from the library of `microrti-cli` and re-exported here: the command line options every
+//!   tool has in common, the connection to the RTI with its queue of callbacks, signal handling and exit
+//!   codes;
 //! * [`model`]: the FOM modules of a federation execution as a decoder and encoder of values, and the text
 //!   syntax of values on the command line;
 //! * [`observer`]: a subscriber that turns callbacks into events with class, attribute and parameter
@@ -25,7 +25,9 @@
 //! place where a time-managed variant plugs in is [`restaurant::Pacing`].
 #![warn(missing_docs)]
 
-pub use microrti_cli::{model, observer, session};
+pub use microrti_cli::session;
+pub mod model;
+pub mod observer;
 pub mod restaurant;
 
 /// The FOM module of the chat example (`fom/Chat.xml`).

@@ -11,6 +11,10 @@
 //! * [`RtiServer::start`] validates the settings, creates the engine, binds the listeners and serves on
 //!   its own threads; [`RunningServer`] reports the bound addresses, gives a [`ServerStatus`] and shuts
 //!   the server down.
+//! * The HTTP administration API, when the RID has an `[admin]` table with `listen` ([`AdminSettings`]):
+//!   JSON resources, an event log and live streams for operators and agents, served by the same
+//!   [`RunningServer`] on a listener of its own ([`RunningServer::admin_endpoint`]); `GET /v1/openapi.json`
+//!   describes every operation. Without it, no port is opened.
 //!
 //! ```
 //! use microrti::{RtiServer, ServerSettings, TransportKind};
@@ -41,13 +45,16 @@
 //! | lost (purged after the timeouts, fatal protocol error, RTI shutdown) | `connection_lost`, then `close_connection`: the federate is resigned (4.1.6) and the others are told |
 #![warn(missing_docs)]
 
+mod admin;
 mod outbox;
 mod report_log;
 mod save_store;
 mod server;
 mod service;
+mod session_ids;
 pub mod settings;
 
+pub use admin::LogControl;
 pub use microrti_engine::{AuthorizationConfig, Rti, RtiConfig, SnapshotError, SnapshotStore};
 pub use microrti_fedpro::{ServerTls, TransportKind};
 pub use microrti_fom::{FomUrlPolicy, FomUrlReader};
@@ -56,6 +63,6 @@ pub use save_store::FileSnapshotStore;
 pub use server::{RtiServer, RunningServer, ServerError};
 pub use service::{ServerStatus, StatusSnapshot};
 pub use settings::{
-    FomUrls, ListenerSettings, LogLevel, Rid, RidAuthorization, RidListener, ServerSettings, SettingsError,
-    TlsSettings,
+    AdminListen, AdminSettings, AdminToken, FomUrls, ListenerSettings, LogLevel, Provenance, Rid, RidAdmin,
+    RidAuthorization, RidListener, ServerSettings, SettingSource, SettingsError, TlsSettings, TokenOrigin,
 };

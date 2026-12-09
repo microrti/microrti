@@ -14,6 +14,8 @@
 //! ```
 #![allow(dead_code)]
 
+pub mod admin;
+
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};

@@ -156,8 +156,9 @@ fn run(cli: &Cli) -> Result<()> {
                 verbose: *verbose,
             };
             let mut pacing = WallClock::new(Duration::from_millis(*period_ms));
-            run_waiter(&session, &options, &mut pacing, &stop)?;
-            session.disconnect()
+            let outcome = run_waiter(&session, &options, &mut pacing, &stop);
+            // Disconnects, also after the RTI resigned the waiter (4.13).
+            session.end(outcome).map(drop)
         }
         Command::Guest { name, seconds: limit, verbose } => {
             let limit = limit.map(seconds).transpose()?;
@@ -165,13 +166,16 @@ fn run(cli: &Cli) -> Result<()> {
             let session = cli.connect.connect(model)?;
             let options =
                 GuestOptions { federation: cli.federation.clone(), name: name.clone(), verbose: *verbose };
-            let mut guest = Guest::join(&session, options)?;
-            let start = Instant::now();
-            while !stop.load(Ordering::SeqCst) && limit.is_none_or(|limit| start.elapsed() < limit) {
-                guest.poll(Duration::from_millis(50))?;
-            }
-            guest.leave()?;
-            session.disconnect()
+            let outcome = (|| {
+                let mut guest = Guest::join(&session, options)?;
+                let start = Instant::now();
+                while !stop.load(Ordering::SeqCst) && limit.is_none_or(|limit| start.elapsed() < limit) {
+                    guest.poll(Duration::from_millis(50))?;
+                }
+                guest.leave().map(drop)
+            })();
+            // Disconnects, also after the RTI resigned the guest (4.13).
+            session.end(outcome)
         }
         Command::Demo { seconds: duration, period_ms, external, verbose } => {
             demo(cli, seconds(*duration)?, Duration::from_millis(*period_ms), *external, *verbose)
@@ -215,9 +219,8 @@ fn demo(cli: &Cli, duration: Duration, period: Duration, external: bool, verbose
     };
     let waiter = std::thread::spawn(move || {
         let mut pacing = WallClock::new(period);
-        let report = run_waiter(&waiter_session, &waiter_options, &mut pacing, &waiter_stop)?;
-        waiter_session.disconnect()?;
-        Ok::<_, anyhow::Error>(report)
+        let outcome = run_waiter(&waiter_session, &waiter_options, &mut pacing, &waiter_stop);
+        waiter_session.end(outcome)
     });
 
     let end = Instant::now() + duration;

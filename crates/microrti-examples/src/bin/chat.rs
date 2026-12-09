@@ -16,7 +16,8 @@ use microrti_client::{
 };
 use microrti_encoding::{HLAunicodeString, decode_from_slice_strict, encode_to_vec};
 use microrti_examples::session::{
-    ANSWER_TIMEOUT, ConnectOptions, LEAVE_GRACE, Model, Session, finish, print_line, shutdown_flag,
+    ANSWER_TIMEOUT, ConnectOptions, LEAVE_GRACE, Model, ResignedByRti, Session, finish, print_line,
+    shutdown_flag,
 };
 use microrti_examples::{
     CHAT_COMMUNICATION, CHAT_FOM, CHAT_MESSAGE, CHAT_NAME, CHAT_PARTICIPANT, CHAT_SENDER,
@@ -84,6 +85,10 @@ fn run(cli: &Cli) -> Result<()> {
         .with_context(|| format!("cannot join federation execution {} as {name}", cli.federation))?;
 
     let outcome = converse(&session, cli, &name, &stop);
+    if outcome.as_ref().is_err_and(|error| error.is::<ResignedByRti>()) {
+        // The RTI resigned this federate (4.13): there is nothing to leave, only to disconnect.
+        return session.end(outcome);
+    }
     // Leaving also deletes the participant object if the conversation ended on an error.
     let resigned = rti.resign_federation_execution(ResignAction::CancelThenDeleteThenDivest);
     outcome?;

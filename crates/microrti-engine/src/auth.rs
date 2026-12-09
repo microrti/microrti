@@ -12,6 +12,8 @@
 //! * When the RTI is not configured for authorization, any credentials other than `HLAnoCredentials` are
 //!   unauthorized.
 
+use std::collections::BTreeMap;
+
 use bytes::{BufMut, Bytes, BytesMut};
 use microrti_core::{ExceptionKind, RtiError, RtiResult};
 use microrti_proto::Credentials;
@@ -156,12 +158,20 @@ pub fn authorizer_factory(name: &str, password: &str) -> Option<Box<dyn Authoriz
 #[derive(Clone)]
 pub struct HlaAuthorizerFactory {
     password: String,
+    federation_passwords: BTreeMap<String, String>,
 }
 
 impl HlaAuthorizerFactory {
     /// A factory for authorizers that accept the given global password.
     pub fn new(password: impl Into<String>) -> Self {
-        Self { password: password.into() }
+        Self { password: password.into(), federation_passwords: BTreeMap::new() }
+    }
+
+    /// The same with passwords of their own for some federation executions (see
+    /// [`HlaAuthorizer::with_federation_passwords`]).
+    pub fn with_federation_passwords(mut self, passwords: BTreeMap<String, String>) -> Self {
+        self.federation_passwords = passwords;
+        self
     }
 }
 
@@ -171,29 +181,60 @@ impl AuthorizerFactory for HlaAuthorizerFactory {
     }
 
     fn authorizer(&self) -> Box<dyn Authorizer> {
-        Box::new(HlaAuthorizer::new(self.password.clone()))
+        Box::new(HlaAuthorizer::with_federation_passwords(&self.password, self.federation_passwords.clone()))
     }
 }
 
-/// The predefined authorization service `HLAauthorizer` (12.6): one global plain text password.
+/// The predefined authorization service `HLAauthorizer` (12.6): one global plain text password, and
+/// optionally passwords of their own for some federation executions.
 ///
 /// * `HLAplainTextPassword` with the matching password is authorized for every operation.
 /// * `HLAplainTextPassword` with another password and `HLAnoCredentials` are unauthorized.
 /// * Data that is not an `HLAunicodeString` (or non-empty data of `HLAnoCredentials`) is invalid.
 /// * Any other credentials type is unauthorized.
-/// * With an empty global password nothing is authorized.
+/// * With an empty global password nothing is authorized, except what a federation password allows.
+///
+/// A password of its own for a federation execution is an extension of 12.6, which has one global
+/// password: Create, Destroy and Join Federation Execution for that federation execution accept that
+/// password and no other, Connect accepts the global password and every federation password (it names
+/// no federation execution). Without federation passwords the service is the one of 12.6.
 #[derive(Clone)]
 pub struct HlaAuthorizer {
     password: String,
+    federation_passwords: BTreeMap<String, String>,
 }
 
 impl HlaAuthorizer {
     /// An authorizer that accepts the given global password.
     pub fn new(password: impl Into<String>) -> Self {
-        Self { password: password.into() }
+        Self::with_federation_passwords(password, BTreeMap::new())
     }
 
-    fn check(&self, credentials: &Credentials) -> AuthorizationResult {
+    /// An authorizer with a global password and passwords of their own for the federation executions
+    /// named in `passwords` (name to password; names are case sensitive).
+    pub fn with_federation_passwords(
+        password: impl Into<String>,
+        passwords: BTreeMap<String, String>,
+    ) -> Self {
+        Self { password: password.into(), federation_passwords: passwords }
+    }
+
+    /// The passwords that authorize an operation on `federation`, or on no federation execution
+    /// (Connect); empty ones authorize nothing and are left out.
+    fn accepted(&self, federation: Option<&str>) -> Vec<&str> {
+        let accepted: Vec<&str> = match federation {
+            Some(name) => match self.federation_passwords.get(name) {
+                Some(own) => vec![own.as_str()],
+                None => vec![self.password.as_str()],
+            },
+            None => std::iter::once(self.password.as_str())
+                .chain(self.federation_passwords.values().map(String::as_str))
+                .collect(),
+        };
+        accepted.into_iter().filter(|password| !password.is_empty()).collect()
+    }
+
+    fn check(&self, credentials: &Credentials, federation: Option<&str>) -> AuthorizationResult {
         match credentials.r#type.as_str() {
             HLA_NO_CREDENTIALS_TYPE if !credentials.data.is_empty() => {
                 AuthorizationResult::invalid_credentials("HLAnoCredentials shall have empty data")
@@ -203,11 +244,19 @@ impl HlaAuthorizer {
                 None => AuthorizationResult::invalid_credentials(
                     "the data of HLAplainTextPassword credentials is not an HLAunicodeString",
                 ),
-                Some(_) if self.password.is_empty() => {
-                    AuthorizationResult::unauthorized("no password is configured for the HLAauthorizer")
+                Some(given) => {
+                    let accepted = self.accepted(federation);
+                    // Every candidate is compared, so that the time taken does not tell which matched.
+                    let matched =
+                        accepted.iter().fold(false, |matched, password| matched | same(&given, password));
+                    if accepted.is_empty() {
+                        AuthorizationResult::unauthorized("no password is configured for the HLAauthorizer")
+                    } else if matched {
+                        AuthorizationResult::authorized()
+                    } else {
+                        AuthorizationResult::unauthorized("wrong password")
+                    }
                 }
-                Some(given) if same(&given, &self.password) => AuthorizationResult::authorized(),
-                Some(_) => AuthorizationResult::unauthorized("wrong password"),
             },
             other => AuthorizationResult::unauthorized(format!("unrecognized credentials type '{other}'")),
         }
@@ -220,25 +269,25 @@ impl Authorizer for HlaAuthorizer {
     }
 
     fn authorize_rti_operation(&self, credentials: &Credentials) -> AuthorizationResult {
-        self.check(credentials)
+        self.check(credentials, None)
     }
 
     fn authorize_federation_operation(
         &self,
         credentials: &Credentials,
-        _federation_name: &str,
+        federation_name: &str,
     ) -> AuthorizationResult {
-        self.check(credentials)
+        self.check(credentials, Some(federation_name))
     }
 
     fn authorize_federate_operation(
         &self,
         credentials: &Credentials,
-        _federation_name: &str,
+        federation_name: &str,
         _federate_name: Option<&str>,
         _federate_type: &str,
     ) -> AuthorizationResult {
-        self.check(credentials)
+        self.check(credentials, Some(federation_name))
     }
 }
 

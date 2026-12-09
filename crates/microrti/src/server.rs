@@ -4,17 +4,21 @@ use std::net::SocketAddr;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use microrti_engine::Rti;
-use microrti_fedpro::{FedProError, RtiService, Server, ServerHandle, TransportKind};
+use microrti_fedpro::{FedProError, RtiService, Server, ServerHandle, SessionLabels, TransportKind};
 use tokio::runtime::Runtime;
 use tracing::{info, warn};
 
+use crate::admin::{
+    self, AdminServer, Controls, Endpoint, EventKind, EventLog, LogControl, ServedBy, StartError,
+};
 use crate::report_log::FileServiceReportLog;
 use crate::save_store::FileSnapshotStore;
 use crate::service::{EngineService, ServerStatus};
-use crate::settings::{ListenerSettings, ServerSettings, SettingsError};
+use crate::session_ids::SessionIds;
+use crate::settings::{AdminListen, ListenerSettings, ServerSettings, SettingsError};
 
 /// How long [`RunningServer::shutdown`] waits for the sessions to end.
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(10);
@@ -37,6 +41,9 @@ pub enum ServerError {
         /// What the system reported.
         reason: String,
     },
+    /// The administration API could not be started (its address in use, for example).
+    #[error("cannot start the administration API: {0}")]
+    Admin(String),
 }
 
 /// The thread that drives the wall-clock work of the engine.
@@ -106,7 +113,20 @@ impl RtiServer {
         mut rti: Rti,
         apply_save_directory: bool,
     ) -> Result<RunningServer, ServerError> {
-        let config = settings.fedpro_config()?;
+        let (mut config, tls) = settings.fedpro_config_and_tls()?;
+        // The session identifier of the protocol never leaves the session layer: the log names sessions by
+        // their public id, as the administration API does.
+        let ids = Arc::new(
+            SessionIds::new().map_err(|reason| ServerError::Resources { what: "session ids", reason })?,
+        );
+        let labels = Arc::clone(&ids);
+        config.session_labels = SessionLabels::new(move |session| labels.public(session).to_string());
+        let started_at = SystemTime::now();
+        // The administration listener is bound before anything serves: an address in use stops the start.
+        let prepared = admin::prepare(&settings, tls.as_ref(), started_at).map_err(|error| match error {
+            StartError::Settings(error) => ServerError::Settings(error),
+            StartError::Other(reason) => ServerError::Admin(reason),
+        })?;
         // FOM modules and MIMs named by URL (12.13.3.3 a) 1)): read by the server, outside the engine.
         let fom_urls = settings.fom_url_reader()?;
         let policy = fom_urls.policy();
@@ -168,7 +188,40 @@ impl RtiServer {
             .map(|(listener, bound)| ListenerSettings::new(listener.transport, bound))
             .collect();
         let handle = server.handle();
-        let service = EngineService::start(rti, fom_urls);
+        let events = prepared.as_ref().map(admin::Prepared::events);
+        let taps = prepared.as_ref().map(admin::Prepared::taps);
+        let service = EngineService::start(rti, fom_urls, events.clone(), ids, Some(handle.clone()), taps);
+        let controls = Arc::new(Controls::default());
+        let mut endpoints: Vec<Endpoint> = listeners
+            .iter()
+            .map(|listener| Endpoint {
+                transport: listener.transport.scheme().to_owned(),
+                endpoint: listener.url(),
+            })
+            .collect();
+        let admin = match prepared {
+            Some(prepared) => {
+                let listen = prepared.listen();
+                endpoints.push(Endpoint { transport: listen.transport().to_owned(), endpoint: listen.url() });
+                let bound =
+                    listeners.iter().map(|listener| listener.address).chain([listen.address]).collect();
+                let admin = AdminServer::start(
+                    prepared,
+                    ServedBy {
+                        settings: settings.clone(),
+                        service: Arc::clone(&service),
+                        listeners: endpoints.clone(),
+                        bound,
+                        controls: Arc::clone(&controls),
+                        sessions: handle.clone(),
+                        started_at,
+                    },
+                )
+                .map_err(ServerError::Admin)?;
+                Some(admin)
+            }
+            None => None,
+        };
         let ticker = Ticker::start(Arc::clone(&service), settings.tick_period)?;
         let serving = runtime.spawn(server.serve(Arc::clone(&service) as Arc<dyn RtiService>));
         for listener in &listeners {
@@ -176,6 +229,9 @@ impl RtiServer {
         }
         if settings.engine.authorization.enabled {
             info!(authorizer = %settings.engine.authorization.authorizer, "authorization is required");
+        }
+        if let Some(events) = &events {
+            admin::server_event(events, EventKind::ServerStarted, &endpoints);
         }
         Ok(RunningServer {
             listeners,
@@ -185,6 +241,7 @@ impl RtiServer {
             runtime: Some(runtime),
             serving: Some(serving),
             ticker: Some(ticker),
+            admin: Box::new(AdminParts { server: admin, events, endpoints, controls }),
         })
     }
 }
@@ -199,6 +256,17 @@ pub struct RunningServer {
     runtime: Option<Runtime>,
     serving: Option<tokio::task::JoinHandle<Result<(), FedProError>>>,
     ticker: Option<Ticker>,
+    admin: Box<AdminParts>,
+}
+
+/// What the administration API adds to a running server; boxed, so that a server without it stays small.
+struct AdminParts {
+    /// The API, when it is on.
+    server: Option<AdminServer>,
+    events: Option<Arc<EventLog>>,
+    /// Every listener, the administration one included.
+    endpoints: Vec<Endpoint>,
+    controls: Arc<Controls>,
 }
 
 impl std::fmt::Debug for RunningServer {
@@ -248,6 +316,41 @@ impl RunningServer {
         Arc::clone(&self.engine)
     }
 
+    /// The administration listener with its bound address (the port the system chose where port 0 was
+    /// asked), when the API is on. It is not among [`RunningServer::listeners`], which are the Federate
+    /// Protocol listeners.
+    pub fn admin_listener(&self) -> Option<AdminListen> {
+        self.admin.server.as_ref().map(AdminServer::listen)
+    }
+
+    /// The URL a client on this host can use for the administration API, for example
+    /// `http://127.0.0.1:15170`; a listener bound to every interface is reported with the loopback address.
+    pub fn admin_endpoint(&self) -> Option<String> {
+        let mut listen = self.admin_listener()?;
+        if listen.address.ip().is_unspecified() {
+            listen.address.set_ip(match listen.address {
+                SocketAddr::V4(_) => std::net::Ipv4Addr::LOCALHOST.into(),
+                SocketAddr::V6(_) => std::net::Ipv6Addr::LOCALHOST.into(),
+            });
+        }
+        Some(listen.url())
+    }
+
+    /// Gives the administration API the means to change the log filter of the process
+    /// (`PUT /v1/server/log`). The `microrti` binary gives its own; without one, that operation answers
+    /// `501 not_implemented`.
+    pub fn set_log_control(&self, control: Arc<dyn LogControl>) {
+        self.admin.controls.set_log_control(control);
+    }
+
+    /// Lets the administration API ask the program to stop the server (`POST /v1/server/shutdown`): the
+    /// handler is called with the grace period asked for, on a thread of the API, and must return at once;
+    /// the program then stops the server ([`RunningServer::shutdown`]) when it sees fit. Without a handler,
+    /// that operation answers `501 not_implemented`.
+    pub fn on_stop_request(&self, handler: impl Fn(Duration) + Send + Sync + 'static) {
+        self.admin.controls.set_stop_handler(Arc::new(handler));
+    }
+
     /// Stops the server in an orderly way: the listeners close, every session ends (its federate is lost
     /// for the engine, 4.1.6, and sees its session terminated by the RTI), the threads are joined.
     /// Bounded: sessions that do not end within ten seconds are abandoned.
@@ -257,6 +360,9 @@ impl RunningServer {
 
     fn stop(&mut self) {
         let Some(runtime) = self.runtime.take() else { return };
+        if let Some(events) = &self.admin.events {
+            admin::server_event(events, EventKind::ServerStopping, &self.admin.endpoints);
+        }
         self.handle.shutdown();
         if tokio::runtime::Handle::try_current().is_ok() {
             // Dropped inside an asynchronous task: waiting is not possible here.
@@ -275,6 +381,10 @@ impl RunningServer {
         }
         if let Some(ticker) = self.ticker.take() {
             ticker.stop();
+        }
+        // Last, so that the streams of the API report the end of the sessions.
+        if let Some(admin) = &mut self.admin.server {
+            admin.stop();
         }
         info!("RTI stopped");
     }

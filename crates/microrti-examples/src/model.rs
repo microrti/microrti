@@ -33,7 +33,7 @@ use anyhow::{Result, anyhow, bail};
 use microrti_encoding::fom::{FomCodec, Value};
 use microrti_fom::{Fdd, parse_module, read_module_file};
 
-use crate::session::hex;
+use microrti_cli::session::hex;
 
 /// A value as a tool shows it: decoded by its FOM data type, or the octets when that is not possible.
 #[derive(Clone, Debug, PartialEq)]

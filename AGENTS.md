@@ -17,6 +17,7 @@ before touching code; [`docs/COMPLIANCE.md`](docs/COMPLIANCE.md) lists every ser
 | `microrti-fom`, `microrti-encoding` | FOM modules and HLA data encoding |
 | `microrti-engine` | the RTI: a synchronous, deterministic state machine without I/O |
 | `microrti` | the `microrti` binary: the engine behind Federate Protocol listeners |
+| `microrti-admin-proto` | the schema of the administration API (protobuf, served as ProtoJSON) and its types |
 | `microrti-cli` | the operator tool `microrti-cli` and its library |
 | `microrti-examples` | example federates, the interoperability scenario |
 

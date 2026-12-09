@@ -16,7 +16,7 @@ use microrti_client::{
 use serde_json::json;
 
 use crate::model::{Decoded, FomModel};
-use crate::session::hex;
+use microrti_cli::session::hex;
 
 /// What a subscriber is told about, with names instead of handles and values decoded.
 #[derive(Clone, Debug, PartialEq)]

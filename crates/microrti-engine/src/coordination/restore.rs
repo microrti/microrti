@@ -228,6 +228,11 @@ impl FederationRestore {
         self.run.as_ref().map(|run| run.label.as_str())
     }
 
+    /// The first reason for which the restore under way cannot succeed any more.
+    pub(crate) fn failure(&self) -> Option<RestoreFailureReason> {
+        self.run.as_ref().and_then(|run| run.failure)
+    }
+
     /// One restore status descriptor per joined federate, in ascending order of the current handle
     /// (4.35). A federate that takes no part in a restore has no post-restore handle.
     pub(crate) fn status(&self, roster: &Roster) -> Vec<FederateRestoreStatus> {

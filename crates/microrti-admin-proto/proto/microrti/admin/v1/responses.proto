@@ -1,0 +1,324 @@
+// The MicroRTI administration API, version 1: the envelopes of the answers. Every JSON answer but
+// `/healthz`, the OpenAPI document, the errors, the streams and the XML documents is an envelope: the
+// moment and the revision of the server it describes, and the resource under `data`. A list is a page:
+// its `items`, the cursor of the next page and the count the filters keep, whatever the page.
+
+syntax = "proto3";
+
+package microrti.admin.v1;
+
+import "microrti/admin/v1/events.proto";
+import "microrti/admin/v1/federations.proto";
+import "microrti/admin/v1/server.proto";
+import "microrti/admin/v1/streams.proto";
+
+message ServerResponse {
+  // RFC 3339: the moment of the snapshot.
+  string as_of = 1;
+  // Grows with every engine call, tick and session end.
+  uint64 revision = 2;
+  Server data = 3;
+}
+
+message SettingsResponse {
+  // RFC 3339: the moment of the snapshot.
+  string as_of = 1;
+  // Grows with every engine call, tick and session end.
+  uint64 revision = 2;
+  Settings data = 3;
+}
+
+message EnvironmentResponse {
+  // RFC 3339: the moment of the snapshot.
+  string as_of = 1;
+  // Grows with every engine call, tick and session end.
+  uint64 revision = 2;
+  Environment data = 3;
+}
+
+message LogFilterResponse {
+  // RFC 3339: the moment of the snapshot.
+  string as_of = 1;
+  // Grows with every engine call, tick and session end.
+  uint64 revision = 2;
+  LogFilter data = 3;
+}
+
+message AuthorizationResponse {
+  // RFC 3339: the moment of the snapshot.
+  string as_of = 1;
+  // Grows with every engine call, tick and session end.
+  uint64 revision = 2;
+  Authorization data = 3;
+}
+
+message DumpResponse {
+  // RFC 3339: the moment of the snapshot.
+  string as_of = 1;
+  // Grows with every engine call, tick and session end.
+  uint64 revision = 2;
+  Dump data = 3;
+}
+
+message ShuttingDownResponse {
+  // RFC 3339: the moment of the snapshot.
+  string as_of = 1;
+  // Grows with every engine call, tick and session end.
+  uint64 revision = 2;
+  ShuttingDown data = 3;
+}
+
+message EventResponse {
+  // RFC 3339: the moment of the snapshot.
+  string as_of = 1;
+  // Grows with every engine call, tick and session end.
+  uint64 revision = 2;
+  Event data = 3;
+}
+
+message SessionDetailResponse {
+  // RFC 3339: the moment of the snapshot.
+  string as_of = 1;
+  // Grows with every engine call, tick and session end.
+  uint64 revision = 2;
+  SessionDetail data = 3;
+}
+
+message ClosedResponse {
+  // RFC 3339: the moment of the snapshot.
+  string as_of = 1;
+  // Grows with every engine call, tick and session end.
+  uint64 revision = 2;
+  Closed data = 3;
+}
+
+message FederationResponse {
+  // RFC 3339: the moment of the snapshot.
+  string as_of = 1;
+  // Grows with every engine call, tick and session end.
+  uint64 revision = 2;
+  Federation data = 3;
+}
+
+message DestroyedResponse {
+  // RFC 3339: the moment of the snapshot.
+  string as_of = 1;
+  // Grows with every engine call, tick and session end.
+  uint64 revision = 2;
+  Destroyed data = 3;
+}
+
+message FomResponse {
+  // RFC 3339: the moment of the snapshot.
+  string as_of = 1;
+  // Grows with every engine call, tick and session end.
+  uint64 revision = 2;
+  Fom data = 3;
+}
+
+message ObjectDetailResponse {
+  // RFC 3339: the moment of the snapshot.
+  string as_of = 1;
+  // Grows with every engine call, tick and session end.
+  uint64 revision = 2;
+  ObjectDetail data = 3;
+}
+
+message DiagnoseJoinResponse {
+  // RFC 3339: the moment of the snapshot.
+  string as_of = 1;
+  // Grows with every engine call, tick and session end.
+  uint64 revision = 2;
+  DiagnoseJoin data = 3;
+}
+
+message FederateDetailResponse {
+  // RFC 3339: the moment of the snapshot.
+  string as_of = 1;
+  // Grows with every engine call, tick and session end.
+  uint64 revision = 2;
+  FederateDetail data = 3;
+}
+
+message DeclarationsResponse {
+  // RFC 3339: the moment of the snapshot.
+  string as_of = 1;
+  // Grows with every engine call, tick and session end.
+  uint64 revision = 2;
+  Declarations data = 3;
+}
+
+message DdmResponse {
+  // RFC 3339: the moment of the snapshot.
+  string as_of = 1;
+  // Grows with every engine call, tick and session end.
+  uint64 revision = 2;
+  Ddm data = 3;
+}
+
+message PerformanceResponse {
+  // RFC 3339: the moment of the snapshot.
+  string as_of = 1;
+  // Grows with every engine call, tick and session end.
+  uint64 revision = 2;
+  Performance data = 3;
+}
+
+message TraceConfigResponse {
+  // RFC 3339: the moment of the snapshot.
+  string as_of = 1;
+  // Grows with every engine call, tick and session end.
+  uint64 revision = 2;
+  TraceConfig data = 3;
+}
+
+message ResignedResponse {
+  // RFC 3339: the moment of the snapshot.
+  string as_of = 1;
+  // Grows with every engine call, tick and session end.
+  uint64 revision = 2;
+  Resigned data = 3;
+}
+
+message EventPage {
+  repeated Event items = 1;
+  // Give it as `cursor` to read the next page; absent on the last one.
+  optional string next_cursor = 2;
+  uint32 total = 3;
+}
+
+message EventPageResponse {
+  string as_of = 1;
+  uint64 revision = 2;
+  EventPage data = 3;
+}
+
+message SessionPage {
+  repeated Session items = 1;
+  // Give it as `cursor` to read the next page; absent on the last one.
+  optional string next_cursor = 2;
+  uint32 total = 3;
+}
+
+message SessionPageResponse {
+  string as_of = 1;
+  uint64 revision = 2;
+  SessionPage data = 3;
+}
+
+message FederationSummaryPage {
+  repeated FederationSummary items = 1;
+  // Give it as `cursor` to read the next page; absent on the last one.
+  optional string next_cursor = 2;
+  uint32 total = 3;
+}
+
+message FederationSummaryPageResponse {
+  string as_of = 1;
+  uint64 revision = 2;
+  FederationSummaryPage data = 3;
+}
+
+message ModulePage {
+  repeated Module items = 1;
+  // Give it as `cursor` to read the next page; absent on the last one.
+  optional string next_cursor = 2;
+  uint32 total = 3;
+}
+
+message ModulePageResponse {
+  string as_of = 1;
+  uint64 revision = 2;
+  ModulePage data = 3;
+}
+
+message TimeRowPage {
+  repeated TimeRow items = 1;
+  // Give it as `cursor` to read the next page; absent on the last one.
+  optional string next_cursor = 2;
+  uint32 total = 3;
+}
+
+message TimeRowPageResponse {
+  string as_of = 1;
+  uint64 revision = 2;
+  TimeRowPage data = 3;
+}
+
+message SyncPointPage {
+  repeated SyncPoint items = 1;
+  // Give it as `cursor` to read the next page; absent on the last one.
+  optional string next_cursor = 2;
+  uint32 total = 3;
+}
+
+message SyncPointPageResponse {
+  string as_of = 1;
+  uint64 revision = 2;
+  SyncPointPage data = 3;
+}
+
+message ObjectSummaryPage {
+  repeated ObjectSummary items = 1;
+  // Give it as `cursor` to read the next page; absent on the last one.
+  optional string next_cursor = 2;
+  uint32 total = 3;
+}
+
+message ObjectSummaryPageResponse {
+  string as_of = 1;
+  uint64 revision = 2;
+  ObjectSummaryPage data = 3;
+}
+
+message LostFederatePage {
+  repeated LostFederate items = 1;
+  // Give it as `cursor` to read the next page; absent on the last one.
+  optional string next_cursor = 2;
+  uint32 total = 3;
+}
+
+message LostFederatePageResponse {
+  string as_of = 1;
+  uint64 revision = 2;
+  LostFederatePage data = 3;
+}
+
+message FederateSummaryPage {
+  repeated FederateSummary items = 1;
+  // Give it as `cursor` to read the next page; absent on the last one.
+  optional string next_cursor = 2;
+  uint32 total = 3;
+}
+
+message FederateSummaryPageResponse {
+  string as_of = 1;
+  uint64 revision = 2;
+  FederateSummaryPage data = 3;
+}
+
+message KnownObjectPage {
+  repeated KnownObject items = 1;
+  // Give it as `cursor` to read the next page; absent on the last one.
+  optional string next_cursor = 2;
+  uint32 total = 3;
+}
+
+message KnownObjectPageResponse {
+  string as_of = 1;
+  uint64 revision = 2;
+  KnownObjectPage data = 3;
+}
+
+message RaisedExceptionPage {
+  repeated RaisedException items = 1;
+  // Give it as `cursor` to read the next page; absent on the last one.
+  optional string next_cursor = 2;
+  uint32 total = 3;
+}
+
+message RaisedExceptionPageResponse {
+  string as_of = 1;
+  uint64 revision = 2;
+  RaisedExceptionPage data = 3;
+}

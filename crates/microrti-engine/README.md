@@ -18,7 +18,9 @@ Part of [MicroRTI](https://github.com/microrti/microrti), an implementation of H
 | `src/dispatch.rs` | `Ctx`, `precheck`, `dispatch`; `route` between the `@generated` markers | hand, except `route` |
 | `src/services/<group>.rs` | one handler per `CallRequest` alternative | hand (stubs generated once) |
 | `src/rti.rs`, `src/conn.rs` | public API, connection table, federation directory, outboxes, ready set | hand |
-| `src/auth.rs` | `Authorizer`, `HLAauthorizer`, `HLAunicodeString` codec | hand |
+| `src/auth.rs` | `Authorizer`, `HLAauthorizer` (with the passwords of federation executions), `HLAunicodeString` codec | hand |
+| `src/inspect/` | read-only view for the administration interface of a host: types in `mod.rs`, built in `views.rs` | hand |
+| `src/admin.rs` | administration actions `Rti::admin_resign`, `Rti::admin_destroy`, `AdminError` | hand |
 | `src/handles.rs`, `src/convert.rs` | handle newtypes, protobuf <-> engine conversions | hand |
 | `src/federation/` | state of a federation execution and the seams between service groups (kernel guide below) | hand |
 | `src/timemgmt/`, `src/regions/`, `src/ownership/`, `src/coordination/`, `src/mom/` | components of the other service groups | hand |

@@ -176,6 +176,7 @@ pub struct MessageStream {
     writer: MessageWriter,
     kind: TransportKind,
     peer_addr: Option<SocketAddr>,
+    local_addr: Option<SocketAddr>,
 }
 
 impl std::fmt::Debug for MessageStream {
@@ -194,6 +195,7 @@ impl MessageStream {
             .await
             .map_err(|error| FedProError::Transport(format!("cannot connect to {endpoint}: {error}")))?;
         let peer_addr = tcp.peer_addr().ok();
+        let local_addr = tcp.local_addr().ok();
         // Messages are small request/response units: never wait for more data before sending.
         let _ = tcp.set_nodelay(true);
         let (inner_reader, inner_writer) = match endpoint.kind {
@@ -204,14 +206,15 @@ impl MessageStream {
                 ws_connect(endpoint, tls_connect(endpoint, tcp).await?, max_message_size).await?
             }
         };
-        Ok(MessageStream::assemble(inner_reader, inner_writer, endpoint.kind, peer_addr, max_message_size))
+        let addrs = (peer_addr, local_addr);
+        Ok(MessageStream::assemble(inner_reader, inner_writer, endpoint.kind, addrs, max_message_size))
     }
 
     fn assemble(
         reader: ReadHalf,
         writer: WriteHalf,
         kind: TransportKind,
-        peer_addr: Option<SocketAddr>,
+        (peer_addr, local_addr): (Option<SocketAddr>, Option<SocketAddr>),
         max_message_size: usize,
     ) -> MessageStream {
         MessageStream {
@@ -219,6 +222,7 @@ impl MessageStream {
             writer: MessageWriter { inner: writer, scratch: Vec::new() },
             kind,
             peer_addr,
+            local_addr,
         }
     }
 
@@ -230,6 +234,11 @@ impl MessageStream {
     /// Address of the peer, when the operating system reports it.
     pub fn peer_addr(&self) -> Option<SocketAddr> {
         self.peer_addr
+    }
+
+    /// Address of this side of the connection, when the operating system reports it.
+    pub fn local_addr(&self) -> Option<SocketAddr> {
+        self.local_addr
     }
 
     /// Receives the next protocol message; see [`MessageReader::recv`].
@@ -576,7 +585,8 @@ impl Listener {
         let (tcp, peer_addr) =
             self.tcp.accept().await.map_err(|error| FedProError::transport("accept", error))?;
         let _ = tcp.set_nodelay(true);
-        Ok(Incoming { tcp, peer_addr, kind: self.kind, tls: self.tls.clone() })
+        let local_addr = tcp.local_addr().ok();
+        Ok(Incoming { tcp, peer_addr, local_addr, kind: self.kind, tls: self.tls.clone() })
     }
 }
 
@@ -643,6 +653,7 @@ fn overlapping_addresses(_addr: SocketAddr) -> Vec<SocketAddr> {
 pub struct Incoming {
     tcp: TcpStream,
     peer_addr: SocketAddr,
+    local_addr: Option<SocketAddr>,
     kind: TransportKind,
     tls: Option<TlsAcceptor>,
 }
@@ -651,6 +662,11 @@ impl Incoming {
     /// Address of the connecting federate.
     pub fn peer_addr(&self) -> SocketAddr {
         self.peer_addr
+    }
+
+    /// Address of this side of the connection, when the operating system reports it.
+    pub fn local_addr(&self) -> Option<SocketAddr> {
+        self.local_addr
     }
 
     /// The transport of the listener that accepted the connection.
@@ -670,7 +686,7 @@ impl Incoming {
         self,
         max_message_size: usize,
     ) -> Result<MessageStream, HandshakeError> {
-        let Incoming { tcp, peer_addr, kind, tls } = self;
+        let Incoming { tcp, peer_addr, local_addr, kind, tls } = self;
         let (reader, writer) = match (kind, tls) {
             (TransportKind::Tcp, _) => split_bytes(tcp),
             (TransportKind::WebSocket, _) => ws_accept(tcp, max_message_size).await?,
@@ -682,7 +698,7 @@ impl Incoming {
                 return Err(FedProError::Config("secure listener without TLS material".to_owned()).into());
             }
         };
-        Ok(MessageStream::assemble(reader, writer, kind, Some(peer_addr), max_message_size))
+        Ok(MessageStream::assemble(reader, writer, kind, (Some(peer_addr), local_addr), max_message_size))
     }
 }
 

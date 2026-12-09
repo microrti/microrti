@@ -7,6 +7,93 @@ for what counts as a breaking change.
 
 ## [Unreleased]
 
+### Added
+
+- `microrti-engine` has a read-only view of its state for the administration interface of a host
+  (`microrti_engine::inspect`, `Rti::inspect_*`, `Rti::inspect_all`, `Rti::federate_of`): federation
+  executions with their FOM modules, switches, federates, save and restore; the temporal state of every
+  federate; synchronization points; objects with the ownership of their attributes; the MOM counters,
+  declarations, regions and known objects of each federate. Every view is a sorted, serializable copy.
+- `Rti::admin_resign` resigns a federate on behalf of an administrator (Resign Federation Execution,
+  4.12, as the MOM interaction `HLAresignFederationExecution` does) and `Rti::admin_destroy` destroys a
+  federation execution (4.6), optionally after resigning its joined federates with a given resign action.
+- The `HLAauthorizer` takes passwords of their own for some federation executions
+  (`AuthorizationConfig::federation_passwords`): Create, Destroy and Join Federation Execution for such a
+  federation execution need its password; Connect accepts the global password and every federation
+  password. `Rti::inspect_authorization` tells which federation executions have one, without the passwords.
+- The server has an HTTP administration API ([`docs/ADMIN-API.md`](docs/ADMIN-API.md)), off unless the RID
+  has an `[admin]` table with `listen` (or `--admin-listen`): JSON over HTTP or HTTPS (the certificate of
+  the `tls` and `wss` listeners), a reader token and an admin token (`--admin-token-file`,
+  `--admin-reader-token-file`; without a token the listener must be on a loopback address), browser
+  origins, 50 requests per second per address, an OpenAPI document of every operation
+  (`GET /v1/openapi.json`). It shows the server, its effective settings with the source of each, its host,
+  its event log (in memory and in JSON-lines files with rotation, followed live as Server-Sent Events or
+  JSON lines), the sessions with their counters, every federation execution with its FOM, time,
+  synchronization points, objects with the last value of each attribute decoded with the FOM, federates
+  with their declarations, regions, performance over 1, 10 and 60 seconds and last exceptions; it traces
+  the calls and callbacks of a federate and streams the traffic of a federation execution, decoded; it
+  diagnoses joins; and it changes the log filter, closes a session, resigns a federate, destroys a
+  federation execution and stops the server. It is not a federate and never slows a federation down:
+  reads copy under the engine lock and serialize after it, every stream has a bounded feed that drops
+  and counts what a slow reader misses. `RtiServer` serves it too; `RunningServer::admin_endpoint`,
+  `set_log_control` and `on_stop_request` tie it to the program that embeds the server.
+- The RID takes `name` (the name the API shows) and `[authorization.federation_passwords]` (a password of
+  their own for some federation executions, in the RID, a file or an environment variable).
+- The administration API has a schema of record, in protobuf: the new crate `microrti-admin-proto`
+  (package `microrti.admin.v1`, `proto/microrti/admin/v1/*.proto`), with its prost types and pbjson serde
+  implementations, shared by the server and `microrti-cli`. Every JSON document of the API, request bodies
+  included, is ProtoJSON of one of its messages: the field names of the schema, every field without
+  presence written, a field with presence absent rather than `null`, integers of 64 bits (handles of object
+  instances and regions, logical times, counters, sequence numbers, the revision) as strings of decimal
+  digits, so that any reader, JavaScript included, reads them exactly. Logical times are `LogicalTime`
+  messages, decoded attribute and parameter values `HlaValue` messages, whose integers take the width of
+  their FOM data type (`int32`/`uint32` numbers up to 32 bits, `int64`/`uint64` strings above), event
+  details one message per kind.
+  The OpenAPI document is generated from the schema, comments included; `microrti-cli describe` prints the
+  `.proto` files, and `--json` prints the ProtoJSON of the API unchanged.
+  Known issue: pbjson 0.9 writes a floating-point value that is not finite as `null` rather than `"NaN"`
+  or `"Infinity"` ([influxdata/pbjson#106](https://github.com/influxdata/pbjson/issues/106), fix proposed
+  in [#165](https://github.com/influxdata/pbjson/pull/165)).
+- `microrti-encoding`: `FomCodec::resolved`, `resolved_attribute` and `resolved_parameter` give a data type
+  as the codec resolved it (`ResolvedType`, `Shape`): the size and sign of its integers, the element of an
+  array, the fields of a record, the alternative a discriminant selects. A decoded `Value` does not keep
+  the width of its integers; walking it along with its data type gives it back.
+- `microrti-fedpro` gives statistics of every session (`ServerHandle::session_infos`, `take_peaks`), ends
+  a session for the operator (`ServerHandle::terminate`), reports the events of the session layer
+  (`subscribe_events`) and lets the server name sessions in its log (`ServerConfig::session_labels`).
+
+### Changed
+
+- The log of the server, its event log and its administration API name a session by a public id (16
+  hexadecimal digits derived from the session identifier with a key of the process), never by the session
+  identifier of the Federate Protocol, which is enough to resume a session. `StatusSnapshot::session_ids`
+  holds these public ids.
+- `microrti-cli` is now a client of the administration API of the server, for people and for agents:
+  `--rti` is the URL of the API (`http://127.0.0.1:15170` by default, `MICRORTI_RTI`), `--token-file`,
+  `--json` (the data of the API unchanged), exit statuses 0 to 6, streams bounded by `--seconds` and
+  `--count`, no prompt (`--yes` for actions), `describe` (every command and the OpenAPI document as JSON)
+  and `api` (any operation). Commands: `server`, `health`, `events`, `sessions`, `federations`,
+  `federation`, `federates`, `federate`, `ping`. It never joins a federation execution; `ping --fedpro`
+  opens a Federate Protocol session without joining.
+- The modules `model` and `observer` moved from the library of `microrti-cli` to `microrti-examples`, the
+  only crate that uses them (`microrti_examples::model` and `observer` stay where they were).
+
+### Removed
+
+- `microrti-cli send`, and `monitor`, `list` and `members`, which joined federation executions as a
+  federate: `federation watch`, `federations list` and `federates list` read the same through the
+  administration API.
+
+### Fixed
+
+- The example federates `restaurant` (waiter and guest) and `chat` dropped Federate Resigned (4.13): once
+  the RTI had resigned them (MOM interaction `HLAresignFederationExecution`, or the administrator), they
+  went on until a call failed with `FederateNotExecutionMember`. They now end at the notice, say that the
+  RTI resigned them and why, and disconnect (4.3). In the library of `microrti-cli`,
+  `Session::next_callback` returns the notice as the error `ResignedByRti`, and `Session::end`
+  disconnects after it; a call that met the resignation before the notice was taken ends with the notice
+  too.
+
 ## [0.5.1] - 2026-12-03
 
 ### Changed

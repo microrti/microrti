@@ -1,0 +1,727 @@
+// The MicroRTI administration API, version 1: federation executions, their FOM, time, synchronization
+// points and objects, and their federates. See values.proto for the conventions of the JSON form.
+
+syntax = "proto3";
+
+package microrti.admin.v1;
+
+import "microrti/admin/v1/values.proto";
+
+// What happens to the attributes and objects of a federate that resigns (4.12), as Resign Federation
+// Execution and the Automatic Resign Directive name it.
+enum ResignAction {
+  resign_action_unspecified = 0;
+  unconditionally_divest_attributes = 1;
+  delete_objects = 2;
+  cancel_pending_ownership_acquisitions = 3;
+  delete_objects_then_divest = 4;
+  cancel_then_delete_then_divest = 5;
+  no_action = 6;
+}
+
+// Who created a federation execution, as the server saw it.
+message Creator {
+  // The public id of the session: 16 lowercase hexadecimal digits.
+  string session = 1;
+  // The address of the peer, when it is known.
+  optional string host = 2;
+}
+
+// `GET /v1/federations`: one federation execution.
+message FederationSummary {
+  string name = 1;
+  // `HLAinteger64Time` or `HLAfloat64Time`.
+  string time_representation = 2;
+  // The joined federates.
+  uint32 federates = 3;
+  // RFC 3339, when the server saw the creation.
+  optional string created_at = 4;
+  Creator created_by = 5;
+}
+
+// `GET /v1/federations/{f}`: one federation execution.
+message Federation {
+  string name = 1;
+  // `HLAinteger64Time` or `HLAfloat64Time`.
+  string time_representation = 2;
+  // The version of the standard the engine implements: `1516-2025`.
+  string hla_version = 3;
+  // RFC 3339, when the server saw the creation.
+  optional string created_at = 4;
+  Creator created_by = 5;
+  // The designator of the MIM.
+  string mim = 6;
+  // The FOM modules, the MIM included.
+  uint32 modules = 7;
+  // Absent until it is defined against IEEE 1516.2-2025, clause 7.
+  optional bool extended_merge = 8;
+  FederationSwitches switches = 9;
+  // The Automatic Resign Directive of the FDD.
+  ResignAction automatic_resign_action = 10;
+  repeated FederationMember federates = 11;
+  Save save = 12;
+  Restore restore = 13;
+  uint32 sync_points = 14;
+  // The object instances, those of the MOM included.
+  uint32 objects = 15;
+  uint32 regions = 16;
+}
+
+// The switches of a federation execution.
+message FederationSwitches {
+  bool auto_provide = 1;
+  bool advisories_use_known_class = 2;
+  bool delay_subscription_evaluation = 3;
+  bool non_regulated_grant = 4;
+  bool allow_relaxed_ddm = 5;
+}
+
+// A joined federate, in the record of its federation execution.
+message FederationMember {
+  uint32 handle = 1;
+  string name = 2;
+  // The federate type given at the join.
+  string type = 3;
+  optional string host = 4;
+  // The public id of its session.
+  optional string session = 5;
+  // `tcp`, `tls`, `ws` or `wss`.
+  optional string transport = 6;
+}
+
+// The state of an operation the federation goes through.
+enum ProgressState {
+  progress_state_unspecified = 0;
+  requested = 1;
+  in_progress = 2;
+  failing = 3;
+}
+
+// Why a federation save failed (the reasons of Federation Not Saved, 4.22).
+enum SaveFailureReason {
+  save_failure_reason_unspecified = 0;
+  rti_unable_to_save = 1;
+  federate_reported_failure_during_save = 2;
+  federate_resigned_during_save = 3;
+  rti_detected_failure_during_save = 4;
+  save_time_cannot_be_honored = 5;
+  save_aborted = 6;
+}
+
+// Why a federation restore failed (the reasons of Federation Not Restored, 4.31).
+enum RestoreFailureReason {
+  restore_failure_reason_unspecified = 0;
+  rti_unable_to_restore = 1;
+  federate_reported_failure_during_restore = 2;
+  federate_resigned_during_restore = 3;
+  rti_detected_failure_during_restore = 4;
+  restore_aborted = 5;
+}
+
+message Save {
+  SaveInProgress in_progress = 1;
+  // The last save that succeeded.
+  SaveRecord last = 2;
+  // A save scheduled with a timestamp and not begun.
+  SaveRecord next = 3;
+}
+
+message SaveInProgress {
+  string label = 1;
+  // Absent for a save without timestamp.
+  LogicalTime time = 2;
+  ProgressState state = 3;
+  // The federates instructed to save.
+  uint32 instructed = 4;
+  optional SaveFailureReason failure = 5;
+}
+
+message SaveRecord {
+  string label = 1;
+  // Absent for a save without timestamp.
+  LogicalTime time = 2;
+}
+
+message Restore {
+  RestoreInProgress in_progress = 1;
+}
+
+message RestoreInProgress {
+  string label = 1;
+  ProgressState state = 2;
+  optional RestoreFailureReason failure = 3;
+}
+
+// `GET /v1/federations/{f}/fom`: the merged FDD.
+message Fom {
+  // The root of the object classes, `HLAobjectRoot`.
+  ObjectClass object_classes = 1;
+  // The root of the interaction classes, `HLAinteractionRoot`.
+  InteractionClass interaction_classes = 2;
+  repeated Dimension dimensions = 3;
+  repeated TransportationType transportation_types = 4;
+  repeated UpdateRate update_rates = 5;
+  FomSwitches switches = 6;
+  repeated DataTypeSummary data_types = 7;
+  uint32 modules = 8;
+}
+
+message ObjectClass {
+  uint32 handle = 1;
+  string name = 2;
+  string qualified_name = 3;
+  // The attributes this class declares.
+  repeated AttributeDefinition attributes = 4;
+  repeated ObjectClass children = 5;
+}
+
+message AttributeDefinition {
+  uint32 handle = 1;
+  string name = 2;
+  optional string data_type = 3;
+  // `Receive` or `TimeStamp`, as the OMT spells them.
+  string order = 4;
+  string transportation = 5;
+  // `Static`, `Periodic` or `Conditional`.
+  optional string update_type = 6;
+  optional string update_condition = 7;
+}
+
+message InteractionClass {
+  uint32 handle = 1;
+  string name = 2;
+  string qualified_name = 3;
+  // The parameters this class declares.
+  repeated ParameterDefinition parameters = 4;
+  // `Receive` or `TimeStamp`.
+  string order = 5;
+  string transportation = 6;
+  repeated InteractionClass children = 7;
+}
+
+message ParameterDefinition {
+  uint32 handle = 1;
+  string name = 2;
+  optional string data_type = 3;
+}
+
+message Dimension {
+  uint32 handle = 1;
+  string name = 2;
+  optional uint64 upper_bound = 3;
+}
+
+message TransportationType {
+  string name = 1;
+  bool reliable = 2;
+}
+
+message UpdateRate {
+  string name = 1;
+  // Updates per second.
+  double rate = 2;
+}
+
+// The switches of the FDD.
+message FomSwitches {
+  bool auto_provide = 1;
+  bool convey_region_designator_sets = 2;
+  bool attribute_scope_advisory = 3;
+  bool attribute_relevance_advisory = 4;
+  bool object_class_relevance_advisory = 5;
+  bool interaction_relevance_advisory = 6;
+  bool service_reporting = 7;
+  bool exception_reporting = 8;
+  bool delay_subscription_evaluation = 9;
+  bool non_regulated_grant = 10;
+  ResignAction automatic_resign_action = 11;
+  bool allow_relaxed_ddm = 12;
+  bool advisories_use_known_class = 13;
+  bool send_service_reports_to_file = 14;
+}
+
+message DataTypeSummary {
+  string name = 1;
+  // `Basic`, `Simple`, `Reference`, `Enumerated`, `Array`, `FixedRecord` or `VariantRecord`.
+  string kind = 2;
+}
+
+// `GET /v1/federations/{f}/fom/modules`: one FOM module, in load order (the MIM first).
+message Module {
+  // The index to give `GET …/fom/modules/{index}`.
+  uint32 index = 1;
+  string designator = 2;
+  BroughtBy brought_by = 3;
+  bool is_mim = 4;
+  // Whether the module added something to the FDD.
+  bool contributed = 5;
+  // The size of the document as it was received.
+  uint64 bytes = 6;
+}
+
+// The service that gave a module and the federate that gave it.
+message BroughtBy {
+  enum Service {
+    service_unspecified = 0;
+    create = 1;
+    join = 2;
+  }
+  Service service = 1;
+  // For `create`, the joined federate on the connection that created the federation execution; for
+  // `join`, the joined federate with the lowest handle that gave the designator; absent when none
+  // qualifies any more.
+  optional uint32 federate = 2;
+}
+
+// `GET /v1/federations/{f}/time`: the temporal state of one joined federate (clause 8).
+message TimeRow {
+  enum State {
+    state_unspecified = 0;
+    granted = 1;
+    advancing = 2;
+  }
+  uint32 handle = 1;
+  string name = 2;
+  bool regulating = 3;
+  bool regulation_pending = 4;
+  bool constrained = 5;
+  bool constrained_pending = 6;
+  LogicalTime logical_time = 7;
+  // Absent when the federate is not regulating.
+  LogicalTime lookahead = 8;
+  // Absent when it is undefined or infinite (no other federate regulates).
+  LogicalTime galt = 9;
+  // Absent when it is undefined or infinite.
+  LogicalTime lits = 10;
+  State state = 11;
+  // The pending request; present when the state is `advancing`.
+  TimeRequest request = 12;
+  bool asynchronous_delivery = 13;
+  QueueLengths queues = 14;
+  // The grants the server counted; absent when it does not know the session of the federate.
+  optional uint64 grants = 15;
+}
+
+message TimeRequest {
+  enum Kind {
+    kind_unspecified = 0;
+    // Time Advance Request.
+    tar = 1;
+    // Time Advance Request Available.
+    tara = 2;
+    // Next Message Request.
+    nmr = 3;
+    // Next Message Request Available.
+    nmra = 4;
+    // Flush Queue Request.
+    fqr = 5;
+  }
+  Kind kind = 1;
+  LogicalTime time = 2;
+}
+
+// The messages waiting for the federate.
+message QueueLengths {
+  uint32 receive_order = 1;
+  uint32 timestamp_order = 2;
+}
+
+// `GET /v1/federations/{f}/sync-points`: one synchronization point (4.14 to 4.18).
+message SyncPoint {
+  enum Scope {
+    scope_unspecified = 0;
+    federation = 1;
+    federates = 2;
+  }
+  enum State {
+    state_unspecified = 0;
+    announced = 1;
+    synchronized = 2;
+  }
+  string label = 1;
+  // The user-supplied tag, in lowercase hexadecimal.
+  string tag = 2;
+  // The federate that registered it; 0 when it is unknown.
+  uint32 registered_by = 3;
+  Scope scope = 4;
+  repeated uint32 members = 5;
+  repeated uint32 achieved = 6;
+  // The members that achieved it without success.
+  repeated uint32 unsuccessful = 7;
+  repeated uint32 pending = 8;
+  State state = 9;
+}
+
+// `GET /v1/federations/{f}/objects`: one object instance.
+message ObjectSummary {
+  // Object instance handles are 64 bits wide; those of the MOM start at 2^63.
+  uint64 handle = 1;
+  string name = 2;
+  // The class it was registered with.
+  Named class = 3;
+  Registrant registered_by = 4;
+}
+
+// Who registered an object instance: the RTI (the instances of the MOM) or a federate.
+message Registrant {
+  oneof by {
+    // Always `true` when present.
+    bool rti = 1;
+    RegisteringFederate federate = 2;
+  }
+}
+
+message RegisteringFederate {
+  uint32 handle = 1;
+  // Absent once the federate has resigned.
+  optional string name = 2;
+}
+
+// `GET /v1/federations/{f}/objects/{o}`: one object instance with its attributes.
+message ObjectDetail {
+  uint64 handle = 1;
+  string name = 2;
+  Named class = 3;
+  Registrant registered_by = 4;
+  repeated InstanceAttribute attributes = 5;
+  // The federates that know the instance, and as which class.
+  repeated KnownBy known_by = 6;
+}
+
+message InstanceAttribute {
+  enum Ownership {
+    ownership_unspecified = 0;
+    owned = 1;
+    // An attribute of an instance of the MOM (11.2).
+    owned_by_rti = 2;
+    unowned = 3;
+    divesting = 4;
+    acquiring = 5;
+  }
+  uint32 handle = 1;
+  string name = 2;
+  // Absent when the attribute is unowned or owned by the RTI.
+  optional uint32 owner = 3;
+  Ownership ownership = 4;
+  // The federates trying to acquire it, in arrival order.
+  repeated uint32 acquirers = 5;
+  string transportation = 6;
+  // `Receive` or `TimeStamp`.
+  string order = 7;
+  // The last update the engine accepted for the attribute; absent when the cache is off or has nothing.
+  LastValue last_value = 8;
+}
+
+message LastValue {
+  Value value = 1;
+  // RFC 3339.
+  string updated_at = 2;
+  // The federate that sent it.
+  uint32 producer = 3;
+  // Absent for an update without timestamp.
+  LogicalTime timestamp = 4;
+}
+
+message KnownBy {
+  uint32 federate = 1;
+  Named known_class = 2;
+}
+
+// `GET /v1/federations/{f}/lost-federates`: a federate the federation execution lost (newest first).
+message LostFederate {
+  // Absent when the server never knew it.
+  optional uint32 handle = 1;
+  string name = 2;
+  string type = 3;
+  optional string host = 4;
+  // RFC 3339.
+  string lost_at = 5;
+  optional string cause = 6;
+}
+
+// `GET /v1/federations/{f}/federates`: one joined federate.
+message FederateSummary {
+  uint32 handle = 1;
+  string name = 2;
+  string type = 3;
+  optional string host = 4;
+  // The public id of its session.
+  optional string session = 5;
+  // RFC 3339.
+  optional string joined_at = 6;
+  bool regulating = 7;
+  bool constrained = 8;
+}
+
+// `GET /v1/federations/{f}/federates/{h}`: one joined federate in detail.
+message FederateDetail {
+  enum FederateState {
+    federate_state_unspecified = 0;
+    active = 1;
+    save_in_progress = 2;
+    restore_in_progress = 3;
+  }
+  uint32 handle = 1;
+  string name = 2;
+  string type = 3;
+  optional string host = 4;
+  optional string session = 5;
+  optional string joined_at = 6;
+  bool regulating = 7;
+  bool constrained = 8;
+  // The address and port of the peer.
+  optional string peer = 9;
+  optional string transport = 10;
+  // The designators of the modules it gave.
+  repeated string modules = 11;
+  FederateCounters counters = 12;
+  TimeRow time = 13;
+  FederateSwitches switches = 14;
+  FederateState federate_state = 15;
+  SaveStatus save_state = 16;
+  RestoreStatus restore_state = 17;
+  repeated FederateSyncPoint sync_points = 18;
+}
+
+// The counters the MOM keeps for a federate (11.2).
+message FederateCounters {
+  uint64 updates_sent = 1;
+  uint64 reflections_received = 2;
+  uint64 interactions_sent = 3;
+  uint64 interactions_received = 4;
+  uint64 directed_interactions_sent = 5;
+  uint64 directed_interactions_received = 6;
+  uint64 objects_registered = 7;
+  uint64 objects_discovered = 8;
+  uint64 objects_updated = 9;
+  uint64 objects_reflected = 10;
+  uint64 objects_deleted = 11;
+  uint64 objects_removed = 12;
+  uint64 objects_deletable = 13;
+}
+
+// The switches of a federate (HLA 4 has no Convey Producing Federate switch).
+message FederateSwitches {
+  bool object_class_relevance_advisory = 1;
+  bool attribute_relevance_advisory = 2;
+  bool attribute_scope_advisory = 3;
+  bool interaction_relevance_advisory = 4;
+  bool convey_region_designator_sets = 5;
+  bool service_reporting = 6;
+  bool exception_reporting = 7;
+  bool send_service_reports_to_file = 8;
+  ResignAction automatic_resign_action = 9;
+  bool asynchronous_delivery = 10;
+}
+
+// The save status of a federate (Query Federation Save Status, 4.24).
+enum SaveStatus {
+  save_status_unspecified = 0;
+  no_save_in_progress = 1;
+  federate_instructed_to_save = 2;
+  federate_saving = 3;
+  federate_waiting_for_federation_to_save = 4;
+}
+
+// The restore status of a federate (Query Federation Restore Status, 4.33).
+enum RestoreStatus {
+  restore_status_unspecified = 0;
+  no_restore_in_progress = 1;
+  federate_restore_request_pending = 2;
+  federate_waiting_for_restore_to_begin = 3;
+  federate_prepared_to_restore = 4;
+  federate_restoring = 5;
+  federate_waiting_for_federation_to_restore = 6;
+}
+
+message FederateSyncPoint {
+  enum Status {
+    status_unspecified = 0;
+    no_activity = 1;
+    attempting_to_register_sync_point = 2;
+    moving_to_sync_point = 3;
+    waiting_for_rest_of_federation = 4;
+  }
+  string label = 1;
+  Status status = 2;
+}
+
+// Whether a subscription is active or passive.
+enum SubscriptionMode {
+  subscription_mode_unspecified = 0;
+  active = 1;
+  passive = 2;
+}
+
+// `GET /v1/federations/{f}/federates/{h}/declarations`.
+message Declarations {
+  repeated AttributeDeclaration object_classes = 1;
+  repeated InteractionDeclaration interaction_classes = 2;
+  repeated DirectedDeclaration directed_interactions = 3;
+}
+
+message AttributeDeclaration {
+  Named class = 1;
+  Named attribute = 2;
+  bool published = 3;
+  // Absent when the attribute is not subscribed.
+  optional SubscriptionMode subscribed = 4;
+  bool subscribed_with_regions = 5;
+  // `Receive` or `TimeStamp`.
+  string order = 6;
+  string transportation = 7;
+  // The update rate designator; absent for the default.
+  optional string update_rate = 8;
+}
+
+message InteractionDeclaration {
+  Named class = 1;
+  bool published = 2;
+  optional SubscriptionMode subscribed = 3;
+  bool subscribed_with_regions = 4;
+  string order = 5;
+  string transportation = 6;
+}
+
+message DirectedDeclaration {
+  enum Mode {
+    mode_unspecified = 0;
+    by_ownership = 1;
+    universal = 2;
+  }
+  Named object_class = 1;
+  Named interaction_class = 2;
+  bool published = 3;
+  optional Mode subscribed = 4;
+}
+
+// `GET /v1/federations/{f}/federates/{h}/ddm`: the regions and the subscriptions with regions (clause 9).
+message Ddm {
+  repeated Region regions = 1;
+  repeated ObjectSubscription object_subscriptions = 2;
+  repeated InteractionSubscription interaction_subscriptions = 3;
+  repeated UpdateAssociation update_associations = 4;
+}
+
+message Region {
+  // Region handles are 64 bits wide.
+  uint64 handle = 1;
+  // False while the region is a template.
+  bool specification = 2;
+  repeated Extent extents = 3;
+}
+
+message Extent {
+  Named dimension = 1;
+  // Absent for a template.
+  optional uint32 lower = 2;
+  optional uint32 upper = 3;
+  // Bounds set and not committed yet.
+  Range pending = 4;
+}
+
+message Range {
+  uint32 lower = 1;
+  uint32 upper = 2;
+}
+
+message ObjectSubscription {
+  Named class = 1;
+  Named attribute = 2;
+  // Absent for a subscription without region.
+  optional uint64 region = 3;
+  optional string update_rate = 4;
+  SubscriptionMode mode = 5;
+}
+
+message InteractionSubscription {
+  Named class = 1;
+  optional uint64 region = 2;
+  SubscriptionMode mode = 3;
+}
+
+message UpdateAssociation {
+  uint64 object = 1;
+  Named attribute = 2;
+  uint64 region = 3;
+  bool in_effect = 4;
+}
+
+// `GET /v1/federations/{f}/federates/{h}/known-objects`: an object instance the federate knows.
+message KnownObject {
+  uint64 handle = 1;
+  string name = 2;
+  Named registered_class = 3;
+  Named known_class = 4;
+  repeated Named owned_attributes = 5;
+}
+
+// `GET /v1/federations/{f}/federates/{h}/performance`, measured by the server.
+message Performance {
+  // Averages over the last 1, 10 and 60 seconds, in that order.
+  repeated PerformanceWindow windows = 1;
+  PerformanceQueue queue = 2;
+  PerformanceTotals totals = 3;
+  PerformanceStatus status = 4;
+}
+
+message PerformanceWindow {
+  // The length of the window: 1, 10 or 60 seconds.
+  uint32 seconds = 1;
+  // Rounded to the hundredth.
+  double calls_per_second = 2;
+  double callbacks_per_second = 3;
+  // Milliseconds rounded to the thousandth; absent without a measure in the window.
+  optional double callback_response_ms_avg = 4;
+  optional double callback_response_ms_max = 5;
+  optional double queue_ms_avg = 6;
+  optional double queue_ms_max = 7;
+}
+
+message PerformanceQueue {
+  // Absent when the session layer no longer knows the session.
+  optional uint64 callbacks_waiting = 1;
+  optional uint64 callbacks_awaiting_response = 2;
+}
+
+message PerformanceTotals {
+  optional uint64 calls = 1;
+  optional uint64 callbacks = 2;
+  uint64 exceptions = 3;
+}
+
+message PerformanceStatus {
+  enum Connection {
+    connection_unspecified = 0;
+    ok = 1;
+    inactive = 2;
+  }
+  Connection connection = 1;
+  // `warn` when callbacks have waited for more than 1 s on average over 10 s, or when more than 1000 wait.
+  PerformanceLevel performance = 2;
+  optional string reason = 3;
+}
+
+enum PerformanceLevel {
+  performance_level_unspecified = 0;
+  ok = 1;
+  warn = 2;
+}
+
+// `GET /v1/federations/{f}/federates/{h}/exceptions`: an exception raised to a call of the federate.
+message RaisedException {
+  // RFC 3339.
+  string time = 1;
+  string service = 2;
+  string exception = 3;
+  string message = 4;
+  optional string hint = 5;
+}
+
+// `GET /v1/server/authorization`.
+message Authorization {
+  bool enabled = 1;
+  // The name of the authorization service: `HLAauthorizer` by default.
+  string authorizer = 2;
+  repeated string federations_with_own_password = 3;
+}

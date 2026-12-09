@@ -3,9 +3,14 @@
 use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
-use microrti::{LogLevel, Rid, RidAuthorization, RidListener, RtiServer, ServerError, ServerSettings};
+use microrti::{
+    LogControl, LogLevel, Rid, RidAdmin, RidAuthorization, RidListener, RtiServer, ServerError,
+    ServerSettings, SettingSource,
+};
 use tracing::level_filters::LevelFilter;
 use tracing::{debug, info, trace, warn};
 use tracing_appender::non_blocking::{ErrorCounter, NonBlockingBuilder, WorkerGuard};
@@ -38,6 +43,8 @@ Examples:
   microrti --save-directory saves            federation saves kept in files, across restarts
   microrti --fom-urls none                   no FOM module named by URL is read: federates send the content
   microrti --fom-url-directory /srv/foms     FOM modules named by file: URL read from this directory only
+  microrti --admin-listen 127.0.0.1:15170    the HTTP administration API on the loopback interface
+  microrti --admin-listen https://0.0.0.0:15170 --tls-self-signed --admin-token-file admin.token
   microrti check-config microrti.toml        validate a RID and print the effective settings
 
 A federate reaches the RTI with the RTI address tcp://HOST:15164 (or tls://, ws://, wss://).";
@@ -149,6 +156,20 @@ struct Options {
     /// error, warn, info, debug or trace [default: info]; RUST_LOG, when set, selects per module
     #[arg(long, global = true, value_name = "LEVEL")]
     log_level: Option<String>,
+
+    /// Serve the HTTP administration API on this address: http://IP[:PORT], https://IP[:PORT] (with the
+    /// certificate of the tls and wss listeners) or a bare IP[:PORT]; the default port is 15170. Without a
+    /// token it must be a loopback address [default: off]
+    #[arg(long, global = true, value_name = "[http|https://]IP[:PORT]")]
+    admin_listen: Option<String>,
+
+    /// Take the token of the role admin of the administration API from this file
+    #[arg(long, global = true, value_name = "FILE")]
+    admin_token_file: Option<PathBuf>,
+
+    /// Take the token of the role reader (read-only) of the administration API from this file
+    #[arg(long, global = true, value_name = "FILE")]
+    admin_reader_token_file: Option<PathBuf>,
 }
 
 impl Options {
@@ -179,6 +200,13 @@ impl Options {
                 password: None,
                 password_env: self.password_env,
                 password_file: self.password_file,
+                federation_passwords: None,
+            },
+            admin: RidAdmin {
+                listen: self.admin_listen,
+                admin_token_file: self.admin_token_file,
+                reader_token_file: self.admin_reader_token_file,
+                ..RidAdmin::default()
             },
             ..Rid::default()
         }
@@ -247,28 +275,61 @@ const LOG_BUFFER_LINES: usize = 4096;
 struct Log {
     lost: ErrorCounter,
     writer: WorkerGuard,
+    /// The filter, which the administration API may change.
+    filter: Arc<ReloadableFilter>,
+}
+
+/// The filter of the log, changed at run time through the administration API (`PUT /v1/server/log`).
+struct ReloadableFilter {
+    current: Mutex<String>,
+    apply: Box<dyn Fn(EnvFilter) -> Result<(), String> + Send + Sync>,
+}
+
+impl LogControl for ReloadableFilter {
+    fn filter(&self) -> String {
+        self.current.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    fn set_filter(&self, filter: &str) -> Result<(), String> {
+        let parsed = EnvFilter::builder().parse(filter).map_err(|error| error.to_string())?;
+        (self.apply)(parsed)?;
+        // The records of the crates that log with `log` follow the new filter too.
+        log::set_max_level(LevelFilter::current().as_log());
+        *self.current.lock().unwrap_or_else(PoisonError::into_inner) = filter.to_owned();
+        Ok(())
+    }
 }
 
 impl Log {
-    fn start(level: LogLevel) -> Log {
+    /// Starts the log with `RUST_LOG` when it holds a filter, else with `level`; tells which.
+    fn start(level: LogLevel) -> (Log, bool) {
         let (writer, guard) = NonBlockingBuilder::default()
             .lossy(true)
             .buffered_lines_limit(LOG_BUFFER_LINES)
             .thread_name("microrti-log")
             .finish(std::io::stderr());
         let lost = writer.error_counter();
-        let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(level.as_str()));
-        let subscriber = tracing_subscriber::fmt()
-            .with_env_filter(filter)
+        let from_environment =
+            std::env::var("RUST_LOG").ok().filter(|text| EnvFilter::builder().parse(text).is_ok());
+        let text = from_environment.clone().unwrap_or_else(|| level.as_str().to_owned());
+        let filter = EnvFilter::builder().parse(&text).unwrap_or_else(|_| EnvFilter::new(level.as_str()));
+        let builder = tracing_subscriber::fmt()
             .with_writer(writer)
             .with_ansi(std::io::stderr().is_terminal())
-            .finish();
+            .with_env_filter(filter)
+            .with_filter_reloading();
+        let handle = builder.reload_handle();
+        let subscriber = builder.finish();
         // Once per process, before anything logs: neither can be set already.
         let _ = tracing::subscriber::set_global_default(subscriber);
         if log::set_boxed_logger(Box::new(LogBridge(LogTracer::new()))).is_ok() {
             log::set_max_level(LevelFilter::current().as_log());
         }
-        Log { lost, writer: guard }
+        let filter = Arc::new(ReloadableFilter {
+            current: Mutex::new(text),
+            apply: Box::new(move |filter| handle.reload(filter).map_err(|error| error.to_string())),
+        });
+        (Log { lost, writer: guard, filter }, from_environment.is_some())
     }
 
     /// Reports the lines that were dropped, then lets the writer finish, for about a second at most. When
@@ -319,25 +380,36 @@ impl log::Log for LogBridge {
     fn flush(&self) {}
 }
 
-fn serve(settings: ServerSettings) -> Result<(), ServerError> {
-    let log = Log::start(settings.log_level);
-    let served = serve_logged(settings);
+fn serve(mut settings: ServerSettings) -> Result<(), ServerError> {
+    let (log, from_environment) = Log::start(settings.log_level);
+    if from_environment {
+        settings.provenance.set("log_level", SettingSource::Environment);
+    }
+    let served = serve_logged(settings, Arc::clone(&log.filter) as Arc<dyn LogControl>);
     log.stop();
     served
 }
 
-fn serve_logged(settings: ServerSettings) -> Result<(), ServerError> {
+fn serve_logged(settings: ServerSettings, log_control: Arc<dyn LogControl>) -> Result<(), ServerError> {
     info!(version = env!("CARGO_PKG_VERSION"), "microrti starting");
     let server = RtiServer::start(settings)?;
+    server.set_log_control(log_control);
+    let (requests, stop_requests) = tokio::sync::mpsc::unbounded_channel();
+    server.on_stop_request(move |grace| {
+        let _ = requests.send(grace);
+    });
     {
         // For scripts and tests that need the ports the system chose.
         let mut out = std::io::stdout().lock();
         for listener in server.listeners() {
             let _ = writeln!(out, "listening on {listener}");
         }
+        if let Some(admin) = server.admin_listener() {
+            let _ = writeln!(out, "listening on {admin}");
+        }
         let _ = out.flush();
     }
-    let signal = wait_for_signal()?;
+    let signal = wait_for_signal(stop_requests)?;
     info!(signal, "shutdown requested");
     let status = server.status();
     server.shutdown();
@@ -351,24 +423,35 @@ fn serve_logged(settings: ServerSettings) -> Result<(), ServerError> {
     Ok(())
 }
 
-/// Blocks until the process is asked to stop; returns the name of the signal.
-fn wait_for_signal() -> Result<&'static str, ServerError> {
+/// Blocks until the process is asked to stop, by a signal or by the administration API (after the grace
+/// period it asked for, which a signal cuts short); returns what asked.
+fn wait_for_signal(
+    mut stop_requests: tokio::sync::mpsc::UnboundedReceiver<Duration>,
+) -> Result<&'static str, ServerError> {
     let failed =
         |error: std::io::Error| ServerError::Resources { what: "signal handler", reason: error.to_string() };
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(failed)?;
     runtime.block_on(async {
         #[cfg(unix)]
-        {
+        let signal = async {
             use tokio::signal::unix::{SignalKind, signal};
             let mut terminate = signal(SignalKind::terminate()).map_err(failed)?;
             tokio::select! {
                 interrupted = tokio::signal::ctrl_c() => interrupted.map(|()| "SIGINT").map_err(failed),
                 _ = terminate.recv() => Ok("SIGTERM"),
             }
-        }
+        };
         #[cfg(not(unix))]
-        {
-            tokio::signal::ctrl_c().await.map(|()| "Ctrl-C").map_err(failed)
+        let signal = async { tokio::signal::ctrl_c().await.map(|()| "Ctrl-C").map_err(failed) };
+        tokio::pin!(signal);
+        let grace = tokio::select! {
+            signal = &mut signal => return signal,
+            Some(grace) = stop_requests.recv() => grace,
+        };
+        info!(grace_seconds = grace.as_secs_f64(), "the administration API asks the RTI to stop");
+        tokio::select! {
+            signal = &mut signal => signal,
+            () = tokio::time::sleep(grace) => Ok("administration API"),
         }
     })
 }
