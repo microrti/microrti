@@ -61,9 +61,15 @@ fn a_federate_is_resigned_by_the_administrator() {
         resigned["details"],
         serde_json::json!({ "resign_action": "delete_objects", "by_rti": true, "by_admin": true })
     );
-    let action =
-        admin::wait_for_event(&api, "kind=admin_action", |event| event["details"]["action"] == "resign");
+    // The event names what the action acted on, so that the filters of the log find it.
+    let action = admin::wait_for_event(&api, "kind=admin_action&federation=Lunch", |event| {
+        event["details"]["action"] == "resign"
+    });
     assert_eq!(action["details"]["target"].as_str().unwrap(), format!("Lunch/{waiter}"));
+    assert_eq!(action["federation"], "Lunch");
+    assert_eq!(action["federate"], serde_json::json!({ "handle": waiter, "name": "Waiter" }));
+    assert_eq!(action["session"], resigned["session"], "the session of the federate");
+    assert!(action["session"].as_str().is_some_and(|id| id.len() == 16), "{action}");
     assert_eq!(api.get(&format!("/v1/federations/Lunch/federates/{waiter}")).error(), "federate_not_found");
     assert_eq!(
         api.get("/v1/federations/Lunch/objects?class=Food.Drink").data()["total"],
@@ -130,10 +136,14 @@ fn a_federation_execution_is_destroyed_by_the_administrator() {
         (gone["federation"].as_str(), gone["details"]["by_admin"].as_bool()),
         (Some("Lunch"), Some(true))
     );
-    let action = admin::wait_for_event(&api, "kind=admin_action", |event| {
+    let action = admin::wait_for_event(&api, "kind=admin_action&federation=Lunch", |event| {
         event["details"]["action"] == "destroy_federation"
     });
     assert_eq!(action["details"]["force"], true);
+    assert_eq!(
+        (action["federation"].as_str(), &action["federate"]),
+        (Some("Lunch"), &serde_json::Value::Null)
+    );
     // The federates can create it again: the name is free.
     lunch
         .waiter

@@ -27,6 +27,12 @@ fn handle8(data: Option<&Bytes>) -> Option<u64> {
     Some(u64::from_be_bytes(data?.as_ref().try_into().ok()?))
 }
 
+/// A 64-bit handle as the API writes it: a string of decimal digits, which a reader holding numbers as
+/// doubles still reads exactly (MOM object instances have handles from 2^63 on); `null` when absent.
+fn wide(handle: Option<u64>) -> Value {
+    handle.map_or(Value::Null, |handle| Value::from(handle.to_string()))
+}
+
 fn object_class_name(digest: Option<&Digest>, class: Option<u32>) -> Value {
     match (digest, class) {
         (Some(digest), Some(class)) => digest.object_class(class).map_or(Value::Null, Value::from),
@@ -156,7 +162,7 @@ pub(crate) fn traffic(record: &TrafficRecord, digest: Option<&Digest>) -> Value 
     });
     let map = value.as_object_mut().expect("an object");
     if record.kind != "interaction" {
-        map.insert("object".to_owned(), record.object.map_or(Value::Null, Value::from));
+        map.insert("object".to_owned(), wide(record.object));
     }
     if let Some(tag) = &record.tag {
         map.insert("tag".to_owned(), Value::from(hex(tag)));
@@ -181,7 +187,7 @@ fn debug(message: &impl std::fmt::Debug) -> Value {
 }
 
 fn object(digest: Option<&Digest>, handle: Option<u64>, class: Option<u32>) -> Value {
-    json!({ "handle": handle, "class": object_class_name(digest, class) })
+    json!({ "handle": wide(handle), "class": object_class_name(digest, class) })
 }
 
 /// The arguments of a call.
@@ -233,10 +239,10 @@ fn call_arguments(request: &Request, digest: Option<&Digest>, class: Option<u32>
 fn call_result(response: &Response) -> Value {
     match response {
         Response::RegisterObjectInstanceResponse(r) => {
-            json!({ "object": handle8(r.result.as_ref().map(|h| &h.data)) })
+            json!({ "object": wide(handle8(r.result.as_ref().map(|h| &h.data))) })
         }
         Response::RegisterObjectInstanceWithNameResponse(r) => {
-            json!({ "object": handle8(r.result.as_ref().map(|h| &h.data)) })
+            json!({ "object": wide(handle8(r.result.as_ref().map(|h| &h.data))) })
         }
         other => debug(other),
     }
@@ -246,7 +252,7 @@ fn call_result(response: &Response) -> Value {
 fn callback_arguments(callback: &Callback, digest: Option<&Digest>, class: Option<u32>) -> Value {
     match callback {
         Callback::DiscoverObjectInstance(c) => json!({
-            "object": handle8(c.object_instance.as_ref().map(|h| &h.data)),
+            "object": wide(handle8(c.object_instance.as_ref().map(|h| &h.data))),
             "class": object_class_name(digest, handle4(c.object_class.as_ref().map(|h| &h.data))),
             "name": c.object_instance_name,
             "producing_federate": handle4(c.producing_federate.as_ref().map(|h| &h.data)),

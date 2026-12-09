@@ -58,7 +58,15 @@ pub fn cell(node: &Node) -> String {
             if entries.is_empty() {
                 return "-".into();
             }
-            entries.iter().map(|(key, value)| format!("{key}={}", cell(value))).collect::<Vec<_>>().join(" ")
+            entries
+                .iter()
+                .filter_map(|(key, value)| match tag_of(key, value) {
+                    // An empty tag says nothing on one line, as in the traffic stream.
+                    Some(tag) => tag.map(|tag| format!("{key}={tag}")),
+                    None => Some(format!("{key}={}", cell(value))),
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
         }
         scalar => scalar.to_string(),
     }
@@ -128,9 +136,21 @@ fn record_into(node: &Node, indent: usize, lines: &mut Vec<String>) {
                 let rows = generic_table(items);
                 lines.extend(rows.into_iter().map(|row| format!("{pad}  {row}")));
             }
-            _ => lines.push(format!("{pad}{key}: {}", cell(value))),
+            _ => {
+                let shown = match tag_of(key, value) {
+                    Some(tag) => tag.unwrap_or_else(|| "-".into()),
+                    None => cell(value),
+                };
+                lines.push(format!("{pad}{key}: {shown}"));
+            }
         }
     }
+}
+
+/// A user-supplied tag, which the API gives in hex under the key `tag` (traffic, trace, synchronization
+/// points), read as [`tag_text`] reads it: `Some(None)` when it is empty, `None` when this is no tag.
+fn tag_of(key: &str, value: &Node) -> Option<Option<String>> {
+    (key == "tag").then(|| value.as_str().map(tag_text))?
 }
 
 /// Whether an object reads well on one line without losing anything: a value, or a reference that is
@@ -247,6 +267,21 @@ mod tests {
                 "  1       Table  10",
             ]
         );
+    }
+
+    #[test]
+    fn a_tag_reads_the_same_in_a_record_and_on_one_line() {
+        let call = node(r#"{"object":{"handle":"101","class":"Food.Drink.Soda"},"tag":"726f756e642033"}"#);
+        assert_eq!(cell(&call), r#"object=handle=101 class=Food.Drink.Soda tag="round 3""#);
+        let binary = node(r#"{"tag":"00ff","label":"go"}"#);
+        assert_eq!(cell(&binary), "tag=0x00ff label=go");
+        assert_eq!(record(&binary), ["tag: 0x00ff", "label: go"]);
+        let empty = node(r#"{"tag":"","label":"go"}"#);
+        assert_eq!(cell(&empty), "label=go", "an empty tag is left out on one line");
+        assert_eq!(record(&empty), ["tag: -", "label: go"]);
+        assert_eq!(record(&node(r#"{"tag":"676f"}"#)), [r#"tag: "go""#]);
+        // Only the key `tag` is a tag.
+        assert_eq!(cell(&node(r#"{"raw_tag":"676f"}"#)), "raw_tag=676f");
     }
 
     #[test]

@@ -28,8 +28,8 @@ use super::engine::{Args, federate_not_found, federation_not_found, read};
 use super::events::FileSink;
 use super::stream::{self, Format, Limits, StreamRecord, Subscription};
 use super::taps::{TraceCapture, TraceFilter};
-use super::{AdminState, render};
-use crate::service::EngineService;
+use super::{ActionSubject, AdminState, render};
+use crate::service::{EngineService, SessionBook};
 
 /// Trace records kept for `since`.
 const KEPT: usize = 1024;
@@ -277,11 +277,8 @@ pub(crate) fn start_writer(
         .map_err(|error| format!("cannot start the trace thread: {error}"))
 }
 
-/// Reads which connection carries a joined federate.
-async fn connection_of(
-    state: &Arc<AdminState>,
-    args: &Args,
-) -> Result<(FederateKey, microrti_engine::ConnId), ApiError> {
+/// Reads which session carries a joined federate.
+async fn connection_of(state: &Arc<AdminState>, args: &Args) -> Result<(FederateKey, SessionBook), ApiError> {
     let name = args.federation();
     let handle = args.federate()?;
     let lookup = name.clone();
@@ -292,7 +289,7 @@ async fn connection_of(
     .await?;
     match found {
         (false, ..) => Err(federation_not_found(&name)),
-        (true, true, Some(book)) => Ok(((name, handle.0), book.conn)),
+        (true, true, Some(book)) => Ok(((name, handle.0), book)),
         _ => Err(federate_not_found(&name, handle)),
     }
 }
@@ -332,7 +329,8 @@ pub(crate) async fn put_trace(
     if files.files_to_keep == Some(0) || files.max_file_size_mb == Some(0) {
         return Err(ApiError::invalid_parameter("file", "keep at least one file of at least 1 MiB"));
     }
-    let ((federation, handle), conn) = connection_of(&state, &args).await?;
+    let ((federation, handle), book) = connection_of(&state, &args).await?;
+    let conn = book.conn;
     let key = (federation.clone(), handle);
     let sink = if config.enabled && config.destination != Destination::Stream {
         let directory = files.directory.clone().unwrap_or_else(|| state.traces.default_directory.clone());
@@ -369,7 +367,8 @@ pub(crate) async fn put_trace(
     }
     state.taps.set_trace(conn, &federation, handle, config.enabled.then_some(filter));
     let target = format!("{federation}/{handle}");
-    state.record_action("set_trace", &target, role, Some(json!({ "enabled": config.enabled })));
+    let subject = ActionSubject::session(&book);
+    state.record_action("set_trace", &target, role, subject, Some(json!({ "enabled": config.enabled })));
     Ok(envelope(state.stamp(), config))
 }
 

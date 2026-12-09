@@ -20,7 +20,7 @@ use super::access::{Role, require};
 use super::api::{self, ApiError, Page, Params, cursor_after, envelope, enveloped, parse_cursor, plain_json};
 use super::events::{EventDraft, EventFilter, EventKind, Level};
 use super::stream::{self, Format, Limits};
-use super::{AdminState, actions, diagnosis, engine, environment, openapi, sessions, trace};
+use super::{ActionSubject, AdminState, actions, diagnosis, engine, environment, openapi, sessions, trace};
 use crate::session_ids::PublicSession;
 
 /// Longest grace period `POST /v1/server/shutdown` accepts.
@@ -521,7 +521,7 @@ async fn set_log(
         EventDraft::new(EventKind::LogFilterChanged, format!("the log filter is now {current}"))
             .detail("filter", current.clone()),
     );
-    state.record_action("set_log_filter", "server", role, None);
+    state.record_action("set_log_filter", "server", role, ActionSubject::default(), None);
     Ok(envelope(state.stamp(), json!({ "filter": current })))
 }
 
@@ -550,7 +550,13 @@ async fn shutdown(
             "the application that embeds the server takes no stop request (RunningServer::on_stop_request)",
         ));
     };
-    state.record_action("shutdown", "server", role, Some(json!({ "grace_seconds": grace })));
+    state.record_action(
+        "shutdown",
+        "server",
+        role,
+        ActionSubject::default(),
+        Some(json!({ "grace_seconds": grace })),
+    );
     stop(Duration::from_secs_f64(grace));
     Ok(enveloped(StatusCode::ACCEPTED, state.stamp(), json!({ "shutting_down": true })))
 }

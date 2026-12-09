@@ -477,7 +477,8 @@ pub enum FederationCommand {
         /// Only instances of this object class (handle or qualified name), subclasses included
         #[arg(long, value_name = "C")]
         class: Option<String>,
-        /// Only instances registered by this federate: its handle, or its name with --by-name
+        /// Only instances registered by this federate: its handle, or its name with --by-name; `rti` for
+        /// the MOM instances the RTI registered
         #[arg(long, value_name = "H")]
         registered_by: Option<String>,
         /// --registered-by is a federate name

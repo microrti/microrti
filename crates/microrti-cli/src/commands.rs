@@ -654,8 +654,15 @@ fn federation(client: &AdminClient, out: Output, command: &FederationCommand) ->
         FederationCommand::Objects { federation, class, registered_by, by_name, limit, cursor } => {
             let mut query = Query::new();
             query.push_opt("class", class.as_deref());
-            if let Some(federate) = registered_by {
-                query.push("registered_by", federate_handle(client, federation, federate, *by_name)?);
+            match registered_by.as_deref() {
+                // The MOM instances: the API takes `rti` as it shows it.
+                Some("rti") => {
+                    query.push("registered_by", "rti");
+                }
+                Some(federate) => {
+                    query.push("registered_by", federate_handle(client, federation, federate, *by_name)?);
+                }
+                None => {}
             }
             query.push_opt("limit", *limit).push_opt("cursor", cursor.as_deref());
             let page = client.get_page(&format!("{}/objects", federation_path(federation)), &query)?;

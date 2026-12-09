@@ -110,6 +110,10 @@ Command-line overrides: `--admin-listen`, `--admin-token-file`, `--admin-reader-
   - A federation is addressed by name, percent-encoded in the path.
   - Federates, objects, classes, attributes, parameters, dimensions and regions are addressed by their numeric
     handle, as the engine numbers them. Every record also carries the name.
+  - Handles of 32 bits (federates, classes, attributes, parameters, dimensions) are JSON numbers. Handles of
+    64 bits (object instances, regions) are JSON strings of decimal digits, `"9223372036854775808"`, as in
+    the JSON mapping of protobuf: a reader that holds numbers as doubles, JavaScript among them, is exact
+    only up to 2^53, and MOM object instances have handles from 2^63 on. Paths take the same digits.
 - **Logical time.**
   - A time value is a JSON number: an integer for `HLAinteger64Time`, a float for `HLAfloat64Time`.
   - `null` stands for an undefined or infinite bound (for example GALT when no federate is regulating).
@@ -253,7 +257,7 @@ Kinds, with their `details`:
 | `service_exception` | warn | `{service, exception, message}`, with `hint` set |
 | `diagnostic_report` | info | `{report}` (the report of `diagnose-join`) |
 | `log_filter_changed` | info | `{filter}` |
-| `admin_action` | info | `{action, target, role}`: every successful admin action |
+| `admin_action` | info | `{action, target, role}`: every successful admin action; `federation`, `federate` and `session` name what it acted on, `null` for the server itself |
 
 - When `event_log_directory` is set, every event is also written as one JSON line to
   `events-<start time>-<n>.jsonl`, with rotation by `event_log_max_file_size_mb` and `event_log_files_to_keep`.
@@ -374,11 +378,12 @@ Kinds, with their `details`:
 
 **`GET /v1/federations/{f}/objects` [R]**
 
-- Filters: `class=<handle or qualified name>` (subclasses included), `registered_by=<handle>`.
+- Filters: `class=<handle or qualified name>` (subclasses included), `registered_by=<handle>` or
+  `registered_by=rti` (the MOM instances).
 - `total` is the instance count.
 
 ```json
-{ "handle": 101, "name": "HLAobjectInstance101", "class": { "handle": 7, "name": "Food.Drink.Soda" },
+{ "handle": "101", "name": "HLAobjectInstance101", "class": { "handle": 7, "name": "Food.Drink.Soda" },
   "registered_by": { "handle": 2, "name": "Waiter" } | "rti" }
 ```
 
@@ -432,13 +437,13 @@ Kinds, with their `details`:
 - Records:
 
 ```json
-{ "seq": 1, "kind": "update", "time": "...", "federate": 2, "object": 101,
+{ "seq": 1, "kind": "update", "time": "...", "federate": 2, "object": "101",
   "class": "Food.Drink.Soda", "timestamp": 10 | null, "tag": "hex",
   "values": { "Flavor": {Value} } }
 { "kind": "interaction", "class": "CustomerTransactions.FoodServed", "federate": 2,
   "parameters": { "TimelinessOk": {Value} }, "timestamp": null, "tag": "hex" }
-{ "kind": "register", "object": 101, "name": "...", "class": "...", "federate": 2 }
-{ "kind": "delete", "object": 101, "federate": 2, "timestamp": null }
+{ "kind": "register", "object": "101", "name": "...", "class": "...", "federate": 2 }
+{ "kind": "delete", "object": "101", "federate": 2, "timestamp": null }
 ```
 
 - Records come from the calls the engine accepted (Update Attribute Values, Send Interaction, Register,
@@ -493,10 +498,10 @@ The paths below are relative to `/v1/federations/{f}/federates`.
 **`GET …/{h}/ddm` [R]**
 
 ```json
-{ "regions": [ { "handle": 5, "extents": [ { "dimension": {handle,name}, "lower": 0, "upper": 10 } ] } ],
-  "object_subscriptions": [ { "class": {...}, "attribute": {...}, "region": 5 | null, "update_rate": null, "mode": "active|passive" } ],
-  "interaction_subscriptions": [ { "class": {...}, "region": 5 | null, "mode": "active|passive" } ],
-  "update_associations": [ { "object": 101, "attribute": {...}, "region": 5 } ] }
+{ "regions": [ { "handle": "5", "extents": [ { "dimension": {handle,name}, "lower": 0, "upper": 10 } ] } ],
+  "object_subscriptions": [ { "class": {...}, "attribute": {...}, "region": "5" | null, "update_rate": null, "mode": "active|passive" } ],
+  "interaction_subscriptions": [ { "class": {...}, "region": "5" | null, "mode": "active|passive" } ],
+  "update_associations": [ { "object": "101", "attribute": {...}, "region": "5" } ] }
 ```
 
 **`GET …/{h}/known-objects` [R]**
@@ -504,12 +509,13 @@ The paths below are relative to `/v1/federations/{f}/federates`.
 - Paginated; `total` is the count.
 
 ```json
-{ "handle": 101, "name": "...", "registered_class": {...}, "known_class": {...}, "owned_attributes": [ {handle,name} ] }
+{ "handle": "101", "name": "...", "registered_class": {...}, "known_class": {...}, "owned_attributes": [ {handle,name} ] }
 ```
 
 **`GET …/{h}/performance` [R]**
 
-- Measured by the server. Each `windows` entry holds averages over 1 s, 10 s and 60 s.
+- Measured by the server. Each `windows` entry holds averages over 1 s, 10 s and 60 s. Rates are rounded to
+  the hundredth, times in milliseconds to the thousandth (the microsecond).
 
 ```json
 { "windows": { "1s": { "calls_per_second": 0, "callbacks_per_second": 0,
@@ -577,6 +583,8 @@ The paths below are relative to `/v1/federations/{f}/federates`.
 - Body: `{"resign_action": "<action>"}`; the action is mandatory.
 - Resign Federation Execution (4.12) on behalf of the federate, through the path of the MOM interaction
   `HLAresignFederationExecution`. Its session stays connected.
+- The federate is told with Federate Resigned (4.13), reason `resigned by the administrator of the RTI`. A
+  federate that drops this callback learns it at its next call, from `FederateNotExecutionMember`.
 - Answer: `{"resigned": true}`.
 
 ## 4. microrti-cli
@@ -643,7 +651,7 @@ The paths below are relative to `/v1/federations/{f}/federates`.
 | `federation module F INDEX [--out FILE]` | `GET …/fom/modules/{i}` |
 | `federation time F [--follow --interval SECONDS]` | `GET …/time`, polled |
 | `federation sync-points F` | `GET …/sync-points` |
-| `federation objects F [--class C] [--registered-by H] [--limit N]` | `GET …/objects` |
+| `federation objects F [--class C] [--registered-by H\|rti] [--limit N]` | `GET …/objects` |
 | `federation object F O` | `GET …/objects/{o}` (values shown decoded) |
 | `federation lost F` | `GET …/lost-federates` |
 | `federation diagnose-join F` | `POST …/diagnose-join` |

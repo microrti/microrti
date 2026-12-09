@@ -191,7 +191,8 @@ fn federations_and_federates_against_a_real_server() {
     assert!(lunch.cli(&["federation", "sync-points", "Lunch"]).success().stdout.contains("Ready"));
     let objects = lunch.json(&["federation", "objects", "Lunch", "--class", "Food.Drink"]);
     assert_eq!(objects["total"], 1);
-    let soda = objects["items"][0]["handle"].to_string();
+    // Object handles are strings of decimal digits; the command takes the same digits.
+    let soda = objects["items"][0]["handle"].as_str().expect("a string").to_owned();
     // The last value, decoded with the FOM, in text and in JSON.
     let object = lunch.cli(&["federation", "object", "Lunch", &soda]).success();
     assert!(object.stdout.contains("Cola"), "{}", object.stdout);

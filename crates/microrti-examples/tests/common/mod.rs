@@ -170,6 +170,12 @@ impl TestRti {
         self.server.local_endpoint(transport).expect("a listener of that transport")
     }
 
+    /// The URL of the administration API, for an RTI started with one.
+    #[allow(dead_code)]
+    pub fn admin_endpoint(&self) -> String {
+        self.server.admin_endpoint().expect("an RTI started with its administration API")
+    }
+
     /// The PEM file with the trust anchor of the `tls` and `wss` listeners.
     pub fn anchor(&self) -> String {
         self.certificate.certificate.text()

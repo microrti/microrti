@@ -108,6 +108,8 @@ fn a_traced_federate_shows_its_calls_and_callbacks_decoded() {
         records.iter().find(|record| record["service"] == "ReflectAttributeValues").expect("the reflection");
     assert_eq!(reflect["direction"], "callback");
     assert_eq!(reflect["arguments"]["producing_federate"], waiter);
+    let reflected = reflect["arguments"]["object"]["handle"].as_str().expect("a string of decimal digits");
+    assert!(reflected.parse::<u64>().is_ok(), "{reflect}");
     assert!(
         reflect["arguments"]["values"]["Flavor"]["decoded"].is_object()
             || reflect["arguments"]["values"]["Flavor"]["decoded"].is_string()
@@ -116,9 +118,14 @@ fn a_traced_federate_shows_its_calls_and_callbacks_decoded() {
 
     // The files of the waiter hold the same records, one per line.
     api.send("PUT", &path(waiter), &[], Some(r#"{"enabled": false}"#)).data();
-    let action =
-        admin::wait_for_event(&api, "kind=admin_action", |event| event["details"]["action"] == "set_trace");
+    let action = admin::wait_for_event(
+        &api,
+        &format!("kind=admin_action&federation=Lunch&federate={waiter}"),
+        |event| event["details"]["action"] == "set_trace",
+    );
     assert_eq!(action["details"]["target"].as_str().unwrap(), format!("Lunch/{waiter}"));
+    assert_eq!(action["federate"]["name"], "Waiter");
+    assert!(action["session"].is_string(), "{action}");
     let files: Vec<_> = std::fs::read_dir(&traces.0).unwrap().map(|entry| entry.unwrap().path()).collect();
     assert_eq!(files.len(), 1, "{files:?}");
     let name = files[0].file_name().unwrap().to_string_lossy().into_owned();
@@ -176,12 +183,17 @@ fn the_traffic_of_a_federation_is_streamed_decoded() {
         (register["class"].as_str(), register["federate"].as_u64()),
         (Some("HLAobjectRoot.Food.Drink.Soda"), Some(waiter))
     );
-    let object = register["object"].as_u64().unwrap();
-    assert_eq!(all[1]["object"], object);
+    // A string of decimal digits, as every object instance handle of the API.
+    let object = register["object"].as_str().expect("a string").to_owned();
+    assert!(object.parse::<u64>().is_ok(), "{object}");
+    assert_eq!(all[1]["object"], object.as_str());
     assert_eq!(all[1]["values"]["Flavor"]["raw"], "00000066");
     assert!(all[1]["values"]["Flavor"]["decoded"].to_string().contains("Orange"), "{}", all[1]);
     assert_eq!(all[1]["tag"], "74");
-    assert_eq!((all[2]["object"].as_u64(), all[2]["tag"].as_str()), (Some(object), Some("676f6e65")));
+    assert_eq!(
+        (all[2]["object"].as_str(), all[2]["tag"].as_str()),
+        (Some(object.as_str()), Some("676f6e65"))
+    );
     assert!(all.windows(2).all(|pair| pair[0]["seq"].as_u64() < pair[1]["seq"].as_u64()));
     assert_eq!(updates.len(), 1);
     assert_eq!(updates[0]["kind"], "update");
@@ -198,8 +210,9 @@ fn the_last_value_of_each_attribute_is_kept_and_decoded() {
     let lunch = Lunch::start(&rti);
     let waiter = handle_of(&api, "Waiter");
     let soda = api.get("/v1/federations/Lunch/objects?class=Food.Drink.Soda").data()["items"][0]["handle"]
-        .as_u64()
-        .unwrap();
+        .as_str()
+        .unwrap()
+        .to_owned();
     let object = api.get(&format!("/v1/federations/Lunch/objects/{soda}")).data();
     let flavor = object["attributes"]
         .as_array()
@@ -249,8 +262,9 @@ fn the_last_value_of_each_attribute_is_kept_and_decoded() {
     let (rti, api) = admin::start(|settings| settings.admin.last_values = 0);
     let lunch = Lunch::start(&rti);
     let soda = api.get("/v1/federations/Lunch/objects?class=Food.Drink.Soda").data()["items"][0]["handle"]
-        .as_u64()
-        .unwrap();
+        .as_str()
+        .unwrap()
+        .to_owned();
     let object = api.get(&format!("/v1/federations/Lunch/objects/{soda}")).data();
     assert!(
         object["attributes"].as_array().unwrap().iter().all(|attribute| attribute["last_value"].is_null())

@@ -97,7 +97,7 @@ fn an_object_shows_its_attribute_values_decoded() {
     server.on(
         "GET",
         "/v1/federations/Restaurant/objects/101",
-        ok(r#"{"handle":101,"name":"HLAobjectInstance101","class":{"handle":7,"name":"Food.Drink.Soda"},
+        ok(r#"{"handle":"101","name":"HLAobjectInstance101","class":{"handle":7,"name":"Food.Drink.Soda"},
               "registered_by":{"handle":2,"name":"Waiter"},
               "attributes":[
                 {"handle":1,"name":"Flavor","owner":2,"ownership":"owned","transportation":"HLAreliable","order":"Receive",

@@ -12,11 +12,11 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::watch;
 use tracing::warn;
 
-use super::AdminState;
 use super::access::Role;
 use super::api::{self, ApiError, Page, Params, cursor_after, envelope, page_of, parse_cursor, rfc3339};
 use super::engine::{Args, federate_detail, read};
 use super::events::{EventDraft, EventKind, EventLog};
+use super::{ActionSubject, AdminState};
 use crate::service::{EngineService, SessionBook};
 use crate::session_ids::PublicSession;
 
@@ -175,7 +175,7 @@ pub(crate) async fn close(
     if tokio::time::timeout(CLOSE_WAIT, ended).await.is_err() {
         return Err(ApiError::internal("the session did not end in time"));
     }
-    state.record_action("close_session", &id.to_string(), role, None);
+    state.record_action("close_session", &id.to_string(), role, ActionSubject::session(&book), None);
     Ok(envelope(state.stamp(), json!({ "closed": true })))
 }
 

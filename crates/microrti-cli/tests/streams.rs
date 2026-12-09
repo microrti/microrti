@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use common::{ApiServer, Options, Reply, WAIT, ndjson, ndjson_open, ok, ok_list, run};
 use serde_json::json;
 
-const SODA: &str = r#"{"seq":1,"kind":"update","time":"2026-12-08T10:00:00Z","federate":2,"object":101,
+const SODA: &str = r#"{"seq":1,"kind":"update","time":"2026-12-08T10:00:00Z","federate":2,"object":"101",
     "class":"Food.Drink.Soda","timestamp":null,"tag":"726f756e642033",
     "values":{"Flavor":{"raw":"00000065","decoded":{"$enum":{"name":"Cola","value":101}},"error":null},
               "NumberCups":{"raw":"00000003","decoded":3,"error":null}}}"#;
@@ -19,8 +19,8 @@ const SERVED: &str = r#"{"seq":2,"kind":"interaction","time":"2026-12-08T10:00:0
     "federate":2,"parameters":{"TimelinessOk":{"raw":"01","decoded":true,"error":null},
                                "Note":{"raw":"0a0b","decoded":null,"error":"not an HLAunicodeString"}},
     "timestamp":12,"tag":""}"#;
-const REGISTER: &str = r#"{"seq":3,"kind":"register","time":"t","object":102,"name":"HLAobjectInstance102","class":"Food.Drink.Water","federate":2}"#;
-const DELETE: &str = r#"{"seq":4,"kind":"delete","time":"t","object":101,"federate":2,"timestamp":null}"#;
+const REGISTER: &str = r#"{"seq":3,"kind":"register","time":"t","object":"102","name":"HLAobjectInstance102","class":"Food.Drink.Water","federate":2}"#;
+const DELETE: &str = r#"{"seq":4,"kind":"delete","time":"t","object":"101","federate":2,"timestamp":null}"#;
 const DROPPED: &str = r#"{"seq":5,"kind":"dropped","count":7}"#;
 
 /// A record on one line, its keys in their order, as the server sends it.
@@ -237,7 +237,7 @@ fn ctrl_c_ends_a_stream_with_0() {
     server.on("GET", "/v1/federations/Restaurant/traffic/stream", ndjson_open(&[&line(SODA)]));
     let (mut child, lines) = spawn(&options.args(&["--json", "federation", "watch", "Restaurant"]));
     let first = lines.recv_timeout(WAIT).expect("the first record");
-    assert_eq!(serde_json::from_str::<serde_json::Value>(&first).unwrap()["object"], 101);
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&first).unwrap()["object"], "101");
     let interrupted =
         std::process::Command::new("kill").args(["-INT", &child.id().to_string()]).status().expect("kill");
     assert!(interrupted.success());
@@ -341,8 +341,9 @@ fn a_trace_to_this_command_puts_the_configuration_of_before_back() {
     server.on("GET", path, ok(before));
     server.on("PUT", path, ok(r#"{"enabled":true}"#));
     let call = r#"{"seq":1,"time":"10:00:00","federate":2,"direction":"call","service":"UpdateAttributeValues",
-        "arguments":{"objectInstance":{"handle":101,"name":"HLAobjectInstance101"},
-                     "attributeValues":{"Flavor":{"raw":"00000065","decoded":{"$enum":{"name":"Cola","value":101}},"error":null}}},
+        "arguments":{"object":{"handle":"101","class":"Food.Drink.Soda"},
+                     "values":{"Flavor":{"raw":"00000065","decoded":{"$enum":{"name":"Cola","value":101}},"error":null}},
+                     "tag":"726f756e642033"},
         "result":null,"exception":{"kind":"AttributeNotOwned","message":"Flavor"},"duration_us":120}"#;
     let callback = r#"{"seq":2,"time":"10:00:01","federate":2,"direction":"callback","service":"TimeAdvanceGrant",
         "arguments":{"time":12},"result":{},"exception":null,"duration_us":null}"#;
@@ -363,7 +364,8 @@ fn a_trace_to_this_command_puts_the_configuration_of_before_back() {
     assert_eq!(
         output.lines(),
         [
-            "10:00:00 call     UpdateAttributeValues objectInstance=HLAobjectInstance101 (101) attributeValues=Flavor=Cola(101) !! AttributeNotOwned: Flavor (120 us)",
+            // The tag reads as in the traffic stream: text when it is printable.
+            r#"10:00:00 call     UpdateAttributeValues object=handle=101 class=Food.Drink.Soda values=Flavor=Cola(101) tag="round 3" !! AttributeNotOwned: Flavor (120 us)"#,
             "10:00:01 callback TimeAdvanceGrant time=12 -> -",
         ]
     );

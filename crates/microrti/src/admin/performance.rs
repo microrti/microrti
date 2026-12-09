@@ -118,13 +118,31 @@ fn milliseconds(duration: Duration) -> f64 {
     duration.as_secs_f64() * 1000.0
 }
 
+/// `value` rounded to `decimals` places. The measures carry no more than that: a rate over a window of
+/// samples taken once a second, a time to the microsecond.
+pub(crate) fn rounded(value: f64, decimals: i32) -> f64 {
+    let scale = 10_f64.powi(decimals);
+    (value * scale).round() / scale
+}
+
+/// A rate per second, to the hundredth.
+fn per_second(value: f64) -> f64 {
+    rounded(value, 2)
+}
+
+/// A duration in milliseconds, to the microsecond.
+fn shown_ms(duration: Duration) -> f64 {
+    rounded(milliseconds(duration), 3)
+}
+
 fn window(samples: &VecDeque<Sample>, seconds: u64) -> Value {
     let Some((first, last)) = bounds(samples, seconds) else { return empty_window() };
     let elapsed = last.at.duration_since(first.at).as_secs_f64();
-    let rate =
-        |to: u64, from: u64| if elapsed > 0.0 { to.saturating_sub(from) as f64 / elapsed } else { 0.0 };
+    let rate = |to: u64, from: u64| {
+        if elapsed > 0.0 { per_second(to.saturating_sub(from) as f64 / elapsed) } else { 0.0 }
+    };
     let mean = |count: u64, total: Duration| {
-        u32::try_from(count).ok().filter(|count| *count > 0).map(|count| milliseconds(total / count))
+        u32::try_from(count).ok().filter(|count| *count > 0).map(|count| shown_ms(total / count))
     };
     // The peaks of the samples after the first cover the window.
     let in_window = samples.iter().filter(|sample| sample.at > first.at);
@@ -138,9 +156,9 @@ fn window(samples: &VecDeque<Sample>, seconds: u64) -> Value {
         "calls_per_second": rate(last.calls, first.calls),
         "callbacks_per_second": rate(last.callbacks, first.callbacks),
         "callback_response_ms_avg": mean(responses, last.response_total.saturating_sub(first.response_total)),
-        "callback_response_ms_max": (responses > 0).then(|| milliseconds(response_max)),
+        "callback_response_ms_max": (responses > 0).then(|| shown_ms(response_max)),
         "queue_ms_avg": mean(queued, last.queue_total.saturating_sub(first.queue_total)),
-        "queue_ms_max": (queued > 0).then(|| milliseconds(queue_max)),
+        "queue_ms_max": (queued > 0).then(|| shown_ms(queue_max)),
     })
 }
 
@@ -229,6 +247,35 @@ mod tests {
         assert_eq!(window(&VecDeque::from([samples[0]]), 1), empty_window(), "one sample says nothing yet");
         let idle: VecDeque<Sample> = (0..3).map(|second| sample(start, second, 5, 2, 8, 0)).collect();
         assert_eq!(window(&idle, 1)["queue_ms_avg"], Value::Null, "nothing queued in the window");
+    }
+
+    #[test]
+    fn measures_carry_no_more_digits_than_they_mean() {
+        let start = Instant::now();
+        // 7 calls in 3 s, a mean of 1/3 ms: 2.333... per second and 0.333... ms before rounding.
+        let mut samples = VecDeque::new();
+        for (seconds, calls, queued, queue_total) in [(0, 0, 0, 0), (3, 7, 3, 1)] {
+            samples.push_back(Sample {
+                at: start + Duration::from_secs(seconds),
+                calls,
+                callbacks: calls,
+                responses: queued,
+                response_total: Duration::from_millis(queue_total),
+                queued,
+                queue_total: Duration::from_millis(queue_total),
+                response_peak: Duration::from_nanos(1_234_567),
+                queue_peak: Duration::from_nanos(1_234_567),
+            });
+        }
+        let three = window(&samples, 10);
+        assert_eq!(three["calls_per_second"], 2.33);
+        assert_eq!(three["callbacks_per_second"], 2.33);
+        assert_eq!(three["queue_ms_avg"], 0.333);
+        assert_eq!(three["callback_response_ms_avg"], 0.333);
+        assert_eq!(three["queue_ms_max"], 1.235);
+        assert_eq!(three["callback_response_ms_max"], 1.235);
+        assert_eq!(three["calls_per_second"].to_string(), "2.33", "the JSON text too");
+        assert_eq!(rounded(0.1 + 0.2, 3).to_string(), "0.3");
     }
 
     #[test]

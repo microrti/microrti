@@ -174,6 +174,11 @@ fn the_log_filter_is_changed_through_the_control_the_host_gives() {
         action["details"],
         serde_json::json!({ "action": "set_log_filter", "target": "server", "role": "admin" })
     );
+    // The server is no federation, federate or session.
+    assert_eq!(
+        [&action["federation"], &action["federate"], &action["session"]],
+        [&serde_json::Value::Null, &serde_json::Value::Null, &serde_json::Value::Null]
+    );
 
     for (wrong, code) in [
         (r#"{"filter": "refuse"}"#, "invalid_parameter"),

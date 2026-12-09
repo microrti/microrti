@@ -114,7 +114,7 @@ fn path_description(name: &str) -> &'static str {
     match name {
         "federation" => "The name of the federation execution, percent-encoded.",
         "federate" => "The handle of the federate.",
-        "object" => "The handle of the object instance.",
+        "object" => "The handle of the object instance, in decimal digits (JSON gives it as a string).",
         "id" => "The session id: 16 lowercase hexadecimal digits.",
         "seq" => "The sequence number of the event.",
         "index" => "The position of the module in merge order, from 0.",

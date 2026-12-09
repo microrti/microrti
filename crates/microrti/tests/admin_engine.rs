@@ -122,6 +122,12 @@ fn time_sync_points_objects_and_federates() {
     let mom = api.get("/v1/federations/Lunch/objects?registered_by=rti").data();
     assert!(mom["total"].as_u64().unwrap() >= 1, "the MOM instances");
     assert!(mom["items"].as_array().unwrap().iter().all(|object| object["registered_by"] == "rti"));
+    // Object handles are strings of decimal digits: those of the MOM, from 2^63 on, would not survive a
+    // reader that holds numbers as doubles. The path takes the same digits.
+    let mom_handle = mom["items"][0]["handle"].as_str().expect("a string").to_owned();
+    assert!(mom_handle.parse::<u64>().unwrap() >= 1 << 63, "{mom_handle}");
+    let mom_object = api.get(&format!("/v1/federations/Lunch/objects/{mom_handle}")).data();
+    assert_eq!(mom_object["handle"], mom_handle.as_str());
     let all = api.get("/v1/federations/Lunch/objects").data()["total"].as_u64().unwrap();
     let mut seen = 0;
     let mut path = "/v1/federations/Lunch/objects?limit=1".to_owned();
@@ -136,7 +142,8 @@ fn time_sync_points_objects_and_federates() {
     assert_eq!(seen, all);
     assert_eq!(api.get("/v1/federations/Lunch/objects?class=Nothing").error(), "invalid_parameter");
 
-    let object = api.get(&format!("/v1/federations/Lunch/objects/{}", soda["handle"])).data();
+    let soda_handle = soda["handle"].as_str().expect("a string of decimal digits");
+    let object = api.get(&format!("/v1/federations/Lunch/objects/{soda_handle}")).data();
     let flavor = find(&object["attributes"], "name", "Flavor");
     assert_eq!((flavor["owner"].as_u64(), flavor["ownership"].as_str()), (Some(waiter), Some("owned")));
     assert!(flavor.get("last_value").is_some());

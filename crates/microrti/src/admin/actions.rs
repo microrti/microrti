@@ -14,11 +14,11 @@ use microrti_engine::admin::{ResignAction, resign_action_from_name};
 use serde::Deserialize;
 use serde_json::json;
 
-use super::AdminState;
 use super::access::Role;
 use super::api::{self, ApiError, Params, envelope};
-use super::engine::Args;
+use super::engine::{Args, read};
 use super::events::{EventDraft, EventKind};
+use super::{ActionSubject, AdminState};
 
 const RESIGN_ACTIONS: &str = "unconditionally_divest_attributes, delete_objects, cancel_pending_ownership_acquisitions, \
                               delete_objects_then_divest, cancel_then_delete_then_divest, no_action";
@@ -71,6 +71,11 @@ pub(crate) async fn resign(
     let action = resign_action(&request.resign_action)?;
     let federation = args.federation();
     let federate = args.federate()?.0;
+    // Who the federate is, read before it goes, for the event.
+    let lookup = federation.clone();
+    let (book, _) = read(&state, move |_, books| books.of_federate(&lookup, federate)).await?;
+    let subject =
+        book.as_ref().map_or_else(|| ActionSubject::federation(&federation), ActionSubject::session);
     let service = Arc::clone(&state.service);
     let target = federation.clone();
     tokio::task::spawn_blocking(move || service.admin_resign(&target, federate, action))
@@ -78,7 +83,7 @@ pub(crate) async fn resign(
         .map_err(|_| ApiError::internal("the federate could not be resigned"))?
         .map_err(|error| admin_error(&error))?;
     let extra = json!({ "resign_action": request.resign_action });
-    state.record_action("resign", &format!("{federation}/{federate}"), role, Some(extra));
+    state.record_action("resign", &format!("{federation}/{federate}"), role, subject, Some(extra));
     Ok(envelope(state.stamp(), json!({ "resigned": true })))
 }
 
@@ -127,6 +132,7 @@ pub(crate) async fn destroy(
     state.events.record(destroyed);
     let extra =
         json!({ "force": force, "resign_action": params.get("resign_action")?, "resigned": resigned });
-    state.record_action("destroy_federation", &federation, role, Some(extra));
+    let subject = ActionSubject::federation(&federation);
+    state.record_action("destroy_federation", &federation, role, subject, Some(extra));
     Ok(envelope(state.stamp(), json!({ "destroyed": true, "resigned": resigned })))
 }

@@ -71,7 +71,7 @@ pub(crate) async fn diagnose_join(
                 "session": session.to_string(),
                 "service": crate::service::api_service_name(book.service),
                 "urls": book.urls,
-                "elapsed_seconds": book.started.elapsed().as_secs_f64(),
+                "elapsed_seconds": super::performance::rounded(book.started.elapsed().as_secs_f64(), 3),
             })
         })
         .collect();

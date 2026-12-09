@@ -111,10 +111,14 @@ fn sessions_are_listed_shown_and_closed() {
     let lost = admin::wait_for_event(&api, &format!("kind=federate_lost&session={id}"), |_| true);
     assert_eq!(lost["federate"]["name"], "Waiter");
     admin::wait_for_event(&api, &format!("kind=session_lost&session={id}"), |_| true);
-    let action = admin::wait_for_event(&api, "kind=admin_action", |event| {
+    let action = admin::wait_for_event(&api, &format!("kind=admin_action&session={id}"), |event| {
         event["details"]["action"] == "close_session"
     });
     assert_eq!(action["details"]["target"], id.as_str());
+    assert_eq!(
+        (action["federation"].as_str(), action["federate"]["name"].as_str()),
+        (Some("Lunch"), Some("Waiter"))
+    );
     assert_eq!(api.get("/v1/federations/Lunch/lost-federates").data()["items"][0]["name"], "Waiter");
     assert_eq!(api.get(&format!("/v1/sessions/{id}")).error(), "session_not_found");
     assert_eq!(api.send("DELETE", &format!("/v1/sessions/{id}"), &[], None).error(), "session_not_found");

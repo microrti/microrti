@@ -587,7 +587,8 @@ fn objects_show_their_class_registrant_attributes_and_who_knows_them() {
         ]
     );
     let json = to_json(&view);
-    assert_eq!(json["handle"], 1, "the summary is flattened into the record");
+    // 64-bit handles are strings of decimal digits, so that a reader with doubles reads them exactly.
+    assert_eq!(json["handle"], "1", "the summary is flattened into the record");
     assert_eq!(json["attributes"][2]["ownership"], "divesting");
     assert_eq!(json["attributes"][1]["acquirers"], json!([2]));
 
@@ -601,6 +602,9 @@ fn objects_show_their_class_registrant_attributes_and_who_knows_them() {
         mom.attributes.iter().find(|attribute| attribute.name == "HLAfederationName").expect("predefined");
     assert_eq!((name.owner, name.ownership), (None, OwnershipView::OwnedByRti));
     assert_eq!(to_json(&mom)["registered_by"], "rti");
+    // MOM handles start at 2^63, past what a double holds exactly: the string keeps every digit.
+    assert_eq!(federation_object.handle, ObjectInstanceHandle(1 << 63));
+    assert_eq!(to_json(&mom)["handle"], "9223372036854775808");
 
     // The known objects of each federate.
     let known_by_a = inspect(&rti, |rti| rti.inspect_known_objects("F", a.handle)).expect("joined");
@@ -612,6 +616,7 @@ fn objects_show_their_class_registrant_attributes_and_who_knows_them() {
     let known_by_b = inspect(&rti, |rti| rti.inspect_known_objects("F", b.handle)).expect("joined");
     assert_eq!(known_by_b.len(), 1);
     assert_eq!((known_by_b[0].handle, known_by_b[0].name.as_str()), (soda, "soda-1"));
+    assert_eq!(to_json(&known_by_b[0])["handle"], soda.value().to_string());
     assert_eq!(known_by_b[0].registered_class.handle, soda_class);
     assert_eq!(known_by_b[0].known_class.handle, drink_class);
     assert!(known_by_b[0].owned_attributes.is_empty());
@@ -1066,6 +1071,10 @@ fn regions_subscriptions_and_update_associations_are_shown() {
     assert!(json["regions"][1]["extents"][0]["lower"].is_null());
     assert_eq!(json["regions"][1]["extents"][0]["pending"], json!({"lower": 1, "upper": 2}));
     assert_eq!(json["object_subscriptions"][0]["mode"], "active");
+    assert_eq!(json["regions"][0]["handle"], xy.value().to_string());
+    assert_eq!(json["object_subscriptions"][0]["region"], xy.value().to_string());
+    assert!(json["object_subscriptions"][1]["region"].is_null(), "no region");
+    assert_eq!(json["interaction_subscriptions"][0]["region"], x.value().to_string());
 
     let of_b = inspect(&rti, |rti| rti.inspect_ddm("D", b.handle)).expect("B is joined");
     assert_eq!(
@@ -1076,6 +1085,11 @@ fn regions_subscriptions_and_update_associations_are_shown() {
             region: b_region,
             in_effect: true,
         }]
+    );
+    let association = &to_json(&of_b)["update_associations"][0];
+    assert_eq!(
+        (&association["object"], &association["region"]),
+        (&json!(instance.value().to_string()), &json!(b_region.value().to_string()))
     );
     // The declarations tell the subscription with regions apart.
     let declarations =

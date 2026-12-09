@@ -65,6 +65,16 @@ for what counts as a breaking change.
   federate: `federation watch`, `federations list` and `federates list` read the same through the
   administration API.
 
+### Fixed
+
+- The example federates `restaurant` (waiter and guest) and `chat` dropped Federate Resigned (4.13): once
+  the RTI had resigned them (MOM interaction `HLAresignFederationExecution`, or the administrator), they
+  went on until a call failed with `FederateNotExecutionMember`. They now end at the notice, say that the
+  RTI resigned them and why, and disconnect (4.3). In the library of `microrti-cli`,
+  `Session::next_callback` returns the notice as the error `ResignedByRti`, and `Session::end`
+  disconnects after it; a call that met the resignation before the notice was taken ends with the notice
+  too.
+
 ## [0.5.1] - 2026-12-03
 
 ### Changed

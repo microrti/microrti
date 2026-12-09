@@ -195,17 +195,55 @@ impl AdminState {
         self.log_changed.store(true, Ordering::Relaxed);
     }
 
-    /// Records a successful administration action.
-    pub(crate) fn record_action(&self, action: &str, target: &str, role: Role, extra: Option<Value>) {
+    /// Records a successful administration action; `subject` fills the `federation`, `federate` and
+    /// `session` fields of the event, so that the filters of `GET /v1/events` find it.
+    pub(crate) fn record_action(
+        &self,
+        action: &str,
+        target: &str,
+        role: Role,
+        subject: ActionSubject,
+        extra: Option<Value>,
+    ) {
         let mut draft =
             EventDraft::new(EventKind::AdminAction, format!("administration action {action} on {target}"))
                 .detail("action", action)
                 .detail("target", target)
                 .detail("role", role.as_str());
+        draft.federation = subject.federation;
+        draft.federate = subject.federate;
+        draft.session = subject.session;
         if let Some(Value::Object(extra)) = extra {
             draft.details.extend(extra);
         }
         self.events.record(draft);
+    }
+}
+
+/// What an administration action acted on: the federation execution, the federate, the session. The
+/// server itself (log filter, shutdown) is none of them.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct ActionSubject {
+    pub(crate) federation: Option<String>,
+    pub(crate) federate: Option<events::FederateRef>,
+    pub(crate) session: Option<String>,
+}
+
+impl ActionSubject {
+    /// A federation execution as a whole.
+    pub(crate) fn federation(name: &str) -> ActionSubject {
+        ActionSubject { federation: Some(name.to_owned()), ..ActionSubject::default() }
+    }
+
+    /// A session, with the federate joined on it if there is one.
+    pub(crate) fn session(book: &crate::service::SessionBook) -> ActionSubject {
+        let (federation, federate) = match &book.federate {
+            Some((federation, handle, name)) => {
+                (Some(federation.clone()), Some(events::FederateRef { handle: *handle, name: name.clone() }))
+            }
+            None => (None, None),
+        };
+        ActionSubject { federation, federate, session: Some(book.public.to_string()) }
     }
 }
 

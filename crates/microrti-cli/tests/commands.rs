@@ -224,7 +224,7 @@ fn federation_commands_call_their_operation() {
     let time_row = r#"{"handle":1,"name":"Waiter","regulating":true,"constrained":true,"logical_time":10,
         "lookahead":1,"galt":11,"lits":12,"state":"granted","request":null,"grants":7,
         "asynchronous_delivery":false,"queues":{"receive_order":0,"timestamp_order":0}}"#;
-    let object = r#"{"handle":101,"name":"HLAobjectInstance101","class":{"handle":7,"name":"Food.Drink.Soda"},
+    let object = r#"{"handle":"101","name":"HLAobjectInstance101","class":{"handle":7,"name":"Food.Drink.Soda"},
         "registered_by":{"handle":2,"name":"Waiter"},"attributes":[],"known_by":[]}"#;
     for case in [
         list_case(
@@ -354,7 +354,7 @@ fn federate_commands_call_their_operation() {
         list_case(
             &["federate", "objects", "Restaurant", "2"],
             "/v1/federations/Restaurant/federates/2/known-objects?limit=1000",
-            r#"[{"handle":101,"name":"o","registered_class":{"handle":7,"name":"Soda"},"known_class":{"handle":7,"name":"Soda"},"owned_attributes":[]}]"#,
+            r#"[{"handle":"101","name":"o","registered_class":{"handle":7,"name":"Soda"},"known_class":{"handle":7,"name":"Soda"},"owned_attributes":[]}]"#,
         ),
         case(
             &["federate", "perf", "Restaurant", "2"],
@@ -462,6 +462,8 @@ fn a_federate_is_found_by_name_with_by_name() {
         .success();
     run(&options.args(&["federation", "objects", "Restaurant", "--registered-by", "Waiter", "--by-name"]))
         .success();
+    // The MOM instances, registered by the RTI, which is no federate to look up.
+    run(&options.args(&["federation", "objects", "Restaurant", "--registered-by", "rti"])).success();
     let targets: Vec<String> = server.requests().into_iter().map(|request| request.target).collect();
     assert_eq!(
         targets,
@@ -470,6 +472,7 @@ fn a_federate_is_found_by_name_with_by_name() {
             "/v1/events?federation=Restaurant&federate=1",
             "/v1/federations/Restaurant/federates?limit=1000",
             "/v1/federations/Restaurant/objects?registered_by=2",
+            "/v1/federations/Restaurant/objects?registered_by=rti",
         ]
     );
 }

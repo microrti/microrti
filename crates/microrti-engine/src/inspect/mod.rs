@@ -12,7 +12,11 @@
 //!   order of the names (federation executions, synchronization point labels), or in load order (FOM
 //!   modules). The same engine state always gives the same view.
 //! * Every type implements `serde::Serialize`. Field names are in snake case, enumerations are snake
-//!   case strings, handles are numbers, user-supplied tags are lowercase hexadecimal strings.
+//!   case strings, user-supplied tags are lowercase hexadecimal strings.
+//! * Handles of 32 bits (federates, classes, attributes, parameters, dimensions) are numbers. Handles of
+//!   64 bits (object instances, regions) are strings of decimal digits, as in the JSON mapping of
+//!   protobuf: a reader that holds numbers as doubles, JavaScript among them, is exact only up to 2^53,
+//!   and MOM object instances have handles from 2^63 on ([`wide`]).
 //! * A logical time is a [`TimeValue`]: a JSON integer for `HLAinteger64Time`, a float for
 //!   `HLAfloat64Time`. A bound that is undefined or infinite (GALT without regulating federate, LITS
 //!   with nothing queued) is `None`.
@@ -31,6 +35,46 @@ use crate::handles::{
     AttributeHandle, DimensionHandle, FederateHandle, InteractionClassHandle, ObjectClassHandle,
     ObjectInstanceHandle, RegionHandle,
 };
+
+/// Serialization of the 64-bit handles of the views as strings of decimal digits (see the module
+/// documentation). Only the views use it: the handles themselves keep their numeric form, which saved
+/// state relies on.
+pub mod wide {
+    use serde::Serializer;
+
+    use crate::handles::{ObjectInstanceHandle, RegionHandle};
+
+    /// A handle of 64 bits.
+    pub trait Wide: Copy {
+        /// The numeric value.
+        fn wide(self) -> u64;
+    }
+
+    impl Wide for ObjectInstanceHandle {
+        fn wide(self) -> u64 {
+            self.value()
+        }
+    }
+
+    impl Wide for RegionHandle {
+        fn wide(self) -> u64 {
+            self.value()
+        }
+    }
+
+    /// `"9223372036854775808"`.
+    pub fn serialize<H: Wide, S: Serializer>(handle: &H, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(&handle.wide())
+    }
+
+    /// The same, or `null`.
+    pub fn option<H: Wide, S: Serializer>(handle: &Option<H>, serializer: S) -> Result<S::Ok, S::Error> {
+        match handle {
+            Some(handle) => serializer.collect_str(&handle.wide()),
+            None => serializer.serialize_none(),
+        }
+    }
+}
 
 /// The version of the HLA standard this engine implements, as the inspection reports it.
 pub const HLA_VERSION: &str = "1516-2025";
@@ -440,6 +484,7 @@ pub struct FederateSyncPoint {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ObjectSummary {
     /// Object instance handle. MOM instances have handles from 2^63 on.
+    #[serde(serialize_with = "wide::serialize")]
     pub handle: ObjectInstanceHandle,
     /// Object instance name.
     pub name: String,
@@ -773,6 +818,7 @@ pub struct DdmView {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct RegionView {
     /// Region handle.
+    #[serde(serialize_with = "wide::serialize")]
     pub handle: RegionHandle,
     /// False while the region is a template, before its first commit (9.1.3.1).
     pub specification: bool,
@@ -810,6 +856,7 @@ pub struct ObjectSubscriptionView {
     /// The class attribute.
     pub attribute: Named<AttributeHandle>,
     /// The region; `None` for the subscription without regions (5.8).
+    #[serde(serialize_with = "wide::option")]
     pub region: Option<RegionHandle>,
     /// Update rate designator; `None` is the default rate.
     pub update_rate: Option<String>,
@@ -823,6 +870,7 @@ pub struct InteractionSubscriptionView {
     /// The interaction class.
     pub class: Named<InteractionClassHandle>,
     /// The region; `None` for the subscription without regions (5.10).
+    #[serde(serialize_with = "wide::option")]
     pub region: Option<RegionHandle>,
     /// Active or passive.
     pub mode: SubscriptionMode,
@@ -832,10 +880,12 @@ pub struct InteractionSubscriptionView {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct UpdateAssociationView {
     /// The object instance.
+    #[serde(serialize_with = "wide::serialize")]
     pub object: ObjectInstanceHandle,
     /// The attribute.
     pub attribute: Named<AttributeHandle>,
     /// The region.
+    #[serde(serialize_with = "wide::serialize")]
     pub region: RegionHandle,
     /// In effect while the federate owns the instance attribute; waiting otherwise (9.1.3.2 a).
     pub in_effect: bool,
@@ -845,6 +895,7 @@ pub struct UpdateAssociationView {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct KnownObjectView {
     /// Object instance handle.
+    #[serde(serialize_with = "wide::serialize")]
     pub handle: ObjectInstanceHandle,
     /// Object instance name.
     pub name: String,
