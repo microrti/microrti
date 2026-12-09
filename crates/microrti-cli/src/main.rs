@@ -396,6 +396,9 @@ pub enum TrafficKind {
     Update,
     /// Send Interaction.
     Interaction,
+    /// Send Directed Interaction: an interaction sent to one object instance.
+    #[value(name = "directed_interaction")]
+    DirectedInteraction,
     /// Register Object Instance.
     Register,
     /// Delete Object Instance.

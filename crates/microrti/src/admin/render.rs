@@ -103,6 +103,12 @@ pub(crate) fn handles_of(capture: &TraceCapture) -> (Vec<u32>, Vec<u32>) {
             Some(Request::SendInteractionWithTimeRequest(r)) => {
                 (vec![], ids(&parameter_pairs(r.parameter_values.as_ref())))
             }
+            Some(Request::SendDirectedInteractionRequest(r)) => {
+                (vec![], ids(&parameter_pairs(r.parameter_values.as_ref())))
+            }
+            Some(Request::SendDirectedInteractionWithTimeRequest(r)) => {
+                (vec![], ids(&parameter_pairs(r.parameter_values.as_ref())))
+            }
             _ => (vec![], vec![]),
         },
         TraceCapture::Callback { callback, .. } => match &callback.callback_request {
@@ -116,6 +122,12 @@ pub(crate) fn handles_of(capture: &TraceCapture) -> (Vec<u32>, Vec<u32>) {
                 (vec![], ids(&parameter_pairs(c.parameter_values.as_ref())))
             }
             Some(Callback::ReceiveInteractionWithTime(c)) => {
+                (vec![], ids(&parameter_pairs(c.parameter_values.as_ref())))
+            }
+            Some(Callback::ReceiveDirectedInteraction(c)) => {
+                (vec![], ids(&parameter_pairs(c.parameter_values.as_ref())))
+            }
+            Some(Callback::ReceiveDirectedInteractionWithTime(c)) => {
                 (vec![], ids(&parameter_pairs(c.parameter_values.as_ref())))
             }
             _ => (vec![], vec![]),
@@ -134,16 +146,19 @@ pub(crate) fn traffic_kind(kind: &str) -> v1::traffic_record::Kind {
 
 /// A record of the traffic stream.
 pub(crate) fn traffic(record: &TrafficRecord, digest: Option<&Digest>) -> v1::TrafficRecord {
+    use v1::traffic_record::Kind;
     let kind = traffic_kind(record.kind);
-    let interaction = kind == v1::traffic_record::Kind::Interaction;
+    let interaction = matches!(kind, Kind::Interaction | Kind::DirectedInteraction);
     let class = if interaction {
         interaction_class_name(digest, record.class)
     } else {
         object_class_name(digest, record.class)
     };
     let (values, parameters) = match kind {
-        v1::traffic_record::Kind::Update => (attribute_values(digest, &record.values), BTreeMap::new()),
-        v1::traffic_record::Kind::Interaction => (BTreeMap::new(), parameter_values(digest, &record.values)),
+        Kind::Update => (attribute_values(digest, &record.values), BTreeMap::new()),
+        Kind::Interaction | Kind::DirectedInteraction => {
+            (BTreeMap::new(), parameter_values(digest, &record.values))
+        }
         _ => (BTreeMap::new(), BTreeMap::new()),
     };
     v1::TrafficRecord {
@@ -154,7 +169,8 @@ pub(crate) fn traffic(record: &TrafficRecord, digest: Option<&Digest>) -> v1::Tr
         federate: record.federate,
         class,
         timestamp: time(digest, record.timestamp.as_ref()),
-        object: if interaction { None } else { record.object },
+        // A directed interaction keeps the object instance it is sent to.
+        object: if kind == Kind::Interaction { None } else { record.object },
         name: record.name.clone(),
         tag: record.tag.as_ref().map(|tag| hex(tag)),
         values,
@@ -195,6 +211,21 @@ fn call_arguments(request: &Request, digest: Option<&Digest>, class: Option<u32>
         },
         Request::SendInteractionWithTimeRequest(r) => v1::TraceArguments {
             class: interaction_class_name(digest, handle4(r.interaction_class.as_ref().map(|h| &h.data))),
+            parameters: parameter_values(digest, &parameter_pairs(r.parameter_values.as_ref())),
+            tag: tag(&r.user_supplied_tag),
+            timestamp: time(digest, r.time.as_ref().map(|t| &t.data)),
+            ..Default::default()
+        },
+        Request::SendDirectedInteractionRequest(r) => v1::TraceArguments {
+            class: interaction_class_name(digest, handle4(r.interaction_class.as_ref().map(|h| &h.data))),
+            object: object(digest, handle8(r.object_instance.as_ref().map(|h| &h.data)), class),
+            parameters: parameter_values(digest, &parameter_pairs(r.parameter_values.as_ref())),
+            tag: tag(&r.user_supplied_tag),
+            ..Default::default()
+        },
+        Request::SendDirectedInteractionWithTimeRequest(r) => v1::TraceArguments {
+            class: interaction_class_name(digest, handle4(r.interaction_class.as_ref().map(|h| &h.data))),
+            object: object(digest, handle8(r.object_instance.as_ref().map(|h| &h.data)), class),
             parameters: parameter_values(digest, &parameter_pairs(r.parameter_values.as_ref())),
             tag: tag(&r.user_supplied_tag),
             timestamp: time(digest, r.time.as_ref().map(|t| &t.data)),
@@ -281,6 +312,23 @@ fn callback_arguments(
         },
         Callback::ReceiveInteractionWithTime(c) => v1::TraceArguments {
             class: interaction_class_name(digest, handle4(c.interaction_class.as_ref().map(|h| &h.data))),
+            parameters: parameter_values(digest, &parameter_pairs(c.parameter_values.as_ref())),
+            tag: tag(&c.user_supplied_tag),
+            producing_federate: producer(c.producing_federate.as_ref().map(|h| &h.data)),
+            timestamp: time(digest, c.time.as_ref().map(|t| &t.data)),
+            ..Default::default()
+        },
+        Callback::ReceiveDirectedInteraction(c) => v1::TraceArguments {
+            class: interaction_class_name(digest, handle4(c.interaction_class.as_ref().map(|h| &h.data))),
+            object: object(digest, handle8(c.object_instance.as_ref().map(|h| &h.data)), class),
+            parameters: parameter_values(digest, &parameter_pairs(c.parameter_values.as_ref())),
+            tag: tag(&c.user_supplied_tag),
+            producing_federate: producer(c.producing_federate.as_ref().map(|h| &h.data)),
+            ..Default::default()
+        },
+        Callback::ReceiveDirectedInteractionWithTime(c) => v1::TraceArguments {
+            class: interaction_class_name(digest, handle4(c.interaction_class.as_ref().map(|h| &h.data))),
+            object: object(digest, handle8(c.object_instance.as_ref().map(|h| &h.data)), class),
             parameters: parameter_values(digest, &parameter_pairs(c.parameter_values.as_ref())),
             tag: tag(&c.user_supplied_tag),
             producing_federate: producer(c.producing_federate.as_ref().map(|h| &h.data)),

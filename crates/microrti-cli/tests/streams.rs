@@ -22,6 +22,8 @@ const SERVED: &str = r#"{"seq":2,"kind":"interaction","time":"2026-12-08T10:00:0
 const REGISTER: &str = r#"{"seq":3,"kind":"register","time":"t","object":"102","name":"HLAobjectInstance102","class":"Food.Drink.Water","federate":2}"#;
 const DELETE: &str = r#"{"seq":4,"kind":"delete","time":"t","object":"101","federate":2,"timestamp":null}"#;
 const DROPPED: &str = r#"{"seq":5,"kind":"dropped","count":7}"#;
+const TAKE_ORDER: &str = r#"{"seq":6,"kind":"directed_interaction","time":"t","federate":2,"class":"ServerAction.TakeOrder",
+    "object":"103","timestamp":null,"tag":"","parameters":{"Table":{"raw":"00000004","decoded":{"int32":4}}}}"#;
 
 /// A record on one line, its keys in their order, as the server sends it.
 fn line(record: &str) -> String {
@@ -47,7 +49,7 @@ fn watch_stops_at_the_count_and_asks_the_server_to_stop_there_too() {
         "--class",
         "CustomerTransactions",
         "--kind",
-        "update,interaction",
+        "update,interaction,directed_interaction",
         "--count",
         "2",
     ]))
@@ -60,7 +62,7 @@ fn watch_stops_at_the_count_and_asks_the_server_to_stop_there_too() {
     let request = server.only();
     assert_eq!(
         request.target,
-        "/v1/federations/Restaurant/traffic/stream?class=Food.Drink&class=CustomerTransactions&kind=update%2Cinteraction&max_records=2"
+        "/v1/federations/Restaurant/traffic/stream?class=Food.Drink&class=CustomerTransactions&kind=update%2Cinteraction%2Cdirected_interaction&max_records=2"
     );
     assert_eq!(request.header("accept"), Some("application/x-ndjson, text/event-stream;q=0.5"));
     assert_eq!(request.header("authorization"), Some(format!("Bearer {}", common::TOKEN).as_str()));
@@ -82,7 +84,7 @@ fn watch_stops_after_the_seconds_even_when_nothing_comes() {
 fn watch_shows_values_decoded_and_ends_with_the_stream() {
     let server = ApiServer::start();
     let options = Options::new(&server);
-    let records = [line(SODA), line(DROPPED), line(SERVED), line(REGISTER), line(DELETE)];
+    let records = [line(SODA), line(DROPPED), line(SERVED), line(REGISTER), line(DELETE), line(TAKE_ORDER)];
     let records: Vec<&str> = records.iter().map(String::as_str).collect();
     server.on("GET", "/v1/federations/Restaurant/traffic/stream", ndjson(&records));
     let output = run(&options.args(&["federation", "watch", "Restaurant"])).success();
@@ -93,6 +95,8 @@ fn watch_shows_values_decoded_and_ends_with_the_stream() {
             "interaction class=CustomerTransactions.FoodServed federate=2 timestamp=12 TimelinessOk=true Note=0x0a0b (not an HLAunicodeString)",
             "register    object=102 name=HLAobjectInstance102 class=Food.Drink.Water federate=2",
             "delete      object=101 federate=2",
+            // A directed interaction names the object instance it is sent to.
+            "directed_interaction class=ServerAction.TakeOrder object=103 federate=2 Table=4",
         ]
     );
     assert_eq!(output.stderr.trim(), "microrti-cli: the server dropped 7 records: this reader was too slow");

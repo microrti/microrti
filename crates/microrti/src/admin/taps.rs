@@ -197,6 +197,9 @@ fn traffic_kind(request: &Request) -> Option<&'static str> {
         Request::SendInteractionRequest(_) | Request::SendInteractionWithTimeRequest(_) => {
             Some("interaction")
         }
+        Request::SendDirectedInteractionRequest(_) | Request::SendDirectedInteractionWithTimeRequest(_) => {
+            Some("directed_interaction")
+        }
         Request::RegisterObjectInstanceRequest(_) | Request::RegisterObjectInstanceWithNameRequest(_) => {
             Some("register")
         }
@@ -214,6 +217,8 @@ fn object_of(request: &Request) -> Option<u64> {
         Request::UpdateAttributeValuesWithTimeRequest(r) => r.object_instance.as_ref(),
         Request::DeleteObjectInstanceRequest(r) => r.object_instance.as_ref(),
         Request::DeleteObjectInstanceWithTimeRequest(r) => r.object_instance.as_ref(),
+        Request::SendDirectedInteractionRequest(r) => r.object_instance.as_ref(),
+        Request::SendDirectedInteractionWithTimeRequest(r) => r.object_instance.as_ref(),
         _ => None,
     }?;
     Some(u64::from_be_bytes(handle.data.as_ref().try_into().ok()?))
@@ -227,6 +232,8 @@ pub(crate) fn callback_object(callback: &Callback) -> Option<u64> {
         Callback::RemoveObjectInstance(c) => c.object_instance.as_ref(),
         Callback::RemoveObjectInstanceWithTime(c) => c.object_instance.as_ref(),
         Callback::DiscoverObjectInstance(c) => c.object_instance.as_ref(),
+        Callback::ReceiveDirectedInteraction(c) => c.object_instance.as_ref(),
+        Callback::ReceiveDirectedInteractionWithTime(c) => c.object_instance.as_ref(),
         _ => None,
     }?;
     Some(u64::from_be_bytes(handle.data.as_ref().try_into().ok()?))
@@ -469,6 +476,19 @@ impl Taps {
             }
             Request::SendInteractionWithTimeRequest(r) => {
                 record.kind = "interaction";
+                record.class = handle4(r.interaction_class.as_ref().map(|h| &h.data));
+                record.tag = Some(r.user_supplied_tag.clone());
+                record.timestamp = r.time.as_ref().map(|time| time.data.clone());
+                record.values = parameter_values(r.parameter_values.as_ref());
+            }
+            Request::SendDirectedInteractionRequest(r) => {
+                record.kind = "directed_interaction";
+                record.class = handle4(r.interaction_class.as_ref().map(|h| &h.data));
+                record.tag = Some(r.user_supplied_tag.clone());
+                record.values = parameter_values(r.parameter_values.as_ref());
+            }
+            Request::SendDirectedInteractionWithTimeRequest(r) => {
+                record.kind = "directed_interaction";
                 record.class = handle4(r.interaction_class.as_ref().map(|h| &h.data));
                 record.tag = Some(r.user_supplied_tag.clone());
                 record.timestamp = r.time.as_ref().map(|time| time.data.clone());

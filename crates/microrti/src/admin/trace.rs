@@ -460,8 +460,11 @@ pub(crate) async fn traffic_stream(
     let limits = Limits::from_params(&params)?;
     let kinds: BTreeSet<String> = params.all("kind").into_iter().map(str::to_owned).collect();
     for kind in &kinds {
-        if !["update", "interaction", "register", "delete"].contains(&kind.as_str()) {
-            return Err(ApiError::invalid_parameter("kind", "update, interaction, register or delete"));
+        if !["update", "interaction", "directed_interaction", "register", "delete"].contains(&kind.as_str()) {
+            return Err(ApiError::invalid_parameter(
+                "kind",
+                "update, interaction, directed_interaction, register or delete",
+            ));
         }
     }
     let classes: Vec<String> = params.all("class").into_iter().map(str::to_owned).collect();
@@ -479,7 +482,7 @@ pub(crate) async fn traffic_stream(
         }
         let attributes: Vec<u32> =
             if record.kind == "update" { record.values.iter().map(|(id, _)| *id).collect() } else { vec![] };
-        let parameters: Vec<u32> = if record.kind == "interaction" {
+        let parameters: Vec<u32> = if matches!(record.kind, "interaction" | "directed_interaction") {
             record.values.iter().map(|(id, _)| *id).collect()
         } else {
             vec![]

@@ -378,3 +378,121 @@ fn integers_of_64_bits_are_exact_in_every_view() {
     keeper.disconnect();
     rti.shutdown();
 }
+
+/// A FOM with a directed interaction (5.1.4): `Command`, with a parameter `Speed` (`HLAinteger32BE`), sent
+/// to an object instance of class `Robot`.
+const ROBOT_FOM: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+    <objectModel xmlns=\"http://standards.ieee.org/IEEE1516-2025\"><objects><objectClass>\
+    <name>HLAobjectRoot</name><objectClass><name>Robot</name><sharing>PublishSubscribe</sharing>\
+    <directedInteraction><name>HLAinteractionRoot.Command</name><sharing>PublishSubscribe</sharing>\
+    </directedInteraction>\
+    <attribute><name>Label</name><dataType>HLAunicodeString</dataType><updateType>Conditional</updateType>\
+    <updateCondition>NA</updateCondition><ownership>NoTransfer</ownership><sharing>PublishSubscribe</sharing>\
+    <transportation>HLAreliable</transportation><order>Receive</order></attribute>\
+    </objectClass></objectClass></objects><interactions><interactionClass><name>HLAinteractionRoot</name>\
+    <interactionClass><name>Command</name><sharing>PublishSubscribe</sharing>\
+    <transportation>HLAreliable</transportation><order>Receive</order><parameter><name>Speed</name>\
+    <dataType>HLAinteger32BE</dataType></parameter></interactionClass></interactionClass>\
+    </interactions></objectModel>";
+
+/// Send Directed Interaction (6.14) and Receive Directed Interaction (6.15): in the traffic, with the object
+/// instance the interaction is sent to, and in the traces of both federates, decoded like any interaction.
+#[test]
+fn directed_interactions_are_streamed_and_traced_decoded() {
+    use microrti_client::{
+        AttributeHandleSet, FomModule, InteractionClassHandleSet, ParameterHandleValueMap,
+    };
+    let (rti, api) = admin::start(|_| {});
+    let address = rti.address(microrti::TransportKind::Tcp);
+    let robot = common::Federate::connect(&address);
+    let operator = common::Federate::connect(&address);
+    let fom = FomModule::content("RobotFOM.xml", Bytes::from_static(ROBOT_FOM.as_bytes()));
+    robot.rti.create_federation_execution("Robots", &fom).unwrap();
+    robot.rti.join_federation_execution_with_name("Robot", "Robot", "Robots").unwrap();
+    operator.rti.join_federation_execution_with_name("Operator", "Operator", "Robots").unwrap();
+    let robot_class = robot.rti.get_object_class_handle("HLAobjectRoot.Robot").unwrap();
+    let label = robot.rti.get_attribute_handle(&robot_class, "Label").unwrap();
+    let command = robot.rti.get_interaction_class_handle("HLAinteractionRoot.Command").unwrap();
+    let speed = robot.rti.get_parameter_handle(&command, "Speed").unwrap();
+    let labels = AttributeHandleSet::from([label]);
+    let commands = InteractionClassHandleSet::from([command.clone()]);
+    robot.rti.publish_object_class_attributes(&robot_class, &labels).unwrap();
+    robot.rti.subscribe_object_class_directed_interactions(&robot_class, &commands).unwrap();
+    operator.rti.subscribe_object_class_attributes(&robot_class, &labels).unwrap();
+    operator.rti.publish_object_class_directed_interactions(&robot_class, &commands).unwrap();
+    let instance = robot.rti.register_object_instance(&robot_class).unwrap();
+    operator.wait_for("the robot", |callback| matches!(callback, Callback::DiscoverObjectInstance { .. }));
+
+    let federates = api.get("/v1/federations/Robots/federates").data();
+    let handle = |name: &str| {
+        federates["items"].as_array().unwrap().iter().find(|item| item["name"] == name).unwrap()["handle"]
+            .as_u64()
+            .unwrap()
+    };
+    let (robot_handle, operator_handle) = (handle("Robot"), handle("Operator"));
+    let trace = |federate: u64, service: &str| {
+        let path = format!("/v1/federations/Robots/federates/{federate}/trace");
+        api.send("PUT", &path, &[], Some(&format!(r#"{{"enabled": true, "services": ["{service}"]}}"#)))
+            .data();
+        // Bounded, so that a record that never comes fails the test instead of blocking it.
+        api.stream(
+            &format!("{path}/stream?max_records=1&max_seconds=10"),
+            &[("accept", "application/x-ndjson")],
+        )
+        .2
+    };
+    let mut sent = trace(operator_handle, "SendDirectedInteraction");
+    let mut received = trace(robot_handle, "ReceiveDirectedInteraction");
+    let (_, _, mut traffic) = api.stream(
+        "/v1/federations/Robots/traffic/stream?kind=directed_interaction&max_records=1&max_seconds=10",
+        &[("accept", "application/x-ndjson")],
+    );
+    let reading = std::thread::spawn(move || {
+        (
+            read_records(&mut traffic, false),
+            read_records(&mut sent, false),
+            read_records(&mut received, false),
+        )
+    });
+    let values = ParameterHandleValueMap::from([(speed, Bytes::from_static(&[0, 0, 0, 7]))]);
+    operator.rti.send_directed_interaction(&command, &instance, &values, b"go").unwrap();
+    robot.wait_for("the command", |callback| matches!(callback, Callback::ReceiveDirectedInteraction { .. }));
+    let (traffic, sent, received) = reading.join().unwrap();
+    assert_eq!((traffic.len(), sent.len(), received.len()), (1, 1, 1), "{traffic:?} {sent:?} {received:?}");
+
+    let object = traffic[0]["object"].as_str().expect("the object instance, a string of digits").to_owned();
+    assert!(object.parse::<u64>().is_ok(), "{}", traffic[0]);
+    assert_eq!(
+        (traffic[0]["kind"].as_str(), traffic[0]["class"].as_str(), traffic[0]["federate"].as_u64()),
+        (Some("directed_interaction"), Some("HLAinteractionRoot.Command"), Some(operator_handle)),
+        "{}",
+        traffic[0]
+    );
+    assert_eq!(traffic[0]["tag"], "676f");
+    assert_eq!(traffic[0]["parameters"]["Speed"]["decoded"], serde_json::json!({"int32": 7}));
+
+    for (record, service, direction) in [
+        (&sent[0], "SendDirectedInteraction", "call"),
+        (&received[0], "ReceiveDirectedInteraction", "callback"),
+    ] {
+        assert_eq!(
+            (record["service"].as_str(), record["direction"].as_str()),
+            (Some(service), Some(direction))
+        );
+        let arguments = &record["arguments"];
+        assert_eq!(arguments.get("debug"), None, "decoded, not shown as debug: {record}");
+        assert_eq!(arguments["class"], "HLAinteractionRoot.Command", "{record}");
+        assert_eq!(arguments["object"]["handle"], object.as_str(), "{record}");
+        assert_eq!(arguments["object"]["class"], "HLAobjectRoot.Robot", "{record}");
+        assert_eq!(arguments["parameters"]["Speed"]["decoded"], serde_json::json!({"int32": 7}), "{record}");
+        assert_eq!(arguments["tag"], "676f", "{record}");
+    }
+    assert_eq!(received[0]["arguments"]["producing_federate"], operator_handle);
+
+    operator.rti.resign_federation_execution(microrti_client::ResignAction::DeleteObjects).unwrap();
+    robot.rti.resign_federation_execution(microrti_client::ResignAction::DeleteObjects).unwrap();
+    robot.rti.destroy_federation_execution("Robots").unwrap();
+    operator.disconnect();
+    robot.disconnect();
+    rti.shutdown();
+}

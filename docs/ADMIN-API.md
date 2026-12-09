@@ -505,7 +505,8 @@ Kinds, with the fields of their details:
 
 **`GET /v1/federations/{f}/traffic/stream` [R]** streams what federates send, live: `TrafficRecord`.
 
-- Filters: `class=<qualified name>` (repeatable; subclasses included), `kind=update,interaction,register,delete`.
+- Filters: `class=<qualified name>` (repeatable; subclasses included),
+  `kind=update,interaction,directed_interaction,register,delete`.
 - Records:
 
 ```json
@@ -514,15 +515,19 @@ Kinds, with the fields of their details:
   "tag": "hex", "values": { "Flavor": {Value} }, "parameters": {} }
 { "kind": "interaction", "class": "HLAinteractionRoot.CustomerTransactions.FoodServed", "federate": 2,
   "tag": "hex", "values": {}, "parameters": { "TimelinessOk": {Value} } }
+{ "kind": "directed_interaction", "class": "HLAinteractionRoot.ServerAction.TakeOrder", "object": "103",
+  "federate": 2, "tag": "hex", "values": {}, "parameters": {} }
 { "kind": "register", "object": "101", "name": "...", "class": "...", "federate": 2 }
 { "kind": "delete", "object": "101", "federate": 2, "tag": "hex" }
 ```
 
 - `timestamp` is absent for a message without timestamp, `name` for a registration without name, `object`
-  for an interaction; `values` and `parameters` are always there, empty when the kind has none.
+  for an interaction; a directed interaction (6.14) has the object instance it is sent to, and its
+  interaction class in `class`. `values` and `parameters` are always there, empty when the kind has none.
 
-- Records come from the calls the engine accepted (Update Attribute Values, Send Interaction, Register,
-  Delete), taken after the call returns, and only while a stream reads them.
+- Records come from the calls the engine accepted (Update Attribute Values, Send Interaction, Send
+  Directed Interaction, Register, Delete), taken after the call returns, and only while a stream reads
+  them.
 - Class names are qualified from the root (`HLAobjectRoot.Food.Drink.Soda`), as everywhere in the API;
   `class=` takes them with or without the root. Every record also carries `federation`.
 - The traffic is not kept: the stream takes no `since`.
@@ -661,8 +666,10 @@ The paths below are relative to `/v1/federations/{f}/federates`.
   Each is absent when it does not apply. Handles carry their names where the engine knows them. Attribute
   and parameter values are `Value` messages.
 - The structured form covers the services that carry data: Update Attribute Values, Send Interaction,
-  Register Object Instance and Delete Object Instance, and the callbacks Discover Object Instance, Reflect
-  Attribute Values, Receive Interaction and Remove Object Instance, each with its timed variant. The others
+  Send Directed Interaction, Register Object Instance and Delete Object Instance, and the callbacks Discover
+  Object Instance, Reflect Attribute Values, Receive Interaction, Receive Directed Interaction and Remove
+  Object Instance, each with its timed variant. A directed interaction has its interaction class in
+  `class` and the object instance it is sent to in `object`. The others
   are `{"debug": "<the protobuf message>"}`: complete and readable, but not a stable schema.
 - The service captures a traced call into a bounded queue; a trace record lost to a busy disk or thread is
   counted, never waited for.

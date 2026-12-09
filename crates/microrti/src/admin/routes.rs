@@ -188,7 +188,11 @@ const fn concat_params<const A: usize, const B: usize, const C: usize>(
 
 const TRAFFIC_PARAMS: [Param; 4] = [
     query("class", "string", "Qualified class name, repeatable; subclasses included."),
-    query("kind", "string", "update, interaction, register or delete; comma-separated or repeated."),
+    query(
+        "kind",
+        "string",
+        "update, interaction, directed_interaction, register or delete; comma-separated or repeated.",
+    ),
     query("max_seconds", "number", "End the stream after this many seconds."),
     query("max_records", "integer", "End the stream after this many records."),
 ];

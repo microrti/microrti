@@ -861,6 +861,7 @@ fn traffic_line(record: &Node) -> String {
     let keys: &[&str] = match kind {
         "update" => &["object", "class", "federate", "timestamp"],
         "interaction" => &["class", "federate", "timestamp"],
+        "directed_interaction" => &["class", "object", "federate", "timestamp"],
         "register" => &["object", "name", "class", "federate"],
         "delete" => &["object", "federate", "timestamp"],
         _ => &[],
