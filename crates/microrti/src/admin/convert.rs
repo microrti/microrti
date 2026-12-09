@@ -40,20 +40,9 @@ pub(crate) fn time(time: TimeValue) -> v1::LogicalTime {
     use v1::logical_time::Value;
     let value = match time {
         TimeValue::Integer(value) => Value::Integer(value),
-        TimeValue::Float(value) if value.is_finite() => Value::Float(value),
-        TimeValue::Float(value) => Value::FloatNonFinite(non_finite(value) as i32),
+        TimeValue::Float(value) => Value::Float(value),
     };
     v1::LogicalTime { value: Some(value) }
-}
-
-pub(crate) fn non_finite(value: f64) -> v1::NonFinite {
-    if value.is_nan() {
-        v1::NonFinite::Nan
-    } else if value > 0.0 {
-        v1::NonFinite::Infinity
-    } else {
-        v1::NonFinite::NegativeInfinity
-    }
 }
 
 /// A count of things held in memory; it cannot reach 2^32.

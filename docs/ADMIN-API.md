@@ -133,10 +133,12 @@ Command-line overrides: `--admin-listen`, `--admin-token-file`, `--admin-reader-
     instances have handles from 2^63 on. Paths take the same digits.
 - **Exact numbers.** Integers of 64 bits are strings, so that a reader that holds numbers as doubles
   (JavaScript, exact up to 2^53) loses nothing; this covers handles, logical times, counters, sequence
-  numbers and the revision. Floating-point numbers are numbers, written exactly; a value that is not finite
-  has a field of its own (`float_non_finite`: `nan`, `infinity`, `negative_infinity`), because pbjson, the
-  ProtoJSON writer of the server, writes such a `double` as `null` instead of `"NaN"` or `"Infinity"`
-  ([influxdata/pbjson#106](https://github.com/influxdata/pbjson/issues/106)).
+  numbers and the revision. Floating-point numbers are numbers, written exactly.
+- **Known issue: floating-point values that are not finite.** ProtoJSON writes them as `"NaN"`,
+  `"Infinity"` and `"-Infinity"`, but pbjson 0.9, the ProtoJSON writer of the server, writes `null`
+  ([influxdata/pbjson#106](https://github.com/influxdata/pbjson/issues/106); a fix is proposed in
+  [#165](https://github.com/influxdata/pbjson/pull/165)). Until a release of pbjson has the fix, such a value
+  of an attribute, a parameter or an `HLAfloat64Time` comes out as `null`.
 - **Logical time.** The message `LogicalTime`: `{"integer": "10"}` for `HLAinteger64Time` (and its
   intervals), `{"float": 10.5}` for `HLAfloat64Time`. The field is absent for an undefined or infinite bound
   (for example GALT when no federate is regulating). The representation is given once per federation, as
@@ -145,7 +147,7 @@ Command-line overrides: `--admin-listen`, `--admin-token-file`, `--admin-reader-
   - `raw`: the octets in lowercase hex;
   - `decoded`: the message `HlaValue`, the value decoded by the FOM data type; absent when it is not decoded.
     One member per kind of value: `boolean`, `integer` (a string), `unsigned_integer` (above 2^63 - 1),
-    `float`, `float_non_finite`, `octet`, `character`, `text`, `bytes` (hex), `enumerator` (`{name, value}`),
+    `float`, `octet`, `character`, `text`, `bytes` (hex), `enumerator` (`{name, value}`),
     `array` (`{items}`), `record` (`{fields: [{name, value}]}`, in the order of the data type), `variant`
     (`{discriminant, alternative, value}`), `handle` (hex) and `raw` (hex). For example
     `{"enumerator": {"name": "Cola", "value": "101"}}`;

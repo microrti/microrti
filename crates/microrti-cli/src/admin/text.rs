@@ -55,12 +55,6 @@ fn wrapped(node: &Node) -> Option<String> {
     let [(key, inner)] = node.as_object()? else { return None };
     Some(match key.as_str() {
         "integer" | "float" | "number" | "text" | "flag" => cell(inner),
-        "float_non_finite" => match inner.as_str() {
-            Some("nan") => "NaN".into(),
-            Some("infinity") => "inf".into(),
-            Some("negative_infinity") => "-inf".into(),
-            _ => cell(inner),
-        },
         "texts" => cell(inner.field("items")),
         "map" => cell(inner.field("entries")),
         "rti" => "rti".into(),
@@ -277,7 +271,6 @@ mod tests {
     fn wrappers_of_one_value_show_the_value() {
         assert_eq!(cell(&node(r#"{"integer":"9007199254740993"}"#)), "9007199254740993");
         assert_eq!(cell(&node(r#"{"float":0.5}"#)), "0.5");
-        assert_eq!(cell(&node(r#"{"float_non_finite":"infinity"}"#)), "inf");
         assert_eq!(cell(&node(r#"{"text":"info"}"#)), "info");
         assert_eq!(cell(&node(r#"{"number":45.0}"#)), "45.0");
         assert_eq!(cell(&node(r#"{"flag":true}"#)), "true");

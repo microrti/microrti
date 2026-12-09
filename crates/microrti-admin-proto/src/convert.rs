@@ -8,17 +8,14 @@ use std::fmt;
 
 use microrti_encoding::fom::{Enumerator, Value, VariantValue};
 
-use crate::v1::{self, NonFinite, enumerator, hla_value::Kind};
+use crate::v1::{self, enumerator, hla_value::Kind};
 
 impl From<&Value> for v1::HlaValue {
     fn from(value: &Value) -> Self {
         let kind = match value {
             Value::Bool(flag) => Kind::Boolean(*flag),
             Value::Integer(number) => integer(*number),
-            Value::Float(number) => match non_finite(*number) {
-                None => Kind::Float(*number),
-                Some(special) => Kind::FloatNonFinite(special as i32),
-            },
+            Value::Float(number) => Kind::Float(*number),
             Value::Octet(octet) => Kind::Octet(u32::from(*octet)),
             Value::Char(character) => Kind::Character(character.to_string()),
             Value::String(text) => Kind::Text(text.clone()),
@@ -50,18 +47,6 @@ fn integer(number: i128) -> Kind {
         Kind::UnsignedInteger(unsigned)
     } else {
         Kind::Text(number.to_string())
-    }
-}
-
-fn non_finite(number: f64) -> Option<NonFinite> {
-    if number.is_nan() {
-        Some(NonFinite::Nan)
-    } else if number == f64::INFINITY {
-        Some(NonFinite::Infinity)
-    } else if number == f64::NEG_INFINITY {
-        Some(NonFinite::NegativeInfinity)
-    } else {
-        None
     }
 }
 
@@ -111,12 +96,6 @@ impl TryFrom<&v1::HlaValue> for Value {
             Kind::Integer(number) => Value::Integer(i128::from(*number)),
             Kind::UnsignedInteger(number) => Value::Integer(i128::from(*number)),
             Kind::Float(number) => Value::Float(*number),
-            Kind::FloatNonFinite(special) => Value::Float(match NonFinite::try_from(*special) {
-                Ok(NonFinite::Nan) => f64::NAN,
-                Ok(NonFinite::Infinity) => f64::INFINITY,
-                Ok(NonFinite::NegativeInfinity) => f64::NEG_INFINITY,
-                _ => return Err(ValueError(format!("{special} is no non-finite float"))),
-            }),
             Kind::Octet(octet) => Value::Octet(
                 u8::try_from(*octet).map_err(|_| ValueError(format!("the octet {octet} is above 255")))?,
             ),
@@ -221,9 +200,6 @@ mod tests {
             Value::from(9_007_199_254_740_993_i64),
             Value::from(1.5),
             Value::from(-0.1),
-            Value::Float(f64::NAN),
-            Value::Float(f64::INFINITY),
-            Value::Float(f64::NEG_INFINITY),
             Value::Octet(255),
             Value::Char('é'),
             Value::from("Jo \"e\""),
@@ -242,12 +218,35 @@ mod tests {
         }
     }
 
+    /// ProtoJSON writes a `double` that is not finite as "NaN", "Infinity" or "-Infinity", and reads it
+    /// back. pbjson 0.9 writes `null` instead (influxdata/pbjson#106; a fix is proposed in #165): this test
+    /// waits for a release of pbjson that has the fix.
     #[test]
-    fn integers_of_64_bits_are_strings_and_floats_never_null() {
+    #[ignore = "pbjson 0.9 writes a double that is not finite as null: influxdata/pbjson#106, fix in #165"]
+    fn floats_that_are_not_finite_survive_protojson() {
+        let json = |value: Value| serde_json::to_string(&v1::HlaValue::from(&value)).unwrap();
+        assert_eq!(json(Value::Float(f64::NAN)), r#"{"float":"NaN"}"#);
+        assert_eq!(json(Value::Float(f64::INFINITY)), r#"{"float":"Infinity"}"#);
+        assert_eq!(json(Value::Float(f64::NEG_INFINITY)), r#"{"float":"-Infinity"}"#);
+        for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            round_trip(Value::Float(value));
+        }
+    }
+
+    /// The known issue as it stands: when an upgrade of pbjson makes this test fail, remove it and take
+    /// the `ignore` off `floats_that_are_not_finite_survive_protojson`.
+    #[test]
+    fn floats_that_are_not_finite_come_out_null_until_pbjson_is_fixed() {
+        let json = |value: Value| serde_json::to_string(&v1::HlaValue::from(&value)).unwrap();
+        assert_eq!(json(Value::Float(f64::NAN)), r#"{"float":null}"#);
+        assert_eq!(json(Value::Float(f64::INFINITY)), r#"{"float":null}"#);
+    }
+
+    #[test]
+    fn integers_of_64_bits_are_strings() {
         let json = |value: Value| serde_json::to_string(&v1::HlaValue::from(&value)).unwrap();
         assert_eq!(json(Value::from(9_007_199_254_740_993_i64)), r#"{"integer":"9007199254740993"}"#);
         assert_eq!(json(Value::from(u64::MAX)), r#"{"unsigned_integer":"18446744073709551615"}"#);
-        assert_eq!(json(Value::Float(f64::NAN)), r#"{"float_non_finite":"nan"}"#);
         assert_eq!(json(Value::from(0.5)), r#"{"float":0.5}"#);
         assert_eq!(json(Value::Octet(7)), r#"{"octet":7}"#);
         assert_eq!(

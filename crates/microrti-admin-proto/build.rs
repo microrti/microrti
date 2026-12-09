@@ -39,8 +39,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .register_descriptors(&encoded)?
         // The names of the schema (`logical_time`), not lowerCamelCase, and every field, zeros included:
         // both are options of the ProtoJSON writer, and every ProtoJSON reader accepts the result.
-        // pbjson 0.9 writes a `double` that is not finite as `null` (influxdata/pbjson#106): the schema
-        // keeps such numbers out of `double` fields (`NonFinite` in values.proto).
+        // pbjson 0.9 writes a `double` that is not finite as `null`, not as "NaN" or "Infinity"
+        // (influxdata/pbjson#106, fix proposed in influxdata/pbjson#165): a known issue of the API until
+        // a release of pbjson has the fix (see values.proto).
         .preserve_proto_field_names()
         .emit_fields()
         .btree_map(["."])

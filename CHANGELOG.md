@@ -49,6 +49,9 @@ for what counts as a breaking change.
   messages, decoded attribute and parameter values `HlaValue` messages, event details one message per kind.
   The OpenAPI document is generated from the schema, comments included; `microrti-cli describe` prints the
   `.proto` files, and `--json` prints the ProtoJSON of the API unchanged.
+  Known issue: pbjson 0.9 writes a floating-point value that is not finite as `null` rather than `"NaN"`
+  or `"Infinity"` ([influxdata/pbjson#106](https://github.com/influxdata/pbjson/issues/106), fix proposed
+  in [#165](https://github.com/influxdata/pbjson/pull/165)).
 - `microrti-fedpro` gives statistics of every session (`ServerHandle::session_infos`, `take_peaks`), ends
   a session for the operator (`ServerHandle::terminate`), reports the events of the session layer
   (`subscribe_events`) and lets the server name sessions in its log (`ServerConfig::session_labels`).

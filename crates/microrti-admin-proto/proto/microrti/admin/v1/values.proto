@@ -8,6 +8,12 @@
 // Integers of 64 bits are JSON strings of decimal digits, so that a reader that holds numbers as doubles
 // (JavaScript) reads them exactly; integers of 32 bits are numbers. Enumerations are written by the names
 // of their values, which this schema gives in lower case. Octets are lowercase hexadecimal strings.
+//
+// Known issue: ProtoJSON writes a `double` that is not finite as "NaN", "Infinity" or "-Infinity", but
+// pbjson 0.9, which writes the Rust types of this schema, writes `null` instead, which does not read back
+// (https://github.com/influxdata/pbjson/issues/106; a fix is proposed in
+// https://github.com/influxdata/pbjson/pull/165). Until a release of pbjson has it, such a value of an
+// attribute, a parameter or a logical time comes out as `null`.
 
 syntax = "proto3";
 
@@ -27,26 +33,13 @@ message FederateRef {
   string name = 2;
 }
 
-// A floating-point number that is not finite. ProtoJSON writes such a `double` as the string "NaN",
-// "Infinity" or "-Infinity", but pbjson 0.9, which writes the Rust types of this schema, writes `null`
-// instead (https://github.com/influxdata/pbjson/issues/106), which no reader takes back. Until it is fixed,
-// this schema never puts such a number in a `double` field: it has a field of this type of its own.
-enum NonFinite {
-  non_finite_unspecified = 0;
-  nan = 1;
-  infinity = 2;
-  negative_infinity = 3;
-}
-
 // A logical time or a time interval, in the representation of its federation execution (4.5).
 message LogicalTime {
   oneof value {
     // `HLAinteger64Time` or `HLAinteger64Interval`.
     int64 integer = 1;
-    // `HLAfloat64Time` or `HLAfloat64Interval`, when it is finite.
+    // `HLAfloat64Time` or `HLAfloat64Interval`.
     double float = 2;
-    // `HLAfloat64Time` or `HLAfloat64Interval` that is not finite.
-    NonFinite float_non_finite = 3;
   }
 }
 
@@ -70,30 +63,28 @@ message HlaValue {
     int64 integer = 2;
     // An unsigned integer above 2^63 - 1 (`HLAunsignedInteger64BE`...).
     uint64 unsigned_integer = 3;
-    // A finite floating-point number of 32 or 64 bits.
+    // A floating-point number of 32 or 64 bits.
     double float = 4;
-    // A floating-point number that is not finite.
-    NonFinite float_non_finite = 5;
     // One uninterpreted octet (`HLAoctet`, `HLAbyte`), 0 to 255.
-    uint32 octet = 6;
+    uint32 octet = 5;
     // One character (`HLAASCIIchar`, `HLAunicodeChar`).
-    string character = 7;
+    string character = 6;
     // An array of characters (`HLAASCIIstring`, `HLAunicodeString`...).
-    string text = 8;
+    string text = 7;
     // An array of octets (`HLAopaqueData`, `HLAlogicalTime`...), in lowercase hexadecimal.
-    string bytes = 9;
+    string bytes = 8;
     // An enumerator of an enumerated data type.
-    Enumerator enumerator = 10;
+    Enumerator enumerator = 9;
     // An array of any other element data type.
-    HlaArray array = 11;
+    HlaArray array = 10;
     // A fixed record, its fields in the order of the data type.
-    HlaRecord record = 12;
+    HlaRecord record = 11;
     // A variant record.
-    HlaVariant variant = 13;
+    HlaVariant variant = 12;
     // The encoded form of a handle (`HLAfederateHandle`...), in lowercase hexadecimal.
-    string handle = 14;
+    string handle = 13;
     // The octets of a value whose data type cannot be resolved, in lowercase hexadecimal.
-    string raw = 15;
+    string raw = 14;
   }
 }
 
