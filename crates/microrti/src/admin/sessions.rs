@@ -6,15 +6,17 @@ use std::time::Duration;
 
 use axum::extract::{Extension, RawQuery, State};
 use axum::response::Response;
+use microrti_admin_proto::v1;
 use microrti_fedpro::{InactiveCause, SessionEvent, SessionEventKind, SessionInfo};
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::watch;
 use tracing::warn;
 
 use super::access::Role;
 use super::api::{self, ApiError, Page, Params, cursor_after, envelope, page_of, parse_cursor, rfc3339};
-use super::engine::{Args, federate_detail, read};
+use super::convert;
+use super::engine::{Args, federate_detail, federation_message, read};
 use super::events::{EventDraft, EventKind, EventLog};
 use super::{ActionSubject, AdminState};
 use crate::service::{EngineService, SessionBook};
@@ -23,71 +25,82 @@ use crate::session_ids::PublicSession;
 /// How long `DELETE /v1/sessions/{id}` waits for the session to be gone.
 const CLOSE_WAIT: Duration = Duration::from_secs(10);
 
-/// The record of a session in a list.
-fn record(book: &SessionBook, info: Option<&SessionInfo>) -> Value {
-    json!({
-        "id": book.public.to_string(),
-        "transport": info.map(|info| info.transport.scheme()),
-        "peer": info.and_then(|info| info.peer).or(book.peer).map(|peer| peer.to_string()),
-        "local": info.and_then(|info| info.local).map(|local| local.to_string()),
-        "state": info.map(|info| info.phase.name()),
-        "opened_at": info.map(|info| rfc3339(info.opened_at)),
-        "last_activity_at": info.map(|info| rfc3339(info.last_activity_at)),
-        "connected": book.connected,
-        "federate": book.federate.as_ref().map(|(federation, handle, name)| {
-            json!({ "federation": federation, "handle": handle, "name": name })
-        }),
+fn state_of(info: &SessionInfo) -> i32 {
+    v1::session::State::from_str_name(info.phase.name()).map_or(0, Into::into)
+}
+
+fn federate_of(book: &SessionBook) -> Option<v1::SessionFederate> {
+    book.federate.as_ref().map(|(federation, handle, name)| v1::SessionFederate {
+        federation: federation.clone(),
+        handle: *handle,
+        name: name.clone(),
     })
+}
+
+/// The record of a session in a list.
+fn record(book: &SessionBook, info: Option<&SessionInfo>) -> v1::Session {
+    v1::Session {
+        id: book.public.to_string(),
+        transport: info.map(|info| info.transport.scheme().to_owned()),
+        peer: info.and_then(|info| info.peer).or(book.peer).map(|peer| peer.to_string()),
+        local: info.and_then(|info| info.local).map(|local| local.to_string()),
+        state: info.map(state_of),
+        opened_at: info.map(|info| rfc3339(info.opened_at)),
+        last_activity_at: info.map(|info| rfc3339(info.last_activity_at)),
+        connected: book.connected,
+        federate: federate_of(book),
+    }
 }
 
 /// The detail of a session: the record with its counters, queue and configuration. The data of the
 /// credentials is never shown, only their type.
-fn detail(book: &SessionBook, info: Option<&SessionInfo>) -> Value {
-    let mut value = record(book, info);
-    if let (Value::Object(map), Some(info)) = (&mut value, info) {
+fn detail(book: &SessionBook, info: Option<&SessionInfo>) -> v1::SessionDetail {
+    let record = record(book, info);
+    let counters = info.map(|info| {
         let counters = &info.counters;
-        let queue = &info.queue;
-        map.insert(
-            "counters".to_owned(),
-            json!({
-                "messages_in": counters.messages_received,
-                "messages_out": counters.messages_sent,
-                "bytes_in": counters.bytes_received,
-                "bytes_out": counters.bytes_sent,
-                "calls": counters.calls,
-                "callbacks": counters.callbacks,
-                "callback_responses": counters.callback_responses,
-                "heartbeats_in": counters.heartbeats_received,
-                "heartbeat_responses_out": counters.heartbeat_responses_sent,
-                "resumes": counters.resumes,
-            }),
-        );
-        map.insert(
-            "queue".to_owned(),
-            json!({
-                "callbacks_waiting": queue.callbacks_waiting,
-                "bytes_waiting": queue.bytes_unwritten,
-                "messages_waiting": queue.messages_unwritten,
-                "callbacks_awaiting_response": queue.callbacks_awaiting_response,
-            }),
-        );
-        map.insert(
-            "configuration".to_owned(),
-            info.configuration.as_ref().map_or(Value::Null, |configuration| {
-                json!({
-                    "configuration_name": configuration.configuration_name,
-                    "rti_address": configuration.rti_address,
-                    "additional_settings": configuration.additional_settings,
-                    "credentials_type": configuration.credentials_type,
-                })
-            }),
-        );
-    } else if let Value::Object(map) = &mut value {
-        for key in ["counters", "queue", "configuration"] {
-            map.insert(key.to_owned(), Value::Null);
+        v1::SessionCounters {
+            messages_in: counters.messages_received,
+            messages_out: counters.messages_sent,
+            bytes_in: counters.bytes_received,
+            bytes_out: counters.bytes_sent,
+            calls: counters.calls,
+            callbacks: counters.callbacks,
+            callback_responses: counters.callback_responses,
+            heartbeats_in: counters.heartbeats_received,
+            heartbeat_responses_out: counters.heartbeat_responses_sent,
+            resumes: counters.resumes,
         }
+    });
+    let queue = info.map(|info| {
+        let queue = &info.queue;
+        v1::SessionQueue {
+            callbacks_waiting: queue.callbacks_waiting,
+            bytes_waiting: queue.bytes_unwritten,
+            callbacks_awaiting_response: queue.callbacks_awaiting_response,
+            messages_waiting: queue.messages_unwritten,
+        }
+    });
+    let configuration =
+        info.and_then(|info| info.configuration.as_ref()).map(|configuration| v1::SessionConfiguration {
+            configuration_name: configuration.configuration_name.clone(),
+            rti_address: configuration.rti_address.clone(),
+            additional_settings: configuration.additional_settings.clone(),
+            credentials_type: configuration.credentials_type.clone(),
+        });
+    v1::SessionDetail {
+        id: record.id,
+        transport: record.transport,
+        peer: record.peer,
+        local: record.local,
+        state: record.state,
+        opened_at: record.opened_at,
+        last_activity_at: record.last_activity_at,
+        connected: record.connected,
+        federate: record.federate,
+        counters,
+        queue,
+        configuration,
     }
-    value
 }
 
 pub(crate) fn session_not_found(text: &str) -> ApiError {
@@ -143,7 +156,7 @@ pub(crate) async fn list(
         limit,
         |(book, _)| cursor_after(book.public.get()),
     );
-    let items = page.iter().map(|(book, info)| record(book, info.as_ref())).collect();
+    let items: Vec<v1::Session> = page.iter().map(|(book, info)| record(book, info.as_ref())).collect();
     Ok(envelope(stamp, Page { items, next_cursor: next, total }))
 }
 
@@ -176,8 +189,13 @@ pub(crate) async fn close(
         return Err(ApiError::internal("the session did not end in time"));
     }
     state.record_action("close_session", &id.to_string(), role, ActionSubject::session(&book), None);
-    Ok(envelope(state.stamp(), json!({ "closed": true })))
+    Ok(envelope(state.stamp(), v1::Closed { closed: true }))
 }
+
+/// What the books tell of one federation execution for the dump: its own book, the sessions of the
+/// federates of its view, and those of the federates of its dump, in their orders.
+type FederationBooks =
+    (Option<crate::service::FederationBook>, Vec<Option<SessionBook>>, Vec<Option<SessionBook>>);
 
 /// `GET /v1/server/dump`: the server, every session and the whole inspection view of the engine.
 pub(crate) async fn dump(
@@ -185,69 +203,92 @@ pub(crate) async fn dump(
     RawQuery(query): RawQuery,
 ) -> Result<Response, ApiError> {
     Params::parse(query.as_deref())?.allow(&[])?;
-    let ((engine, books, federates), stamp) = read(&state, |rti, books| {
+    let ((engine, books, federations), stamp) = read(&state, |rti, books| {
         let engine = rti.inspect_all();
-        let federates: Vec<Vec<Option<SessionBook>>> = engine
+        let federations: Vec<FederationBooks> = engine
             .federations
             .iter()
             .map(|federation| {
-                federation
-                    .federates
-                    .iter()
-                    .map(|federate| books.of_conn(federate.federate.identity.connection))
-                    .collect()
+                let view = &federation.federation;
+                (
+                    books.federation(&view.name),
+                    view.federates.iter().map(|identity| books.of_conn(identity.connection)).collect(),
+                    federation
+                        .federates
+                        .iter()
+                        .map(|federate| books.of_conn(federate.federate.identity.connection))
+                        .collect(),
+                )
             })
             .collect();
-        (engine, books.sessions(), federates)
+        (engine, books.sessions(), federations)
     })
     .await?;
-    let sessions: Vec<Value> =
+    let sessions: Vec<v1::SessionDetail> =
         all_sessions(&state, books).iter().map(|(book, info)| detail(book, info.as_ref())).collect();
-    let federations: Vec<Value> = engine
+    let federations: Vec<v1::FederationDump> = engine
         .federations
         .iter()
-        .zip(&federates)
-        .map(|(federation, books)| {
-            let mut value = serde_json::to_value(federation).unwrap_or(Value::Null);
-            let detailed: Vec<Value> = federation
-                .federates
+        .zip(&federations)
+        .map(|(federation, (book, members, federate_books))| {
+            let name = &federation.federation.name;
+            let objects = federation
+                .objects
                 .iter()
-                .zip(books)
-                .map(|(federate, book)| {
-                    let mut value = serde_json::to_value(federate).unwrap_or(Value::Null);
-                    if let Value::Object(map) = &mut value {
-                        map.insert(
-                            "federate".to_owned(),
-                            federate_detail(&state, &federate.federate, book.as_ref()),
-                        );
-                    }
-                    value
+                .map(|object| {
+                    let mut last_values = state.last_values(name, object.summary.handle.0);
+                    convert::object_detail(object, |attribute| last_values.remove(&attribute))
                 })
                 .collect();
-            if let Value::Object(map) = &mut value {
-                map.insert("federates".to_owned(), Value::from(detailed));
+            v1::FederationDump {
+                federation: Some(federation_message(&state, &federation.federation, book.as_ref(), members)),
+                modules: federation.federation.modules.iter().map(convert::module).collect(),
+                time: federation
+                    .time
+                    .iter()
+                    .map(|row| {
+                        let grants = members
+                            .iter()
+                            .zip(&federation.federation.federates)
+                            .find(|(_, identity)| identity.handle == row.handle)
+                            .and_then(|(book, _)| book.as_ref().map(|book| book.grants));
+                        convert::time_row(row, grants)
+                    })
+                    .collect(),
+                sync_points: federation.sync_points.iter().map(convert::sync_point).collect(),
+                objects,
+                federates: federation
+                    .federates
+                    .iter()
+                    .zip(federate_books)
+                    .map(|(federate, book)| v1::FederateDump {
+                        federate: Some(federate_detail(&state, &federate.federate, book.as_ref())),
+                        declarations: Some(convert::declarations(&federate.declarations)),
+                        ddm: Some(convert::ddm(&federate.ddm)),
+                        known_objects: federate.known_objects.iter().map(convert::known_object).collect(),
+                    })
+                    .collect(),
             }
-            value
         })
         .collect();
     let (status, _) = state.status();
-    let data = json!({
-        "server": {
-            "name": state.settings.name,
-            "version": env!("CARGO_PKG_VERSION"),
-            "started_at": rfc3339(state.started_at),
-            "listeners": state.listeners,
-            "counts": {
-                "sessions": status.sessions,
-                "connected": status.connected,
-                "federates": status.federates,
-                "federations": status.federations.len(),
-            },
-        },
-        "authorization": engine.authorization,
-        "sessions": sessions,
-        "federations": federations,
-    });
+    let data = v1::Dump {
+        server: Some(v1::DumpServer {
+            name: state.settings.name.clone(),
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            started_at: rfc3339(state.started_at),
+            listeners: state.listeners.iter().map(super::Endpoint::message).collect(),
+            counts: Some(v1::ServerCounts {
+                sessions: convert::count(status.sessions),
+                connected: convert::count(status.connected),
+                federates: convert::count(status.federates),
+                federations: convert::count(status.federations.len()),
+            }),
+        }),
+        authorization: Some(convert::authorization(&engine.authorization)),
+        sessions,
+        federations,
+    };
     Ok(envelope(stamp, data))
 }
 

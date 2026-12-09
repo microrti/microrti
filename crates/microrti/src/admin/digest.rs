@@ -6,9 +6,10 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use microrti_encoding::fom::{Exact, FomCodec};
+use microrti_admin_proto::v1;
+use microrti_encoding::fom::{FomCodec, Value as Decoded};
+use microrti_engine::inspect::TimeValue;
 use microrti_fom::{AttributeId, Fdd, ParameterId};
-use serde_json::{Value, json};
 
 use crate::service::EngineService;
 
@@ -60,59 +61,47 @@ impl Digest {
         self.parameters.get(id as usize).cloned().unwrap_or_else(|| format!("parameter {id}"))
     }
 
-    /// A logical time as the API gives it, by the time representation: an `HLAinteger64Time` as a
-    /// string of decimal digits (exact for any reader, see the handles of 64 bits), an
-    /// `HLAfloat64Time` as a number.
-    pub(crate) fn time(&self, bytes: &[u8]) -> Value {
-        let Ok(bytes) = <[u8; 8]>::try_from(bytes) else { return Value::Null };
-        if self.integer_time {
-            Value::from(i64::from_be_bytes(bytes).to_string())
+    /// A logical time in the representation of the federation execution; `None` when the octets are not
+    /// the 8 of a time.
+    pub(crate) fn time(&self, bytes: &[u8]) -> Option<v1::LogicalTime> {
+        let bytes = <[u8; 8]>::try_from(bytes).ok()?;
+        Some(if self.integer_time {
+            super::convert::time(TimeValue::Integer(i64::from_be_bytes(bytes)))
         } else {
-            Value::from(f64::from_be_bytes(bytes))
-        }
+            super::convert::time(TimeValue::Float(f64::from_be_bytes(bytes)))
+        })
     }
 
-    /// The value of an attribute: `{raw, decoded, error}`.
-    pub(crate) fn attribute_value(&self, id: u32, bytes: &[u8]) -> Value {
-        let attribute = AttributeId(id);
-        let decoded = self.codec.as_ref().map(|codec| {
-            codec
-                .decode_attribute(attribute, bytes)
-                .map(|decoded| exact(codec.exact_attribute(attribute, &decoded)))
-        });
+    /// The value of an attribute: its octets, decoded by the data type the FOM gives the attribute.
+    pub(crate) fn attribute_value(&self, id: u32, bytes: &[u8]) -> v1::Value {
+        let decoded = self.codec.as_ref().map(|codec| codec.decode_attribute(AttributeId(id), bytes));
         value(bytes, decoded)
     }
 
-    /// The value of a parameter: `{raw, decoded, error}`.
-    pub(crate) fn parameter_value(&self, id: u32, bytes: &[u8]) -> Value {
-        let parameter = ParameterId(id);
-        let decoded = self.codec.as_ref().map(|codec| {
-            codec
-                .decode_parameter(parameter, bytes)
-                .map(|decoded| exact(codec.exact_parameter(parameter, &decoded)))
-        });
+    /// The value of a parameter: its octets, decoded by the data type the FOM gives the parameter.
+    pub(crate) fn parameter_value(&self, id: u32, bytes: &[u8]) -> v1::Value {
+        let decoded = self.codec.as_ref().map(|codec| codec.decode_parameter(ParameterId(id), bytes));
         value(bytes, decoded)
     }
 }
 
-/// A decoded value in the exact form of the codec: an integer of a data type wider than 53 bits is
-/// `{"$integer": "<decimal digits>"}`, so that a reader that holds numbers as doubles loses nothing.
-fn exact(decoded: Exact<'_>) -> Value {
-    serde_json::to_value(decoded).unwrap_or(Value::Null)
+/// Octets that no FOM explains: a federation execution the server does not know any more.
+pub(crate) fn undecoded(bytes: &[u8]) -> v1::Value {
+    v1::Value { raw: hex(bytes), decoded: None, error: Some("no FOM".to_owned()) }
+}
+
+fn value<E: std::fmt::Display>(bytes: &[u8], decoded: Option<Result<Decoded, E>>) -> v1::Value {
+    let (decoded, error) = match decoded {
+        Some(Ok(decoded)) => (Some(v1::HlaValue::from(&decoded)), None),
+        Some(Err(error)) => (None, Some(error.to_string())),
+        None => (None, Some("the data types of the FOM could not be resolved".to_owned())),
+    };
+    v1::Value { raw: hex(bytes), decoded, error }
 }
 
 /// Lowercase hexadecimal.
 pub(crate) fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-fn value<E: std::fmt::Display>(bytes: &[u8], decoded: Option<Result<Value, E>>) -> Value {
-    let (decoded, error) = match decoded {
-        Some(Ok(decoded)) => (decoded, Value::Null),
-        Some(Err(error)) => (Value::Null, Value::from(error.to_string())),
-        None => (Value::Null, Value::from("the data types of the FOM could not be resolved")),
-    };
-    json!({ "raw": hex(bytes), "decoded": decoded, "error": error })
+    microrti_admin_proto::convert::hex(bytes)
 }
 
 /// The digests of the federation executions.

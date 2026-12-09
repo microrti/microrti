@@ -21,6 +21,7 @@
 mod access;
 mod actions;
 mod api;
+mod convert;
 mod diagnosis;
 mod digest;
 mod engine;
@@ -43,6 +44,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
+use microrti_admin_proto::v1;
 use microrti_fedpro::{ServerHandle, ServerTls};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -110,6 +112,12 @@ pub(crate) struct Endpoint {
     pub(crate) endpoint: String,
 }
 
+impl Endpoint {
+    pub(crate) fn message(&self) -> v1::Listener {
+        v1::Listener { transport: self.transport.clone(), endpoint: self.endpoint.clone() }
+    }
+}
+
 /// What the handlers share.
 pub(crate) struct AdminState {
     pub(crate) settings: ServerSettings,
@@ -156,13 +164,13 @@ impl AdminState {
         (filter, self.log_changed.load(Ordering::Relaxed))
     }
 
-    /// The last values of the attributes of an object instance, by attribute handle, as the API shows
-    /// them (`{value, updated_at, producer, timestamp}`), decoded now with the FOM.
+    /// The last values of the attributes of an object instance, by attribute handle, decoded now with
+    /// the FOM.
     pub(crate) fn last_values(
         &self,
         federation: &str,
         object: u64,
-    ) -> std::collections::BTreeMap<u64, Value> {
+    ) -> std::collections::BTreeMap<u32, v1::LastValue> {
         let values = self.taps.last_values(federation, object);
         if values.is_empty() {
             return std::collections::BTreeMap::new();
@@ -174,19 +182,19 @@ impl AdminState {
             .map(|(attribute, last)| {
                 let value = match &digest {
                     Some(digest) => digest.attribute_value(attribute, &last.value),
-                    None => json!({ "raw": digest::hex(&last.value), "decoded": null, "error": "no FOM" }),
+                    None => digest::undecoded(&last.value),
                 };
                 let timestamp = match (&digest, &last.timestamp) {
                     (Some(digest), Some(bytes)) => digest.time(bytes),
-                    _ => Value::Null,
+                    _ => None,
                 };
-                let shown = json!({
-                    "value": value,
-                    "updated_at": api::rfc3339(last.updated_at),
-                    "producer": last.producer,
-                    "timestamp": timestamp,
-                });
-                (u64::from(attribute), shown)
+                let shown = v1::LastValue {
+                    value: Some(value),
+                    updated_at: api::rfc3339(last.updated_at),
+                    producer: last.producer,
+                    timestamp,
+                };
+                (attribute, shown)
             })
             .collect()
     }

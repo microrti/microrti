@@ -4,7 +4,7 @@
 //!
 //! A stream never holds a producer back. Each one reads a bounded live feed (`tokio::sync::broadcast`):
 //! when its reader is slower than the producers, the feed overwrites what the stream has not taken, and the
-//! stream reports how many records it lost as `{"kind": "dropped", "count": n}`. The events of the server,
+//! stream reports how many records it lost as `{"kind": "dropped", "count": "n"}` (the message `Dropped`). The events of the server,
 //! and later the traces and the traffic, all go through here.
 
 use std::collections::VecDeque;
@@ -279,8 +279,11 @@ fn record_frame<T: StreamRecord, F>(state: &mut State<T, F>, record: &T, json: &
     }
 }
 
+/// The record of the records a slow reader lost: the message `Dropped`, its count of 64 bits a string.
 fn dropped_frame(format: Format, count: u64) -> String {
-    let json = format!("{{\"kind\":\"dropped\",\"count\":{count}}}");
+    let json =
+        serde_json::to_string(&microrti_admin_proto::v1::Dropped { kind: "dropped".to_owned(), count })
+            .unwrap_or_default();
     match format {
         Format::Sse => format!("event: dropped\ndata: {json}\n\n"),
         Format::Ndjson => format!("{json}\n"),
@@ -337,7 +340,8 @@ mod tests {
         let limits = Limits { max_records: Some(4), ..Limits::default() };
         let text = collect(subscription, |_| true, Format::Ndjson, limits, shutdown).await;
         let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines[0], r#"{"kind":"dropped","count":6}"#);
+        // The message `Dropped`: its count, 64 bits wide, is a string of decimal digits.
+        assert_eq!(lines[0], r#"{"kind":"dropped","count":"6"}"#);
         let seqs: Vec<u64> = lines[1..]
             .iter()
             .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap()["seq"].as_u64().unwrap())
@@ -357,7 +361,7 @@ mod tests {
         let text = collect(subscription, |record| record.kind == "even", Format::Sse, limits, shutdown).await;
         assert_eq!(
             text,
-            "event: dropped\ndata: {\"kind\":\"dropped\",\"count\":2}\n\n\
+            "event: dropped\ndata: {\"kind\":\"dropped\",\"count\":\"2\"}\n\n\
              id: 4\nevent: even\ndata: {\"seq\":4,\"kind\":\"even\"}\n\n\
              id: 6\nevent: even\ndata: {\"seq\":6,\"kind\":\"even\"}\n\n"
         );

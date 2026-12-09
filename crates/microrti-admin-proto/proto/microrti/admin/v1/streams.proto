@@ -1,0 +1,154 @@
+// The MicroRTI administration API, version 1: the trace of a federate and the traffic of a federation
+// execution. See values.proto for the conventions of the JSON form.
+
+syntax = "proto3";
+
+package microrti.admin.v1;
+
+import "microrti/admin/v1/values.proto";
+
+// The record a stream sends in place of the records a slow reader lost.
+message Dropped {
+  // Always `dropped`.
+  string kind = 1;
+  uint64 count = 2;
+}
+
+// Where the trace of a federate goes.
+enum TraceDestination {
+  trace_destination_unspecified = 0;
+  stream = 1;
+  file = 2;
+  both = 3;
+}
+
+// `GET …/federates/{h}/trace`, and the answer of `PUT`: the configuration with every default filled in.
+message TraceConfig {
+  bool enabled = 1;
+  // Services (`UpdateAttributeValues`), callbacks (`ReflectAttributeValues`) or groups
+  // (`group:time_management`); empty for every service.
+  repeated string services = 2;
+  bool callbacks = 3;
+  TraceDestination destination = 4;
+  TraceFile file = 5;
+}
+
+message TraceFile {
+  string directory = 1;
+  uint32 files_to_keep = 2;
+  uint64 max_file_size_mb = 3;
+}
+
+// `PUT …/federates/{h}/trace`: the body; a missing field takes its default (off, every service,
+// callbacks, `stream`, the trace directory of the RID, 10 files, 100 MiB).
+message TraceConfigRequest {
+  optional bool enabled = 1;
+  repeated string services = 2;
+  optional bool callbacks = 3;
+  optional TraceDestination destination = 4;
+  TraceFileRequest file = 5;
+}
+
+message TraceFileRequest {
+  optional string directory = 1;
+  optional uint32 files_to_keep = 2;
+  optional uint64 max_file_size_mb = 3;
+}
+
+// `GET …/federates/{h}/trace/stream`, and each line of the trace files: one call or one callback.
+message TraceRecord {
+  enum Direction {
+    direction_unspecified = 0;
+    call = 1;
+    callback = 2;
+  }
+  // From 1, across every traced federate.
+  uint64 seq = 1;
+  // RFC 3339.
+  string time = 2;
+  string federation = 3;
+  uint32 federate = 4;
+  // The same as `direction`.
+  Direction kind = 5;
+  Direction direction = 6;
+  // A call by its service (`UpdateAttributeValues`, every variant), a callback by its message
+  // (`ReflectAttributeValuesWithTime`).
+  string service = 7;
+  // Absent for a message without content.
+  TraceArguments arguments = 8;
+  // Absent for a callback, an exception or a call without answer.
+  TraceResult result = 9;
+  TraceException exception = 10;
+  // The time the engine took, for a call.
+  optional uint64 duration_us = 11;
+}
+
+// The content of a call or a callback. Update Attribute Values, Send Interaction, Register Object
+// Instance, Delete Object Instance and the callbacks Discover Object Instance, Reflect Attribute
+// Values, Receive Interaction and Remove Object Instance (and their timed variants) fill the fields
+// they carry; any other message is `debug`, its text, readable but without stable form.
+message TraceArguments {
+  ObjectRef object = 1;
+  // The qualified name of the class.
+  optional string class = 2;
+  // The name of the object instance.
+  optional string name = 3;
+  // The user-supplied tag, in lowercase hexadecimal.
+  optional string tag = 4;
+  LogicalTime timestamp = 5;
+  optional uint32 producing_federate = 6;
+  // By attribute name (`attribute <handle>` when the FDD has none).
+  map<string, Value> values = 7;
+  // By parameter name (`parameter <handle>` when the FDD has none).
+  map<string, Value> parameters = 8;
+  optional string debug = 9;
+}
+
+message ObjectRef {
+  optional uint64 handle = 1;
+  optional string class = 2;
+}
+
+message TraceResult {
+  // The object instance a registration gave.
+  optional uint64 object = 1;
+  optional string debug = 2;
+}
+
+message TraceException {
+  // The name of the exception: `AttributeNotOwned`...
+  string kind = 1;
+  string message = 2;
+}
+
+// `GET /v1/federations/{f}/traffic/stream`: what a federate sent and the engine accepted.
+message TrafficRecord {
+  enum Kind {
+    kind_unspecified = 0;
+    update = 1;
+    interaction = 2;
+    register = 3;
+    delete = 4;
+  }
+  // From 1, numbered only while a stream reads the traffic.
+  uint64 seq = 1;
+  Kind kind = 2;
+  // RFC 3339.
+  string time = 3;
+  string federation = 4;
+  uint32 federate = 5;
+  // The qualified name of the class.
+  optional string class = 6;
+  // Absent for a message without timestamp.
+  LogicalTime timestamp = 7;
+  // Updates, registrations and deletions.
+  optional uint64 object = 8;
+  // Registrations with a name.
+  optional string name = 9;
+  // Updates, interactions and deletions, in lowercase hexadecimal.
+  optional string tag = 10;
+  // Updates, by attribute name.
+  map<string, Value> values = 11;
+  // Interactions, by parameter name.
+  map<string, Value> parameters = 12;
+}

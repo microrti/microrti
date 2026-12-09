@@ -16,9 +16,10 @@ use axum::body::Bytes;
 use axum::extract::{Extension, RawQuery, State};
 use axum::http::HeaderMap;
 use axum::response::Response;
+use microrti_admin_proto::v1;
 use microrti_engine::meta::ServiceGroup;
-use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde::Serialize;
+use serde_json::json;
 use tokio::sync::broadcast;
 
 use super::access::Role;
@@ -44,7 +45,7 @@ pub(crate) struct TraceRecord {
     federation: String,
     federate: u32,
     direction: &'static str,
-    json: Value,
+    json: v1::TraceRecord,
 }
 
 impl Serialize for TraceRecord {
@@ -64,8 +65,7 @@ impl StreamRecord for TraceRecord {
 }
 
 /// Where a trace goes.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Destination {
     #[default]
     Stream,
@@ -74,20 +74,16 @@ pub(crate) enum Destination {
 }
 
 /// The files of a trace.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TraceFiles {
-    #[serde(default)]
     pub(crate) directory: Option<PathBuf>,
-    #[serde(default)]
     pub(crate) files_to_keep: Option<usize>,
-    #[serde(default)]
     pub(crate) max_file_size_mb: Option<u64>,
 }
 
-/// The trace configuration of a federate, as `PUT` takes it and `GET` gives it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, default)]
+/// The trace configuration of a federate, as `PUT` takes it (`TraceConfigRequest`) and `GET` gives it
+/// (`TraceConfig`).
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TraceConfig {
     pub(crate) enabled: bool,
     pub(crate) services: Vec<String>,
@@ -104,6 +100,28 @@ impl Default for TraceConfig {
             callbacks: true,
             destination: Destination::Stream,
             file: None,
+        }
+    }
+}
+
+impl From<v1::TraceConfigRequest> for TraceConfig {
+    fn from(request: v1::TraceConfigRequest) -> Self {
+        let destination =
+            match request.destination.and_then(|value| v1::TraceDestination::try_from(value).ok()) {
+                Some(v1::TraceDestination::File) => Destination::File,
+                Some(v1::TraceDestination::Both) => Destination::Both,
+                _ => Destination::Stream,
+            };
+        TraceConfig {
+            enabled: request.enabled.unwrap_or(false),
+            services: request.services,
+            callbacks: request.callbacks.unwrap_or(true),
+            destination,
+            file: request.file.map(|file| TraceFiles {
+                directory: file.directory.map(PathBuf::from),
+                files_to_keep: file.files_to_keep.map(|count| count as usize),
+                max_file_size_mb: file.max_file_size_mb,
+            }),
         }
     }
 }
@@ -152,6 +170,32 @@ impl TraceConfig {
             }
         }
         Ok(filter)
+    }
+
+    /// The configuration as the API gives it, every default filled in.
+    fn message(&self, default_directory: &std::path::Path) -> v1::TraceConfig {
+        let resolved = self.clone().resolved(default_directory);
+        let file = resolved.file.unwrap_or(TraceFiles {
+            directory: None,
+            files_to_keep: None,
+            max_file_size_mb: None,
+        });
+        v1::TraceConfig {
+            enabled: resolved.enabled,
+            services: resolved.services,
+            callbacks: resolved.callbacks,
+            destination: match resolved.destination {
+                Destination::Stream => v1::TraceDestination::Stream,
+                Destination::File => v1::TraceDestination::File,
+                Destination::Both => v1::TraceDestination::Both,
+            }
+            .into(),
+            file: Some(v1::TraceFile {
+                directory: file.directory.unwrap_or_default().display().to_string(),
+                files_to_keep: u32::try_from(file.files_to_keep.unwrap_or(10)).unwrap_or(u32::MAX),
+                max_file_size_mb: file.max_file_size_mb.unwrap_or(100),
+            }),
+        }
     }
 
     /// The configuration with its file block completed by the defaults of the RID.
@@ -301,7 +345,7 @@ pub(crate) async fn get_trace(
 ) -> Result<Response, ApiError> {
     Params::parse(query.as_deref())?.allow(&[])?;
     let (key, _) = connection_of(&state, &args).await?;
-    Ok(envelope(state.stamp(), state.traces.config(&key)))
+    Ok(envelope(state.stamp(), state.traces.config(&key).message(&state.traces.default_directory)))
 }
 
 /// A name that fits in a file name.
@@ -317,8 +361,10 @@ pub(crate) async fn put_trace(
     body: Bytes,
 ) -> Result<Response, ApiError> {
     Params::parse(query.as_deref())?.allow(&[])?;
-    let config: TraceConfig = serde_json::from_slice(&body)
-        .map_err(|error| ApiError::bad_request(format!("the body is not a trace configuration: {error}")))?;
+    if body.iter().all(u8::is_ascii_whitespace) {
+        return Err(ApiError::bad_request("the body is empty: give a trace configuration"));
+    }
+    let config = TraceConfig::from(api::read_body::<v1::TraceConfigRequest>(&body)?);
     let filter = config.filter()?;
     let config = config.resolved(&state.traces.default_directory);
     let files = config.file.clone().unwrap_or(TraceFiles {
@@ -369,7 +415,7 @@ pub(crate) async fn put_trace(
     let target = format!("{federation}/{handle}");
     let subject = ActionSubject::session(&book);
     state.record_action("set_trace", &target, role, subject, Some(json!({ "enabled": config.enabled })));
-    Ok(envelope(state.stamp(), config))
+    Ok(envelope(state.stamp(), config.message(&state.traces.default_directory)))
 }
 
 pub(crate) async fn trace_stream(
@@ -385,7 +431,9 @@ pub(crate) async fn trace_stream(
     let (key, _) = connection_of(&state, &args).await?;
     let subscription = state.traces.subscribe(since);
     let select = move |record: &TraceRecord| {
-        (record.federation == key.0 && record.federate == key.1).then(|| record.json.to_string())
+        (record.federation == key.0 && record.federate == key.1)
+            .then(|| serde_json::to_string(&record.json).ok())
+            .flatten()
     };
     Ok(stream::respond(subscription, select, Format::of(&headers), limits, state.shutdown.clone()))
 }
@@ -437,8 +485,10 @@ pub(crate) async fn traffic_stream(
             vec![]
         };
         let digest = taps.digests.get(&service, &record.federation, &attributes, &parameters);
-        let json = render::traffic(record, digest.as_deref());
-        class_matches(json["class"].as_str().unwrap_or_default(), &classes).then(|| json.to_string())
+        let message = render::traffic(record, digest.as_deref());
+        class_matches(message.class.as_deref().unwrap_or_default(), &classes)
+            .then(|| serde_json::to_string(&message).ok())
+            .flatten()
     };
     Ok(stream::respond(subscription, select, Format::of(&headers), limits, state.shutdown.clone()))
 }
@@ -458,23 +508,39 @@ mod tests {
         assert!(!class_matches(soda, &["Employee".to_owned()]));
     }
 
+    fn parse(json: &str) -> Result<TraceConfig, serde_json::Error> {
+        serde_json::from_str::<v1::TraceConfigRequest>(json).map(TraceConfig::from)
+    }
+
     #[test]
     fn trace_configurations_are_checked() {
-        let config: TraceConfig = serde_json::from_str(
-            r#"{"enabled": true, "services": ["UpdateAttributeValues", "group:time_management"]}"#,
-        )
-        .unwrap();
+        let config =
+            parse(r#"{"enabled": true, "services": ["UpdateAttributeValues", "group:time_management"]}"#)
+                .unwrap();
         let filter = config.filter().unwrap();
         assert!(filter.callbacks, "callbacks by default");
         assert!(filter.groups.contains(&ServiceGroup::TimeManagement));
         let resolved = config.resolved(std::path::Path::new("traces"));
         assert_eq!(resolved.file.unwrap().files_to_keep, Some(10));
         for wrong in [r#"{"services": ["group:nothing"]}"#, r#"{"services": ["update values"]}"#] {
-            let config: TraceConfig = serde_json::from_str(wrong).unwrap();
-            assert!(config.filter().is_err(), "{wrong}");
+            assert!(parse(wrong).unwrap().filter().is_err(), "{wrong}");
         }
-        assert!(serde_json::from_str::<TraceConfig>(r#"{"destination": "printer"}"#).is_err());
-        assert!(serde_json::from_str::<TraceConfig>(r#"{"enable": true}"#).is_err());
+        assert!(parse(r#"{"destination": "printer"}"#).is_err());
+        assert!(parse(r#"{"enable": true}"#).is_err());
+        // ProtoJSON: the lowerCamelCase names and the numbers of 64 bits as strings are read too.
+        let camel =
+            parse(r#"{"file": {"filesToKeep": 3, "maxFileSizeMb": "7"}, "destination": "both"}"#).unwrap();
+        let file = camel.file.clone().unwrap();
+        assert_eq!(
+            (file.files_to_keep, file.max_file_size_mb, camel.destination),
+            (Some(3), Some(7), Destination::Both)
+        );
+        let shown = serde_json::to_value(camel.message(std::path::Path::new("traces"))).unwrap();
+        assert_eq!(
+            shown["file"],
+            serde_json::json!({"directory": "traces", "files_to_keep": 3, "max_file_size_mb": "7"})
+        );
+        assert_eq!(shown["destination"], "both");
         assert_eq!(file_name_part("Lunch Room-2"), "Lunch_Room_2");
     }
 }

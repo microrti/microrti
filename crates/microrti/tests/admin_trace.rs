@@ -89,9 +89,9 @@ fn a_traced_federate_shows_its_calls_and_callbacks_decoded() {
     assert_eq!(update["arguments"]["tag"], "726566696c6c");
     let flavor = &update["arguments"]["values"]["Flavor"];
     assert_eq!(flavor["raw"], "00000067");
-    assert!(flavor["decoded"].to_string().contains("RootBeer"), "decoded with the FOM: {flavor}");
-    assert_eq!(update["exception"], Value::Null);
-    assert!(update["duration_us"].is_u64());
+    assert_eq!(flavor["decoded"]["enumerator"]["name"], "RootBeer", "decoded with the FOM: {flavor}");
+    assert_eq!(update.get("exception"), None, "no exception: absent");
+    assert!(admin::uint64(&update["duration_us"]).is_some(), "{update}");
     let refused = &records[1];
     assert_eq!(refused["service"], "DeleteObjectInstance");
     assert_eq!(refused["exception"]["kind"], "ObjectInstanceNotKnown");
@@ -111,8 +111,8 @@ fn a_traced_federate_shows_its_calls_and_callbacks_decoded() {
     let reflected = reflect["arguments"]["object"]["handle"].as_str().expect("a string of decimal digits");
     assert!(reflected.parse::<u64>().is_ok(), "{reflect}");
     assert!(
-        reflect["arguments"]["values"]["Flavor"]["decoded"].is_object()
-            || reflect["arguments"]["values"]["Flavor"]["decoded"].is_string()
+        reflect["arguments"]["values"]["Flavor"]["decoded"]["enumerator"]["name"].is_string(),
+        "{reflect}"
     );
     assert!(!services.contains(&"UpdateAttributeValues"), "the cook traces what it chose");
 
@@ -121,9 +121,9 @@ fn a_traced_federate_shows_its_calls_and_callbacks_decoded() {
     let action = admin::wait_for_event(
         &api,
         &format!("kind=admin_action&federation=Lunch&federate={waiter}"),
-        |event| event["details"]["action"] == "set_trace",
+        |event| event["details"]["admin_action"]["action"] == "set_trace",
     );
-    assert_eq!(action["details"]["target"].as_str().unwrap(), format!("Lunch/{waiter}"));
+    assert_eq!(action["details"]["admin_action"]["target"].as_str().unwrap(), format!("Lunch/{waiter}"));
     assert_eq!(action["federate"]["name"], "Waiter");
     assert!(action["session"].is_string(), "{action}");
     let files: Vec<_> = std::fs::read_dir(&traces.0).unwrap().map(|entry| entry.unwrap().path()).collect();
@@ -188,13 +188,14 @@ fn the_traffic_of_a_federation_is_streamed_decoded() {
     assert!(object.parse::<u64>().is_ok(), "{object}");
     assert_eq!(all[1]["object"], object.as_str());
     assert_eq!(all[1]["values"]["Flavor"]["raw"], "00000066");
-    assert!(all[1]["values"]["Flavor"]["decoded"].to_string().contains("Orange"), "{}", all[1]);
+    assert_eq!(all[1]["values"]["Flavor"]["decoded"]["enumerator"]["name"], "Orange", "{}", all[1]);
     assert_eq!(all[1]["tag"], "74");
     assert_eq!(
         (all[2]["object"].as_str(), all[2]["tag"].as_str()),
         (Some(object.as_str()), Some("676f6e65"))
     );
-    assert!(all.windows(2).all(|pair| pair[0]["seq"].as_u64() < pair[1]["seq"].as_u64()));
+    let seqs: Vec<u64> = all.iter().map(|record| admin::uint64(&record["seq"]).unwrap()).collect();
+    assert!(seqs.windows(2).all(|pair| pair[0] < pair[1]), "{seqs:?}");
     assert_eq!(updates.len(), 1);
     assert_eq!(updates[0]["kind"], "update");
     assert!(employees.is_empty(), "no traffic of that class");
@@ -223,11 +224,15 @@ fn the_last_value_of_each_attribute_is_kept_and_decoded() {
         .clone();
     let last = &flavor["last_value"];
     assert_eq!(last["value"]["raw"], "00000065");
-    assert!(last["value"]["decoded"].to_string().contains("Cola"), "{last}");
-    assert_eq!(last["value"]["error"], Value::Null);
+    assert_eq!(
+        last["value"]["decoded"],
+        serde_json::json!({ "enumerator": { "name": "Cola", "value": "101" } }),
+        "{last}"
+    );
+    assert_eq!(last["value"].get("error"), None, "decoded: no error");
     assert_eq!(last["producer"], waiter);
     assert!(last["updated_at"].as_str().unwrap().ends_with('Z'));
-    assert_eq!(last["timestamp"], Value::Null);
+    assert_eq!(last.get("timestamp"), None, "an update without timestamp");
     let cups = object["attributes"]
         .as_array()
         .unwrap()
@@ -235,7 +240,7 @@ fn the_last_value_of_each_attribute_is_kept_and_decoded() {
         .find(|attribute| attribute["name"] == "NumberCups")
         .unwrap()
         .clone();
-    assert_eq!(cups["last_value"], Value::Null, "never updated");
+    assert_eq!(cups.get("last_value"), None, "never updated");
     // A timestamped update replaces it.
     let values = AttributeHandleValueMap::from([(lunch.flavor.clone(), Bytes::from_static(&[0, 0, 0, 103]))]);
     lunch
@@ -252,7 +257,10 @@ fn the_last_value_of_each_attribute_is_kept_and_decoded() {
         .unwrap()
         .clone();
     assert_eq!(
-        (flavor["last_value"]["value"]["raw"].as_str(), flavor["last_value"]["timestamp"].as_str()),
+        (
+            flavor["last_value"]["value"]["raw"].as_str(),
+            flavor["last_value"]["timestamp"]["integer"].as_str()
+        ),
         (Some("00000067"), Some("9"))
     );
     lunch.end();
@@ -266,8 +274,9 @@ fn the_last_value_of_each_attribute_is_kept_and_decoded() {
         .unwrap()
         .to_owned();
     let object = api.get(&format!("/v1/federations/Lunch/objects/{soda}")).data();
+    let attributes = object["attributes"].as_array().unwrap();
     assert!(
-        object["attributes"].as_array().unwrap().iter().all(|attribute| attribute["last_value"].is_null())
+        !attributes.is_empty() && attributes.iter().all(|attribute| attribute.get("last_value").is_none())
     );
     lunch.end();
     rti.shutdown();
@@ -293,8 +302,9 @@ const CLOCK_FOM: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
     <representation>HLAinteger64BE</representation></simpleData></simpleDataTypes></dataTypes></objectModel>";
 
 /// Integers of 64 bits stay exact for a reader that holds numbers as doubles (JavaScript, exact up to
-/// 2^53): decoded values of such data types are `{"$integer": "<digits>"}`, `HLAinteger64Time` values
-/// strings of digits, in the traffic, the last values and the time of the federates.
+/// 2^53): decoded integers are `{"integer": "<digits>"}` (`{"unsigned_integer": "<digits>"}` above
+/// 2^63 - 1), `HLAinteger64Time` values `{"integer": "<digits>"}`, in the traffic, the last values and the
+/// time of the federates.
 #[test]
 fn integers_of_64_bits_are_exact_in_every_view() {
     use microrti_client::{
@@ -332,12 +342,13 @@ fn integers_of_64_bits_are_exact_in_every_view() {
     let records = reading.join().unwrap();
     let kinds: Vec<&str> = records.iter().map(|record| record["kind"].as_str().unwrap()).collect();
     assert_eq!(kinds, ["update", "interaction"]);
-    // The data type decides: a 64-bit integer is a string whatever its size, a 32-bit one a number.
-    assert_eq!(records[0]["values"]["Now"]["decoded"], serde_json::json!({"$integer": "9007199254740993"}));
-    assert_eq!(records[0]["values"]["Ticks"]["decoded"], 7);
+    // Every decoded integer is a string of digits (HlaValue.integer is an int64), whatever its size; an
+    // unsigned one beyond 2^63 - 1 is `unsigned_integer`.
+    assert_eq!(records[0]["values"]["Now"]["decoded"], serde_json::json!({"integer": "9007199254740993"}));
+    assert_eq!(records[0]["values"]["Ticks"]["decoded"], serde_json::json!({"integer": "7"}));
     assert_eq!(
         records[1]["parameters"]["At"]["decoded"],
-        serde_json::json!({"$integer": "18446744073709551615"})
+        serde_json::json!({"unsigned_integer": "18446744073709551615"})
     );
 
     let handle = records[0]["object"].as_str().expect("a string of digits");
@@ -347,8 +358,8 @@ fn integers_of_64_bits_are_exact_in_every_view() {
             ["last_value"]["value"]["decoded"]
             .clone()
     };
-    assert_eq!(last("Now"), serde_json::json!({"$integer": "9007199254740993"}));
-    assert_eq!(last("Ticks"), 7);
+    assert_eq!(last("Now"), serde_json::json!({"integer": "9007199254740993"}));
+    assert_eq!(last("Ticks"), serde_json::json!({"integer": "7"}));
 
     // A logical time beyond 2^53 and a lookahead of HLAinteger64Time.
     keeper.rti.enable_time_regulation(LogicalTimeInterval::Integer64(1)).unwrap();
@@ -359,7 +370,7 @@ fn integers_of_64_bits_are_exact_in_every_view() {
     let row = &time["items"][0];
     assert_eq!(
         (&row["logical_time"], &row["lookahead"]),
-        (&serde_json::json!("9007199254740993"), &serde_json::json!("1"))
+        (&serde_json::json!({"integer": "9007199254740993"}), &serde_json::json!({"integer": "1"}))
     );
 
     keeper.rti.resign_federation_execution(ResignAction::DeleteObjects).unwrap();

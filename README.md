@@ -21,6 +21,7 @@ that speaks the protocol.
 | `microrti-engine` | the RTI itself: a synchronous, deterministic state machine without I/O |
 | `microrti` | the binary `microrti`: the engine behind Federate Protocol listeners |
 | `microrti-client` | the federate side: `RtiAmbassador` and `FederateAmbassador` in Rust; the feature `embedded` adds an RTI inside the federate's process |
+| `microrti-admin-proto` | the schema of the administration API of the server (protobuf, written and read as ProtoJSON) and its Rust types |
 | `microrti-cli` | the operator tool `microrti-cli` (`cargo install microrti-cli`): a client of the administration API of the server, made for people and for agents |
 | `microrti-examples` | example federates (`chat`, `restaurant`) and the interoperability scenario |
 

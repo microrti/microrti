@@ -15,8 +15,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::SystemTime;
 
+use microrti_admin_proto::v1;
 use serde::Serialize;
-use serde::ser::SerializeStruct;
 use serde_json::{Map, Value};
 use tokio::sync::broadcast;
 use tracing::warn;
@@ -31,8 +31,7 @@ pub(crate) const LIVE_BUFFER: usize = 1024;
 const FILE_QUEUE: usize = 4096;
 
 /// How serious an event is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Level {
     Info,
     Warn,
@@ -169,7 +168,7 @@ impl EventKind {
 }
 
 /// A federate as an event names it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct FederateRef {
     /// The handle the engine gave it; `None` only when the response of the join could not tell.
     pub(crate) handle: Option<u32>,
@@ -217,25 +216,89 @@ pub(crate) struct EventRecord {
     pub(crate) time: SystemTime,
     pub(crate) level: Level,
     pub(crate) draft: EventDraft,
+    /// The details as the schema declares them for the kind, read once from `draft.details`.
+    pub(crate) details: v1::EventDetails,
+}
+
+impl EventRecord {
+    /// The event as the API shows it: the message `Event`.
+    pub(crate) fn message(&self) -> v1::Event {
+        let draft = &self.draft;
+        let level = match self.level {
+            Level::Info => v1::event::Level::Info,
+            Level::Warn => v1::event::Level::Warn,
+            Level::Error => v1::event::Level::Error,
+        };
+        v1::Event {
+            seq: self.seq,
+            time: rfc3339(self.time),
+            level: level.into(),
+            kind: v1::event::Kind::from_str_name(draft.kind.as_str()).map_or(0, Into::into),
+            message: draft.message.clone(),
+            host: draft.host.clone(),
+            session: draft.session.clone(),
+            federation: draft.federation.clone(),
+            federate: draft
+                .federate
+                .as_ref()
+                .map(|federate| v1::EventFederate { handle: federate.handle, name: federate.name.clone() }),
+            details: Some(self.details.clone()),
+            hint: draft.hint.clone(),
+        }
+    }
 }
 
 impl Serialize for EventRecord {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let draft = &self.draft;
-        let mut record = serializer.serialize_struct("Event", 11)?;
-        record.serialize_field("seq", &self.seq)?;
-        record.serialize_field("time", &rfc3339(self.time))?;
-        record.serialize_field("level", &self.level)?;
-        record.serialize_field("kind", draft.kind.as_str())?;
-        record.serialize_field("message", &draft.message)?;
-        record.serialize_field("host", &draft.host)?;
-        record.serialize_field("session", &draft.session)?;
-        record.serialize_field("federation", &draft.federation)?;
-        record.serialize_field("federate", &draft.federate)?;
-        record.serialize_field("details", &draft.details)?;
-        record.serialize_field("hint", &draft.hint)?;
-        record.end()
+        self.message().serialize(serializer)
     }
+}
+
+/// The details of an event as the message of its kind. The emitters write them as a map whose keys are
+/// the fields of that message; a key or a value the message does not take is a bug of the server, caught
+/// by the tests (debug builds stop on it) and, in a release build, logged and left out.
+pub(crate) fn typed_details(kind: EventKind, details: &Map<String, Value>) -> v1::EventDetails {
+    use v1::event_details::Details as D;
+    fn read<T: serde::de::DeserializeOwned + Default>(kind: EventKind, details: &Map<String, Value>) -> T {
+        match serde_json::from_value(Value::Object(details.clone())) {
+            Ok(message) => message,
+            Err(error) => {
+                debug_assert!(false, "the details of {} do not fit the schema: {error}", kind.as_str());
+                warn!(kind = kind.as_str(), %error, "event details that do not fit the schema are left out");
+                T::default()
+            }
+        }
+    }
+    let details = match kind {
+        EventKind::ServerStarted => D::ServerStarted(read(kind, details)),
+        EventKind::ServerStopping => D::ServerStopping(read(kind, details)),
+        EventKind::SessionOpened => D::SessionOpened(read(kind, details)),
+        EventKind::SessionClosed => D::SessionClosed(read(kind, details)),
+        EventKind::SessionInactive => D::SessionInactive(read(kind, details)),
+        EventKind::SessionResumed => D::SessionResumed(read(kind, details)),
+        EventKind::SessionLost => D::SessionLost(read(kind, details)),
+        EventKind::ConnectRefused => D::ConnectRefused(read(kind, details)),
+        EventKind::TlsHandshakeFailed => D::TlsHandshakeFailed(read(kind, details)),
+        EventKind::ProtocolError => D::ProtocolError(read(kind, details)),
+        EventKind::FederationCreated => D::FederationCreated(read(kind, details)),
+        EventKind::FederationDestroyed => D::FederationDestroyed(read(kind, details)),
+        EventKind::FederateJoined => D::FederateJoined(read(kind, details)),
+        EventKind::FederateResigned => D::FederateResigned(read(kind, details)),
+        EventKind::FederateLost => D::FederateLost(read(kind, details)),
+        EventKind::FomUrlRead => D::FomUrlRead(read(kind, details)),
+        EventKind::FomUrlFailed => D::FomUrlFailed(read(kind, details)),
+        EventKind::SaveRequested => D::SaveRequested(read(kind, details)),
+        EventKind::SaveCompleted => D::SaveCompleted(read(kind, details)),
+        EventKind::SaveFailed => D::SaveFailed(read(kind, details)),
+        EventKind::RestoreRequested => D::RestoreRequested(read(kind, details)),
+        EventKind::RestoreCompleted => D::RestoreCompleted(read(kind, details)),
+        EventKind::RestoreFailed => D::RestoreFailed(read(kind, details)),
+        EventKind::ServiceException => D::ServiceException(read(kind, details)),
+        EventKind::DiagnosticReport => D::DiagnosticReport(read(kind, details)),
+        EventKind::LogFilterChanged => D::LogFilterChanged(read(kind, details)),
+        EventKind::AdminAction => D::AdminAction(read(kind, details)),
+    };
+    v1::EventDetails { details: Some(details) }
 }
 
 impl StreamRecord for EventRecord {
@@ -309,8 +372,14 @@ impl EventLog {
             let mut ring = self.lock_ring();
             let seq = ring.next_seq;
             ring.next_seq += 1;
-            let record =
-                Arc::new(EventRecord { seq, time: SystemTime::now(), level: draft.kind.level(), draft });
+            let details = typed_details(draft.kind, &draft.details);
+            let record = Arc::new(EventRecord {
+                seq,
+                time: SystemTime::now(),
+                level: draft.kind.level(),
+                draft,
+                details,
+            });
             if ring.capacity > 0 {
                 if ring.records.len() == ring.capacity {
                     ring.records.pop_front();
@@ -572,10 +641,15 @@ mod tests {
         let json = serde_json::to_value(&*log.get(5).unwrap()).unwrap();
         assert_eq!(json["kind"], "federate_joined");
         assert_eq!(json["level"], "info");
-        assert_eq!(json["seq"], 5);
-        for field in ["time", "message", "host", "session", "federation", "federate", "details", "hint"] {
+        assert_eq!(json["seq"], "5", "an integer of 64 bits is a string");
+        // Fields without presence are always written; those with presence only when they have a value.
+        for field in ["time", "message", "federation", "details"] {
             assert!(json.get(field).is_some(), "{field} in {json}");
         }
+        for field in ["host", "session", "federate", "hint"] {
+            assert!(json.get(field).is_none(), "no {field} in {json}");
+        }
+        assert!(json["details"]["federate_joined"].is_object(), "the details of the kind: {json}");
     }
 
     #[test]
@@ -631,7 +705,7 @@ mod tests {
             for line in text.lines() {
                 let event: Value = serde_json::from_str(line).unwrap();
                 assert_eq!(event["federation"], "Lunch");
-                seqs.push(event["seq"].as_u64().unwrap());
+                seqs.push(event["seq"].as_str().unwrap().parse::<u64>().unwrap());
             }
         }
         seqs.sort_unstable();

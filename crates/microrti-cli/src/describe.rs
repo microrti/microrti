@@ -1,5 +1,6 @@
-//! `describe`: the command tree of the tool, taken from its parser, and the OpenAPI document of the
-//! API, as one JSON document for programs and agents.
+//! `describe`: the command tree of the tool, taken from its parser, the schema of the API (its `.proto`
+//! files, which `--json` output follows as ProtoJSON) and the OpenAPI document of the API, as one JSON
+//! document for programs and agents.
 
 use clap::{ArgAction, CommandFactory};
 use microrti_cli::admin::client::accept;
@@ -54,10 +55,29 @@ pub fn describe(client: Option<&AdminClient>, out: Output) -> Result<(), Failure
         ("commands".into(), Node::Array(commands)),
         ("exit_codes".into(), Node::Array(exit_codes)),
         ("environment".into(), Node::Array(environment)),
+        ("schema".into(), schema()),
         ("openapi".into(), openapi),
         ("openapi_error".into(), openapi_error),
     ]);
     if out.json { out.line(description.to_json()) } else { out.line(description.to_json_pretty()) }
+}
+
+/// The schema of the API this tool was built with: the protobuf package and its `.proto` files. Every
+/// JSON document of the API, and so every `--json` output, is ProtoJSON of one of its messages: field
+/// names of the schema, integers of 64 bits as strings of decimal digits, a field with presence absent
+/// when it has no value.
+fn schema() -> Node {
+    let files: Vec<Node> = microrti_admin_proto::SCHEMA
+        .iter()
+        .map(|(name, text)| {
+            Node::Object(vec![("name".into(), Node::from(*name)), ("text".into(), Node::from(*text))])
+        })
+        .collect();
+    Node::Object(vec![
+        ("package".into(), Node::from(microrti_admin_proto::PACKAGE)),
+        ("format".into(), Node::from("ProtoJSON: names of the schema, every field without presence written")),
+        ("files".into(), Node::Array(files)),
+    ])
 }
 
 /// The OpenAPI document of the server, bare or in the envelope of the API.

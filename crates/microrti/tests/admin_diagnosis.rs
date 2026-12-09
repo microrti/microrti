@@ -36,7 +36,7 @@ fn authorization_and_the_diagnosis_of_a_refused_join() {
         .find(|row| row["key"] == "authorization.federation_passwords")
         .unwrap()
         .clone();
-    assert_eq!(row["value"], serde_json::json!({ "Lunch": "<redacted>" }));
+    assert_eq!(row["value"], serde_json::json!({ "map": { "entries": { "Lunch": "<redacted>" } } }));
     assert!(!rows.to_string().contains("secret"));
 
     let address = rti.address(TransportKind::Tcp);
@@ -52,14 +52,14 @@ fn authorization_and_the_diagnosis_of_a_refused_join() {
         (Some(true), Some(0))
     );
     assert_eq!(report["authorization"]["federation_has_own_password"], true);
-    assert_eq!(report["save_in_progress"], serde_json::Value::Null);
+    assert_eq!(report.get("save_in_progress"), None, "no save: absent");
     let last = &report["recent_join_exceptions"][0];
-    assert_eq!(last["details"]["exception"], "Unauthorized");
+    assert_eq!(last["details"]["service_exception"]["exception"], "Unauthorized");
     let findings = report["findings"].to_string();
     assert!(findings.contains("password of its own") && findings.contains("Unauthorized"), "{findings}");
     let event = admin::wait_for_event(&api, "kind=diagnostic_report", |_| true);
     assert_eq!(event["federation"], "Lunch");
-    assert_eq!(event["details"]["report"], report);
+    assert_eq!(event["details"]["diagnostic_report"]["report"], report);
 
     let missing = api.send("POST", "/v1/federations/Nope/diagnose-join", &[], None).data()["report"].clone();
     assert_eq!(missing["federation_exists"], false);

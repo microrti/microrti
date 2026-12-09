@@ -6,17 +6,20 @@
 //! Register Object Instance and Delete Object Instance, and the callbacks Discover Object Instance,
 //! Reflect Attribute Values, Receive Interaction and Remove Object Instance (each with its timed variant).
 //! The other services are given as `{"debug": "<the protobuf message>"}`, the text of its `Debug`
-//! rendering: complete, readable, but not a stable schema.
+//! rendering: complete, readable, but not a stable schema. Records are messages of the schema
+//! (`TrafficRecord`, `TraceRecord`).
 
 use axum::body::Bytes;
 use microrti_proto::call_request::CallRequest as Request;
 use microrti_proto::call_response::CallResponse as Response;
 use microrti_proto::callback_request::CallbackRequest as Callback;
 use microrti_proto::{AttributeHandleValueMap, ParameterHandleValueMap};
-use serde_json::{Map, Value, json};
+use std::collections::BTreeMap;
+
+use microrti_admin_proto::v1;
 
 use super::api::rfc3339;
-use super::digest::{Digest, hex};
+use super::digest::{Digest, hex, undecoded};
 use super::taps::{TraceCapture, TrafficRecord, callback_name};
 
 fn handle4(data: Option<&Bytes>) -> Option<u32> {
@@ -27,58 +30,37 @@ fn handle8(data: Option<&Bytes>) -> Option<u64> {
     Some(u64::from_be_bytes(data?.as_ref().try_into().ok()?))
 }
 
-/// A 64-bit handle as the API writes it: a string of decimal digits, which a reader holding numbers as
-/// doubles still reads exactly (MOM object instances have handles from 2^63 on); `null` when absent.
-fn wide(handle: Option<u64>) -> Value {
-    handle.map_or(Value::Null, |handle| Value::from(handle.to_string()))
+fn object_class_name(digest: Option<&Digest>, class: Option<u32>) -> Option<String> {
+    digest.zip(class).and_then(|(digest, class)| digest.object_class(class)).map(str::to_owned)
 }
 
-fn object_class_name(digest: Option<&Digest>, class: Option<u32>) -> Value {
-    match (digest, class) {
-        (Some(digest), Some(class)) => digest.object_class(class).map_or(Value::Null, Value::from),
-        _ => Value::Null,
-    }
+fn interaction_class_name(digest: Option<&Digest>, class: Option<u32>) -> Option<String> {
+    digest.zip(class).and_then(|(digest, class)| digest.interaction_class(class)).map(str::to_owned)
 }
 
-fn interaction_class_name(digest: Option<&Digest>, class: Option<u32>) -> Value {
-    match (digest, class) {
-        (Some(digest), Some(class)) => digest.interaction_class(class).map_or(Value::Null, Value::from),
-        _ => Value::Null,
-    }
-}
-
-fn time(digest: Option<&Digest>, bytes: Option<&Bytes>) -> Value {
-    match (digest, bytes) {
-        (Some(digest), Some(bytes)) => digest.time(bytes),
-        _ => Value::Null,
-    }
+fn time(digest: Option<&Digest>, bytes: Option<&Bytes>) -> Option<v1::LogicalTime> {
+    digest.zip(bytes).and_then(|(digest, bytes)| digest.time(bytes))
 }
 
 /// The values of attributes by name: `{"Flavor": {raw, decoded, error}}`.
-fn attribute_values(digest: Option<&Digest>, values: &[(u32, Bytes)]) -> Value {
-    let map: Map<String, Value> = values
+fn attribute_values(digest: Option<&Digest>, values: &[(u32, Bytes)]) -> BTreeMap<String, v1::Value> {
+    values
         .iter()
         .map(|(id, bytes)| match digest {
             Some(digest) => (digest.attribute(*id), digest.attribute_value(*id, bytes)),
-            None => {
-                (format!("attribute {id}"), json!({ "raw": hex(bytes), "decoded": null, "error": "no FOM" }))
-            }
+            None => (format!("attribute {id}"), undecoded(bytes)),
         })
-        .collect();
-    Value::Object(map)
+        .collect()
 }
 
-fn parameter_values(digest: Option<&Digest>, values: &[(u32, Bytes)]) -> Value {
-    let map: Map<String, Value> = values
+fn parameter_values(digest: Option<&Digest>, values: &[(u32, Bytes)]) -> BTreeMap<String, v1::Value> {
+    values
         .iter()
         .map(|(id, bytes)| match digest {
             Some(digest) => (digest.parameter(*id), digest.parameter_value(*id, bytes)),
-            None => {
-                (format!("parameter {id}"), json!({ "raw": hex(bytes), "decoded": null, "error": "no FOM" }))
-            }
+            None => (format!("parameter {id}"), undecoded(bytes)),
         })
-        .collect();
-    Value::Object(map)
+        .collect()
 }
 
 fn attribute_pairs(map: Option<&AttributeHandleValueMap>) -> Vec<(u32, Bytes)> {
@@ -145,160 +127,184 @@ fn ids(pairs: &[(u32, Bytes)]) -> Vec<u32> {
     pairs.iter().map(|(id, _)| *id).collect()
 }
 
+/// The kind of a traffic record, as the taps name it.
+pub(crate) fn traffic_kind(kind: &str) -> v1::traffic_record::Kind {
+    v1::traffic_record::Kind::from_str_name(kind).unwrap_or(v1::traffic_record::Kind::Unspecified)
+}
+
 /// A record of the traffic stream.
-pub(crate) fn traffic(record: &TrafficRecord, digest: Option<&Digest>) -> Value {
-    let class = match record.kind {
-        "interaction" => interaction_class_name(digest, record.class),
-        _ => object_class_name(digest, record.class),
+pub(crate) fn traffic(record: &TrafficRecord, digest: Option<&Digest>) -> v1::TrafficRecord {
+    let kind = traffic_kind(record.kind);
+    let interaction = kind == v1::traffic_record::Kind::Interaction;
+    let class = if interaction {
+        interaction_class_name(digest, record.class)
+    } else {
+        object_class_name(digest, record.class)
     };
-    let mut value = json!({
-        "seq": record.seq,
-        "kind": record.kind,
-        "time": rfc3339(record.time),
-        "federation": record.federation,
-        "federate": record.federate,
-        "class": class,
-        "timestamp": time(digest, record.timestamp.as_ref()),
-    });
-    let map = value.as_object_mut().expect("an object");
-    if record.kind != "interaction" {
-        map.insert("object".to_owned(), wide(record.object));
+    let (values, parameters) = match kind {
+        v1::traffic_record::Kind::Update => (attribute_values(digest, &record.values), BTreeMap::new()),
+        v1::traffic_record::Kind::Interaction => (BTreeMap::new(), parameter_values(digest, &record.values)),
+        _ => (BTreeMap::new(), BTreeMap::new()),
+    };
+    v1::TrafficRecord {
+        seq: record.seq,
+        kind: kind.into(),
+        time: rfc3339(record.time),
+        federation: record.federation.clone(),
+        federate: record.federate,
+        class,
+        timestamp: time(digest, record.timestamp.as_ref()),
+        object: if interaction { None } else { record.object },
+        name: record.name.clone(),
+        tag: record.tag.as_ref().map(|tag| hex(tag)),
+        values,
+        parameters,
     }
-    if let Some(tag) = &record.tag {
-        map.insert("tag".to_owned(), Value::from(hex(tag)));
-    }
-    match record.kind {
-        "update" => {
-            map.insert("values".to_owned(), attribute_values(digest, &record.values));
-        }
-        "interaction" => {
-            map.insert("parameters".to_owned(), parameter_values(digest, &record.values));
-        }
-        "register" => {
-            map.insert("name".to_owned(), record.name.clone().map_or(Value::Null, Value::from));
-        }
-        _ => {}
-    }
-    value
 }
 
-fn debug(message: &impl std::fmt::Debug) -> Value {
-    json!({ "debug": format!("{message:?}") })
+fn debug(message: &impl std::fmt::Debug) -> v1::TraceArguments {
+    v1::TraceArguments { debug: Some(format!("{message:?}")), ..Default::default() }
 }
 
-fn object(digest: Option<&Digest>, handle: Option<u64>, class: Option<u32>) -> Value {
-    json!({ "handle": wide(handle), "class": object_class_name(digest, class) })
+fn object(digest: Option<&Digest>, handle: Option<u64>, class: Option<u32>) -> Option<v1::ObjectRef> {
+    Some(v1::ObjectRef { handle, class: object_class_name(digest, class) })
 }
 
 /// The arguments of a call.
-fn call_arguments(request: &Request, digest: Option<&Digest>, class: Option<u32>) -> Value {
+fn call_arguments(request: &Request, digest: Option<&Digest>, class: Option<u32>) -> v1::TraceArguments {
+    let tag = |tag: &Bytes| Some(hex(tag));
     match request {
-        Request::UpdateAttributeValuesRequest(r) => json!({
-            "object": object(digest, handle8(r.object_instance.as_ref().map(|h| &h.data)), class),
-            "values": attribute_values(digest, &attribute_pairs(r.attribute_values.as_ref())),
-            "tag": hex(&r.user_supplied_tag),
-        }),
-        Request::UpdateAttributeValuesWithTimeRequest(r) => json!({
-            "object": object(digest, handle8(r.object_instance.as_ref().map(|h| &h.data)), class),
-            "values": attribute_values(digest, &attribute_pairs(r.attribute_values.as_ref())),
-            "tag": hex(&r.user_supplied_tag),
-            "timestamp": time(digest, r.time.as_ref().map(|t| &t.data)),
-        }),
-        Request::SendInteractionRequest(r) => json!({
-            "class": interaction_class_name(digest, handle4(r.interaction_class.as_ref().map(|h| &h.data))),
-            "parameters": parameter_values(digest, &parameter_pairs(r.parameter_values.as_ref())),
-            "tag": hex(&r.user_supplied_tag),
-        }),
-        Request::SendInteractionWithTimeRequest(r) => json!({
-            "class": interaction_class_name(digest, handle4(r.interaction_class.as_ref().map(|h| &h.data))),
-            "parameters": parameter_values(digest, &parameter_pairs(r.parameter_values.as_ref())),
-            "tag": hex(&r.user_supplied_tag),
-            "timestamp": time(digest, r.time.as_ref().map(|t| &t.data)),
-        }),
-        Request::RegisterObjectInstanceRequest(r) => json!({
-            "class": object_class_name(digest, handle4(r.object_class.as_ref().map(|h| &h.data))),
-        }),
-        Request::RegisterObjectInstanceWithNameRequest(r) => json!({
-            "class": object_class_name(digest, handle4(r.object_class.as_ref().map(|h| &h.data))),
-            "name": r.object_instance_name,
-        }),
-        Request::DeleteObjectInstanceRequest(r) => json!({
-            "object": object(digest, handle8(r.object_instance.as_ref().map(|h| &h.data)), class),
-            "tag": hex(&r.user_supplied_tag),
-        }),
-        Request::DeleteObjectInstanceWithTimeRequest(r) => json!({
-            "object": object(digest, handle8(r.object_instance.as_ref().map(|h| &h.data)), class),
-            "tag": hex(&r.user_supplied_tag),
-            "timestamp": time(digest, r.time.as_ref().map(|t| &t.data)),
-        }),
+        Request::UpdateAttributeValuesRequest(r) => v1::TraceArguments {
+            object: object(digest, handle8(r.object_instance.as_ref().map(|h| &h.data)), class),
+            values: attribute_values(digest, &attribute_pairs(r.attribute_values.as_ref())),
+            tag: tag(&r.user_supplied_tag),
+            ..Default::default()
+        },
+        Request::UpdateAttributeValuesWithTimeRequest(r) => v1::TraceArguments {
+            object: object(digest, handle8(r.object_instance.as_ref().map(|h| &h.data)), class),
+            values: attribute_values(digest, &attribute_pairs(r.attribute_values.as_ref())),
+            tag: tag(&r.user_supplied_tag),
+            timestamp: time(digest, r.time.as_ref().map(|t| &t.data)),
+            ..Default::default()
+        },
+        Request::SendInteractionRequest(r) => v1::TraceArguments {
+            class: interaction_class_name(digest, handle4(r.interaction_class.as_ref().map(|h| &h.data))),
+            parameters: parameter_values(digest, &parameter_pairs(r.parameter_values.as_ref())),
+            tag: tag(&r.user_supplied_tag),
+            ..Default::default()
+        },
+        Request::SendInteractionWithTimeRequest(r) => v1::TraceArguments {
+            class: interaction_class_name(digest, handle4(r.interaction_class.as_ref().map(|h| &h.data))),
+            parameters: parameter_values(digest, &parameter_pairs(r.parameter_values.as_ref())),
+            tag: tag(&r.user_supplied_tag),
+            timestamp: time(digest, r.time.as_ref().map(|t| &t.data)),
+            ..Default::default()
+        },
+        Request::RegisterObjectInstanceRequest(r) => v1::TraceArguments {
+            class: object_class_name(digest, handle4(r.object_class.as_ref().map(|h| &h.data))),
+            ..Default::default()
+        },
+        Request::RegisterObjectInstanceWithNameRequest(r) => v1::TraceArguments {
+            class: object_class_name(digest, handle4(r.object_class.as_ref().map(|h| &h.data))),
+            name: Some(r.object_instance_name.clone()),
+            ..Default::default()
+        },
+        Request::DeleteObjectInstanceRequest(r) => v1::TraceArguments {
+            object: object(digest, handle8(r.object_instance.as_ref().map(|h| &h.data)), class),
+            tag: tag(&r.user_supplied_tag),
+            ..Default::default()
+        },
+        Request::DeleteObjectInstanceWithTimeRequest(r) => v1::TraceArguments {
+            object: object(digest, handle8(r.object_instance.as_ref().map(|h| &h.data)), class),
+            tag: tag(&r.user_supplied_tag),
+            timestamp: time(digest, r.time.as_ref().map(|t| &t.data)),
+            ..Default::default()
+        },
         other => debug(other),
     }
 }
 
 /// The result of a call that succeeded.
-fn call_result(response: &Response) -> Value {
+fn call_result(response: &Response) -> v1::TraceResult {
     match response {
         Response::RegisterObjectInstanceResponse(r) => {
-            json!({ "object": wide(handle8(r.result.as_ref().map(|h| &h.data))) })
+            v1::TraceResult { object: handle8(r.result.as_ref().map(|h| &h.data)), debug: None }
         }
         Response::RegisterObjectInstanceWithNameResponse(r) => {
-            json!({ "object": wide(handle8(r.result.as_ref().map(|h| &h.data))) })
+            v1::TraceResult { object: handle8(r.result.as_ref().map(|h| &h.data)), debug: None }
         }
-        other => debug(other),
+        other => v1::TraceResult { object: None, debug: Some(format!("{other:?}")) },
     }
 }
 
 /// The arguments of a callback.
-fn callback_arguments(callback: &Callback, digest: Option<&Digest>, class: Option<u32>) -> Value {
+fn callback_arguments(
+    callback: &Callback,
+    digest: Option<&Digest>,
+    class: Option<u32>,
+) -> v1::TraceArguments {
+    let tag = |tag: &Bytes| Some(hex(tag));
+    let producer = |data: Option<&Bytes>| handle4(data);
     match callback {
-        Callback::DiscoverObjectInstance(c) => json!({
-            "object": wide(handle8(c.object_instance.as_ref().map(|h| &h.data))),
-            "class": object_class_name(digest, handle4(c.object_class.as_ref().map(|h| &h.data))),
-            "name": c.object_instance_name,
-            "producing_federate": handle4(c.producing_federate.as_ref().map(|h| &h.data)),
-        }),
-        Callback::ReflectAttributeValues(c) => json!({
-            "object": object(digest, handle8(c.object_instance.as_ref().map(|h| &h.data)), class),
-            "values": attribute_values(digest, &attribute_pairs(c.attribute_values.as_ref())),
-            "tag": hex(&c.user_supplied_tag),
-            "producing_federate": handle4(c.producing_federate.as_ref().map(|h| &h.data)),
-        }),
-        Callback::ReflectAttributeValuesWithTime(c) => json!({
-            "object": object(digest, handle8(c.object_instance.as_ref().map(|h| &h.data)), class),
-            "values": attribute_values(digest, &attribute_pairs(c.attribute_values.as_ref())),
-            "tag": hex(&c.user_supplied_tag),
-            "producing_federate": handle4(c.producing_federate.as_ref().map(|h| &h.data)),
-            "timestamp": time(digest, c.time.as_ref().map(|t| &t.data)),
-        }),
-        Callback::ReceiveInteraction(c) => json!({
-            "class": interaction_class_name(digest, handle4(c.interaction_class.as_ref().map(|h| &h.data))),
-            "parameters": parameter_values(digest, &parameter_pairs(c.parameter_values.as_ref())),
-            "tag": hex(&c.user_supplied_tag),
-            "producing_federate": handle4(c.producing_federate.as_ref().map(|h| &h.data)),
-        }),
-        Callback::ReceiveInteractionWithTime(c) => json!({
-            "class": interaction_class_name(digest, handle4(c.interaction_class.as_ref().map(|h| &h.data))),
-            "parameters": parameter_values(digest, &parameter_pairs(c.parameter_values.as_ref())),
-            "tag": hex(&c.user_supplied_tag),
-            "producing_federate": handle4(c.producing_federate.as_ref().map(|h| &h.data)),
-            "timestamp": time(digest, c.time.as_ref().map(|t| &t.data)),
-        }),
-        Callback::RemoveObjectInstance(c) => json!({
-            "object": object(digest, handle8(c.object_instance.as_ref().map(|h| &h.data)), class),
-            "tag": hex(&c.user_supplied_tag),
-        }),
-        Callback::RemoveObjectInstanceWithTime(c) => json!({
-            "object": object(digest, handle8(c.object_instance.as_ref().map(|h| &h.data)), class),
-            "tag": hex(&c.user_supplied_tag),
-            "timestamp": time(digest, c.time.as_ref().map(|t| &t.data)),
-        }),
+        Callback::DiscoverObjectInstance(c) => v1::TraceArguments {
+            object: object(
+                digest,
+                handle8(c.object_instance.as_ref().map(|h| &h.data)),
+                handle4(c.object_class.as_ref().map(|h| &h.data)),
+            ),
+            class: object_class_name(digest, handle4(c.object_class.as_ref().map(|h| &h.data))),
+            name: Some(c.object_instance_name.clone()),
+            producing_federate: producer(c.producing_federate.as_ref().map(|h| &h.data)),
+            ..Default::default()
+        },
+        Callback::ReflectAttributeValues(c) => v1::TraceArguments {
+            object: object(digest, handle8(c.object_instance.as_ref().map(|h| &h.data)), class),
+            values: attribute_values(digest, &attribute_pairs(c.attribute_values.as_ref())),
+            tag: tag(&c.user_supplied_tag),
+            producing_federate: producer(c.producing_federate.as_ref().map(|h| &h.data)),
+            ..Default::default()
+        },
+        Callback::ReflectAttributeValuesWithTime(c) => v1::TraceArguments {
+            object: object(digest, handle8(c.object_instance.as_ref().map(|h| &h.data)), class),
+            values: attribute_values(digest, &attribute_pairs(c.attribute_values.as_ref())),
+            tag: tag(&c.user_supplied_tag),
+            producing_federate: producer(c.producing_federate.as_ref().map(|h| &h.data)),
+            timestamp: time(digest, c.time.as_ref().map(|t| &t.data)),
+            ..Default::default()
+        },
+        Callback::ReceiveInteraction(c) => v1::TraceArguments {
+            class: interaction_class_name(digest, handle4(c.interaction_class.as_ref().map(|h| &h.data))),
+            parameters: parameter_values(digest, &parameter_pairs(c.parameter_values.as_ref())),
+            tag: tag(&c.user_supplied_tag),
+            producing_federate: producer(c.producing_federate.as_ref().map(|h| &h.data)),
+            ..Default::default()
+        },
+        Callback::ReceiveInteractionWithTime(c) => v1::TraceArguments {
+            class: interaction_class_name(digest, handle4(c.interaction_class.as_ref().map(|h| &h.data))),
+            parameters: parameter_values(digest, &parameter_pairs(c.parameter_values.as_ref())),
+            tag: tag(&c.user_supplied_tag),
+            producing_federate: producer(c.producing_federate.as_ref().map(|h| &h.data)),
+            timestamp: time(digest, c.time.as_ref().map(|t| &t.data)),
+            ..Default::default()
+        },
+        Callback::RemoveObjectInstance(c) => v1::TraceArguments {
+            object: object(digest, handle8(c.object_instance.as_ref().map(|h| &h.data)), class),
+            tag: tag(&c.user_supplied_tag),
+            ..Default::default()
+        },
+        Callback::RemoveObjectInstanceWithTime(c) => v1::TraceArguments {
+            object: object(digest, handle8(c.object_instance.as_ref().map(|h| &h.data)), class),
+            tag: tag(&c.user_supplied_tag),
+            timestamp: time(digest, c.time.as_ref().map(|t| &t.data)),
+            ..Default::default()
+        },
         other => debug(other),
     }
 }
 
-/// A record of a trace: `{seq, time, federation, federate, kind, direction, service, arguments, result,
-/// exception, duration_us}`; `kind` is the direction, as every streamed record has a kind.
-pub(crate) fn trace(seq: u64, capture: &TraceCapture, digest: Option<&Digest>) -> Value {
+/// A record of a trace; `kind` is the direction, as every streamed record has a kind.
+pub(crate) fn trace(seq: u64, capture: &TraceCapture, digest: Option<&Digest>) -> v1::TraceRecord {
+    use v1::trace_record::Direction;
     match capture {
         TraceCapture::Call {
             time,
@@ -310,51 +316,53 @@ pub(crate) fn trace(seq: u64, capture: &TraceCapture, digest: Option<&Digest>) -
             duration,
             object_class,
         } => {
-            let arguments = request
-                .call_request
-                .as_ref()
-                .map_or(Value::Null, |request| call_arguments(request, digest, *object_class));
+            let arguments =
+                request.call_request.as_ref().map(|request| call_arguments(request, digest, *object_class));
             let (result, exception) = match &response.call_response {
-                Some(Response::ExceptionData(exception)) => {
-                    (Value::Null, json!({ "kind": exception.exception_name, "message": exception.details }))
-                }
-                Some(response) => (call_result(response), Value::Null),
-                None => (Value::Null, Value::Null),
+                Some(Response::ExceptionData(exception)) => (
+                    None,
+                    Some(v1::TraceException {
+                        kind: exception.exception_name.clone(),
+                        message: exception.details.clone(),
+                    }),
+                ),
+                Some(response) => (Some(call_result(response)), None),
+                None => (None, None),
             };
-            json!({
-                "seq": seq,
-                "time": rfc3339(*time),
-                "federation": federation,
-                "federate": federate,
-                "kind": "call",
-                "direction": "call",
-                "service": service,
-                "arguments": arguments,
-                "result": result,
-                "exception": exception,
-                "duration_us": u64::try_from(duration.as_micros()).unwrap_or(u64::MAX),
-            })
+            v1::TraceRecord {
+                seq,
+                time: rfc3339(*time),
+                federation: federation.clone(),
+                federate: *federate,
+                kind: Direction::Call.into(),
+                direction: Direction::Call.into(),
+                service: service.clone(),
+                arguments,
+                result,
+                exception,
+                duration_us: Some(u64::try_from(duration.as_micros()).unwrap_or(u64::MAX)),
+            }
         }
         TraceCapture::Callback { time, federation, federate, callback, object_class } => {
             let (service, arguments) = match &callback.callback_request {
                 Some(alternative) => {
-                    (callback_name(alternative), callback_arguments(alternative, digest, *object_class))
+                    (callback_name(alternative), Some(callback_arguments(alternative, digest, *object_class)))
                 }
-                None => ("Callback".to_owned(), Value::Null),
+                None => ("Callback".to_owned(), None),
             };
-            json!({
-                "seq": seq,
-                "time": rfc3339(*time),
-                "federation": federation,
-                "federate": federate,
-                "kind": "callback",
-                "direction": "callback",
-                "service": service,
-                "arguments": arguments,
-                "result": Value::Null,
-                "exception": Value::Null,
-                "duration_us": Value::Null,
-            })
+            v1::TraceRecord {
+                seq,
+                time: rfc3339(*time),
+                federation: federation.clone(),
+                federate: *federate,
+                kind: Direction::Callback.into(),
+                direction: Direction::Callback.into(),
+                service,
+                arguments,
+                result: None,
+                exception: None,
+                duration_us: None,
+            }
         }
     }
 }

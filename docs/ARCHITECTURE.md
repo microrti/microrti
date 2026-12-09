@@ -67,6 +67,8 @@ microrti-fedpro    Federate Protocol: framing, session layer (both roles), trans
 microrti-engine    the RTI itself: a synchronous, deterministic state machine, no I/O
 microrti    binary `microrti`: hosts the engine behind Federate Protocol listeners
 microrti-client    federate side: RtiAmbassador + FederateAmbassador in Rust
+microrti-admin-proto  the schema of the administration API (proto/microrti/admin/v1, ProtoJSON on the wire),
+                   its prost types with pbjson serde, the JSON Schemas of its OpenAPI document
 microrti-cli       the operator tool microrti-cli: a client of the administration API of the server, and
                    its library (API client, connection options of a federate for ping --fedpro)
 microrti-examples  example federates (chat, restaurant), the interoperability scenario, their FOM model

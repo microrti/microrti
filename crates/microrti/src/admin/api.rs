@@ -1,13 +1,15 @@
 //! What every resource of the administration API shares: the envelope, the coded errors, timestamps,
-//! query parameters and cursor pagination (docs/ADMIN-API.md, 2.3).
+//! query parameters and cursor pagination (docs/ADMIN-API.md, 2.3). Every document is ProtoJSON of a
+//! message of `microrti-admin-proto` (`responses.proto` declares the envelopes and the pages).
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use microrti_admin_proto::v1;
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 /// Default page size.
 pub(crate) const DEFAULT_LIMIT: usize = 100;
@@ -23,7 +25,8 @@ pub(crate) struct Stamp {
 }
 
 /// A JSON response: `{"as_of": ..., "revision": ..., "data": ...}`, serialized when the response is built,
-/// after every lock is released.
+/// after every lock is released. `data` is a message of the schema; the envelope is the ProtoJSON of its
+/// `…Response` message: the revision, 64 bits wide, is a string of decimal digits.
 pub(crate) fn envelope(stamp: Stamp, data: impl Serialize) -> Response {
     enveloped(StatusCode::OK, stamp, data)
 }
@@ -33,10 +36,10 @@ pub(crate) fn enveloped(status: StatusCode, stamp: Stamp, data: impl Serialize) 
     #[derive(Serialize)]
     struct Envelope<T> {
         as_of: String,
-        revision: u64,
+        revision: String,
         data: T,
     }
-    let body = Envelope { as_of: rfc3339(stamp.as_of), revision: stamp.revision, data };
+    let body = Envelope { as_of: rfc3339(stamp.as_of), revision: stamp.revision.to_string(), data };
     match serde_json::to_vec(&body) {
         Ok(bytes) => json_response(status, bytes),
         Err(error) => {
@@ -140,17 +143,39 @@ impl ApiError {
         .with_hint("GET /v1/openapi.json lists the operations of every path")
     }
 
-    /// The JSON body: `{"error": {"code", "message", "hint"}}`.
+    /// The body: the message `ErrorBody`, `{"error": {"code", "message", "hint"}}`; the hint is absent
+    /// when there is none.
+    pub(crate) fn message(&self) -> v1::ErrorBody {
+        v1::ErrorBody {
+            error: Some(v1::Error {
+                code: v1::error::Code::from_str_name(self.code).unwrap_or(v1::error::Code::Internal) as i32,
+                message: self.message.clone(),
+                hint: self.hint.clone(),
+            }),
+        }
+    }
+
+    /// The JSON body.
+    #[cfg(test)]
     pub(crate) fn body(&self) -> Value {
-        json!({ "error": { "code": self.code, "message": self.message, "hint": self.hint } })
+        serde_json::to_value(self.message()).unwrap_or(Value::Null)
     }
 }
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let bytes = serde_json::to_vec(&self.body()).unwrap_or_default();
+        let bytes = serde_json::to_vec(&self.message()).unwrap_or_default();
         json_response(self.status, bytes)
     }
+}
+
+/// The body of a request, read as ProtoJSON of the message `T`: the names of the schema or their
+/// lowerCamelCase form, integers of 64 bits as numbers or strings; unknown fields are refused.
+pub(crate) fn read_body<T: serde::de::DeserializeOwned + Default>(bytes: &[u8]) -> Result<T, ApiError> {
+    serde_json::from_slice(bytes).map_err(|error| {
+        ApiError::bad_request(format!("the body is not what this operation takes: {error}"))
+            .with_hint("GET /v1/openapi.json gives the schema of every body")
+    })
 }
 
 /// A text from a request, made safe to quote in a message: control characters replaced, at most 200
@@ -323,12 +348,26 @@ fn percent_decode(text: &str) -> Option<String> {
     String::from_utf8(decoded).ok()
 }
 
-/// One page of a list: `{"items": [...], "next_cursor": null | "...", "total": n}`.
-#[derive(Debug, Serialize)]
+/// One page of a list: `{"items": [...], "next_cursor": "...", "total": n}`, the ProtoJSON of a `…Page`
+/// message: `next_cursor` is absent on the last page.
+#[derive(Debug)]
 pub(crate) struct Page<T> {
     pub(crate) items: Vec<T>,
     pub(crate) next_cursor: Option<String>,
     pub(crate) total: usize,
+}
+
+impl<T: Serialize> Serialize for Page<T> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut page = serializer.serialize_struct("Page", 3)?;
+        page.serialize_field("items", &self.items)?;
+        if let Some(cursor) = &self.next_cursor {
+            page.serialize_field("next_cursor", cursor)?;
+        }
+        page.serialize_field("total", &u32::try_from(self.total).unwrap_or(u32::MAX))?;
+        page.end()
+    }
 }
 
 /// The opaque cursor of a list ordered by a number (a sequence number, a handle): the page after it starts

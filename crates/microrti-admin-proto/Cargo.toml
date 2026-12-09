@@ -1,0 +1,31 @@
+[package]
+name = "microrti-admin-proto"
+description = "The schema of the MicroRTI administration API (protobuf) and its Rust types, written and read as ProtoJSON."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+readme = "README.md"
+keywords.workspace = true
+categories.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+microrti-encoding = { workspace = true, features = ["fom"] }
+pbjson.workspace = true
+prost.workspace = true
+serde.workspace = true
+
+[build-dependencies]
+pbjson-build.workspace = true
+prost.workspace = true
+prost-build.workspace = true
+prost-types.workspace = true
+protox.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

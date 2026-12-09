@@ -59,13 +59,15 @@ fn a_federate_is_resigned_by_the_administrator() {
     assert_eq!(resigned["federate"]["name"], "Waiter");
     assert_eq!(
         resigned["details"],
-        serde_json::json!({ "resign_action": "delete_objects", "by_rti": true, "by_admin": true })
+        serde_json::json!({
+            "federate_resigned": { "resign_action": "delete_objects", "by_rti": true, "by_admin": true }
+        })
     );
     // The event names what the action acted on, so that the filters of the log find it.
     let action = admin::wait_for_event(&api, "kind=admin_action&federation=Lunch", |event| {
-        event["details"]["action"] == "resign"
+        event["details"]["admin_action"]["action"] == "resign"
     });
-    assert_eq!(action["details"]["target"].as_str().unwrap(), format!("Lunch/{waiter}"));
+    assert_eq!(action["details"]["admin_action"]["target"].as_str().unwrap(), format!("Lunch/{waiter}"));
     assert_eq!(action["federation"], "Lunch");
     assert_eq!(action["federate"], serde_json::json!({ "handle": waiter, "name": "Waiter" }));
     assert_eq!(action["session"], resigned["session"], "the session of the federate");
@@ -130,20 +132,23 @@ fn a_federation_execution_is_destroyed_by_the_administrator() {
     }
     let events = api.get("/v1/events?kind=federate_resigned").data();
     assert_eq!(events["total"], 2);
-    assert!(events["items"].as_array().unwrap().iter().all(|event| event["details"]["by_admin"] == true));
+    assert!(
+        events["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|event| event["details"]["federate_resigned"]["by_admin"] == true)
+    );
     let gone = admin::wait_for_event(&api, "kind=federation_destroyed", |_| true);
     assert_eq!(
-        (gone["federation"].as_str(), gone["details"]["by_admin"].as_bool()),
+        (gone["federation"].as_str(), gone["details"]["federation_destroyed"]["by_admin"].as_bool()),
         (Some("Lunch"), Some(true))
     );
     let action = admin::wait_for_event(&api, "kind=admin_action&federation=Lunch", |event| {
-        event["details"]["action"] == "destroy_federation"
+        event["details"]["admin_action"]["action"] == "destroy_federation"
     });
-    assert_eq!(action["details"]["force"], true);
-    assert_eq!(
-        (action["federation"].as_str(), &action["federate"]),
-        (Some("Lunch"), &serde_json::Value::Null)
-    );
+    assert_eq!(action["details"]["admin_action"]["force"], true);
+    assert_eq!((action["federation"].as_str(), action.get("federate")), (Some("Lunch"), None));
     // The federates can create it again: the name is free.
     lunch
         .waiter

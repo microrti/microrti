@@ -77,10 +77,14 @@ impl Node {
         }
     }
 
-    /// A number that is a non-negative integer.
+    /// A non-negative integer: a number, or a string of decimal digits, the form ProtoJSON gives the
+    /// integers of 64 bits.
     pub fn as_u64(&self) -> Option<u64> {
         match self {
             Node::Number(number) => number.as_u64(),
+            Node::String(text) if !text.is_empty() && text.bytes().all(|digit| digit.is_ascii_digit()) => {
+                text.parse().ok()
+            }
             _ => None,
         }
     }

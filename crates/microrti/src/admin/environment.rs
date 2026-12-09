@@ -3,32 +3,33 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 
-use serde_json::{Value, json};
+use microrti_admin_proto::v1;
 
 /// The report. `listen_addresses` are the addresses the listeners are bound to.
-pub(crate) fn report(listen_addresses: &[IpAddr]) -> Value {
-    json!({
-        "host": {
-            "name": host_name(),
-            "os": std::env::consts::OS,
-            "arch": std::env::consts::ARCH,
-            "cpus": std::thread::available_parallelism().map_or(1, |count| count.get()),
-            "memory_bytes": memory_bytes(),
-            "addresses": addresses(listen_addresses),
-        },
-        "process": {
-            "pid": std::process::id(),
-            "executable": std::env::current_exe().ok().map(|path| path.display().to_string()),
-            "working_directory": std::env::current_dir().ok().map(|path| path.display().to_string()),
-            "user": user(),
-            "resident_memory_bytes": resident_memory_bytes(),
-        },
-        "build": {
-            "rustc": option_env!("MICRORTI_RUSTC_VERSION"),
-            "target": env!("MICRORTI_TARGET"),
-            "features": Vec::<&str>::new(),
-        },
-    })
+pub(crate) fn report(listen_addresses: &[IpAddr]) -> v1::Environment {
+    v1::Environment {
+        host: Some(v1::Host {
+            name: host_name(),
+            os: std::env::consts::OS.to_owned(),
+            arch: std::env::consts::ARCH.to_owned(),
+            cpus: std::thread::available_parallelism()
+                .map_or(1, |count| u32::try_from(count.get()).unwrap_or(u32::MAX)),
+            memory_bytes: memory_bytes(),
+            addresses: addresses(listen_addresses),
+        }),
+        process: Some(v1::Process {
+            pid: std::process::id(),
+            executable: std::env::current_exe().ok().map(|path| path.display().to_string()),
+            working_directory: std::env::current_dir().ok().map(|path| path.display().to_string()),
+            user: user(),
+            resident_memory_bytes: resident_memory_bytes(),
+        }),
+        build: Some(v1::Build {
+            rustc: option_env!("MICRORTI_RUSTC_VERSION").map(str::to_owned),
+            target: env!("MICRORTI_TARGET").to_owned(),
+            features: Vec::new(),
+        }),
+    }
 }
 
 /// The addresses of this host other hosts may reach it on: the specific addresses the listeners are bound
@@ -111,13 +112,15 @@ mod tests {
 
     #[test]
     fn the_report_has_every_field_and_no_environment_variable() {
-        let report = report(&[IpAddr::from([192, 0, 2, 7]), IpAddr::from([127, 0, 0, 1])]);
+        let report =
+            serde_json::to_value(report(&[IpAddr::from([192, 0, 2, 7]), IpAddr::from([127, 0, 0, 1])]))
+                .unwrap();
         assert_eq!(report["host"]["os"], std::env::consts::OS);
         assert!(report["host"]["cpus"].as_u64().unwrap() >= 1);
         assert!(!report["host"]["name"].as_str().unwrap().is_empty());
         let addresses = report["host"]["addresses"].as_array().unwrap();
-        assert!(addresses.contains(&json!("192.0.2.7")), "{addresses:?}");
-        assert!(!addresses.contains(&json!("127.0.0.1")), "{addresses:?}");
+        assert!(addresses.contains(&serde_json::json!("192.0.2.7")), "{addresses:?}");
+        assert!(!addresses.contains(&serde_json::json!("127.0.0.1")), "{addresses:?}");
         assert_eq!(report["process"]["pid"], std::process::id());
         assert!(report["build"]["target"].as_str().unwrap().contains(std::env::consts::ARCH));
         assert!(report.get("environment").is_none());

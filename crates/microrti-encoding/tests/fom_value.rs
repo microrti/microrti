@@ -125,16 +125,6 @@ fn json_that_is_no_value_is_rejected() {
         r#"{"$handle": 5}"#,
         r#"{"$enum": "TimeGranted"}"#,
         r#"{"$enum": {"value": "one"}}"#,
-        r#"{"$enum": {"value": "+3"}}"#,
-        r#"{"$enum": {"value": "3.0"}}"#,
-        r#"{"$integer": 5}"#,
-        r#"{"$integer": "+5"}"#,
-        r#"{"$integer": " 5"}"#,
-        r#"{"$integer": "1e3"}"#,
-        r#"{"$integer": ""}"#,
-        r#"{"$integer": "-"}"#,
-        r#"{"$integer": "170141183460469231731687303715884105728"}"#,
-        r#"{"$integer": "5", "more": 2}"#,
         r#"{"$variant": {"alternative": "A"}}"#,
         r#"{"a": 1, "$bytes": "00"}"#,
         "{\"a\": 1",
@@ -142,14 +132,6 @@ fn json_that_is_no_value_is_rejected() {
     ] {
         assert!(serde_json::from_str::<Value>(text).is_err(), "{text} must be rejected");
     }
-    // The exact form, which writes integers of more than 53 bits as decimal digits, reads back.
-    let exact: Value = serde_json::from_str(r#"{"$integer": "9223372036854775809"}"#).unwrap();
-    assert_eq!(exact, Value::from(9_223_372_036_854_775_809_u64));
-    let exact: Value = serde_json::from_str(r#"{"$integer": "-12"}"#).unwrap();
-    assert_eq!(exact, Value::from(-12));
-    let far: Value =
-        serde_json::from_str(r#"{"$enum": {"name": "Far", "value": "9007199254740993"}}"#).unwrap();
-    assert_eq!(far, Value::enumerator_with("Far", 9_007_199_254_740_993_i64));
     // Parts that may be absent can be left out when writing by hand.
     let named: Value = serde_json::from_str(r#"{"$enum": {"name": "A"}}"#).unwrap();
     assert_eq!(named, Value::enumerator("A"));

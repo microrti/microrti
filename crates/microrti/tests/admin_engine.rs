@@ -43,7 +43,7 @@ fn federations_and_their_fom() {
     let federation = api.get("/v1/federations/Lunch").data();
     assert_eq!(federation["hla_version"], "1516-2025");
     assert!(federation["modules"].as_u64().unwrap() >= 2, "the MIM and the Restaurant module");
-    assert_eq!(federation["extended_merge"], Value::Null);
+    assert_eq!(federation.get("extended_merge"), None, "undefined: absent");
     assert_eq!(federation["sync_points"], 1);
     assert!(federation["objects"].as_u64().unwrap() >= 1);
     assert!(federation["switches"]["auto_provide"].is_boolean());
@@ -95,13 +95,18 @@ fn time_sync_points_objects_and_federates() {
     let time = api.get("/v1/federations/Lunch/time").data();
     assert_eq!(time["total"], 2);
     let row = find(&time["items"], "name", "Waiter");
+    // Times are the message LogicalTime: an HLAinteger64Time is an integer of 64 bits, a string.
     assert_eq!(
-        (row["regulating"].as_bool(), row["logical_time"].as_str(), row["lookahead"].as_str()),
+        (
+            row["regulating"].as_bool(),
+            row["logical_time"]["integer"].as_str(),
+            row["lookahead"]["integer"].as_str()
+        ),
         (Some(true), Some("5"), Some("1"))
     );
-    assert_eq!(row["grants"], 1, "the server counts the grants");
+    assert_eq!(row["grants"], "1", "the server counts the grants");
     let row = find(&time["items"], "name", "Cook");
-    assert_eq!((row["constrained"].as_bool(), row["grants"].as_u64()), (Some(true), Some(0)));
+    assert_eq!((row["constrained"].as_bool(), row["grants"].as_str()), (Some(true), Some("0")));
 
     let points = api.get("/v1/federations/Lunch/sync-points").data();
     let ready = find(&points["items"], "label", "Ready");
@@ -115,13 +120,19 @@ fn time_sync_points_objects_and_federates() {
         (soda["name"].as_str(), soda["class"]["name"].as_str()),
         (Some("Soda1"), Some("HLAobjectRoot.Food.Drink.Soda"))
     );
-    assert_eq!(soda["registered_by"]["handle"], waiter);
+    assert_eq!(soda["registered_by"]["federate"]["handle"], waiter);
     let by_handle =
         api.get(&format!("/v1/federations/Lunch/objects?class={}", soda["class"]["handle"])).data();
     assert_eq!(by_handle["total"], 1);
     let mom = api.get("/v1/federations/Lunch/objects?registered_by=rti").data();
     assert!(mom["total"].as_u64().unwrap() >= 1, "the MOM instances");
-    assert!(mom["items"].as_array().unwrap().iter().all(|object| object["registered_by"] == "rti"));
+    assert!(
+        mom["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|object| object["registered_by"] == serde_json::json!({ "rti": true }))
+    );
     // Object handles are strings of decimal digits: those of the MOM, from 2^63 on, would not survive a
     // reader that holds numbers as doubles. The path takes the same digits.
     let mom_handle = mom["items"][0]["handle"].as_str().expect("a string").to_owned();
@@ -159,9 +170,9 @@ fn time_sync_points_objects_and_federates() {
     let detail = api.get(&format!("/v1/federations/Lunch/federates/{waiter}")).data();
     assert_eq!(detail["transport"], "tcp");
     assert!(detail["peer"].as_str().unwrap().starts_with("127.0.0.1:"));
-    assert!(detail["counters"]["objects_registered"].as_u64().unwrap() >= 1);
-    assert!(detail["counters"]["updates_sent"].as_u64().unwrap() >= 1);
-    assert_eq!(detail["time"]["grants"], 1);
+    assert!(admin::uint64(&detail["counters"]["objects_registered"]).unwrap() >= 1);
+    assert!(admin::uint64(&detail["counters"]["updates_sent"]).unwrap() >= 1);
+    assert_eq!(detail["time"]["grants"], "1");
     assert_eq!(find(&detail["sync_points"], "label", "Ready")["label"], "Ready");
     assert!(detail["switches"]["convey_region_designator_sets"].is_boolean());
     assert_eq!(api.get("/v1/federations/Lunch/federates/99").error(), "federate_not_found");
@@ -236,24 +247,32 @@ fn performance_and_exceptions_of_a_federate() {
     let performance = loop {
         lunch.waiter.rti.query_galt().unwrap();
         let performance = api.get(&format!("/v1/federations/Lunch/federates/{waiter}/performance")).data();
-        if performance["windows"]["10s"]["calls_per_second"].as_f64().unwrap() > 0.0 {
+        if performance["windows"][1]["calls_per_second"].as_f64().unwrap() > 0.0 {
             break performance;
         }
         assert!(std::time::Instant::now() < deadline, "no rate measured: {performance}");
         std::thread::sleep(std::time::Duration::from_millis(100));
     };
-    for window in ["1s", "10s", "60s"] {
-        let values = &performance["windows"][window];
+    // The windows of 1, 10 and 60 seconds, in that order.
+    let windows = performance["windows"].as_array().unwrap();
+    let lengths: Vec<_> = windows.iter().map(|window| window["seconds"].as_u64()).collect();
+    assert_eq!(lengths, [Some(1), Some(10), Some(60)]);
+    for values in windows {
+        let window = &values["seconds"];
         assert!(values["callbacks_per_second"].is_number(), "{window}: {values}");
-        assert!(values.get("queue_ms_avg").is_some() && values.get("callback_response_ms_max").is_some());
+        assert!(values["calls_per_second"].is_number(), "{window}: {values}");
+        // The averages and maxima are numbers when the window measured something, absent otherwise.
+        for optional in
+            ["queue_ms_avg", "queue_ms_max", "callback_response_ms_avg", "callback_response_ms_max"]
+        {
+            assert!(values.get(optional).is_none_or(Value::is_number), "{window}: {values}");
+        }
     }
-    assert!(performance["totals"]["calls"].as_u64().unwrap() >= 5);
-    assert_eq!(performance["totals"]["exceptions"], 0);
-    assert_eq!(
-        performance["status"],
-        serde_json::json!({ "connection": "ok", "performance": "ok", "reason": null })
-    );
-    assert!(performance["queue"]["callbacks_waiting"].is_u64());
+    assert!(admin::uint64(&performance["totals"]["calls"]).unwrap() >= 5);
+    assert_eq!(performance["totals"]["exceptions"], "0");
+    // No reason: absent.
+    assert_eq!(performance["status"], serde_json::json!({ "connection": "ok", "performance": "ok" }));
+    assert!(admin::uint64(&performance["queue"]["callbacks_waiting"]).is_some());
 
     // The cook updates an attribute it does not own, three times.
     let values = AttributeHandleValueMap::from([(lunch.flavor.clone(), Bytes::from_static(&[0, 0, 0, 102]))]);
@@ -271,11 +290,11 @@ fn performance_and_exceptions_of_a_federate() {
     assert!(last["hint"].as_str().unwrap().contains("owns"));
     assert!(last["time"].as_str().unwrap().ends_with('Z') && !last["message"].as_str().unwrap().is_empty());
     let performance = api.get(&format!("/v1/federations/Lunch/federates/{cook}/performance")).data();
-    assert_eq!(performance["totals"]["exceptions"], 3);
+    assert_eq!(performance["totals"]["exceptions"], "3");
     // One event for the three: the event log is not flooded.
     let events = api.get("/v1/events?kind=service_exception").data();
     assert_eq!(events["total"], 1, "{events}");
-    assert_eq!(events["items"][0]["details"]["count"], 1);
+    assert_eq!(events["items"][0]["details"]["service_exception"]["count"], "1");
     assert_eq!(events["items"][0]["federate"]["name"], "Cook");
     assert_eq!(api.get("/v1/federations/Lunch/federates/99/exceptions").error(), "federate_not_found");
     assert_eq!(api.get(&format!("/v1/federations/Lunch/federates/{waiter}/exceptions")).data()["total"], 0);

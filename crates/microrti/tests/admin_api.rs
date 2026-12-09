@@ -62,10 +62,11 @@ fn the_server_resource_tells_listeners_counts_totals_and_revision() {
         server["counts"],
         serde_json::json!({ "sessions": 1, "connected": 1, "federates": 1, "federations": 1 })
     );
-    assert_eq!(server["totals"]["sessions_opened"], 1);
+    // Integers of 64 bits are strings of decimal digits.
+    assert_eq!(server["totals"]["sessions_opened"], "1");
     // Connect, Create and Join at least.
-    assert!(server["totals"]["calls"].as_u64().unwrap() >= 3, "{server}");
-    let revision = |reply: &common::admin::Reply| reply.json()["revision"].as_u64().unwrap();
+    assert!(admin::uint64(&server["totals"]["calls"]).unwrap() >= 3, "{server}");
+    let revision = |reply: &common::admin::Reply| admin::uint64(&reply.json()["revision"]).unwrap();
     assert!(revision(&second) > revision(&first), "every engine call counts in the revision");
     federate.rti.resign_federation_execution(ResignAction::NoAction).unwrap();
     federate.disconnect();
@@ -98,20 +99,26 @@ fn settings_show_every_value_with_its_source_and_never_a_secret() {
     let rows = data["settings"].as_array().unwrap();
     let row =
         |key: &str| rows.iter().find(|row| row["key"] == key).unwrap_or_else(|| panic!("no {key}")).clone();
-    let expect = |key: &str, value: Value, source: &str| {
+    // `value` is a SettingValue, absent when the setting has none.
+    let expect = |key: &str, value: Option<Value>, source: &str| {
         let found = row(key);
-        assert_eq!((found["value"].clone(), found["source"].as_str().unwrap()), (value, source), "{key}");
+        assert_eq!(
+            (found.get("value").cloned(), found["source"].as_str().unwrap()),
+            (value, source),
+            "{key}"
+        );
     };
-    expect("name", "Restaurant RTI".into(), "rid");
-    expect("rti_timeout_purge", 90.0.into(), "rid");
-    expect("rti_timeout_heart", 45.0.into(), "command_line");
-    expect("max_message_size", 67_108_864.into(), "default");
-    expect("authorization.enabled", true.into(), "rid");
-    expect("authorization.password", "<redacted>".into(), "rid");
-    expect("admin.admin_token", "<redacted>".into(), "command_line");
-    expect("admin.reader_token", Value::Null, "default");
-    expect("admin.listen", "http://127.0.0.1:0".into(), "rid");
-    expect("listener", serde_json::json!(["tcp://127.0.0.1:0"]), "rid");
+    let value = |value: Value| Some(value);
+    expect("name", value(serde_json::json!({ "text": "Restaurant RTI" })), "rid");
+    expect("rti_timeout_purge", value(serde_json::json!({ "number": 90.0 })), "rid");
+    expect("rti_timeout_heart", value(serde_json::json!({ "number": 45.0 })), "command_line");
+    expect("max_message_size", value(serde_json::json!({ "integer": "67108864" })), "default");
+    expect("authorization.enabled", value(serde_json::json!({ "flag": true })), "rid");
+    expect("authorization.password", value(serde_json::json!({ "text": "<redacted>" })), "rid");
+    expect("admin.admin_token", value(serde_json::json!({ "text": "<redacted>" })), "command_line");
+    expect("admin.reader_token", None, "default");
+    expect("admin.listen", value(serde_json::json!({ "text": "http://127.0.0.1:0" })), "rid");
+    expect("listener", value(serde_json::json!({ "texts": { "items": ["tcp://127.0.0.1:0"] } })), "rid");
     let changeable: Vec<&Value> = rows.iter().filter(|row| row["runtime_changeable"] == true).collect();
     assert_eq!(changeable.len(), 1);
     assert_eq!(changeable[0]["key"], "log_level");
@@ -166,19 +173,21 @@ fn the_log_filter_is_changed_through_the_control_the_host_gives() {
     assert_eq!(api.get("/v1/server").data()["log_level"], "debug");
     let rows = api.get("/v1/server/settings").data()["settings"].clone();
     let log_level = rows.as_array().unwrap().iter().find(|row| row["key"] == "log_level").unwrap().clone();
-    assert_eq!((log_level["value"].as_str(), log_level["source"].as_str()), (Some("debug"), Some("api")));
+    assert_eq!(
+        (log_level["value"]["text"].as_str(), log_level["source"].as_str()),
+        (Some("debug"), Some("api"))
+    );
     let changed = admin::wait_for_event(&api, "kind=log_filter_changed", |_| true);
-    assert_eq!(changed["details"]["filter"], "debug");
+    assert_eq!(changed["details"]["log_filter_changed"]["filter"], "debug");
     let action = admin::wait_for_event(&api, "kind=admin_action", |_| true);
     assert_eq!(
         action["details"],
-        serde_json::json!({ "action": "set_log_filter", "target": "server", "role": "admin" })
+        serde_json::json!({
+            "admin_action": { "action": "set_log_filter", "target": "server", "role": "admin", "resigned": [] }
+        })
     );
-    // The server is no federation, federate or session.
-    assert_eq!(
-        [&action["federation"], &action["federate"], &action["session"]],
-        [&serde_json::Value::Null, &serde_json::Value::Null, &serde_json::Value::Null]
-    );
+    // The server is no federation, federate or session: none is written.
+    assert_eq!([action.get("federation"), action.get("federate"), action.get("session")], [None, None, None]);
 
     for (wrong, code) in [
         (r#"{"filter": "refuse"}"#, "invalid_parameter"),
@@ -215,8 +224,8 @@ fn a_shutdown_is_asked_of_the_host() {
     assert_eq!(reply.json()["data"], serde_json::json!({ "shutting_down": true }));
     assert_eq!(requests.recv_timeout(WAIT).unwrap(), Duration::from_millis(1500));
     let action = admin::wait_for_event(&api, "kind=admin_action", |_| true);
-    assert_eq!(action["details"]["action"], "shutdown");
-    assert_eq!(action["details"]["grace_seconds"], 1.5);
+    assert_eq!(action["details"]["admin_action"]["action"], "shutdown");
+    assert_eq!(action["details"]["admin_action"]["grace_seconds"], 1.5);
     // Without a body, no grace period.
     assert_eq!(api.send("POST", "/v1/server/shutdown", &[], None).status, 202);
     assert_eq!(requests.recv_timeout(WAIT).unwrap(), Duration::ZERO);

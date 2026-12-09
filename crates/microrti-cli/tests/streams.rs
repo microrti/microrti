@@ -13,12 +13,12 @@ use serde_json::json;
 
 const SODA: &str = r#"{"seq":1,"kind":"update","time":"2026-12-08T10:00:00Z","federate":2,"object":"101",
     "class":"Food.Drink.Soda","timestamp":null,"tag":"726f756e642033",
-    "values":{"Flavor":{"raw":"00000065","decoded":{"$enum":{"name":"Cola","value":101}},"error":null},
-              "NumberCups":{"raw":"00000003","decoded":3,"error":null}}}"#;
+    "values":{"Flavor":{"raw":"00000065","decoded":{"enumerator":{"name":"Cola","value":"101"}}},
+              "NumberCups":{"raw":"00000003","decoded":{"integer":"3"}}}}"#;
 const SERVED: &str = r#"{"seq":2,"kind":"interaction","time":"2026-12-08T10:00:01Z","class":"CustomerTransactions.FoodServed",
-    "federate":2,"parameters":{"TimelinessOk":{"raw":"01","decoded":true,"error":null},
-                               "Note":{"raw":"0a0b","decoded":null,"error":"not an HLAunicodeString"}},
-    "timestamp":"12","tag":""}"#;
+    "federate":2,"parameters":{"TimelinessOk":{"raw":"01","decoded":{"boolean":true}},
+                               "Note":{"raw":"0a0b","error":"not an HLAunicodeString"}},
+    "timestamp":{"integer":"12"},"tag":""}"#;
 const REGISTER: &str = r#"{"seq":3,"kind":"register","time":"t","object":"102","name":"HLAobjectInstance102","class":"Food.Drink.Water","federate":2}"#;
 const DELETE: &str = r#"{"seq":4,"kind":"delete","time":"t","object":"101","federate":2,"timestamp":null}"#;
 const DROPPED: &str = r#"{"seq":5,"kind":"dropped","count":7}"#;
@@ -273,8 +273,8 @@ fn a_stream_whose_output_nobody_reads_ends_without_a_panic() {
 fn time_and_perf_follow_by_polling() {
     let server = ApiServer::start();
     let options = Options::new(&server);
-    let row = r#"[{"handle":1,"name":"Waiter","regulating":true,"constrained":false,"logical_time":"10","lookahead":"1",
-        "galt":null,"lits":null,"state":"granted","request":null,"grants":7}]"#;
+    let row = r#"[{"handle":1,"name":"Waiter","regulating":true,"constrained":false,"logical_time":{"integer":"10"},"lookahead":{"integer":"1"},
+        "state":"granted","grants":"7"}]"#;
     server.on("GET", "/v1/federations/Restaurant/time", ok_list(row));
     let output = run(&options.args(&[
         "--json",
@@ -289,7 +289,8 @@ fn time_and_perf_follow_by_polling() {
     ]))
     .success();
     assert_eq!(output.json_lines().len(), 3);
-    assert_eq!(output.json_lines()[2]["items"][0]["logical_time"], "10");
+    // `--json` is the ProtoJSON of the API unchanged.
+    assert_eq!(output.json_lines()[2]["items"][0]["logical_time"], serde_json::json!({"integer": "10"}));
     assert_eq!(server.requests().len(), 3);
 
     let output = run(&options.args(&[
@@ -342,7 +343,7 @@ fn a_trace_to_this_command_puts_the_configuration_of_before_back() {
     server.on("PUT", path, ok(r#"{"enabled":true}"#));
     let call = r#"{"seq":1,"time":"10:00:00","federate":2,"direction":"call","service":"UpdateAttributeValues",
         "arguments":{"object":{"handle":"101","class":"Food.Drink.Soda"},
-                     "values":{"Flavor":{"raw":"00000065","decoded":{"$enum":{"name":"Cola","value":101}},"error":null}},
+                     "values":{"Flavor":{"raw":"00000065","decoded":{"enumerator":{"name":"Cola","value":"101"}}}},
                      "tag":"726f756e642033"},
         "result":null,"exception":{"kind":"AttributeNotOwned","message":"Flavor"},"duration_us":120}"#;
     let callback = r#"{"seq":2,"time":"10:00:01","federate":2,"direction":"callback","service":"TimeAdvanceGrant",

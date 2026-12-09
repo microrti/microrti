@@ -4,7 +4,7 @@
 //!
 //! Every handler reads in two steps: under the engine lock and the lock of the books, it copies the views
 //! it needs ([`EngineService::read`](crate::service::EngineService::read), on a blocking thread); after
-//! both locks are released, it builds and serializes the JSON.
+//! both locks are released, it builds the messages of the schema and serializes them.
 
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -14,19 +14,19 @@ use axum::extract::{FromRequestParts, RawPathParams, RawQuery, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, header};
 use axum::response::Response;
+use microrti_admin_proto::v1;
 use microrti_engine::Rti;
 use microrti_engine::handles::{FederateHandle, ObjectClassHandle, ObjectInstanceHandle};
-use microrti_engine::inspect::{
-    DeclarationScope, FederateIdentity, FederateView, ObjectSummary, Registrant, TimeRow,
-};
+use microrti_engine::inspect::{DeclarationScope, FederateIdentity, FederateView, ObjectSummary, Registrant};
 use microrti_fom::Fdd;
-use serde_json::{Map, Value, json};
+use serde::Serialize;
 
 use super::AdminState;
 use super::api::{
     self, ApiError, Page, Params, Stamp, cursor_after, cursor_after_name, envelope, page_of, parse_cursor,
     parse_name_cursor, rfc3339,
 };
+use super::convert::{self, count};
 use crate::service::{Books, SessionBook};
 
 /// The arguments of the path, decoded.
@@ -109,14 +109,14 @@ fn exists(rti: &Rti, federation: &str) -> bool {
     rti.federation_fdd(federation).is_some()
 }
 
-fn time(time: Option<SystemTime>) -> Value {
-    time.map_or(Value::Null, |time| Value::from(rfc3339(time)))
+fn time(time: Option<SystemTime>) -> Option<String> {
+    time.map(rfc3339)
 }
 
 /// The transport of a session, from the session layer.
-fn transport(state: &AdminState, book: Option<&SessionBook>) -> Value {
+fn transport(state: &AdminState, book: Option<&SessionBook>) -> Option<String> {
     book.and_then(|book| state.sessions.session_info(book.session))
-        .map_or(Value::Null, |info| Value::from(info.transport.scheme()))
+        .map(|info| info.transport.scheme().to_owned())
 }
 
 /// The record of a federate in a list.
@@ -125,36 +125,27 @@ fn federate_record(
     book: Option<&SessionBook>,
     regulating: bool,
     constrained: bool,
-) -> Value {
-    json!({
-        "handle": identity.handle,
-        "name": identity.name,
-        "type": identity.federate_type,
-        "host": identity.host,
-        "session": book.map(|book| book.public.to_string()),
-        "joined_at": time(book.and_then(|book| book.joined_at)),
-        "regulating": regulating,
-        "constrained": constrained,
-    })
-}
-
-/// A time row with the grants the server counted.
-fn time_row(row: &TimeRow, book: Option<&SessionBook>) -> Value {
-    let mut value = serde_json::to_value(row).unwrap_or(Value::Null);
-    if let Value::Object(map) = &mut value {
-        map.insert("grants".to_owned(), book.map_or(Value::Null, |book| Value::from(book.grants)));
+) -> v1::FederateSummary {
+    v1::FederateSummary {
+        handle: identity.handle.0,
+        name: identity.name.clone(),
+        r#type: identity.federate_type.clone(),
+        host: identity.host.clone(),
+        session: book.map(|book| book.public.to_string()),
+        joined_at: time(book.and_then(|book| book.joined_at)),
+        regulating,
+        constrained,
     }
-    value
 }
 
-fn list(stamp: Stamp, items: Vec<Value>, next_cursor: Option<String>, total: usize) -> Response {
+fn list<T: Serialize>(stamp: Stamp, items: Vec<T>, next_cursor: Option<String>, total: usize) -> Response {
     envelope(stamp, Page { items, next_cursor, total })
 }
 
 /// A list in its order (one row per federate, per module, per point...), paginated by position.
-fn all(stamp: Stamp, params: &Params, items: Vec<Value>) -> Result<Response, ApiError> {
+fn all<T: Serialize>(stamp: Stamp, params: &Params, items: Vec<T>) -> Result<Response, ApiError> {
     let (limit, after) = (params.limit()?, parse_cursor(params)?);
-    let numbered: Vec<(u64, Value)> =
+    let numbered: Vec<(u64, T)> =
         items.into_iter().enumerate().map(|(index, item)| (index as u64, item)).collect();
     let (page, next, total) =
         page_of(numbered, |(index, _)| *index, after, limit, |(index, _)| cursor_after(*index));
@@ -187,26 +178,22 @@ pub(crate) async fn federations(
     );
     let items = page
         .into_iter()
-        .map(|(summary, book)| {
-            json!({
-                "name": summary.name,
-                "time_representation": summary.time_representation,
-                "federates": summary.federates,
-                "created_at": time(book.as_ref().map(|book| book.created_at)),
-                "created_by": created_by(book.as_ref()),
-            })
+        .map(|(summary, book)| v1::FederationSummary {
+            name: summary.name,
+            time_representation: summary.time_representation,
+            federates: count(summary.federates),
+            created_at: time(book.as_ref().map(|book| book.created_at)),
+            created_by: created_by(book.as_ref()),
         })
-        .collect();
+        .collect::<Vec<_>>();
     Ok(list(stamp, items, next, total))
 }
 
-fn created_by(book: Option<&crate::service::FederationBook>) -> Value {
-    match book.and_then(|book| book.created_by) {
-        Some((session, host)) => {
-            json!({ "session": session.to_string(), "host": host.map(|ip| ip.to_string()) })
-        }
-        None => Value::Null,
-    }
+fn created_by(book: Option<&crate::service::FederationBook>) -> Option<v1::Creator> {
+    book.and_then(|book| book.created_by).map(|(session, host)| v1::Creator {
+        session: session.to_string(),
+        host: host.map(|ip| ip.to_string()),
+    })
 }
 
 pub(crate) async fn federation(
@@ -225,40 +212,48 @@ pub(crate) async fn federation(
     })
     .await?;
     let (view, book, sessions) = found.ok_or_else(|| federation_not_found(&name))?;
-    let federates: Vec<Value> = view
+    Ok(envelope(stamp, federation_message(&state, &view, book.as_ref(), &sessions)))
+}
+
+/// A federation execution as the API shows it: the view of the engine, what the server booked of its
+/// creation, and the session of each joined federate (in the order of `view.federates`).
+pub(crate) fn federation_message(
+    state: &AdminState,
+    view: &microrti_engine::inspect::FederationView,
+    book: Option<&crate::service::FederationBook>,
+    sessions: &[Option<SessionBook>],
+) -> v1::Federation {
+    let federates = view
         .federates
         .iter()
-        .zip(&sessions)
-        .map(|(identity, book)| {
-            json!({
-                "handle": identity.handle,
-                "name": identity.name,
-                "type": identity.federate_type,
-                "host": identity.host,
-                "session": book.as_ref().map(|book| book.public.to_string()),
-                "transport": transport(&state, book.as_ref()),
-            })
+        .zip(sessions)
+        .map(|(identity, book)| v1::FederationMember {
+            handle: identity.handle.0,
+            name: identity.name.clone(),
+            r#type: identity.federate_type.clone(),
+            host: identity.host.clone(),
+            session: book.as_ref().map(|book| book.public.to_string()),
+            transport: transport(state, book.as_ref()),
         })
         .collect();
-    let data = json!({
-        "name": view.name,
-        "time_representation": view.time_representation,
-        "hla_version": view.hla_version,
-        "created_at": time(book.as_ref().map(|book| book.created_at)),
-        "created_by": created_by(book.as_ref()),
-        "mim": view.mim,
-        "modules": view.modules.len(),
-        "extended_merge": Value::Null,
-        "switches": view.switches,
-        "automatic_resign_action": view.automatic_resign_action,
-        "federates": federates,
-        "save": view.save,
-        "restore": view.restore,
-        "sync_points": view.sync_points,
-        "objects": view.objects,
-        "regions": view.regions,
-    });
-    Ok(envelope(stamp, data))
+    v1::Federation {
+        name: view.name.clone(),
+        time_representation: view.time_representation.clone(),
+        hla_version: view.hla_version.clone(),
+        created_at: time(book.map(|book| book.created_at)),
+        created_by: created_by(book),
+        mim: view.mim.clone(),
+        modules: count(view.modules.len()),
+        extended_merge: None,
+        switches: Some(convert::federation_switches(&view.switches)),
+        automatic_resign_action: convert::resign_action(&view.automatic_resign_action),
+        federates,
+        save: Some(convert::save(&view.save)),
+        restore: Some(convert::restore(&view.restore)),
+        sync_points: count(view.sync_points),
+        objects: count(view.objects),
+        regions: count(view.regions),
+    }
 }
 
 /// True when the request asks for XML: `?format=xml` or `Accept: application/xml`.
@@ -306,82 +301,123 @@ pub(crate) async fn fom(
     Ok(envelope(stamp, tree.ok_or_else(|| federation_not_found(&name))?))
 }
 
-/// The merged FDD as JSON trees of classes. Built under the lock: it is a copy of names and numbers.
-fn fdd_tree(fdd: &Fdd) -> Value {
-    fn object_class(fdd: &Fdd, id: microrti_fom::ObjectClassId) -> Value {
-        let Some(class) = fdd.object_class(id) else { return Value::Null };
-        let attributes: Vec<Value> = class
+/// The merged FDD as trees of classes. Built under the lock: it is a copy of names and numbers.
+fn fdd_tree(fdd: &Fdd) -> v1::Fom {
+    fn object_class(fdd: &Fdd, id: microrti_fom::ObjectClassId) -> Option<v1::ObjectClass> {
+        let class = fdd.object_class(id)?;
+        let attributes = class
             .declared_attributes
             .iter()
             .filter_map(|attribute| fdd.attribute(*attribute))
-            .map(|attribute| {
-                json!({
-                    "handle": attribute.id.0,
-                    "name": attribute.name,
-                    "data_type": attribute.data_type,
-                    "order": format!("{:?}", attribute.order),
-                    "transportation": fdd.transportation_name(attribute.transportation),
-                    "update_type": attribute.update_type.map(|update| format!("{update:?}")),
-                    "update_condition": attribute.update_condition,
-                })
+            .map(|attribute| v1::AttributeDefinition {
+                handle: attribute.id.0,
+                name: attribute.name.clone(),
+                data_type: attribute.data_type.clone(),
+                order: format!("{:?}", attribute.order),
+                transportation: fdd
+                    .transportation_name(attribute.transportation)
+                    .unwrap_or_default()
+                    .to_owned(),
+                update_type: attribute.update_type.map(|update| format!("{update:?}")),
+                update_condition: attribute.update_condition.clone(),
             })
             .collect();
-        let children: Vec<Value> = class.children.iter().map(|child| object_class(fdd, *child)).collect();
-        json!({
-            "handle": class.id.0,
-            "name": class.name,
-            "qualified_name": class.qualified_name,
-            "attributes": attributes,
-            "children": children,
+        Some(v1::ObjectClass {
+            handle: class.id.0,
+            name: class.name.clone(),
+            qualified_name: class.qualified_name.clone(),
+            attributes,
+            children: class.children.iter().filter_map(|child| object_class(fdd, *child)).collect(),
         })
     }
-    fn interaction_class(fdd: &Fdd, id: microrti_fom::InteractionClassId) -> Value {
-        let Some(class) = fdd.interaction_class(id) else { return Value::Null };
-        let parameters: Vec<Value> = class
+    fn interaction_class(fdd: &Fdd, id: microrti_fom::InteractionClassId) -> Option<v1::InteractionClass> {
+        let class = fdd.interaction_class(id)?;
+        let parameters = class
             .declared_parameters
             .iter()
             .filter_map(|parameter| fdd.parameter(*parameter))
-            .map(|parameter| json!({ "handle": parameter.id.0, "name": parameter.name, "data_type": parameter.data_type }))
+            .map(|parameter| v1::ParameterDefinition {
+                handle: parameter.id.0,
+                name: parameter.name.clone(),
+                data_type: parameter.data_type.clone(),
+            })
             .collect();
-        let children: Vec<Value> =
-            class.children.iter().map(|child| interaction_class(fdd, *child)).collect();
-        json!({
-            "handle": class.id.0,
-            "name": class.name,
-            "qualified_name": class.qualified_name,
-            "parameters": parameters,
-            "order": format!("{:?}", class.order),
-            "transportation": fdd.transportation_name(class.transportation),
-            "children": children,
+        Some(v1::InteractionClass {
+            handle: class.id.0,
+            name: class.name.clone(),
+            qualified_name: class.qualified_name.clone(),
+            parameters,
+            order: format!("{:?}", class.order),
+            transportation: fdd.transportation_name(class.transportation).unwrap_or_default().to_owned(),
+            children: class.children.iter().filter_map(|child| interaction_class(fdd, *child)).collect(),
         })
     }
-    let dimensions: Vec<Value> = fdd
-        .dimensions()
-        .iter()
-        .map(|dimension| json!({ "handle": dimension.id.0, "name": dimension.name, "upper_bound": dimension.upper_bound }))
-        .collect();
-    let transportation_types: Vec<Value> = fdd
-        .transportations()
-        .iter()
-        .map(|transportation| json!({ "name": transportation.name, "reliable": transportation.reliable }))
-        .collect();
-    let update_rates: Vec<Value> =
-        fdd.update_rates().iter().map(|rate| json!({ "name": rate.name, "rate": rate.rate })).collect();
-    let data_types: Vec<Value> = fdd
-        .data_types()
-        .iter()
-        .map(|data_type| json!({ "name": data_type.name(), "kind": format!("{:?}", data_type.kind()) }))
-        .collect();
-    json!({
-        "object_classes": object_class(fdd, fdd.object_root()),
-        "interaction_classes": interaction_class(fdd, fdd.interaction_root()),
-        "dimensions": dimensions,
-        "transportation_types": transportation_types,
-        "update_rates": update_rates,
-        "switches": serde_json::to_value(fdd.switches()).unwrap_or(Value::Null),
-        "data_types": data_types,
-        "modules": fdd.modules().len(),
-    })
+    let switches = fdd.switches();
+    v1::Fom {
+        object_classes: object_class(fdd, fdd.object_root()),
+        interaction_classes: interaction_class(fdd, fdd.interaction_root()),
+        dimensions: fdd
+            .dimensions()
+            .iter()
+            .map(|dimension| v1::Dimension {
+                handle: dimension.id.0,
+                name: dimension.name.clone(),
+                upper_bound: dimension.upper_bound,
+            })
+            .collect(),
+        transportation_types: fdd
+            .transportations()
+            .iter()
+            .map(|transportation| v1::TransportationType {
+                name: transportation.name.clone(),
+                reliable: transportation.reliable,
+            })
+            .collect(),
+        update_rates: fdd
+            .update_rates()
+            .iter()
+            .map(|rate| v1::UpdateRate { name: rate.name.clone(), rate: rate.rate })
+            .collect(),
+        switches: Some(v1::FomSwitches {
+            auto_provide: switches.auto_provide,
+            convey_region_designator_sets: switches.convey_region_designator_sets,
+            attribute_scope_advisory: switches.attribute_scope_advisory,
+            attribute_relevance_advisory: switches.attribute_relevance_advisory,
+            object_class_relevance_advisory: switches.object_class_relevance_advisory,
+            interaction_relevance_advisory: switches.interaction_relevance_advisory,
+            service_reporting: switches.service_reporting,
+            exception_reporting: switches.exception_reporting,
+            delay_subscription_evaluation: switches.delay_subscription_evaluation,
+            non_regulated_grant: switches.non_regulated_grant,
+            automatic_resign_action: resign_action_of(switches.automatic_resign_action),
+            allow_relaxed_ddm: switches.allow_relaxed_ddm,
+            advisories_use_known_class: switches.advisories_use_known_class,
+            send_service_reports_to_file: switches.send_service_reports_to_file,
+        }),
+        data_types: fdd
+            .data_types()
+            .iter()
+            .map(|data_type| v1::DataTypeSummary {
+                name: data_type.name().to_owned(),
+                kind: format!("{:?}", data_type.kind()),
+            })
+            .collect(),
+        modules: count(fdd.modules().len()),
+    }
+}
+
+/// The Automatic Resign Directive of the FDD as a value of the schema.
+fn resign_action_of(action: microrti_fom::ResignAction) -> i32 {
+    use microrti_fom::ResignAction as Fom;
+    match action {
+        Fom::UnconditionallyDivestAttributes => v1::ResignAction::UnconditionallyDivestAttributes,
+        Fom::DeleteObjects => v1::ResignAction::DeleteObjects,
+        Fom::CancelPendingOwnershipAcquisitions => v1::ResignAction::CancelPendingOwnershipAcquisitions,
+        Fom::DeleteObjectsThenDivest => v1::ResignAction::DeleteObjectsThenDivest,
+        Fom::CancelThenDeleteThenDivest => v1::ResignAction::CancelThenDeleteThenDivest,
+        Fom::NoAction => v1::ResignAction::NoAction,
+    }
+    .into()
 }
 
 pub(crate) async fn modules(
@@ -395,8 +431,7 @@ pub(crate) async fn modules(
     let lookup = name.clone();
     let (view, stamp) = read(&state, move |rti, _| rti.inspect_federation(&lookup)).await?;
     let view = view.ok_or_else(|| federation_not_found(&name))?;
-    let items =
-        view.modules.iter().map(|module| serde_json::to_value(module).unwrap_or(Value::Null)).collect();
+    let items: Vec<v1::Module> = view.modules.iter().map(convert::module).collect();
     all(stamp, &params, items)
 }
 
@@ -449,7 +484,11 @@ pub(crate) async fn time_rows(
     })
     .await?;
     let rows = rows.ok_or_else(|| federation_not_found(&name))?;
-    all(stamp, &params, rows.iter().map(|(row, book)| time_row(row, book.as_ref())).collect())
+    let rows: Vec<v1::TimeRow> = rows
+        .iter()
+        .map(|(row, book)| convert::time_row(row, book.as_ref().map(|book| book.grants)))
+        .collect();
+    all(stamp, &params, rows)
 }
 
 pub(crate) async fn sync_points(
@@ -463,11 +502,8 @@ pub(crate) async fn sync_points(
     let lookup = name.clone();
     let (points, stamp) = read(&state, move |rti, _| rti.inspect_sync_points(&lookup)).await?;
     let points = points.ok_or_else(|| federation_not_found(&name))?;
-    all(
-        stamp,
-        &params,
-        points.iter().map(|point| serde_json::to_value(point).unwrap_or(Value::Null)).collect(),
-    )
+    let points: Vec<v1::SyncPoint> = points.iter().map(convert::sync_point).collect();
+    all(stamp, &params, points)
 }
 
 /// The class a filter names: a handle, or a qualified name with or without `HLAobjectRoot.`.
@@ -532,12 +568,8 @@ pub(crate) async fn objects(
     };
     let (page, next, total) =
         page_of(objects, |object| object.handle.0, after, limit, |object| cursor_after(object.handle.0));
-    Ok(list(
-        stamp,
-        page.iter().map(|object| serde_json::to_value(object).unwrap_or(Value::Null)).collect(),
-        next,
-        total,
-    ))
+    let items: Vec<v1::ObjectSummary> = page.iter().map(convert::object_summary).collect();
+    Ok(list(stamp, items, next, total))
 }
 
 pub(crate) async fn object(
@@ -562,18 +594,8 @@ pub(crate) async fn object(
         }
         (true, Some(view)) => view,
     };
-    let mut data = serde_json::to_value(&view).unwrap_or(Value::Null);
-    let last_values = state.last_values(&name, handle.0);
-    if let Some(attributes) = data.get_mut("attributes").and_then(Value::as_array_mut) {
-        for attribute in attributes.iter_mut() {
-            let id = attribute["handle"].as_u64().unwrap_or(u64::MAX);
-            let last = last_values.get(&id).cloned().unwrap_or(Value::Null);
-            if let Value::Object(map) = attribute {
-                map.insert("last_value".to_owned(), last);
-            }
-        }
-    }
-    Ok(envelope(stamp, data))
+    let mut last_values = state.last_values(&name, handle.0);
+    Ok(envelope(stamp, convert::object_detail(&view, |attribute| last_values.remove(&attribute))))
 }
 
 pub(crate) async fn lost_federates(
@@ -596,15 +618,13 @@ pub(crate) async fn lost_federates(
             book.lost
                 .iter()
                 .rev()
-                .map(|lost| {
-                    json!({
-                        "handle": lost.handle,
-                        "name": lost.name,
-                        "type": lost.federate_type,
-                        "host": lost.host.map(|ip| ip.to_string()),
-                        "lost_at": rfc3339(lost.lost_at),
-                        "cause": lost.cause,
-                    })
+                .map(|lost| v1::LostFederate {
+                    handle: lost.handle,
+                    name: lost.name.clone(),
+                    r#type: lost.federate_type.clone(),
+                    host: lost.host.map(|ip| ip.to_string()),
+                    lost_at: rfc3339(lost.lost_at),
+                    cause: lost.cause.clone(),
                 })
                 .collect()
         })
@@ -643,7 +663,7 @@ pub(crate) async fn federates(
         limit,
         |(summary, _)| cursor_after(u64::from(summary.identity.handle.0)),
     );
-    let items = page
+    let items: Vec<v1::FederateSummary> = page
         .iter()
         .map(|(summary, book)| {
             federate_record(&summary.identity, book.as_ref(), summary.regulating, summary.constrained)
@@ -653,33 +673,34 @@ pub(crate) async fn federates(
 }
 
 /// The detail of a federate (also in the dump).
-pub(crate) fn federate_detail(state: &AdminState, view: &FederateView, book: Option<&SessionBook>) -> Value {
-    let mut record = federate_record(&view.identity, book, view.time.regulating, view.time.constrained);
-    if let Value::Object(map) = &mut record {
-        let detail: Map<String, Value> = [
-            (
-                "peer",
-                book.and_then(|book| book.peer).map_or(Value::Null, |peer| Value::from(peer.to_string())),
-            ),
-            ("transport", transport(state, book)),
-            ("modules", Value::from(view.modules.clone())),
-            ("counters", serde_json::to_value(view.counters).unwrap_or(Value::Null)),
-            ("time", time_row(&view.time, book)),
-            ("switches", serde_json::to_value(&view.switches).unwrap_or(Value::Null)),
-            ("federate_state", serde_json::to_value(view.federate_state).unwrap_or(Value::Null)),
-            ("save_state", Value::from(view.save_state.clone())),
-            ("restore_state", Value::from(view.restore_state.clone())),
-            ("sync_points", serde_json::to_value(&view.sync_points).unwrap_or(Value::Null)),
-        ]
-        .into_iter()
-        .map(|(key, value)| (key.to_owned(), value))
-        .collect();
-        map.extend(detail);
+pub(crate) fn federate_detail(
+    state: &AdminState,
+    view: &FederateView,
+    book: Option<&SessionBook>,
+) -> v1::FederateDetail {
+    let identity = &view.identity;
+    v1::FederateDetail {
+        handle: identity.handle.0,
+        name: identity.name.clone(),
+        r#type: identity.federate_type.clone(),
+        host: identity.host.clone(),
+        session: book.map(|book| book.public.to_string()),
+        joined_at: time(book.and_then(|book| book.joined_at)),
+        regulating: view.time.regulating,
+        constrained: view.time.constrained,
+        peer: book.and_then(|book| book.peer).map(|peer| peer.to_string()),
+        transport: transport(state, book),
+        modules: view.modules.clone(),
+        counters: Some(convert::federate_counters(&view.counters)),
+        time: Some(convert::time_row(&view.time, book.map(|book| book.grants))),
+        switches: Some(convert::federate_switches(&view.switches)),
+        federate_state: convert::federate_state(view.federate_state),
+        save_state: convert::save_status(&view.save_state),
+        restore_state: convert::restore_status(&view.restore_state),
+        sync_points: view.sync_points.iter().map(convert::federate_sync_point).collect(),
     }
-    record
 }
 
-/// Reads one federate view; the error tells which of the federation and the federate is unknown.
 async fn one_federate<T: Send + 'static>(
     state: &Arc<AdminState>,
     args: &Args,
@@ -725,7 +746,7 @@ pub(crate) async fn declarations(
     let (view, _, stamp) =
         one_federate(&state, &args, move |rti, name, handle| rti.inspect_declarations(name, handle, scope))
             .await?;
-    Ok(envelope(stamp, view))
+    Ok(envelope(stamp, convert::declarations(&view)))
 }
 
 pub(crate) async fn ddm(
@@ -736,7 +757,7 @@ pub(crate) async fn ddm(
     Params::parse(query.as_deref())?.allow(&[])?;
     let (view, _, stamp) =
         one_federate(&state, &args, |rti, name, handle| rti.inspect_ddm(name, handle)).await?;
-    Ok(envelope(stamp, view))
+    Ok(envelope(stamp, convert::ddm(&view)))
 }
 
 pub(crate) async fn known_objects(
@@ -751,12 +772,8 @@ pub(crate) async fn known_objects(
         one_federate(&state, &args, |rti, name, handle| rti.inspect_known_objects(name, handle)).await?;
     let (page, next, total) =
         page_of(objects, |object| object.handle.0, after, limit, |object| cursor_after(object.handle.0));
-    Ok(list(
-        stamp,
-        page.iter().map(|object| serde_json::to_value(object).unwrap_or(Value::Null)).collect(),
-        next,
-        total,
-    ))
+    let items: Vec<v1::KnownObject> = page.iter().map(convert::known_object).collect();
+    Ok(list(stamp, items, next, total))
 }
 
 /// Reads what the books and the engine tell of one federate: whether the federation and the federate exist,
@@ -797,19 +814,19 @@ pub(crate) async fn performance(
     let (book, _, exceptions, stamp) = federate_books(&state, &args).await?;
     let info = state.sessions.session_info(book.session);
     let queue_mean = state.performance.queue_mean_10s(book.session);
-    let data = json!({
-        "windows": state.performance.windows(book.session),
-        "queue": {
-            "callbacks_waiting": info.as_ref().map(|info| info.queue.callbacks_waiting),
-            "callbacks_awaiting_response": info.as_ref().map(|info| info.queue.callbacks_awaiting_response),
-        },
-        "totals": {
-            "calls": info.as_ref().map(|info| info.counters.calls),
-            "callbacks": info.as_ref().map(|info| info.counters.callbacks),
-            "exceptions": exceptions,
-        },
-        "status": super::performance::status(info.as_ref(), queue_mean),
-    });
+    let data = v1::Performance {
+        windows: state.performance.windows(book.session),
+        queue: Some(v1::PerformanceQueue {
+            callbacks_waiting: info.as_ref().map(|info| info.queue.callbacks_waiting),
+            callbacks_awaiting_response: info.as_ref().map(|info| info.queue.callbacks_awaiting_response),
+        }),
+        totals: Some(v1::PerformanceTotals {
+            calls: info.as_ref().map(|info| info.counters.calls),
+            callbacks: info.as_ref().map(|info| info.counters.callbacks),
+            exceptions,
+        }),
+        status: Some(super::performance::status(info.as_ref(), queue_mean)),
+    };
     Ok(envelope(stamp, data))
 }
 
@@ -823,15 +840,13 @@ pub(crate) async fn exceptions(
     let (_, records, _, stamp) = federate_books(&state, &args).await?;
     let items = records
         .iter()
-        .map(|record| {
-            json!({
-                "time": rfc3339(record.time),
-                "service": record.service,
-                "exception": record.exception,
-                "message": record.message,
-                "hint": super::exception_hint(&record.exception),
-            })
+        .map(|record| v1::RaisedException {
+            time: rfc3339(record.time),
+            service: record.service.clone(),
+            exception: record.exception.clone(),
+            message: record.message.clone(),
+            hint: super::exception_hint(&record.exception).map(str::to_owned),
         })
-        .collect();
+        .collect::<Vec<_>>();
     all(stamp, &params, items)
 }

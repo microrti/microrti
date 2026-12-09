@@ -13,10 +13,7 @@ use serde::{Deserialize, Serialize};
 pub struct Enumerator {
     /// Name of the enumerator; `None` for a number that is no enumerator of the data type.
     pub name: Option<String>,
-    /// Numeric value; `None` stands for the (first) value the FOM gives the name. Human-readable
-    /// formats read it from a number or from a string of decimal digits, the form
-    /// [`Exact`](super::Exact) writes for representations wider than 53 bits.
-    #[serde(default, deserialize_with = "super::serde_impl::enumerator_number")]
+    /// Numeric value; `None` stands for the (first) value the FOM gives the name.
     pub value: Option<i128>,
 }
 

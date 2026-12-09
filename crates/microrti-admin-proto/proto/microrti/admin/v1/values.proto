@@ -1,0 +1,128 @@
+// The MicroRTI administration API, version 1: values that many resources share. Clause numbers refer to
+// IEEE Std 1516.1-2025 and 1516.2-2025.
+//
+// The API writes every message as ProtoJSON, the JSON mapping of protobuf, with two options of the writer
+// that every reader accepts: the field names of this schema (`logical_time`, not `logicalTime`), and every
+// field without presence written even when it holds its default (`0`, `false`, `""`, `[]`). A field with
+// presence (a message, an `optional` scalar, a member of a `oneof`) is absent when it has no value.
+// Integers of 64 bits are JSON strings of decimal digits, so that a reader that holds numbers as doubles
+// (JavaScript) reads them exactly; integers of 32 bits are numbers. Enumerations are written by the names
+// of their values, which this schema gives in lower case. Octets are lowercase hexadecimal strings.
+
+syntax = "proto3";
+
+package microrti.admin.v1;
+
+// A handle with its name: a class, an attribute, a parameter, a dimension (handles of 32 bits).
+message Named {
+  uint32 handle = 1;
+  // The name the FDD gives, empty when the FDD has none for this handle. Classes are qualified from the
+  // root (`HLAobjectRoot.Food.Drink.Soda`).
+  string name = 2;
+}
+
+// A joined federate: its handle and its name.
+message FederateRef {
+  uint32 handle = 1;
+  string name = 2;
+}
+
+// A floating-point number that is not finite: ProtoJSON cannot carry these in a `double` field.
+enum NonFinite {
+  non_finite_unspecified = 0;
+  nan = 1;
+  infinity = 2;
+  negative_infinity = 3;
+}
+
+// A logical time or a time interval, in the representation of its federation execution (4.5).
+message LogicalTime {
+  oneof value {
+    // `HLAinteger64Time` or `HLAinteger64Interval`.
+    int64 integer = 1;
+    // `HLAfloat64Time` or `HLAfloat64Interval`, when it is finite.
+    double float = 2;
+    // `HLAfloat64Time` or `HLAfloat64Interval` that is not finite.
+    NonFinite float_non_finite = 3;
+  }
+}
+
+// The octets of an attribute or a parameter, with the value the FOM data type gives them.
+message Value {
+  // The octets, in lowercase hexadecimal.
+  string raw = 1;
+  // The value, decoded by the data type the FOM gives the attribute or the parameter; absent when it
+  // could not be decoded.
+  HlaValue decoded = 2;
+  // Why the value is not decoded; absent when it is.
+  optional string error = 3;
+}
+
+// A value of a FOM data type (IEEE 1516.2-2025, 4.14), as the FOM codec of `microrti-encoding` decodes it.
+message HlaValue {
+  oneof kind {
+    // `HLAboolean`.
+    bool boolean = 1;
+    // An integer of a basic representation of at most 64 bits, from -2^63 to 2^63 - 1.
+    int64 integer = 2;
+    // An unsigned integer above 2^63 - 1 (`HLAunsignedInteger64BE`...).
+    uint64 unsigned_integer = 3;
+    // A finite floating-point number of 32 or 64 bits.
+    double float = 4;
+    // A floating-point number that is not finite.
+    NonFinite float_non_finite = 5;
+    // One uninterpreted octet (`HLAoctet`, `HLAbyte`), 0 to 255.
+    uint32 octet = 6;
+    // One character (`HLAASCIIchar`, `HLAunicodeChar`).
+    string character = 7;
+    // An array of characters (`HLAASCIIstring`, `HLAunicodeString`...).
+    string text = 8;
+    // An array of octets (`HLAopaqueData`, `HLAlogicalTime`...), in lowercase hexadecimal.
+    string bytes = 9;
+    // An enumerator of an enumerated data type.
+    Enumerator enumerator = 10;
+    // An array of any other element data type.
+    HlaArray array = 11;
+    // A fixed record, its fields in the order of the data type.
+    HlaRecord record = 12;
+    // A variant record.
+    HlaVariant variant = 13;
+    // The encoded form of a handle (`HLAfederateHandle`...), in lowercase hexadecimal.
+    string handle = 14;
+    // The octets of a value whose data type cannot be resolved, in lowercase hexadecimal.
+    string raw = 15;
+  }
+}
+
+// An enumerator: its name and its number, either of which may be missing.
+message Enumerator {
+  // Absent for a number that is no enumerator of the data type.
+  optional string name = 1;
+  oneof number {
+    // The number, from -2^63 to 2^63 - 1.
+    int64 value = 2;
+    // The number, above 2^63 - 1.
+    uint64 unsigned_value = 3;
+  }
+}
+
+message HlaArray {
+  repeated HlaValue items = 1;
+}
+
+message HlaRecord {
+  repeated HlaField fields = 1;
+}
+
+message HlaField {
+  string name = 1;
+  HlaValue value = 2;
+}
+
+message HlaVariant {
+  Enumerator discriminant = 1;
+  // The name of the alternative the discriminant selects, when the FOM names one.
+  optional string alternative = 2;
+  // The value of the alternative; absent when the discriminant carries no data.
+  HlaValue value = 3;
+}

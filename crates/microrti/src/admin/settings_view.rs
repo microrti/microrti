@@ -2,7 +2,8 @@
 //! (the password, the tokens) are `"<redacted>"` when set; the only setting that can change at run time is
 //! `log_level`.
 
-use serde_json::{Value, json};
+use microrti_admin_proto::v1;
+use serde_json::Value;
 
 use crate::settings::{FomUrls, ServerSettings, TlsSettings};
 
@@ -11,7 +12,7 @@ pub(crate) const REDACTED: &str = "<redacted>";
 
 /// The rows, in a fixed order. `filter` is the log filter in force; `changed` tells that the API changed
 /// it, which is then its source (`api`).
-pub(crate) fn rows(settings: &ServerSettings, filter: &str, changed: bool) -> Vec<Value> {
+pub(crate) fn rows(settings: &ServerSettings, filter: &str, changed: bool) -> Vec<v1::Setting> {
     let provenance = &settings.provenance;
     let path = |path: &std::path::Path| Value::from(path.display().to_string());
     let optional_path = |path: Option<&std::path::Path>| path.map_or(Value::Null, path_value);
@@ -76,9 +77,43 @@ pub(crate) fn rows(settings: &ServerSettings, filter: &str, changed: bool) -> Ve
         .map(|(key, value)| {
             let runtime_changeable = key == "log_level";
             let source = if runtime_changeable && changed { "api" } else { provenance.source(key).as_str() };
-            json!({ "key": key, "value": value, "source": source, "runtime_changeable": runtime_changeable })
+            v1::Setting {
+                key: key.to_owned(),
+                value: setting_value(value),
+                source: v1::SettingSource::from_str_name(source).map_or(0, Into::into),
+                runtime_changeable,
+            }
         })
         .collect()
+}
+
+/// A value of the table as the schema writes it; `None` for a setting without value.
+fn setting_value(value: Value) -> Option<v1::SettingValue> {
+    use v1::setting_value::Value as Kind;
+    let kind = match value {
+        Value::Null => return None,
+        Value::Bool(flag) => Kind::Flag(flag),
+        Value::Number(number) => match number.as_u64() {
+            Some(integer) => Kind::Integer(integer),
+            None => Kind::Number(number.as_f64().unwrap_or_default()),
+        },
+        Value::String(text) => Kind::Text(text),
+        Value::Array(items) => Kind::Texts(v1::TextList {
+            items: items
+                .into_iter()
+                .map(|item| item.as_str().map(str::to_owned).unwrap_or_else(|| item.to_string()))
+                .collect(),
+        }),
+        Value::Object(entries) => Kind::Map(v1::TextMap {
+            entries: entries
+                .into_iter()
+                .map(|(key, value)| {
+                    (key, value.as_str().map(str::to_owned).unwrap_or_else(|| value.to_string()))
+                })
+                .collect(),
+        }),
+    };
+    Some(v1::SettingValue { value: Some(kind) })
 }
 
 fn path_value(path: &std::path::Path) -> Value {
@@ -88,7 +123,7 @@ fn path_value(path: &std::path::Path) -> Value {
 /// The keys of the rows, for the tests that compare them with the RID.
 #[cfg(test)]
 pub(crate) fn keys(settings: &ServerSettings) -> Vec<String> {
-    rows(settings, "info", false).iter().filter_map(|row| row["key"].as_str().map(str::to_owned)).collect()
+    rows(settings, "info", false).into_iter().map(|row| row.key).collect()
 }
 
 #[cfg(test)]
@@ -106,17 +141,27 @@ mod tests {
         .unwrap();
         settings.admin.listen = Some(AdminListen::loopback());
         settings.admin.admin_token = Some(AdminToken::new("token-value").unwrap());
-        let rows = rows(&settings, "debug", true);
+        let rows = serde_json::to_value(rows(&settings, "debug", true)).unwrap();
+        let rows = rows.as_array().unwrap();
         let text = serde_json::to_string(&rows).unwrap();
         assert!(!text.contains("pass-word") && !text.contains("token-value"), "{text}");
         let row = |key: &str| rows.iter().find(|row| row["key"] == key).cloned().unwrap();
-        assert_eq!(row("authorization.password")["value"], REDACTED);
-        assert_eq!(row("admin.admin_token")["value"], REDACTED);
-        assert_eq!(row("admin.reader_token")["value"], Value::Null);
-        assert_eq!(row("save_directory")["value"], "/srv/saves");
+        // ProtoJSON of the message `Setting`: the value is a `SettingValue`, absent when there is none.
+        assert_eq!(row("authorization.password")["value"], serde_json::json!({"text": REDACTED}));
+        assert_eq!(row("admin.admin_token")["value"]["text"], REDACTED);
+        assert_eq!(row("admin.reader_token").get("value"), None);
+        assert_eq!(row("save_directory")["value"]["text"], "/srv/saves");
         assert_eq!(row("save_directory")["source"], "rid");
         assert_eq!(row("rti_timeout_heart")["source"], "default");
-        assert_eq!(row("log_level")["value"], "debug");
+        assert_eq!(row("rti_timeout_heart")["value"], serde_json::json!({"number": 180.0}));
+        assert_eq!(row("max_message_size")["value"]["integer"], (64 * 1024 * 1024).to_string());
+        assert_eq!(row("tls_self_signed")["value"], serde_json::json!({"flag": false}));
+        assert_eq!(row("admin.allowed_origins")["value"], serde_json::json!({"texts": {"items": []}}));
+        assert_eq!(
+            row("authorization.federation_passwords")["value"],
+            serde_json::json!({"map": {"entries": {}}})
+        );
+        assert_eq!(row("log_level")["value"]["text"], "debug");
         assert_eq!(row("log_level")["source"], "api");
         let changeable: Vec<&Value> = rows.iter().filter(|row| row["runtime_changeable"] == true).collect();
         assert_eq!(changeable.len(), 1);

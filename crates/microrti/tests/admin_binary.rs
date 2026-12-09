@@ -81,6 +81,16 @@ impl Process {
     }
 }
 
+/// A test that fails before it stops its process does not leave it running.
+impl Drop for Process {
+    fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(None)) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
 #[test]
 fn the_binary_changes_its_log_filter_and_stops_when_asked() {
     let secret = "admin-e2e-environment-value-4711";
@@ -98,7 +108,7 @@ fn the_binary_changes_its_log_filter_and_stops_when_asked() {
         rows.as_array().unwrap().iter().find(|row| row["key"] == key).unwrap().clone()
     };
     let level = row("log_level");
-    assert_eq!((level["value"].as_str(), level["source"].as_str()), (Some("info"), Some("default")));
+    assert_eq!((level["value"]["text"].as_str(), level["source"].as_str()), (Some("info"), Some("default")));
 
     // A failed service is logged at debug only: not yet.
     let federate = Federate::connect(&process.tcp);
@@ -113,7 +123,7 @@ fn the_binary_changes_its_log_filter_and_stops_when_asked() {
     assert_eq!(process.log_lines("service raised an exception"), 1, "only the call made after the change");
     assert_eq!(api.get("/v1/server").data()["log_level"], "debug");
     let level = row("log_level");
-    assert_eq!((level["value"].as_str(), level["source"].as_str()), (Some("debug"), Some("api")));
+    assert_eq!((level["value"]["text"].as_str(), level["source"].as_str()), (Some("debug"), Some("api")));
     let wrong = api.send("PUT", "/v1/server/log", &[], Some(r#"{"filter": "microrti=loud"}"#));
     assert_eq!((wrong.status, wrong.error()), (400, "invalid_parameter".to_owned()));
     assert_eq!(api.get("/v1/server").data()["log_level"], "debug", "a refused filter changes nothing");
@@ -150,7 +160,7 @@ fn a_log_filter_from_rust_log_has_the_environment_as_its_source() {
     let rows = process.api.get("/v1/server/settings").data()["settings"].clone();
     let level = rows.as_array().unwrap().iter().find(|row| row["key"] == "log_level").unwrap().clone();
     assert_eq!(
-        (level["value"].as_str(), level["source"].as_str()),
+        (level["value"]["text"].as_str(), level["source"].as_str()),
         (Some("warn,microrti=info"), Some("environment"))
     );
     assert!(process.stop());

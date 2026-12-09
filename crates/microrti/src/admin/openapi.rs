@@ -5,7 +5,6 @@
 use serde_json::{Map, Value, json};
 
 use super::access::Role;
-use super::events::EventKind;
 use super::routes::{Answer, In, ROUTES, Route};
 
 /// The document.
@@ -23,8 +22,13 @@ pub(crate) fn document() -> Value {
             "title": "MicroRTI administration API",
             "version": "1",
             "description": "Reads the state of a MicroRTI server and acts on it. The API is not a federate: it \
-                never joins a federation execution. Every JSON response but /healthz, this document and the \
-                errors is an envelope {as_of, revision, data}. Errors are {error: {code, message, hint}}.",
+                never joins a federation execution. Every JSON document is ProtoJSON, the JSON mapping of \
+                protobuf, of a message of the schema microrti.admin.v1 (the crate microrti-admin-proto): the \
+                field names of the schema, integers of 64 bits as strings of decimal digits, every field \
+                without presence written, a field with presence absent when it has no value. Every JSON \
+                response but /healthz, this document, the errors and the streams is an envelope {as_of, \
+                revision, data} (the …Response messages). Errors are {error: {code, message, hint}} \
+                (ErrorBody).",
             "license": { "name": "Apache-2.0", "identifier": "Apache-2.0" },
             "x-server-version": env!("CARGO_PKG_VERSION"),
         },
@@ -67,7 +71,7 @@ fn operation(route: &Route) -> Value {
     let mut responses = Map::new();
     let (status, success) = success(route.answer);
     responses.insert(status.to_owned(), success);
-    let error = |description: &str| json!({ "description": description, "content": { "application/json": { "schema": schema_ref("Error") } } });
+    let error = |description: &str| json!({ "description": description, "content": { "application/json": { "schema": schema_ref("ErrorBody") } } });
     if route.body.is_some() || !route.params.is_empty() || !path_parameters(route.path).is_empty() {
         responses.insert("400".to_owned(), error("bad_request, invalid_parameter"));
     }
@@ -126,42 +130,19 @@ fn schema_ref(name: &str) -> Value {
     json!({ "$ref": format!("#/components/schemas/{name}") })
 }
 
-fn enveloped(data: Value) -> Value {
-    json!({
-        "type": "object",
-        "required": ["as_of", "revision", "data"],
-        "properties": {
-            "as_of": { "type": "string", "format": "date-time" },
-            "revision": { "type": "integer" },
-            "data": data,
-        },
-    })
-}
-
 fn success(answer: Answer) -> (&'static str, Value) {
     let json_content = |schema: Value| json!({ "application/json": { "schema": schema } });
+    let response = |name: &str| schema_ref(&format!("{name}Response"));
     match answer {
         Answer::Data(name) => {
-            ("200", json!({ "description": "OK", "content": json_content(enveloped(schema_ref(name))) }))
+            ("200", json!({ "description": "OK", "content": json_content(response(name)) }))
         }
-        Answer::Accepted(name) => (
-            "202",
-            json!({ "description": "Accepted", "content": json_content(enveloped(schema_ref(name))) }),
-        ),
+        Answer::Accepted(name) => {
+            ("202", json!({ "description": "Accepted", "content": json_content(response(name)) }))
+        }
         Answer::List(name) => (
             "200",
-            json!({
-                "description": "One page",
-                "content": json_content(enveloped(json!({
-                    "type": "object",
-                    "required": ["items", "next_cursor", "total"],
-                    "properties": {
-                        "items": { "type": "array", "items": schema_ref(name) },
-                        "next_cursor": { "type": ["string", "null"] },
-                        "total": { "type": "integer" },
-                    },
-                }))),
-            }),
+            json!({ "description": "One page", "content": json_content(response(&format!("{name}Page"))) }),
         ),
         Answer::Plain(name) => {
             ("200", json!({ "description": "OK", "content": json_content(schema_ref(name)) }))
@@ -171,7 +152,7 @@ fn success(answer: Answer) -> (&'static str, Value) {
             json!({
                 "description": "A stream: Server-Sent Events (id, event, data lines), or JSON lines with \
                     Accept: application/x-ndjson. Records lost to a slow reader are reported as \
-                    {\"kind\": \"dropped\", \"count\": n}.",
+                    {\"kind\": \"dropped\", \"count\": \"n\"} (Dropped).",
                 "content": {
                     "text/event-stream": { "schema": { "type": "string" } },
                     "application/x-ndjson": { "schema": { "oneOf": [schema_ref(name), schema_ref("Dropped")] } },
@@ -183,7 +164,7 @@ fn success(answer: Answer) -> (&'static str, Value) {
             json!({
                 "description": "JSON, or XML with ?format=xml or Accept: application/xml",
                 "content": {
-                    "application/json": { "schema": enveloped(schema_ref(name)) },
+                    "application/json": { "schema": response(name) },
                     "application/xml": { "schema": { "type": "string" } },
                 },
             }),
@@ -195,124 +176,13 @@ fn success(answer: Answer) -> (&'static str, Value) {
     }
 }
 
-/// An object schema with these properties, all required.
-fn object(properties: Value) -> Value {
-    let required: Vec<String> =
-        properties.as_object().map(|map| map.keys().cloned().collect()).unwrap_or_default();
-    json!({ "type": "object", "required": required, "properties": properties })
-}
-
-/// A resource whose fields docs/ADMIN-API.md describes, in this section.
-fn described(section: &str) -> Value {
-    json!({ "type": "object", "description": format!("See docs/ADMIN-API.md, {section}.") })
-}
-
+/// The schemas: every message and enumeration of the schema of the API, in their ProtoJSON form (built
+/// with the crate `microrti-admin-proto` from its `.proto` files), and this document.
 fn schemas() -> Value {
-    let nullable_string = json!({ "type": ["string", "null"] });
-    let kinds: Vec<&str> = EventKind::ALL.iter().map(|kind| kind.as_str()).collect();
-    json!({
-        "Error": object(json!({
-            "error": object(json!({
-                "code": { "type": "string" },
-                "message": { "type": "string" },
-                "hint": nullable_string,
-            })),
-        })),
-        "Health": object(json!({ "status": { "const": "ok" } })),
-        "OpenApi": { "type": "object", "description": "This document." },
-        "Listener": object(json!({
-            "transport": { "enum": ["tcp", "tls", "ws", "wss", "admin", "admin-tls"] },
-            "endpoint": { "type": "string" },
-        })),
-        "Server": object(json!({
-            "name": { "type": "string" },
-            "version": { "type": "string" },
-            "commit": nullable_string,
-            "started_at": { "type": "string", "format": "date-time" },
-            "uptime_seconds": { "type": "number" },
-            "listeners": { "type": "array", "items": schema_ref("Listener") },
-            "authorization": object(json!({ "enabled": { "type": "boolean" }, "authorizer": { "type": "string" } })),
-            "counts": object(json!({
-                "sessions": { "type": "integer" }, "connected": { "type": "integer" },
-                "federates": { "type": "integer" }, "federations": { "type": "integer" },
-            })),
-            "totals": object(json!({
-                "sessions_opened": { "type": "integer" }, "sessions_lost": { "type": "integer" },
-                "calls": { "type": "integer" }, "callbacks": { "type": "integer" },
-            })),
-            "log_level": { "type": "string" },
-            "license": { "type": "string" },
-        })),
-        "Settings": object(json!({
-            "rid_file": nullable_string,
-            "settings": { "type": "array", "items": object(json!({
-                "key": { "type": "string" },
-                "value": {},
-                "source": { "enum": ["default", "rid", "environment", "command_line", "api"] },
-                "runtime_changeable": { "type": "boolean" },
-            })) },
-        })),
-        "Environment": object(json!({
-            "host": object(json!({
-                "name": { "type": "string" }, "os": { "type": "string" }, "arch": { "type": "string" },
-                "cpus": { "type": "integer" }, "memory_bytes": { "type": ["integer", "null"] },
-                "addresses": { "type": "array", "items": { "type": "string" } },
-            })),
-            "process": object(json!({
-                "pid": { "type": "integer" }, "executable": nullable_string, "working_directory": nullable_string,
-                "user": nullable_string, "resident_memory_bytes": { "type": ["integer", "null"] },
-            })),
-            "build": object(json!({
-                "rustc": nullable_string, "target": { "type": "string" },
-                "features": { "type": "array", "items": { "type": "string" } },
-            })),
-        })),
-        "LogFilter": object(json!({ "filter": { "type": "string", "description": "The syntax of RUST_LOG." } })),
-        "Shutdown": { "type": "object", "properties": { "grace_seconds": { "type": "number", "minimum": 0, "maximum": 3600 } } },
-        "ShuttingDown": object(json!({ "shutting_down": { "const": true } })),
-        "Event": object(json!({
-            "seq": { "type": "integer" },
-            "time": { "type": "string", "format": "date-time" },
-            "level": { "enum": ["info", "warn", "error"] },
-            "kind": { "enum": kinds },
-            "message": { "type": "string" },
-            "host": nullable_string,
-            "session": { "type": ["string", "null"], "pattern": "^[0-9a-f]{16}$" },
-            "federation": nullable_string,
-            "federate": { "oneOf": [ { "type": "null" }, object(json!({ "handle": { "type": ["integer", "null"] }, "name": { "type": "string" } })) ] },
-            "details": { "type": "object" },
-            "hint": nullable_string,
-        })),
-        "Dropped": object(json!({ "kind": { "const": "dropped" }, "count": { "type": "integer" } })),
-        "Authorization": described("3.1"),
-        "Dump": described("3.1"),
-        "Session": described("3.3"),
-        "SessionDetail": described("3.3"),
-        "Closed": described("3.3"),
-        "FederationSummary": described("3.4"),
-        "Federation": described("3.4"),
-        "Destroyed": described("3.4"),
-        "Fdd": described("3.4"),
-        "FomModule": described("3.4"),
-        "TimeRow": described("3.4"),
-        "SyncPoint": described("3.4"),
-        "ObjectSummary": described("3.4"),
-        "Object": described("3.4"),
-        "LostFederate": described("3.4"),
-        "DiagnosticReport": described("3.4"),
-        "Traffic": described("3.4"),
-        "FederateSummary": described("3.5"),
-        "Federate": described("3.5"),
-        "Declarations": described("3.5"),
-        "Ddm": described("3.5"),
-        "KnownObject": described("3.5"),
-        "Performance": described("3.5"),
-        "ServiceException": described("3.5"),
-        "Trace": described("3.5"),
-        "TraceRecord": described("3.5"),
-        "Resign": described("3.5"),
-        "Resigned": described("3.5"),
-    })
+    let mut schemas: Map<String, Value> =
+        serde_json::from_str(microrti_admin_proto::JSON_SCHEMAS).unwrap_or_default();
+    schemas.insert("OpenApi".to_owned(), json!({ "type": "object", "description": "This document." }));
+    Value::Object(schemas)
 }
 
 #[cfg(test)]
@@ -355,6 +225,20 @@ mod tests {
             let name = target.trim_start_matches("#/components/schemas/");
             assert!(document["components"]["schemas"].get(name).is_some(), "{target} is not defined");
         }
+        // The schemas are those of the .proto files in their ProtoJSON form, with their comments.
+        let schemas = &document["components"]["schemas"];
+        let time_row = &schemas["TimeRow"];
+        assert_eq!(time_row["properties"]["grants"]["type"], "string", "64 bits: decimal digits");
+        assert_eq!(time_row["properties"]["handle"]["type"], "integer", "32 bits: a number");
+        assert!(time_row["description"].as_str().is_some_and(|text| text.contains("/time")), "{time_row}");
+        assert!(time_row["required"].as_array().unwrap().contains(&Value::from("regulating")));
+        assert!(!time_row["required"].as_array().unwrap().contains(&Value::from("galt")), "with presence");
+        assert_eq!(schemas["TimeRow.State"]["enum"], json!(["state_unspecified", "granted", "advancing"]));
+        assert_eq!(
+            document["paths"]["/v1/federations/{federation}/time"]["get"]["responses"]["200"]["content"]["application/json"]
+                ["schema"]["$ref"],
+            "#/components/schemas/TimeRowPageResponse"
+        );
         let mut ids: Vec<&str> = ROUTES.iter().map(|route| route.id).collect();
         ids.sort_unstable();
         ids.dedup();

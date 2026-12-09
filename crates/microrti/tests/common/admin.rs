@@ -35,7 +35,7 @@ impl Reply {
             json["as_of"].as_str().is_some_and(|time| time.ends_with('Z') && time.contains('T')),
             "{json}"
         );
-        assert!(json["revision"].is_u64(), "{json}");
+        assert!(uint64(&json["revision"]).is_some(), "the revision is a string of decimal digits: {json}");
         json["data"].clone()
     }
 
@@ -44,13 +44,19 @@ impl Reply {
         let json = self.json();
         let error = &json["error"];
         assert!(error["message"].as_str().is_some_and(|message| !message.is_empty()), "{json}");
-        assert!(error["hint"].is_null() || error["hint"].is_string(), "{json}");
+        assert!(error.get("hint").is_none_or(Value::is_string), "a hint is a string or absent: {json}");
         error["code"].as_str().unwrap_or_else(|| panic!("no error code: {json}")).to_owned()
     }
 
     pub fn header(&self, name: &str) -> Option<String> {
         self.headers.get(name).and_then(|value| value.to_str().ok()).map(str::to_owned)
     }
+}
+
+/// An integer of 64 bits as ProtoJSON writes it: a JSON string of decimal digits. `None` for anything
+/// else, a JSON number included.
+pub fn uint64(value: &Value) -> Option<u64> {
+    value.as_str().filter(|text| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()))?.parse().ok()
 }
 
 /// A client of one server.
@@ -176,7 +182,7 @@ pub fn read_records(reader: &mut impl BufRead, sse: bool) -> Vec<Value> {
             let record: Value = serde_json::from_str(value).unwrap();
             assert_eq!(event.take().as_deref(), record["kind"].as_str(), "event: matches the kind");
             match id.take() {
-                Some(id) => assert_eq!(Some(id.parse::<u64>().unwrap()), record["seq"].as_u64()),
+                Some(id) => assert_eq!(Some(id.parse::<u64>().unwrap()), uint64(&record["seq"])),
                 None => assert_eq!(record["kind"], "dropped", "only a drop has no id"),
             }
             records.push(record);

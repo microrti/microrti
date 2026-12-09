@@ -6,8 +6,8 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use microrti_admin_proto::v1;
 use microrti_fedpro::{ServerHandle, SessionId, SessionInfo, SessionPhase};
-use serde_json::{Value, json};
 use tokio::sync::watch;
 
 /// Samples kept per session: one a second, a minute and one more.
@@ -74,11 +74,17 @@ impl Performance {
     }
 
     /// The windows of one session, from its samples; zeros before the first sample.
-    pub(crate) fn windows(&self, session: SessionId) -> Value {
+    pub(crate) fn windows(&self, session: SessionId) -> Vec<v1::PerformanceWindow> {
         let sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
         let samples = sessions.get(&session);
-        let window = |seconds: u64| samples.map_or_else(empty_window, |samples| window(samples, seconds));
-        json!({ "1s": window(1), "10s": window(10), "60s": window(60) })
+        [1, 10, 60]
+            .into_iter()
+            .map(|seconds| {
+                let measured =
+                    samples.map_or_else(v1::PerformanceWindow::default, |samples| window(samples, seconds));
+                v1::PerformanceWindow { seconds: seconds as u32, ..measured }
+            })
+            .collect()
     }
 
     /// The mean time in queue over the last 10 seconds, when something was queued.
@@ -89,17 +95,6 @@ impl Performance {
         let count = last.queued.checked_sub(first.queued).filter(|count| *count > 0)?;
         Some(last.queue_total.saturating_sub(first.queue_total) / u32::try_from(count).unwrap_or(u32::MAX))
     }
-}
-
-fn empty_window() -> Value {
-    json!({
-        "calls_per_second": 0.0,
-        "callbacks_per_second": 0.0,
-        "callback_response_ms_avg": Value::Null,
-        "callback_response_ms_max": Value::Null,
-        "queue_ms_avg": Value::Null,
-        "queue_ms_max": Value::Null,
-    })
 }
 
 /// The newest sample and the one `seconds` before it (or the oldest kept).
@@ -135,8 +130,8 @@ fn shown_ms(duration: Duration) -> f64 {
     rounded(milliseconds(duration), 3)
 }
 
-fn window(samples: &VecDeque<Sample>, seconds: u64) -> Value {
-    let Some((first, last)) = bounds(samples, seconds) else { return empty_window() };
+fn window(samples: &VecDeque<Sample>, seconds: u64) -> v1::PerformanceWindow {
+    let Some((first, last)) = bounds(samples, seconds) else { return v1::PerformanceWindow::default() };
     let elapsed = last.at.duration_since(first.at).as_secs_f64();
     let rate = |to: u64, from: u64| {
         if elapsed > 0.0 { per_second(to.saturating_sub(from) as f64 / elapsed) } else { 0.0 }
@@ -152,21 +147,23 @@ fn window(samples: &VecDeque<Sample>, seconds: u64) -> Value {
         });
     let responses = last.responses.saturating_sub(first.responses);
     let queued = last.queued.saturating_sub(first.queued);
-    json!({
-        "calls_per_second": rate(last.calls, first.calls),
-        "callbacks_per_second": rate(last.callbacks, first.callbacks),
-        "callback_response_ms_avg": mean(responses, last.response_total.saturating_sub(first.response_total)),
-        "callback_response_ms_max": (responses > 0).then(|| shown_ms(response_max)),
-        "queue_ms_avg": mean(queued, last.queue_total.saturating_sub(first.queue_total)),
-        "queue_ms_max": (queued > 0).then(|| shown_ms(queue_max)),
-    })
+    v1::PerformanceWindow {
+        seconds: u32::try_from(seconds).unwrap_or(u32::MAX),
+        calls_per_second: rate(last.calls, first.calls),
+        callbacks_per_second: rate(last.callbacks, first.callbacks),
+        callback_response_ms_avg: mean(responses, last.response_total.saturating_sub(first.response_total)),
+        callback_response_ms_max: (responses > 0).then(|| shown_ms(response_max)),
+        queue_ms_avg: mean(queued, last.queue_total.saturating_sub(first.queue_total)),
+        queue_ms_max: (queued > 0).then(|| shown_ms(queue_max)),
+    }
 }
 
 /// The two indicators: the connection (`ok` or `inactive`) and the performance (`ok` or `warn`, with why).
-pub(crate) fn status(info: Option<&SessionInfo>, queue_mean: Option<Duration>) -> Value {
+pub(crate) fn status(info: Option<&SessionInfo>, queue_mean: Option<Duration>) -> v1::PerformanceStatus {
+    use v1::performance_status::Connection;
     let connection = match info.map(|info| info.phase) {
-        Some(SessionPhase::Active) => "ok",
-        _ => "inactive",
+        Some(SessionPhase::Active) => Connection::Ok,
+        _ => Connection::Inactive,
     };
     let waiting = info.map_or(0, |info| info.queue.callbacks_waiting);
     let reason = if waiting > WAITING_LIMIT {
@@ -176,11 +173,8 @@ pub(crate) fn status(info: Option<&SessionInfo>, queue_mean: Option<Duration>) -
             format!("callbacks waited {:.0} ms on average over 10 s (more than 1 s)", milliseconds(mean))
         })
     };
-    json!({
-        "connection": connection,
-        "performance": if reason.is_some() { "warn" } else { "ok" },
-        "reason": reason,
-    })
+    let performance = if reason.is_some() { v1::PerformanceLevel::Warn } else { v1::PerformanceLevel::Ok };
+    v1::PerformanceStatus { connection: connection.into(), performance: performance.into(), reason }
 }
 
 /// Samples every session once a second until the server stops.
@@ -235,18 +229,29 @@ mod tests {
             })
             .collect();
         let one = window(&samples, 1);
-        assert_eq!(one["calls_per_second"], 10.0);
-        assert_eq!(one["callbacks_per_second"], 20.0);
-        assert_eq!(one["queue_ms_avg"], 10.0);
-        assert_eq!(one["queue_ms_max"], 10.0);
+        assert_eq!(one.calls_per_second, 10.0);
+        assert_eq!(one.callbacks_per_second, 20.0);
+        assert_eq!(one.queue_ms_avg, Some(10.0));
+        assert_eq!(one.queue_ms_max, Some(10.0));
         let ten = window(&samples, 10);
-        assert_eq!(ten["queue_ms_max"], 90.0, "the peak of second 15 is in the last 10 s");
-        assert_eq!(ten["callback_response_ms_avg"], 5.0);
+        assert_eq!(ten.queue_ms_max, Some(90.0), "the peak of second 15 is in the last 10 s");
+        assert_eq!(ten.callback_response_ms_avg, Some(5.0));
         let sixty = window(&samples, 60);
-        assert_eq!(sixty["calls_per_second"], 10.0, "from the oldest sample kept");
-        assert_eq!(window(&VecDeque::from([samples[0]]), 1), empty_window(), "one sample says nothing yet");
+        assert_eq!(sixty.calls_per_second, 10.0, "from the oldest sample kept");
+        assert_eq!(
+            window(&VecDeque::from([samples[0]]), 1),
+            v1::PerformanceWindow { seconds: 0, ..Default::default() },
+            "one sample says nothing yet"
+        );
         let idle: VecDeque<Sample> = (0..3).map(|second| sample(start, second, 5, 2, 8, 0)).collect();
-        assert_eq!(window(&idle, 1)["queue_ms_avg"], Value::Null, "nothing queued in the window");
+        assert_eq!(window(&idle, 1).queue_ms_avg, None, "nothing queued in the window");
+        // ProtoJSON: a window without measure has no averages, and its rates are written all the same.
+        let empty =
+            serde_json::to_value(v1::PerformanceWindow { seconds: 10, ..Default::default() }).unwrap();
+        assert_eq!(
+            empty,
+            serde_json::json!({"seconds": 10, "calls_per_second": 0.0, "callbacks_per_second": 0.0})
+        );
     }
 
     #[test]
@@ -268,21 +273,26 @@ mod tests {
             });
         }
         let three = window(&samples, 10);
-        assert_eq!(three["calls_per_second"], 2.33);
-        assert_eq!(three["callbacks_per_second"], 2.33);
-        assert_eq!(three["queue_ms_avg"], 0.333);
-        assert_eq!(three["callback_response_ms_avg"], 0.333);
-        assert_eq!(three["queue_ms_max"], 1.235);
-        assert_eq!(three["callback_response_ms_max"], 1.235);
-        assert_eq!(three["calls_per_second"].to_string(), "2.33", "the JSON text too");
+        assert_eq!(three.calls_per_second, 2.33);
+        assert_eq!(three.callbacks_per_second, 2.33);
+        assert_eq!(three.queue_ms_avg, Some(0.333));
+        assert_eq!(three.callback_response_ms_avg, Some(0.333));
+        assert_eq!(three.queue_ms_max, Some(1.235));
+        assert_eq!(three.callback_response_ms_max, Some(1.235));
+        let json = serde_json::to_value(three).unwrap();
+        assert_eq!(json["calls_per_second"].to_string(), "2.33", "the JSON text too");
         assert_eq!(rounded(0.1 + 0.2, 3).to_string(), "0.3");
     }
 
     #[test]
     fn the_indicators_warn_on_a_long_queue() {
-        assert_eq!(status(None, None)["connection"], "inactive");
-        assert_eq!(status(None, Some(Duration::from_millis(1500)))["performance"], "warn");
-        assert_eq!(status(None, Some(Duration::from_millis(500)))["performance"], "ok");
-        assert_eq!(status(None, Some(Duration::from_millis(500)))["reason"], Value::Null);
+        let json = |status: v1::PerformanceStatus| serde_json::to_value(status).unwrap();
+        assert_eq!(json(status(None, None))["connection"], "inactive");
+        let slow = json(status(None, Some(Duration::from_millis(1500))));
+        assert_eq!(slow["performance"], "warn");
+        assert!(slow["reason"].as_str().is_some_and(|reason| reason.contains("1500 ms")), "{slow}");
+        let fine = json(status(None, Some(Duration::from_millis(500))));
+        assert_eq!(fine["performance"], "ok");
+        assert_eq!(fine.get("reason"), None, "no reason when all is well");
     }
 }

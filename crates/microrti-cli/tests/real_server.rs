@@ -186,7 +186,11 @@ fn federations_and_federates_against_a_real_server() {
     let time = lunch.json(&["federation", "time", "Lunch"]);
     let waiter_row =
         time["items"].as_array().unwrap().iter().find(|row| row["name"] == "Waiter").unwrap().clone();
-    assert_eq!((waiter_row["logical_time"].as_str(), waiter_row["grants"].as_u64()), (Some("5"), Some(1)));
+    // ProtoJSON: a LogicalTime message, its integer of 64 bits a string, and the grants a string too.
+    assert_eq!(
+        (waiter_row["logical_time"]["integer"].as_str(), waiter_row["grants"].as_str()),
+        (Some("5"), Some("1"))
+    );
     assert!(lunch.cli(&["federation", "time", "Lunch"]).success().stdout.contains("Waiter"));
     assert!(lunch.cli(&["federation", "sync-points", "Lunch"]).success().stdout.contains("Ready"));
     let objects = lunch.json(&["federation", "objects", "Lunch", "--class", "Food.Drink"]);
@@ -240,7 +244,9 @@ fn federations_and_federates_against_a_real_server() {
     assert_eq!(events["total"], 2);
     let sessions = lunch.json(&["sessions", "list"]);
     let id = sessions["items"][0]["id"].as_str().unwrap().to_owned();
-    assert!(lunch.json(&["sessions", "show", &id])["counters"]["calls"].as_u64().unwrap() > 0);
+    // A counter of 64 bits: a string of decimal digits in ProtoJSON, read exactly.
+    let calls = lunch.json(&["sessions", "show", &id])["counters"]["calls"].clone();
+    assert!(calls.as_str().and_then(|digits| digits.parse::<u64>().ok()).unwrap() > 0, "{calls}");
     lunch.server.shutdown();
 }
 

@@ -9,9 +9,9 @@ use axum::body::Bytes;
 use axum::extract::{Extension, RawQuery, State};
 use axum::http::StatusCode;
 use axum::response::Response;
+use microrti_admin_proto::v1;
 use microrti_engine::AdminError;
 use microrti_engine::admin::{ResignAction, resign_action_from_name};
-use serde::Deserialize;
 use serde_json::json;
 
 use super::access::Role;
@@ -59,16 +59,29 @@ pub(crate) async fn resign(
     RawQuery(query): RawQuery,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Body {
-        resign_action: String,
-    }
     Params::parse(query.as_deref())?.allow(&[])?;
-    let request: Body = serde_json::from_slice(&body).map_err(|error| {
-        ApiError::bad_request(format!("the body must be {{\"resign_action\": \"...\"}}: {error}"))
+    let request: v1::ResignRequest = api::read_body(&body).map_err(|error| {
+        // An action the schema does not have is the likely mistake: name the ones it has.
+        let named = serde_json::from_slice::<serde_json::Value>(&body).ok().and_then(|body| {
+            ["resign_action", "resignAction"]
+                .iter()
+                .find_map(|key| body.get(key).and_then(|value| value.as_str()).map(str::to_owned))
+        });
+        match named {
+            Some(name) if resign_action_from_name(&name).is_none() => {
+                resign_action(&name).err().unwrap_or(error)
+            }
+            _ => error,
+        }
     })?;
-    let action = resign_action(&request.resign_action)?;
+    let name = v1::ResignAction::try_from(request.resign_action)
+        .ok()
+        .filter(|action| *action != v1::ResignAction::Unspecified)
+        .map(|action| action.as_str_name())
+        .ok_or_else(|| {
+            ApiError::invalid_parameter("resign_action", format!("mandatory ({RESIGN_ACTIONS})"))
+        })?;
+    let action = resign_action(name)?;
     let federation = args.federation();
     let federate = args.federate()?.0;
     // Who the federate is, read before it goes, for the event.
@@ -82,9 +95,9 @@ pub(crate) async fn resign(
         .await
         .map_err(|_| ApiError::internal("the federate could not be resigned"))?
         .map_err(|error| admin_error(&error))?;
-    let extra = json!({ "resign_action": request.resign_action });
+    let extra = json!({ "resign_action": name });
     state.record_action("resign", &format!("{federation}/{federate}"), role, subject, Some(extra));
-    Ok(envelope(state.stamp(), json!({ "resigned": true })))
+    Ok(envelope(state.stamp(), v1::Resigned { resigned: true }))
 }
 
 pub(crate) async fn destroy(
@@ -134,5 +147,5 @@ pub(crate) async fn destroy(
         json!({ "force": force, "resign_action": params.get("resign_action")?, "resigned": resigned });
     let subject = ActionSubject::federation(&federation);
     state.record_action("destroy_federation", &federation, role, subject, Some(extra));
-    Ok(envelope(state.stamp(), json!({ "destroyed": true, "resigned": resigned })))
+    Ok(envelope(state.stamp(), v1::Destroyed { destroyed: true, resigned }))
 }

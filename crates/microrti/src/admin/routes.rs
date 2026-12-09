@@ -13,11 +13,12 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{MethodFilter, MethodRouter, on};
-use serde::Deserialize;
-use serde_json::{Value, json};
+use microrti_admin_proto::v1;
+use serde_json::json;
 
 use super::access::{Role, require};
 use super::api::{self, ApiError, Page, Params, cursor_after, envelope, enveloped, parse_cursor, plain_json};
+use super::convert::count;
 use super::events::{EventDraft, EventFilter, EventKind, Level};
 use super::stream::{self, Format, Limits};
 use super::{ActionSubject, AdminState, actions, diagnosis, engine, environment, openapi, sessions, trace};
@@ -228,7 +229,7 @@ pub(crate) const ROUTES: &[Route] = &[
     route!(PUT "/v1/server/log", A, Op::SetLog, "setLogFilter", "server", "Change the log filter of the process (RUST_LOG syntax) until it ends.", &[], Some("LogFilter"), Answer::Data("LogFilter")),
     route!(GET "/v1/server/authorization", R, Op::Authorization, "getAuthorization", "server", "Authorization state and the federations with a password of their own.", &[], None, Answer::Data("Authorization")),
     route!(GET "/v1/server/dump", A, Op::Dump, "getDump", "server", "The whole inspection view in one document, for diagnosis.", &[], None, Answer::Data("Dump")),
-    route!(POST "/v1/server/shutdown", A, Op::Shutdown, "shutdown", "server", "Stop the server the way SIGTERM does, after an optional grace period.", &[], Some("Shutdown"), Answer::Accepted("ShuttingDown")),
+    route!(POST "/v1/server/shutdown", A, Op::Shutdown, "shutdown", "server", "Stop the server the way SIGTERM does, after an optional grace period.", &[], Some("ShutdownRequest"), Answer::Accepted("ShuttingDown")),
     route!(GET "/v1/events", R, Op::Events, "listEvents", "events", "The events kept in memory, newest first.", &EVENTS_PARAMS, None, Answer::List("Event")),
     route!(GET "/v1/events/stream", R, Op::EventStream, "streamEvents", "events", "The events, live.", &EVENT_STREAM_PARAMS, None, Answer::Stream("Event")),
     route!(GET "/v1/events/{seq}", R, Op::Event, "getEvent", "events", "One event, while it is kept.", &[], None, Answer::Data("Event")),
@@ -238,27 +239,27 @@ pub(crate) const ROUTES: &[Route] = &[
     route!(GET "/v1/federations", R, Op::Federations, "listFederations", "federations", "The federation executions.", &PAGE, None, Answer::List("FederationSummary")),
     route!(GET "/v1/federations/{federation}", R, Op::Federation, "getFederation", "federations", "One federation execution.", &[], None, Answer::Data("Federation")),
     route!(DELETE "/v1/federations/{federation}", A, Op::Destroy, "destroyFederation", "federations", "Destroy Federation Execution (4.6); with force, resign every federate first.", &[query("force", "boolean", "Resign the joined federates first."), query("resign_action", "string", "The resign action, mandatory with force.")], None, Answer::Data("Destroyed")),
-    route!(GET "/v1/federations/{federation}/fom", R, Op::Fom, "getFom", "federations", "The merged FDD, as JSON or as the XML of HLAcurrentFDD.", &[query("format", "string", "xml for the FDD document.")], None, Answer::DataOrXml("Fdd")),
-    route!(GET "/v1/federations/{federation}/fom/modules", R, Op::FomModules, "listFomModules", "federations", "The FOM modules in merge order.", &PAGE, None, Answer::List("FomModule")),
+    route!(GET "/v1/federations/{federation}/fom", R, Op::Fom, "getFom", "federations", "The merged FDD, as JSON or as the XML of HLAcurrentFDD.", &[query("format", "string", "xml for the FDD document.")], None, Answer::DataOrXml("Fom")),
+    route!(GET "/v1/federations/{federation}/fom/modules", R, Op::FomModules, "listFomModules", "federations", "The FOM modules in merge order.", &PAGE, None, Answer::List("Module")),
     route!(GET "/v1/federations/{federation}/fom/modules/{index}", R, Op::FomModule, "getFomModule", "federations", "One FOM module as received.", &[], None, Answer::Xml),
     route!(GET "/v1/federations/{federation}/time", R, Op::Time, "getTime", "federations", "One time row per joined federate, in handle order.", &PAGE, None, Answer::List("TimeRow")),
     route!(GET "/v1/federations/{federation}/sync-points", R, Op::SyncPoints, "listSyncPoints", "federations", "The synchronization points.", &PAGE, None, Answer::List("SyncPoint")),
-    route!(GET "/v1/federations/{federation}/objects", R, Op::Objects, "listObjects", "federations", "The object instances.", &[query("class", "string", "Class handle or qualified name; subclasses included."), query("registered_by", "integer", "Federate handle."), PAGE[0], PAGE[1]], None, Answer::List("ObjectSummary")),
-    route!(GET "/v1/federations/{federation}/objects/{object}", R, Op::Object, "getObject", "federations", "One object instance, with attributes, owners and last values.", &[], None, Answer::Data("Object")),
+    route!(GET "/v1/federations/{federation}/objects", R, Op::Objects, "listObjects", "federations", "The object instances.", &[query("class", "string", "Class handle or qualified name; subclasses included."), query("registered_by", "string", "A federate handle, or rti for the instances of the MOM."), PAGE[0], PAGE[1]], None, Answer::List("ObjectSummary")),
+    route!(GET "/v1/federations/{federation}/objects/{object}", R, Op::Object, "getObject", "federations", "One object instance, with attributes, owners and last values.", &[], None, Answer::Data("ObjectDetail")),
     route!(GET "/v1/federations/{federation}/lost-federates", R, Op::LostFederates, "listLostFederates", "federations", "The federates lost, at most 1000 per federation execution.", &PAGE, None, Answer::List("LostFederate")),
-    route!(POST "/v1/federations/{federation}/diagnose-join", R, Op::DiagnoseJoin, "diagnoseJoin", "federations", "Why joins may be refused or slow.", &[], None, Answer::Data("DiagnosticReport")),
-    route!(GET "/v1/federations/{federation}/traffic/stream", R, Op::TrafficStream, "streamTraffic", "federations", "Updates, interactions, registrations and deletions, live.", &TRAFFIC_PARAMS, None, Answer::Stream("Traffic")),
+    route!(POST "/v1/federations/{federation}/diagnose-join", R, Op::DiagnoseJoin, "diagnoseJoin", "federations", "Why joins may be refused or slow.", &[], None, Answer::Data("DiagnoseJoin")),
+    route!(GET "/v1/federations/{federation}/traffic/stream", R, Op::TrafficStream, "streamTraffic", "federations", "Updates, interactions, registrations and deletions, live.", &TRAFFIC_PARAMS, None, Answer::Stream("TrafficRecord")),
     route!(GET "/v1/federations/{federation}/federates", R, Op::Federates, "listFederates", "federates", "The joined federates.", &PAGE, None, Answer::List("FederateSummary")),
-    route!(GET "/v1/federations/{federation}/federates/{federate}", R, Op::Federate, "getFederate", "federates", "One federate: counters, time, switches, save and sync states.", &[], None, Answer::Data("Federate")),
+    route!(GET "/v1/federations/{federation}/federates/{federate}", R, Op::Federate, "getFederate", "federates", "One federate: counters, time, switches, save and sync states.", &[], None, Answer::Data("FederateDetail")),
     route!(GET "/v1/federations/{federation}/federates/{federate}/declarations", R, Op::Declarations, "getDeclarations", "federates", "Publications and subscriptions.", &[query("scope", "string", "user, mom or all (default all).")], None, Answer::Data("Declarations")),
     route!(GET "/v1/federations/{federation}/federates/{federate}/ddm", R, Op::Ddm, "getDdm", "federates", "Regions, subscriptions with regions and update associations.", &[], None, Answer::Data("Ddm")),
     route!(GET "/v1/federations/{federation}/federates/{federate}/known-objects", R, Op::KnownObjects, "listKnownObjects", "federates", "The object instances the federate knows.", &PAGE, None, Answer::List("KnownObject")),
     route!(GET "/v1/federations/{federation}/federates/{federate}/performance", R, Op::Performance, "getPerformance", "federates", "Rates, response times and queues over 1, 10 and 60 seconds.", &[], None, Answer::Data("Performance")),
-    route!(GET "/v1/federations/{federation}/federates/{federate}/exceptions", R, Op::Exceptions, "listExceptions", "federates", "The last 100 exceptions raised to the calls of the federate.", &PAGE, None, Answer::List("ServiceException")),
-    route!(GET "/v1/federations/{federation}/federates/{federate}/trace", R, Op::GetTrace, "getTrace", "federates", "The trace configuration of the federate.", &[], None, Answer::Data("Trace")),
-    route!(PUT "/v1/federations/{federation}/federates/{federate}/trace", A, Op::PutTrace, "setTrace", "federates", "Change the trace configuration of the federate.", &[], Some("Trace"), Answer::Data("Trace")),
+    route!(GET "/v1/federations/{federation}/federates/{federate}/exceptions", R, Op::Exceptions, "listExceptions", "federates", "The last 100 exceptions raised to the calls of the federate.", &PAGE, None, Answer::List("RaisedException")),
+    route!(GET "/v1/federations/{federation}/federates/{federate}/trace", R, Op::GetTrace, "getTrace", "federates", "The trace configuration of the federate.", &[], None, Answer::Data("TraceConfig")),
+    route!(PUT "/v1/federations/{federation}/federates/{federate}/trace", A, Op::PutTrace, "setTrace", "federates", "Change the trace configuration of the federate.", &[], Some("TraceConfigRequest"), Answer::Data("TraceConfig")),
     route!(GET "/v1/federations/{federation}/federates/{federate}/trace/stream", R, Op::TraceStream, "streamTrace", "federates", "The calls and callbacks of the federate, live.", &STREAM_ONLY, None, Answer::Stream("TraceRecord")),
-    route!(POST "/v1/federations/{federation}/federates/{federate}/resign", A, Op::Resign, "resignFederate", "federates", "Resign Federation Execution (4.12) on behalf of the federate.", &[], Some("Resign"), Answer::Data("Resigned")),
+    route!(POST "/v1/federations/{federation}/federates/{federate}/resign", A, Op::Resign, "resignFederate", "federates", "Resign Federation Execution (4.12) on behalf of the federate.", &[], Some("ResignRequest"), Answer::Data("Resigned")),
     route!(GET "/v1/openapi.json", R, Op::OpenApi, "getOpenApi", "server", "This document.", &[], None, Answer::Plain("OpenApi")),
 ];
 
@@ -365,12 +366,42 @@ async fn guard(
             Err(error) => error.into_response(),
         }
     };
+    response = coded(response).await;
     if let Some(origin) = origin {
         let headers = response.headers_mut();
         headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
         headers.insert(header::VARY, HeaderValue::from_static("Origin"));
     }
     response
+}
+
+/// An error the framework answered by itself, in plain text (a body above [`MAX_BODY`], a path that is
+/// not UTF-8), made an `ErrorBody` like every other error of the API.
+async fn coded(response: Response) -> Response {
+    let json = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("application/json"));
+    let status = response.status();
+    if json || !(status.is_client_error() || status.is_server_error()) {
+        return response;
+    }
+    let text = axum::body::to_bytes(response.into_body(), 4096).await.unwrap_or_default();
+    let text = api::printable(String::from_utf8_lossy(&text).trim());
+    let error = match status {
+        StatusCode::PAYLOAD_TOO_LARGE => ApiError::new(
+            status,
+            "payload_too_large",
+            format!("the body is larger than the {} KiB the API takes", MAX_BODY / 1024),
+        ),
+        StatusCode::BAD_REQUEST => {
+            ApiError::bad_request(if text.is_empty() { "the request is not valid".into() } else { text })
+        }
+        _ if status.is_client_error() => ApiError::new(status, "bad_request", text),
+        _ => ApiError::internal(text),
+    };
+    error.into_response()
 }
 
 /// The answer to the CORS preflight of an allowed origin.
@@ -407,7 +438,7 @@ async fn method_not_allowed() -> ApiError {
 }
 
 async fn health() -> Response {
-    plain_json(&json!({ "status": "ok" }))
+    plain_json(&serde_json::to_value(v1::Health { status: "ok".to_owned() }).unwrap_or_default())
 }
 
 async fn server(
@@ -417,32 +448,32 @@ async fn server(
     Params::parse(query.as_deref())?.allow(&[])?;
     let (status, stamp) = state.status();
     let settings = &state.settings;
-    let data = json!({
-        "name": settings.name,
-        "version": env!("CARGO_PKG_VERSION"),
-        "commit": option_env!("MICRORTI_COMMIT"),
-        "started_at": api::rfc3339(state.started_at),
-        "uptime_seconds": state.started.elapsed().as_secs_f64(),
-        "listeners": state.listeners,
-        "authorization": {
-            "enabled": settings.engine.authorization.enabled,
-            "authorizer": settings.engine.authorization.authorizer,
-        },
-        "counts": {
-            "sessions": status.sessions,
-            "connected": status.connected,
-            "federates": status.federates,
-            "federations": status.federations.len(),
-        },
-        "totals": {
-            "sessions_opened": status.sessions_opened,
-            "sessions_lost": status.sessions_lost,
-            "calls": status.calls,
-            "callbacks": status.callbacks,
-        },
-        "log_level": state.log_filter().0,
-        "license": env!("CARGO_PKG_LICENSE"),
-    });
+    let data = v1::Server {
+        name: settings.name.clone(),
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+        commit: option_env!("MICRORTI_COMMIT").map(str::to_owned),
+        started_at: api::rfc3339(state.started_at),
+        uptime_seconds: state.started.elapsed().as_secs_f64(),
+        listeners: state.listeners.iter().map(super::Endpoint::message).collect(),
+        authorization: Some(v1::ServerAuthorization {
+            enabled: settings.engine.authorization.enabled,
+            authorizer: settings.engine.authorization.authorizer.clone(),
+        }),
+        counts: Some(v1::ServerCounts {
+            sessions: count(status.sessions),
+            connected: count(status.connected),
+            federates: count(status.federates),
+            federations: count(status.federations.len()),
+        }),
+        totals: Some(v1::ServerTotals {
+            sessions_opened: status.sessions_opened,
+            sessions_lost: status.sessions_lost,
+            calls: status.calls,
+            callbacks: status.callbacks,
+        }),
+        log_level: state.log_filter().0,
+        license: env!("CARGO_PKG_LICENSE").to_owned(),
+    };
     Ok(envelope(stamp, data))
 }
 
@@ -453,10 +484,10 @@ async fn settings(
     Params::parse(query.as_deref())?.allow(&[])?;
     let stamp = state.stamp();
     let (filter, changed) = state.log_filter();
-    let data = json!({
-        "rid_file": state.settings.provenance.rid_file().map(|file| file.display().to_string()),
-        "settings": super::settings_view::rows(&state.settings, &filter, changed),
-    });
+    let data = v1::Settings {
+        rid_file: state.settings.provenance.rid_file().map(|file| file.display().to_string()),
+        settings: super::settings_view::rows(&state.settings, &filter, changed),
+    };
     Ok(envelope(stamp, data))
 }
 
@@ -474,14 +505,12 @@ async fn environment(
     Ok(envelope(stamp, report))
 }
 
-/// Reads a JSON body; an empty body is `None`.
-fn json_body<T: for<'de> Deserialize<'de>>(body: &Bytes, form: &str) -> Result<Option<T>, ApiError> {
+/// Reads a body as ProtoJSON of the message `T`; an empty body is `None`.
+fn json_body<T: serde::de::DeserializeOwned + Default>(body: &Bytes) -> Result<Option<T>, ApiError> {
     if body.iter().all(u8::is_ascii_whitespace) {
         return Ok(None);
     }
-    serde_json::from_slice(body)
-        .map(Some)
-        .map_err(|error| ApiError::bad_request(format!("the body is not {form}: {error}")))
+    api::read_body(body).map(Some)
 }
 
 async fn set_log(
@@ -490,15 +519,9 @@ async fn set_log(
     RawQuery(query): RawQuery,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Body {
-        filter: String,
-    }
     Params::parse(query.as_deref())?.allow(&[])?;
-    let form = "{\"filter\": \"...\"}";
-    let request: Body =
-        json_body(&body, form)?.ok_or_else(|| ApiError::bad_request(format!("the body must be {form}")))?;
+    let request: v1::LogFilter =
+        json_body(&body)?.ok_or_else(|| ApiError::bad_request("the body must be {\"filter\": \"...\"}"))?;
     let filter = request.filter.trim();
     if filter.is_empty() || filter.len() > MAX_FILTER_LENGTH {
         return Err(ApiError::invalid_parameter(
@@ -522,7 +545,7 @@ async fn set_log(
             .detail("filter", current.clone()),
     );
     state.record_action("set_log_filter", "server", role, ActionSubject::default(), None);
-    Ok(envelope(state.stamp(), json!({ "filter": current })))
+    Ok(envelope(state.stamp(), v1::LogFilter { filter: current }))
 }
 
 async fn shutdown(
@@ -531,13 +554,8 @@ async fn shutdown(
     RawQuery(query): RawQuery,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Body {
-        grace_seconds: Option<f64>,
-    }
     Params::parse(query.as_deref())?.allow(&[])?;
-    let request: Option<Body> = json_body(&body, "{\"grace_seconds\": 5}")?;
+    let request: Option<v1::ShutdownRequest> = json_body(&body)?;
     let grace = request.and_then(|body| body.grace_seconds).unwrap_or(0.0);
     if !grace.is_finite() || !(0.0..=MAX_GRACE_SECONDS).contains(&grace) {
         return Err(ApiError::invalid_parameter(
@@ -558,7 +576,7 @@ async fn shutdown(
         Some(json!({ "grace_seconds": grace })),
     );
     stop(Duration::from_secs_f64(grace));
-    Ok(enveloped(StatusCode::ACCEPTED, state.stamp(), json!({ "shutting_down": true })))
+    Ok(enveloped(StatusCode::ACCEPTED, state.stamp(), v1::ShuttingDown { shutting_down: true }))
 }
 
 const EVENT_FILTER_NAMES: [&str; 7] = ["since", "level", "kind", "federation", "federate", "session", "host"];
@@ -639,7 +657,7 @@ async fn events(
     } else {
         None
     };
-    let items: Vec<Value> = page.iter().filter_map(|record| serde_json::to_value(&***record).ok()).collect();
+    let items: Vec<v1::Event> = page.iter().map(|record| record.message()).collect();
     Ok(envelope(stamp, Page { items, next_cursor, total }))
 }
 

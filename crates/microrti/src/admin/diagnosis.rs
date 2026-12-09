@@ -5,10 +5,12 @@ use std::sync::Arc;
 
 use axum::extract::{RawQuery, State};
 use axum::response::Response;
-use serde_json::{Value, json};
+use microrti_admin_proto::v1;
+use serde_json::Value;
 
 use super::AdminState;
 use super::api::{ApiError, Params, envelope};
+use super::convert;
 use super::engine::{Args, read};
 use super::events::{EventDraft, EventKind};
 
@@ -21,7 +23,7 @@ pub(crate) async fn authorization(
 ) -> Result<Response, ApiError> {
     Params::parse(query.as_deref())?.allow(&[])?;
     let (view, stamp) = read(&state, |rti, _| rti.inspect_authorization()).await?;
-    Ok(envelope(stamp, view))
+    Ok(envelope(stamp, convert::authorization(&view)))
 }
 
 pub(crate) async fn diagnose_join(
@@ -63,16 +65,14 @@ pub(crate) async fn diagnose_join(
             "authorization is required: the global password applies".to_owned()
         });
     }
-    let reading: Vec<Value> = readings
+    let reading: Vec<v1::FomUrlReading> = readings
         .iter()
         .filter(|(_, book)| book.federation.as_deref() == Some(federation.as_str()))
-        .map(|(session, book)| {
-            json!({
-                "session": session.to_string(),
-                "service": crate::service::api_service_name(book.service),
-                "urls": book.urls,
-                "elapsed_seconds": super::performance::rounded(book.started.elapsed().as_secs_f64(), 3),
-            })
+        .map(|(session, book)| v1::FomUrlReading {
+            session: session.to_string(),
+            service: crate::service::api_service_name(book.service).to_owned(),
+            urls: book.urls.clone(),
+            elapsed_seconds: super::performance::rounded(book.started.elapsed().as_secs_f64(), 3),
         })
         .collect();
     if !reading.is_empty() {
@@ -83,7 +83,7 @@ pub(crate) async fn diagnose_join(
         ));
     }
     let readers_elsewhere = readings.len() - reading.len();
-    let recent: Vec<Value> = state
+    let recent: Vec<v1::Event> = state
         .events
         .kept()
         .iter()
@@ -95,34 +95,37 @@ pub(crate) async fn diagnose_join(
                     == Some("JoinFederationExecution")
         })
         .take(RECENT_JOIN_EXCEPTIONS)
-        .filter_map(|record| serde_json::to_value(&**record).ok())
+        .map(|record| record.message())
         .collect();
     if let Some(last) = recent.first() {
+        let exception = match last.details.as_ref().and_then(|details| details.details.as_ref()) {
+            Some(v1::event_details::Details::ServiceException(exception)) => exception.exception.clone(),
+            _ => String::new(),
+        };
         findings.push(format!(
-            "the last join refused raised {}: {}",
-            last["details"]["exception"].as_str().unwrap_or_default(),
-            last["hint"].as_str().unwrap_or("see its message")
+            "the last join refused raised {exception}: {}",
+            last.hint.as_deref().unwrap_or("see its message")
         ));
     }
-    let report = json!({
-        "federation": federation,
-        "federation_exists": exists,
-        "joined_federates": view.as_ref().map(|view| view.federates.len()),
-        "save_in_progress": save,
-        "restore_in_progress": restore,
-        "authorization": {
-            "enabled": authorization.enabled,
-            "authorizer": authorization.authorizer,
-            "federation_has_own_password": own_password,
-        },
-        "reading_fom_urls": reading,
-        "calls_reading_fom_urls_elsewhere": readers_elsewhere,
-        "recent_join_exceptions": recent,
-        "findings": findings,
-    });
+    let report = v1::JoinReport {
+        federation: federation.clone(),
+        federation_exists: exists,
+        joined_federates: view.as_ref().map(|view| convert::count(view.federates.len())),
+        save_in_progress: save.as_ref().map(convert::save_in_progress),
+        restore_in_progress: restore.as_ref().map(convert::restore_in_progress),
+        authorization: Some(v1::JoinAuthorization {
+            enabled: authorization.enabled,
+            authorizer: authorization.authorizer.clone(),
+            federation_has_own_password: own_password,
+        }),
+        reading_fom_urls: reading,
+        calls_reading_fom_urls_elsewhere: convert::count(readers_elsewhere),
+        recent_join_exceptions: recent,
+        findings,
+    };
     let mut event = EventDraft::new(EventKind::DiagnosticReport, format!("join diagnosis of {federation}"))
-        .detail("report", report.clone());
+        .detail("report", serde_json::to_value(&report).unwrap_or_default());
     event.federation = Some(federation);
     state.events.record(event);
-    Ok(envelope(stamp, json!({ "report": report })))
+    Ok(envelope(stamp, v1::DiagnoseJoin { report: Some(report) }))
 }

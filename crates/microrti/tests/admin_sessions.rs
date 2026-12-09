@@ -11,7 +11,6 @@ use common::admin::{self, Lunch, raw_session, wait_for_event};
 use common::{TcpProxy, TempFile};
 use microrti::TransportKind;
 use microrti_client::{Callback, ResignAction};
-use serde_json::Value;
 
 #[test]
 fn the_protocol_session_identifier_is_never_shown() {
@@ -88,19 +87,23 @@ fn sessions_are_listed_shown_and_closed() {
 
     let detail = api.get(&format!("/v1/sessions/{id}")).data();
     let counters = &detail["counters"];
-    assert!(counters["calls"].as_u64().unwrap() >= 5 && counters["callbacks"].as_u64().unwrap() >= 1);
-    assert!(counters["bytes_in"].as_u64().unwrap() > 0 && counters["messages_out"].as_u64().unwrap() > 0);
-    assert!(counters.get("heartbeat_responses_out").is_some() && counters.get("heartbeats_in").is_some());
+    // Counters are integers of 64 bits: strings of decimal digits.
+    let counter = |name: &str| admin::uint64(&counters[name]).unwrap_or_else(|| panic!("{name}: {counters}"));
+    assert!(counter("calls") >= 5 && counter("callbacks") >= 1);
+    assert!(counter("bytes_in") > 0 && counter("messages_out") > 0);
+    let _ = (counter("heartbeat_responses_out"), counter("heartbeats_in"));
     assert!(
-        detail["queue"]["callbacks_waiting"].is_u64()
-            && detail["queue"]["callbacks_awaiting_response"].is_u64()
+        admin::uint64(&detail["queue"]["callbacks_waiting"]).is_some()
+            && admin::uint64(&detail["queue"]["callbacks_awaiting_response"]).is_some()
     );
-    assert_eq!(detail["configuration"]["credentials_type"], Value::Null);
+    // The federate gave a configuration at Connect, without credentials: no type is written.
+    assert!(detail["configuration"].is_object(), "{detail}");
+    assert_eq!(detail["configuration"].get("credentials_type"), None);
     assert_eq!(api.get("/v1/sessions/0123456789abcdef").error(), "session_not_found");
     assert_eq!(api.get("/v1/sessions/xyz").error(), "invalid_parameter");
 
     let opened = admin::wait_for_event(&api, &format!("kind=session_opened&session={id}"), |_| true);
-    assert_eq!(opened["details"]["transport"], "tcp", "the event tells the transport");
+    assert_eq!(opened["details"]["session_opened"]["transport"], "tcp", "the event tells the transport");
 
     // Closing the session of a joined federate makes it a lost federate (4.1.6).
     let closed = api.send("DELETE", &format!("/v1/sessions/{id}"), &[], None);
@@ -112,9 +115,9 @@ fn sessions_are_listed_shown_and_closed() {
     assert_eq!(lost["federate"]["name"], "Waiter");
     admin::wait_for_event(&api, &format!("kind=session_lost&session={id}"), |_| true);
     let action = admin::wait_for_event(&api, &format!("kind=admin_action&session={id}"), |event| {
-        event["details"]["action"] == "close_session"
+        event["details"]["admin_action"]["action"] == "close_session"
     });
-    assert_eq!(action["details"]["target"], id.as_str());
+    assert_eq!(action["details"]["admin_action"]["target"], id.as_str());
     assert_eq!(
         (action["federation"].as_str(), action["federate"]["name"].as_str()),
         (Some("Lunch"), Some("Waiter"))
@@ -139,9 +142,10 @@ fn the_events_of_the_session_layer_reach_the_event_log() {
     let error = admin::wait_for_event(&api, "kind=protocol_error", |_| true);
     assert_eq!(error["level"], "warn");
     assert_eq!(error["host"], "127.0.0.1");
-    assert!(error["details"]["peer"].as_str().unwrap().starts_with("127.0.0.1:"));
-    assert!(!error["details"]["error"].as_str().unwrap().is_empty());
-    assert_eq!(error["details"]["transport"], "tcp");
+    let details = &error["details"]["protocol_error"];
+    assert!(details["peer"].as_str().unwrap().starts_with("127.0.0.1:"));
+    assert!(!details["error"].as_str().unwrap().is_empty());
+    assert_eq!(details["transport"], "tcp");
 
     // A session whose connection breaks turns inactive, then resumes.
     let proxy = TcpProxy::start(rti.socket_addr(TransportKind::Tcp));
@@ -151,8 +155,9 @@ fn the_events_of_the_session_layer_reach_the_event_log() {
     let id = opened["session"].as_str().unwrap().to_owned();
     proxy.kill_connections();
     let inactive = admin::wait_for_event(&api, &format!("kind=session_inactive&session={id}"), |_| true);
-    assert!(inactive["details"]["silent_seconds"].is_number());
-    assert!(inactive["details"]["cause"].as_str().unwrap().contains("connection closed"), "{inactive}");
+    assert!(inactive["details"]["session_inactive"]["silent_seconds"].is_number());
+    let cause = inactive["details"]["session_inactive"]["cause"].as_str().unwrap();
+    assert!(cause.contains("connection closed"), "{inactive}");
     admin::wait_for_event(&api, &format!("kind=session_resumed&session={id}"), |_| true);
     session.terminate().unwrap();
     rti.shutdown();
@@ -165,7 +170,7 @@ fn the_dump_holds_the_server_the_sessions_and_the_engine() {
     let dump = api.get("/v1/server/dump").data();
     assert_eq!(dump["server"]["counts"]["federates"], 2);
     assert_eq!(dump["sessions"].as_array().unwrap().len(), 2);
-    assert!(dump["sessions"][0]["counters"]["calls"].is_u64());
+    assert!(admin::uint64(&dump["sessions"][0]["counters"]["calls"]).is_some());
     let federation = &dump["federations"][0];
     assert_eq!(federation["federation"]["name"], "Lunch");
     assert_eq!(federation["federates"].as_array().unwrap().len(), 2);

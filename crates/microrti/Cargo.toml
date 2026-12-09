@@ -35,6 +35,7 @@ microrti-engine.workspace = true
 microrti-fedpro.workspace = true
 # The reader of the FOM modules and MIMs that federates name by URL.
 microrti-fom = { workspace = true, features = ["url-reader"] }
+microrti-admin-proto.workspace = true
 microrti-proto.workspace = true
 rcgen.workspace = true
 ring.workspace = true

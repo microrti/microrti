@@ -57,7 +57,7 @@ fn the_life_of_a_federate_is_in_the_event_log() {
 
     let (events, total) = all_events(&api, "", 3);
     assert_eq!(events.len(), total);
-    let seqs: Vec<u64> = events.iter().map(|event| event["seq"].as_u64().unwrap()).collect();
+    let seqs: Vec<u64> = events.iter().map(|event| admin::uint64(&event["seq"]).unwrap()).collect();
     assert!(seqs.windows(2).all(|pair| pair[0] > pair[1]), "newest first: {seqs:?}");
     let kinds: Vec<&str> = events.iter().rev().map(|event| event["kind"].as_str().unwrap()).collect();
     assert_eq!(
@@ -75,23 +75,23 @@ fn the_life_of_a_federate_is_in_the_event_log() {
     );
     let of = |kind: &str| events.iter().find(|event| event["kind"] == kind).unwrap().clone();
     let started = of("server_started");
-    assert_eq!(started["seq"], 1);
-    assert_eq!(started["details"]["version"], env!("CARGO_PKG_VERSION"));
-    assert_eq!(started["details"]["listeners"].as_array().unwrap().len(), 5);
+    assert_eq!(started["seq"], "1");
+    assert_eq!(started["details"]["server_started"]["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(started["details"]["server_started"]["listeners"].as_array().unwrap().len(), 5);
 
     let opened = of("session_opened");
     let session = opened["session"].as_str().unwrap().to_owned();
     assert_eq!(session.len(), 16, "16 hexadecimal digits: {session}");
     assert!(session.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()));
     assert_eq!(opened["host"], "127.0.0.1");
-    assert!(opened["details"]["peer"].as_str().unwrap().starts_with("127.0.0.1:"));
+    assert!(opened["details"]["session_opened"]["peer"].as_str().unwrap().starts_with("127.0.0.1:"));
     assert_eq!(closed["session"], session.as_str());
-    assert_eq!(closed["details"]["reason"], "terminated by the federate");
+    assert_eq!(closed["details"]["session_closed"]["reason"], "terminated by the federate");
 
     let created = of("federation_created");
     assert_eq!(created["federation"], "Lunch");
-    assert_eq!(created["details"]["time_representation"], "HLAfloat64Time");
-    let modules = created["details"]["modules"].as_array().unwrap();
+    assert_eq!(created["details"]["federation_created"]["time_representation"], "HLAfloat64Time");
+    let modules = created["details"]["federation_created"]["modules"].as_array().unwrap();
     assert!(modules.len() == 1 && modules[0].as_str().unwrap().contains("Restaurant"), "{modules:?}");
 
     let joined = of("federate_joined");
@@ -101,15 +101,16 @@ fn the_life_of_a_federate_is_in_the_event_log() {
     assert_eq!(joined["host"], "127.0.0.1");
     assert_eq!(joined["federate"]["name"], "Waiter");
     let handle = joined["federate"]["handle"].as_u64().expect("the handle of the federate");
-    assert_eq!(joined["details"]["federate_type"], "Waiter");
-    assert!(joined["details"]["join_milliseconds"].is_u64());
+    assert_eq!(joined["details"]["federate_joined"]["federate_type"], "Waiter");
+    assert!(admin::uint64(&joined["details"]["federate_joined"]["join_milliseconds"]).is_some(), "{joined}");
     assert_eq!(joined["message"], "federate Waiter (type Waiter) joined Lunch");
 
     let exception = of("service_exception");
     assert_eq!(exception["level"], "warn");
-    assert_eq!(exception["details"]["service"], "JoinFederationExecution");
-    assert_eq!(exception["details"]["exception"], "FederateAlreadyExecutionMember");
-    assert!(!exception["details"]["message"].as_str().unwrap().is_empty());
+    let details = &exception["details"]["service_exception"];
+    assert_eq!(details["service"], "JoinFederationExecution");
+    assert_eq!(details["exception"], "FederateAlreadyExecutionMember");
+    assert!(!details["message"].as_str().unwrap().is_empty());
     assert!(exception["hint"].as_str().unwrap().contains("resign"), "{exception}");
     assert_eq!(
         (exception["federation"].as_str(), exception["federate"]["handle"].as_u64()),
@@ -120,12 +121,14 @@ fn the_life_of_a_federate_is_in_the_event_log() {
     assert_eq!(resigned["federate"]["handle"], handle);
     assert_eq!(
         resigned["details"],
-        serde_json::json!({ "resign_action": "no_action", "by_rti": false, "by_admin": false })
+        serde_json::json!({
+            "federate_resigned": { "resign_action": "no_action", "by_rti": false, "by_admin": false }
+        })
     );
     assert_eq!(of("federation_destroyed")["federation"], "Lunch");
 
     // One event, by its number.
-    let seq = joined["seq"].as_u64().unwrap();
+    let seq = admin::uint64(&joined["seq"]).unwrap();
     assert_eq!(api.get(&format!("/v1/events/{seq}")).data(), joined);
 
     // The filters.
@@ -176,7 +179,10 @@ fn streams_start_from_now_or_from_a_number_and_end_when_told() {
     assert_eq!((status, content_type.as_str()), (200, "application/x-ndjson"));
     let records = read_records(&mut reader, false);
     assert_eq!(records.len(), 1);
-    assert_eq!((records[0]["seq"].as_u64(), records[0]["kind"].as_str()), (Some(1), Some("server_started")));
+    assert_eq!(
+        (records[0]["seq"].as_str(), records[0]["kind"].as_str()),
+        (Some("1"), Some("server_started"))
+    );
 
     // Live, as Server-Sent Events: the stream is subscribed once its headers are received.
     let (status, content_type, mut live) =
@@ -187,16 +193,16 @@ fn streams_start_from_now_or_from_a_number_and_end_when_told() {
     let records = reading.join().unwrap();
     assert_eq!(records.len(), 1);
     assert_eq!(records[0]["kind"], "session_opened");
-    let opened = records[0]["seq"].as_u64().unwrap();
+    let opened = admin::uint64(&records[0]["seq"]).unwrap();
 
     // A reconnecting client gives the last number it saw.
     let (_, _, mut reader) = api.stream("/v1/events/stream?max_records=1", &[("last-event-id", "1")]);
     let records = read_records(&mut reader, true);
-    assert_eq!(records[0]["seq"], 2);
+    assert_eq!(records[0]["seq"], "2");
     // `since` wins over Last-Event-ID.
     let (_, _, mut reader) = api
         .stream(&format!("/v1/events/stream?since={}&max_records=1", opened - 1), &[("last-event-id", "0")]);
-    assert_eq!(read_records(&mut reader, true)[0]["seq"], opened);
+    assert_eq!(read_records(&mut reader, true)[0]["seq"], opened.to_string());
 
     // Ended by its time limit, with nothing to say.
     let started = Instant::now();
@@ -227,14 +233,14 @@ fn records_no_longer_kept_are_reported_as_dropped() {
     let (_, _, mut reader) =
         api.stream("/v1/events/stream?since=0&max_records=3", &[("accept", "application/x-ndjson")]);
     let records = read_records(&mut reader, false);
-    assert_eq!(records[0], serde_json::json!({ "kind": "dropped", "count": 4 }));
-    let seqs: Vec<u64> = records[1..].iter().map(|record| record["seq"].as_u64().unwrap()).collect();
+    assert_eq!(records[0], serde_json::json!({ "kind": "dropped", "count": "4" }));
+    let seqs: Vec<u64> = records[1..].iter().map(|record| admin::uint64(&record["seq"]).unwrap()).collect();
     assert_eq!(seqs, [5, 6, 7], "every event is either delivered or counted as dropped");
     // The same as Server-Sent Events: the drop has no id.
     let (_, _, mut reader) = api.stream("/v1/events/stream?since=2&max_records=1", &[]);
     let records = read_records(&mut reader, true);
-    assert_eq!(records[0], serde_json::json!({ "kind": "dropped", "count": 2 }));
-    assert_eq!(records[1]["seq"], 5);
+    assert_eq!(records[0], serde_json::json!({ "kind": "dropped", "count": "2" }));
+    assert_eq!(records[1]["seq"], "5");
     let gone = api.get("/v1/events/1");
     assert_eq!((gone.status, gone.error()), (404, "event_not_found".to_owned()));
     rti.shutdown();
@@ -263,7 +269,7 @@ fn events_are_written_to_files() {
     assert_eq!(kinds.first(), Some(&"server_started"));
     assert_eq!(kinds.last(), Some(&"server_stopping"), "written until the server stops");
     assert!(kinds.contains(&"session_opened") && kinds.contains(&"session_closed"), "{kinds:?}");
-    let seqs: BTreeSet<u64> = events.iter().map(|event| event["seq"].as_u64().unwrap()).collect();
+    let seqs: BTreeSet<u64> = events.iter().map(|event| admin::uint64(&event["seq"]).unwrap()).collect();
     assert_eq!(seqs.len(), events.len());
     let _ = std::fs::remove_dir_all(&base.path);
 }

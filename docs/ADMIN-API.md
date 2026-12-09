@@ -2,8 +2,11 @@
 
 The HTTP administration API of the MicroRTI server, and `microrti-cli`, its client. The server serves it
 when its RID has an `[admin]` table with `listen` (`crates/microrti/microrti.example.toml` documents every
-key); `GET /v1/openapi.json` describes every operation of a running server. Clause numbers refer to IEEE Std
-1516.1-2025. Section 5 lists what the implementation settled beyond the first version of this document.
+key). Its schema is protobuf: the package `microrti.admin.v1` in
+`crates/microrti-admin-proto/proto/microrti/admin/v1/`, which every document of the API follows as
+ProtoJSON (2.3). `GET /v1/openapi.json` describes every operation of a running server with the JSON
+Schemas of these messages. Clause numbers refer to IEEE Std 1516.1-2025. Section 5 lists what the
+implementation settled beyond the first version of this document.
 
 ## 1. Principles
 
@@ -26,7 +29,7 @@ key); `GET /v1/openapi.json` describes every operation of a running server. Clau
    - The API shows every effective setting with its source, and never rewrites the RID file.
    - The one runtime change is the log level.
 6. **Agents first.**
-   - JSON everywhere, a stable schema, deterministic order.
+   - JSON everywhere, a schema of record (protobuf, served as ProtoJSON), deterministic order.
    - Coded errors with a hint.
    - Cursor pagination, and streams bounded by time or count.
 
@@ -76,17 +79,31 @@ Command-line overrides: `--admin-listen`, `--admin-token-file`, `--admin-reader-
 ### 2.3 Common rules
 
 - **Base path.** Everything is under `/v1`, except `/healthz`.
-- **Format.** Responses are JSON (`application/json`), except where XML is asked for.
-- **Envelope.**
-  - Every JSON response is an object with `as_of` (RFC 3339 UTC timestamp of the snapshot) and `revision` (a
-    number that grows with every engine call, tick and session end).
-  - The resource sits under `data`: `{"as_of": "...", "revision": 42, "data": {...}}`.
-  - Lists sit under `data` as `{"items": [...], "next_cursor": null | "opaque", "total": n}`.
+- **Format: ProtoJSON.** Every JSON document, request bodies included, is ProtoJSON (the JSON mapping of
+  protobuf) of a message of the schema `microrti.admin.v1`; the message is named below for each resource.
+  The server writes it with two options of the ProtoJSON writer, which every ProtoJSON reader accepts:
+  - the field names of the schema (`logical_time`), not their lowerCamelCase form;
+  - every field without presence, even at its default: `0`, `false`, `""`, `[]`, `{}`.
+  - A field with presence (a message, an `optional` field, a member of a `oneof`) is **absent** when it
+    has no value; the server never writes `null`.
+  - Integers of 64 bits (`int64`, `uint64`) are strings of decimal digits; integers of 32 bits are numbers.
+  - Enumerations are the names of their values, in lower case (`granted`, `cancel_then_delete_then_divest`).
+  - Octets are lowercase hexadecimal strings (`tag`, `raw`), not base64.
+  - Request bodies are read as ProtoJSON too: field names of the schema or lowerCamelCase, integers of 64 bits
+    as numbers or strings, unknown fields refused.
+  - XML documents (the FDD, the FOM modules) stay XML.
+- **Envelope.** Every JSON response but `/healthz`, the OpenAPI document, the errors and the streams is a
+  `…Response` message: `{"as_of": "...", "revision": "42", "data": {...}}`.
+  - `as_of` is the RFC 3339 UTC timestamp of the snapshot; `revision` grows with every engine call, tick and
+    session end.
+  - A list is a `…Page` under `data`: `{"items": [...], "next_cursor": "opaque", "total": n}`; `next_cursor`
+    is absent on the last page.
 - **Pagination.** Every list takes `?limit=` (default 100, from 1 to 1000) and `?cursor=` (the `next_cursor`
   of the previous page). `total` counts what the filters keep, whatever the page.
 - **Parameters.** A query parameter an operation does not know is refused (`400 invalid_parameter`), so that a
   misspelt filter is not silently ignored.
-- **Errors.** Status and `{"error": {"code": "snake_case", "message": "...", "hint": "..." | null}}`.
+- **Errors.** Status and the message `ErrorBody`: `{"error": {"code": "snake_case", "message": "...",
+  "hint": "..."}}`, `hint` absent when there is none.
 
   | Code | Status |
   | --- | --- |
@@ -95,6 +112,7 @@ Command-line overrides: `--admin-listen`, `--admin-token-file`, `--admin-reader-
   | `forbidden`, `origin_not_allowed` | 403 |
   | `not_found`, `federation_not_found`, `federate_not_found`, `object_not_found`, `session_not_found`, `event_not_found`, `module_not_found` | 404 |
   | `method_not_allowed` (the path exists, not with this method) | 405 |
+  | `payload_too_large` (a body above 64 KiB) | 413 |
   | `federates_currently_joined`, `conflict` | 409 |
   | `rate_limited` | 429 |
   | `internal` | 500 |
@@ -111,37 +129,36 @@ Command-line overrides: `--admin-listen`, `--admin-token-file`, `--admin-reader-
   - Federates, objects, classes, attributes, parameters, dimensions and regions are addressed by their numeric
     handle, as the engine numbers them. Every record also carries the name.
   - Handles of 32 bits (federates, classes, attributes, parameters, dimensions) are JSON numbers. Handles of
-    64 bits (object instances, regions) are JSON strings of decimal digits, `"9223372036854775808"`, as in
-    the JSON mapping of protobuf: MOM object instances have handles from 2^63 on. Paths take the same digits.
-- **Integers of 64 bits.** A reader that holds numbers as doubles, JavaScript among them, is exact only up to
-  2^53. Every integer whose domain is 64 bits wide is therefore written so that such a reader loses nothing,
-  and its data type decides, never the size of the number: a field has the same shape whatever it holds.
-  - Object instance and region handles, `HLAinteger64Time` values and intervals: strings of decimal digits.
-  - Decoded values of data types wider than 53 bits (`HLAinteger64BE`, `HLAunsignedInteger64BE`...):
-    `{"$integer": "9007199254740993"}`; see the values below.
-  - Counters, sizes and durations of the server are numbers: they cannot reach 2^53 (2^53 octets are 8 PiB,
-    2^53 messages take 285 years at a million a second).
-- **Logical time.**
-  - An `HLAinteger64Time` value or interval is a string of decimal digits (`"10"`), an `HLAfloat64Time` one
-    a JSON number (`10.5`), which every reader holds exactly.
-  - `null` stands for an undefined or infinite bound (for example GALT when no federate is regulating).
-  - The representation is given once per federation, as `time_representation`.
-- **Values (attribute or parameter octets).** An object with:
+    64 bits (object instances, regions) are strings of decimal digits, `"9223372036854775808"`: MOM object
+    instances have handles from 2^63 on. Paths take the same digits.
+- **Exact numbers.** Integers of 64 bits are strings, so that a reader that holds numbers as doubles
+  (JavaScript, exact up to 2^53) loses nothing; this covers handles, logical times, counters, sequence
+  numbers and the revision. Floating-point numbers are numbers, written exactly; a value that is not finite
+  has a field of its own (`float_non_finite`: `nan`, `infinity`, `negative_infinity`).
+- **Logical time.** The message `LogicalTime`: `{"integer": "10"}` for `HLAinteger64Time` (and its
+  intervals), `{"float": 10.5}` for `HLAfloat64Time`. The field is absent for an undefined or infinite bound
+  (for example GALT when no federate is regulating). The representation is given once per federation, as
+  `time_representation`.
+- **Values (attribute or parameter octets).** The message `Value`:
   - `raw`: the octets in lowercase hex;
-  - `decoded`: the value decoded by the FOM data type, or `null`. Its JSON shapes are those of
-    `microrti_encoding::fom::Value` in the exact form of `FomCodec::exact`: an integer of a data type wider
-    than 53 bits is `{"$integer": "<decimal digits>"}`, the number of an enumerator of such a data type a
-    string of digits, so that nothing is lost beyond 2^53. `Value` reads this form back;
-  - `error`: why it is not decoded, or `null`.
+  - `decoded`: the message `HlaValue`, the value decoded by the FOM data type; absent when it is not decoded.
+    One member per kind of value: `boolean`, `integer` (a string), `unsigned_integer` (above 2^63 - 1),
+    `float`, `float_non_finite`, `octet`, `character`, `text`, `bytes` (hex), `enumerator` (`{name, value}`),
+    `array` (`{items}`), `record` (`{fields: [{name, value}]}`, in the order of the data type), `variant`
+    (`{discriminant, alternative, value}`), `handle` (hex) and `raw` (hex). For example
+    `{"enumerator": {"name": "Cola", "value": "101"}}`;
+  - `error`: why it is not decoded; absent when it is.
 - **Rate limit.** At most 50 requests per second per client address; above that, `429 rate_limited`.
 - **Streams.**
   - Server-Sent Events by default: `id: <seq>`, `event: <kind>`, `data: <json>`.
   - With `Accept: application/x-ndjson`: one JSON object per line, each with `seq` and `kind`.
   - A quiet Server-Sent Events stream sends a comment line every 15 s, so that proxies keep it open.
   - A stream starts from now, or from `?since=<seq>` (or `Last-Event-ID`) when the records are still buffered.
-  - Records lost to a slow reader are reported as `{"kind": "dropped", "count": n}`.
+  - Records lost to a slow reader are reported as the message `Dropped`: `{"kind": "dropped", "count": "n"}`.
   - `?max_seconds=` and `?max_records=` end the stream from the server side.
-- **Self-description.** `GET /v1/openapi.json` (role `reader`) returns an OpenAPI 3.1 document of the whole API.
+- **Self-description.** `GET /v1/openapi.json` (role `reader`) returns an OpenAPI 3.1 document of the whole
+  API. Its schemas are generated from the `.proto` files, comments included, in their ProtoJSON form: a
+  field without presence is required, an integer of 64 bits a string with a pattern of digits.
 
 ## 3. Resources
 
@@ -149,49 +166,58 @@ Role in brackets: `R` reader, `A` admin.
 
 ### 3.1 Server
 
-**`GET /v1/server` [R]**
+**`GET /v1/server` [R]** — `Server`
 
 ```json
-{ "name": "microrti", "version": "0.6.0", "commit": "abc1234" | null,
+{ "name": "microrti", "version": "0.6.0", "commit": "abc1234",
   "started_at": "...", "uptime_seconds": 12.5,
   "listeners": [ { "transport": "tcp|tls|ws|wss|admin|admin-tls", "endpoint": "tcp://127.0.0.1:15164" } ],
   "authorization": { "enabled": false, "authorizer": "HLAauthorizer" },
   "counts": { "sessions": 3, "connected": 2, "federates": 2, "federations": 1 },
-  "totals": { "sessions_opened": 10, "sessions_lost": 1, "calls": 1234, "callbacks": 2345 },
+  "totals": { "sessions_opened": "10", "sessions_lost": "1", "calls": "1234", "callbacks": "2345" },
   "log_level": "info",
   "license": "Apache-2.0" }
 ```
 
+- `commit` is absent when the build does not know it.
+
 - `name` comes from a new RID setting `name` (default `"microrti"`).
 
-**`GET /v1/server/settings` [R]**
+**`GET /v1/server/settings` [R]** — `Settings`
 
 ```json
-{ "rid_file": "/path/microrti.toml" | null,
-  "settings": [ { "key": "rti_timeout_heart", "value": 180, "source": "default|rid|environment|command_line",
-                  "runtime_changeable": false } ] }
+{ "rid_file": "/path/microrti.toml",
+  "settings": [ { "key": "rti_timeout_heart", "value": { "number": 180.0 },
+                  "source": "default|rid|environment|command_line|api", "runtime_changeable": false } ] }
 ```
 
-- One row per effective setting of `ServerSettings`, with the `[admin]` table included.
-- Secrets are always `"<redacted>"` when set, `null` when not: the password, the passwords of
-  `authorization.federation_passwords` (`{"Name": "<redacted>"}`) and the tokens (`admin.reader_token`,
-  `admin.admin_token`).
+- One row per effective setting of `ServerSettings`, with the `[admin]` table included. `rid_file` is
+  absent without a RID file.
+- `value` is a `SettingValue`, one member by the type of the setting: `text`, `integer` (a string of
+  digits), `number`, `flag`, `texts` (`{"items": [...]}`) or `map` (`{"entries": {...}}`); it is absent
+  for a setting without value.
+- Secrets are always `{"text": "<redacted>"}` when set, absent when not: the password, the passwords of
+  `authorization.federation_passwords` (`{"map": {"entries": {"Name": "<redacted>"}}}`) and the tokens
+  (`admin.reader_token`, `admin.admin_token`).
 - Only `log_level` is `runtime_changeable`; its value is the filter in force, and its source `api` once
   `PUT /v1/server/log` changed it. A filter taken from `RUST_LOG` has the source `environment`.
 
-**`GET /v1/server/environment` [R]**
+**`GET /v1/server/environment` [R]** — `Environment`
 
 ```json
-{ "host": { "name": "...", "os": "macos", "arch": "aarch64", "cpus": 8, "memory_bytes": 17179869184 | null,
+{ "host": { "name": "...", "os": "macos", "arch": "aarch64", "cpus": 8, "memory_bytes": "17179869184",
             "addresses": ["192.168.1.10"] },
   "process": { "pid": 123, "executable": "/usr/local/bin/microrti", "working_directory": "/srv",
-               "user": "rti" | null, "resident_memory_bytes": 9000000 | null },
-  "build": { "rustc": "1.88.0" | null, "target": "aarch64-apple-darwin", "features": ["..."] } }
+               "user": "rti", "resident_memory_bytes": "9000000" },
+  "build": { "rustc": "1.88.0", "target": "aarch64-apple-darwin", "features": ["..."] } }
 ```
+
+- `memory_bytes`, `resident_memory_bytes`, `user`, `executable`, `working_directory` and `rustc` are absent
+  where the system does not tell them.
 
 - Environment variables are **never** shown.
 
-**`PUT /v1/server/log` [A]**
+**`PUT /v1/server/log` [A]** — body and answer `LogFilter`
 
 - Body: `{"filter": "info" | "debug" | "microrti_fedpro=trace,info"}`, the same syntax as `RUST_LOG`.
 - Response: `{"filter": "..."}`.
@@ -200,7 +226,7 @@ Role in brackets: `R` reader, `A` admin.
   program that embeds the server gives its own (`RunningServer::set_log_control`), or the answer is
   `501 not_implemented`.
 
-**`GET /v1/server/authorization` [R]**
+**`GET /v1/server/authorization` [R]** — `Authorization`
 
 ```json
 { "enabled": true, "authorizer": "HLAauthorizer", "federations_with_own_password": ["Restaurant"] }
@@ -211,16 +237,17 @@ Role in brackets: `R` reader, `A` admin.
   accept only its password; Connect accepts the global password and each of these.
 - A federation without its own password uses the global one.
 
-**`GET /v1/server/dump` [A]**
+**`GET /v1/server/dump` [A]** — `Dump`
 
-- The whole inspection view in one JSON document: server, sessions, every federation with every federate,
-  object, sync point and declaration.
-- It is for diagnosis; its schema is the union of the resources below.
+- The whole inspection view in one JSON document, for diagnosis, built from the messages of the resources
+  below: `server`, `authorization`, `sessions` (`SessionDetail`), and `federations`, each with
+  `federation`, `modules`, `time`, `sync_points`, `objects` (with their last values) and `federates`
+  (`{federate, declarations, ddm, known_objects}`).
 
 **`POST /v1/server/shutdown` [A]**
 
-- Body: `{"grace_seconds": 5}`, optional.
-- Answers `202 {"shutting_down": true}` (in the envelope), then stops the server the way SIGTERM does, after
+- Body: `ShutdownRequest`, `{"grace_seconds": 5}`, optional.
+- Answers `202` with `ShuttingDown`, `{"shutting_down": true}` (in the envelope), then stops the server the way SIGTERM does, after
   the grace period (at most 3600 s; a signal cuts it short).
 - The `microrti` binary stops itself; a program that embeds the server takes the request
   (`RunningServer::on_stop_request`), or the answer is `501 not_implemented`.
@@ -233,67 +260,78 @@ Role in brackets: `R` reader, `A` admin.
   `federation=`, `federate=<handle>`, `session=<id>`, `host=`.
 - Newest first; paginated.
 
-An event:
+An event, the message `Event`:
 
 ```json
-{ "seq": 17, "time": "...", "level": "info|warn|error", "kind": "federate_joined",
-  "message": "federate Waiter (type Waiter) joined Restaurant", "host": "192.168.1.20" | null,
-  "session": "5f0c2a9b13d4e877" | null, "federation": "Restaurant" | null, "federate": { "handle": 2, "name": "Waiter" } | null,
-  "details": { ... } , "hint": "..." | null }
+{ "seq": "17", "time": "...", "level": "info|warn|error", "kind": "federate_joined",
+  "message": "federate Waiter (type Waiter) joined Restaurant", "host": "192.168.1.20",
+  "session": "5f0c2a9b13d4e877", "federation": "Restaurant", "federate": { "handle": 2, "name": "Waiter" },
+  "details": { "federate_joined": { "federate_type": "Waiter", "join_milliseconds": "12" } },
+  "hint": "..." }
 ```
+
+- `host`, `session`, `federation`, `federate` and `hint` are absent when they do not apply.
+- `details` holds one member, named by the kind, with the fields of that kind (the messages of
+  `EventDetails` in `events.proto`).
 
 **`GET /v1/events/{seq}` [R]** returns one event. **`GET /v1/events/stream` [R]** streams them live.
 
-Kinds, with their `details`:
+Kinds, with the fields of their details:
 
 | Kind | Level | `details` |
 | --- | --- | --- |
 | `server_started`, `server_stopping` | info | `{version, listeners}` |
 | `session_opened` | info | `{transport, peer}` |
 | `session_closed` | info | `{reason}` |
-| `session_inactive` | warn | `{silent_seconds}`: no heartbeat within `RTI_TIMEOUT_HEART` |
-| `session_resumed` | info | `{}` |
+| `session_inactive` | warn | `{transport, silent_seconds, cause}`: no heartbeat within `RTI_TIMEOUT_HEART` |
+| `session_resumed` | info | `{transport, resent}` |
 | `session_lost` | warn | `{cause}` |
-| `connect_refused` | warn | `{reason}`: authorization refused, unsupported protocol version… |
-| `tls_handshake_failed`, `protocol_error` | warn | `{peer, error}` |
+| `connect_refused` | warn | `{reason, transport}`: authorization refused, unsupported protocol version… |
+| `tls_handshake_failed`, `protocol_error` | warn | `{transport, peer, error}` |
 | `federation_created` | info | `{time_representation, modules: [designator]}` |
-| `federation_destroyed` | info | `{}` |
+| `federation_destroyed` | info | `{by_admin}` |
 | `federate_joined` | info | `{federate_type, join_milliseconds}` |
-| `federate_resigned` | info | `{resign_action, by_rti: bool, by_admin: bool}` |
+| `federate_resigned` | info | `{resign_action, by_rti, by_admin}` |
 | `federate_lost` | warn | `{cause}` |
 | `fom_url_read` | info | `{urls}` |
-| `fom_url_failed` | warn | `{url, error}` |
-| `save_requested`, `save_completed`, `save_failed`, `restore_requested`, `restore_completed`, `restore_failed` | info, or warn for the failures | `{label, reason?}` |
-| `service_exception` | warn | `{service, exception, message}`, with `hint` set |
+| `fom_url_failed` | warn | `{url, urls, error}` |
+| `save_requested`, `save_completed`, `save_failed`, `restore_requested`, `restore_completed`, `restore_failed` | info, or warn for the failures | `{label, reason}` |
+| `service_exception` | warn | `{service, exception, message, count}`, with `hint` when the server has one |
 | `diagnostic_report` | info | `{report}` (the report of `diagnose-join`) |
 | `log_filter_changed` | info | `{filter}` |
-| `admin_action` | info | `{action, target, role}`: every successful admin action; `federation`, `federate` and `session` name what it acted on, `null` for the server itself |
+| `admin_action` | info | `{action, target, role}` and, by action, `grace_seconds`, `enabled`, `resign_action`, `force`, `resigned`: every successful admin action; `federation`, `federate` and `session` name what it acted on, absent for the server itself |
 
-- When `event_log_directory` is set, every event is also written as one JSON line to
+- When `event_log_directory` is set, every event is also written as one JSON line (the same `Event`) to
   `events-<start time>-<n>.jsonl`, with rotation by `event_log_max_file_size_mb` and `event_log_files_to_keep`.
 
 ### 3.3 Sessions
 
-**`GET /v1/sessions` [R]**
+**`GET /v1/sessions` [R]** — `SessionPage`
 
 - Filters: `host=`, `federation=`.
 
 ```json
 { "id": "5f0c2a9b13d4e877", "transport": "tcp", "peer": "192.168.1.20:53122", "local": "0.0.0.0:15164",
   "state": "active|inactive|resuming|closing", "opened_at": "...", "last_activity_at": "...",
-  "connected": true, "federate": { "federation": "Restaurant", "handle": 2, "name": "Waiter" } | null }
+  "connected": true, "federate": { "federation": "Restaurant", "handle": 2, "name": "Waiter" } }
 ```
 
-**`GET /v1/sessions/{id}` [R]** returns the same record, plus:
+- `federate` is absent when no federate is joined on the session; `transport`, `peer`, `local`, `state`,
+  `opened_at` and `last_activity_at` are absent once the session layer no longer knows the session.
+
+**`GET /v1/sessions/{id}` [R]** — `SessionDetail`: the same record, plus:
 
 ```json
-{ "counters": { "messages_in": 100, "messages_out": 200, "bytes_in": 5000, "bytes_out": 9000,
-                "calls": 50, "callbacks": 120, "callback_responses": 120,
-                "heartbeats_in": 10, "heartbeat_responses_out": 10, "resumes": 0 },
-  "queue": { "callbacks_waiting": 0, "bytes_waiting": 0, "callbacks_awaiting_response": 0 },
+{ "counters": { "messages_in": "100", "messages_out": "200", "bytes_in": "5000", "bytes_out": "9000",
+                "calls": "50", "callbacks": "120", "callback_responses": "120",
+                "heartbeats_in": "10", "heartbeat_responses_out": "10", "resumes": "0" },
+  "queue": { "callbacks_waiting": "0", "bytes_waiting": "0", "callbacks_awaiting_response": "0",
+             "messages_waiting": "0" },
   "configuration": { "configuration_name": "", "rti_address": "", "additional_settings": "",
-                     "credentials_type": "HLAplainTextPassword" | null } | null }
+                     "credentials_type": "HLAplainTextPassword" } }
 ```
+
+- `configuration` is absent before Connect, `credentials_type` without credentials.
 
 - The data of credentials is never shown.
 - The RTI never sends heartbeats of its own (12.13.4.5.3); `heartbeat_responses_out` counts its answers.
@@ -301,36 +339,40 @@ Kinds, with their `details`:
 **`DELETE /v1/sessions/{id}` [A]**
 
 - Ends the session as `RTI_TIMEOUT_PURGE` would: a federate still joined is lost (`federate_lost`, `HLAreportFederateLost`).
-- Answers `{"closed": true}`.
+- Answers `Closed`, `{"closed": true}`.
 
 ### 3.4 Federations
 
-**`GET /v1/federations` [R]**
+**`GET /v1/federations` [R]** — `FederationSummaryPage`
 
 ```json
 { "name": "Restaurant", "time_representation": "HLAinteger64Time", "federates": 3,
-  "created_at": "..." | null, "created_by": { "session": "5f0c2a9b13d4e877", "host": "..." } | null }
+  "created_at": "...", "created_by": { "session": "5f0c2a9b13d4e877", "host": "..." } }
 ```
 
-**`GET /v1/federations/{f}` [R]**
+- `created_at` and `created_by` are absent when the server did not see the creation.
+
+**`GET /v1/federations/{f}` [R]** — `Federation`
 
 ```json
 { "name": "Restaurant", "time_representation": "HLAinteger64Time", "hla_version": "1516-2025",
-  "created_at": "...", "created_by": {...}, "mim": "designator",
-  "modules": 3, "extended_merge": false | null,
+  "created_at": "...", "created_by": {...}, "mim": "designator", "modules": 3,
   "switches": { "auto_provide": false, "advisories_use_known_class": true,
                 "delay_subscription_evaluation": false, "non_regulated_grant": false, "allow_relaxed_ddm": false },
   "automatic_resign_action": "cancel_then_delete_then_divest",
-  "federates": [ { "handle": 1, "name": "Waiter", "type": "Waiter", "host": "192.168.1.20", "transport": "tcp" } ],
-  "save": { "in_progress": null | { "label": "...", "state": "..." },
-            "last": { "label": "...", "time": "10" } | null, "next": { "label": "...", "time": "20" } | null },
-  "restore": { "in_progress": null | { "label": "...", "state": "..." } },
-  "sync_points": 2, "objects": 15 }
+  "federates": [ { "handle": 1, "name": "Waiter", "type": "Waiter", "host": "192.168.1.20",
+                   "session": "5f0c2a9b13d4e877", "transport": "tcp" } ],
+  "save": { "in_progress": { "label": "...", "time": { "integer": "10" }, "state": "requested|in_progress|failing",
+                             "instructed": 0, "failure": "save_aborted" },
+            "last": { "label": "...", "time": { "integer": "10" } }, "next": { "label": "...", "time": { "integer": "20" } } },
+  "restore": { "in_progress": { "label": "...", "state": "in_progress|failing", "failure": "restore_aborted" } },
+  "sync_points": 2, "objects": 15, "regions": 0 }
 ```
 
-- `extended_merge` is `null` until it is defined against 1516.2-2025, clause 7.
+- `extended_merge` is absent until it is defined against 1516.2-2025, clause 7.
+- `in_progress`, `last`, `next`, a `time` of a save without timestamp and a `failure` that did not happen
+  are absent.
 - `regions` counts the regions of the federation execution.
-- `save` and `restore` carry what the engine knows: `in_progress` adds `time`, `instructed` and `failure`.
 
 **`DELETE /v1/federations/{f}` [A]** destroys the federation.
 
@@ -341,81 +383,94 @@ Kinds, with their `details`:
 - `resign_action` is mandatory with `force`. Its values: `unconditionally_divest_attributes`, `delete_objects`,
   `cancel_pending_ownership_acquisitions`, `delete_objects_then_divest`, `cancel_then_delete_then_divest`,
   `no_action`.
-- Answer: `{"destroyed": true, "resigned": [handles]}`.
+- Answer: `Destroyed`, `{"destroyed": true, "resigned": [handles]}`.
 
-**`GET /v1/federations/{f}/fom` [R]**
+**`GET /v1/federations/{f}/fom` [R]** — `Fom`
 
 - The merged FDD as JSON:
-  - `object_classes`: a tree of `{handle, name, qualified_name, attributes: [{handle, name, data_type, order, transportation, update_type, update_rate}], children}`;
+  - `object_classes`: a tree of `{handle, name, qualified_name, attributes: [{handle, name, data_type, order, transportation, update_type, update_condition}], children}`, with the attributes each class declares;
   - `interaction_classes`: a tree of `{handle, name, qualified_name, parameters: [{handle, name, data_type}], order, transportation, children}`;
-  - `dimensions`: `[{handle, name, upper_bound}]`;
-  - `transportation_types`, `update_rates`, `switches`, `data_types` (names and kinds).
+  - `dimensions`: `[{handle, name, upper_bound}]`, `upper_bound` a string of digits (64 bits);
+  - `transportation_types`, `update_rates`, `switches` (the Automatic Resign Directive in snake case),
+    `data_types` (names and kinds), `modules` (a count).
+  - `order`, `update_type` and the kinds of data types are the names of the OMT (`Receive`, `TimeStamp`,
+    `Conditional`, `FixedRecord`).
 - With `?format=xml` or `Accept: application/xml`, the merged FDD document (the value of `HLAcurrentFDD`).
 
-**`GET /v1/federations/{f}/fom/modules` [R]**
+**`GET /v1/federations/{f}/fom/modules` [R]** — `ModulePage`
 
 ```json
-{ "index": 0, "designator": "...", "brought_by": { "service": "create|join", "federate": 2 | null },
-  "is_mim": false, "contributed": true, "bytes": 12345 }
+{ "index": 0, "designator": "...", "brought_by": { "service": "create|join", "federate": 2 },
+  "is_mim": false, "contributed": true, "bytes": "12345" }
 ```
 
 - The engine keeps the designators given at the creation and by each joined federate, not which federate
   loaded a module first: `brought_by.federate` is, for `create`, the joined federate on the connection that
   created the federation execution, and for `join` the joined federate with the lowest handle that gave the
-  designator; `null` when none qualifies any more.
+  designator; absent when none qualifies any more.
 
 **`GET /v1/federations/{f}/fom/modules/{index}` [R]** returns the module content as received (XML).
 
-**`GET /v1/federations/{f}/time` [R]**
+**`GET /v1/federations/{f}/time` [R]** — `TimeRowPage`
 
 - One row per joined federate, in handle order. This is enough to draw a time graph.
 
 ```json
-{ "handle": 1, "name": "Waiter", "regulating": true, "constrained": true,
-  "logical_time": "10", "lookahead": "1", "galt": "11" | null, "lits": "12" | null,
+{ "handle": 1, "name": "Waiter", "regulating": true, "regulation_pending": false,
+  "constrained": true, "constrained_pending": false,
+  "logical_time": { "integer": "10" }, "lookahead": { "integer": "1" },
+  "galt": { "integer": "11" }, "lits": { "integer": "12" },
   "state": "granted|advancing",
-  "request": { "kind": "tar|tara|nmr|nmra|fqr", "time": "12" } | null,
-  "grants": 7, "asynchronous_delivery": false,
-  "queues": { "receive_order": 0, "timestamp_order": 0 } }
+  "request": { "kind": "tar|tara|nmr|nmra|fqr", "time": { "integer": "12" } },
+  "asynchronous_delivery": false,
+  "queues": { "receive_order": 0, "timestamp_order": 0 }, "grants": "7" }
 ```
 
-**`GET /v1/federations/{f}/sync-points` [R]**
+- `lookahead` is absent when the federate does not regulate, `galt` and `lits` when they are undefined or
+  infinite, `request` when the federate is granted, `grants` when the server does not know its session.
+
+**`GET /v1/federations/{f}/sync-points` [R]** — `SyncPointPage`
 
 ```json
-{ "label": "ReadyToRun", "tag": "hex", "registered_by": 1,
-  "scope": "federation|federates", "achieved": [1, 2], "pending": [3], "state": "announced|synchronized" }
+{ "label": "ReadyToRun", "tag": "hex", "registered_by": 1, "scope": "federation|federates",
+  "members": [1, 2, 3], "achieved": [1, 2], "unsuccessful": [], "pending": [3],
+  "state": "announced|synchronized" }
 ```
 
-**`GET /v1/federations/{f}/objects` [R]**
+**`GET /v1/federations/{f}/objects` [R]** — `ObjectSummaryPage`
 
 - Filters: `class=<handle or qualified name>` (subclasses included), `registered_by=<handle>` or
   `registered_by=rti` (the MOM instances).
 - `total` is the instance count.
 
 ```json
-{ "handle": "101", "name": "HLAobjectInstance101", "class": { "handle": 7, "name": "Food.Drink.Soda" },
-  "registered_by": { "handle": 2, "name": "Waiter" } | "rti" }
+{ "handle": "101", "name": "HLAobjectInstance101",
+  "class": { "handle": 7, "name": "HLAobjectRoot.Food.Drink.Soda" },
+  "registered_by": { "federate": { "handle": 2, "name": "Waiter" } } }
 ```
 
-**`GET /v1/federations/{f}/objects/{o}` [R]** returns the same record, plus:
+- `registered_by` is `{"rti": true}` for the instances of the MOM; the `name` of a federate is absent
+  once it has resigned.
+
+**`GET /v1/federations/{f}/objects/{o}` [R]** — `ObjectDetail`: the same record, plus:
 
 ```json
-{ "attributes": [ { "handle": 1, "name": "Flavor", "owner": 2 | null,
-                    "ownership": "owned|owned_by_rti|unowned|divesting|acquiring",
+{ "attributes": [ { "handle": 1, "name": "Flavor", "owner": 2,
+                    "ownership": "owned|owned_by_rti|unowned|divesting|acquiring", "acquirers": [],
                     "transportation": "HLAreliable", "order": "Receive",
                     "last_value": { "value": {Value}, "updated_at": "...", "producer": 2,
-                                    "timestamp": "10" | null } | null } ],
-  "known_by": [ { "federate": 3, "known_class": { "handle": 7, "name": "Food.Drink" } } ] }
+                                    "timestamp": { "integer": "10" } } } ],
+  "known_by": [ { "federate": 3, "known_class": { "handle": 7, "name": "HLAobjectRoot.Food.Drink" } } ] }
 ```
 
 - `last_value` comes from the last-value cache: the last update that the engine accepted for that attribute.
-  It is `null` when the cache is off or has nothing.
-- `ownership` is `owned_by_rti` for the attributes of the MOM instances (11.2); `owner` is then `null`.
+  It is absent when the cache is off or has nothing; its `timestamp` is absent for an update without one.
+- `ownership` is `owned_by_rti` for the attributes of the MOM instances (11.2); `owner` is then absent.
 - The cache keeps at most `last_values` entries (instance attributes); when it is full, the entry updated
   longest ago goes. The entries of an instance go when Delete Object Instance deletes it, those of a
   federation execution when it is destroyed. The values are decoded when they are read.
 
-**`GET /v1/federations/{f}/lost-federates` [R]**
+**`GET /v1/federations/{f}/lost-federates` [R]** — `LostFederatePage`
 
 ```json
 { "handle": 4, "name": "Cook", "type": "Cook", "host": "...", "lost_at": "...", "cause": "..." }
@@ -425,11 +480,11 @@ Kinds, with their `details`:
 
 **`POST /v1/federations/{f}/diagnose-join` [R]**
 
-- Returns `{"report": {...}}`, also logged as a `diagnostic_report` event:
+- Returns `DiagnoseJoin`, `{"report": {...}}` (a `JoinReport`), also logged as a `diagnostic_report` event:
 
 ```json
-{ "federation": "Restaurant", "federation_exists": true, "joined_federates": 3 | null,
-  "save_in_progress": null | {...}, "restore_in_progress": null | {...},
+{ "federation": "Restaurant", "federation_exists": true, "joined_federates": 3,
+  "save_in_progress": {...}, "restore_in_progress": {...},
   "authorization": { "enabled": true, "authorizer": "HLAauthorizer", "federation_has_own_password": false },
   "reading_fom_urls": [ { "session": "5f0c2a9b13d4e877", "service": "JoinFederationExecution",
                           "urls": ["https://..."], "elapsed_seconds": 2.5 } ],
@@ -441,20 +496,23 @@ Kinds, with their `details`:
 - A federation execution that does not exist is not an error: the report says so
   (`federation_exists: false`), which is what a join refused with `FederationExecutionDoesNotExist` needs.
 
-**`GET /v1/federations/{f}/traffic/stream` [R]** streams what federates send, live.
+**`GET /v1/federations/{f}/traffic/stream` [R]** streams what federates send, live: `TrafficRecord`.
 
 - Filters: `class=<qualified name>` (repeatable; subclasses included), `kind=update,interaction,register,delete`.
 - Records:
 
 ```json
-{ "seq": 1, "kind": "update", "time": "...", "federate": 2, "object": "101",
-  "class": "Food.Drink.Soda", "timestamp": "10" | null, "tag": "hex",
-  "values": { "Flavor": {Value} } }
-{ "kind": "interaction", "class": "CustomerTransactions.FoodServed", "federate": 2,
-  "parameters": { "TimelinessOk": {Value} }, "timestamp": null, "tag": "hex" }
+{ "seq": "1", "kind": "update", "time": "...", "federation": "Restaurant", "federate": 2,
+  "class": "HLAobjectRoot.Food.Drink.Soda", "timestamp": { "integer": "10" }, "object": "101",
+  "tag": "hex", "values": { "Flavor": {Value} }, "parameters": {} }
+{ "kind": "interaction", "class": "HLAinteractionRoot.CustomerTransactions.FoodServed", "federate": 2,
+  "tag": "hex", "values": {}, "parameters": { "TimelinessOk": {Value} } }
 { "kind": "register", "object": "101", "name": "...", "class": "...", "federate": 2 }
-{ "kind": "delete", "object": "101", "federate": 2, "timestamp": null }
+{ "kind": "delete", "object": "101", "federate": 2, "tag": "hex" }
 ```
+
+- `timestamp` is absent for a message without timestamp, `name` for a registration without name, `object`
+  for an interaction; `values` and `parameters` are always there, empty when the kind has none.
 
 - Records come from the calls the engine accepted (Update Attribute Values, Send Interaction, Register,
   Delete), taken after the call returns, and only while a stream reads them.
@@ -467,17 +525,17 @@ Kinds, with their `details`:
 
 The paths below are relative to `/v1/federations/{f}/federates`.
 
-**`GET …` [R]**
+**`GET …` [R]** — `FederateSummaryPage`
 
 ```json
 { "handle": 2, "name": "Waiter", "type": "Waiter", "host": "192.168.1.20", "session": "5f0c2a9b13d4e877",
   "joined_at": "...", "regulating": false, "constrained": false }
 ```
 
-**`GET …/{h}` [R]** returns the list record, plus:
+**`GET …/{h}` [R]** — `FederateDetail`: the list record, plus:
 - `peer`, `transport`;
 - `modules`: the designators it brought;
-- `counters`: the MOM counters, as numbers:
+- `counters`: the MOM counters, strings of digits (64 bits):
   - `updates_sent`, `reflections_received`, `interactions_sent`, `interactions_received`;
   - `directed_interactions_sent`, `directed_interactions_received`;
   - `objects_registered`, `objects_discovered`, `objects_updated`, `objects_reflected`, `objects_deleted`,
@@ -491,30 +549,37 @@ The paths below are relative to `/v1/federations/{f}/federates`.
 - `save_state`, `restore_state`;
 - `sync_points`: `[{label, status}]`.
 
-**`GET …/{h}/declarations` [R]**
+**`GET …/{h}/declarations` [R]** — `Declarations`
 
 - `?scope=user|mom|all` (default `all`).
 - Shape:
 
 ```json
 { "object_classes": [ { "class": {handle,name}, "attribute": {handle,name},
-                        "published": true, "subscribed": "active|passive|null",
-                        "order": "...", "transportation": "...", "update_rate": "..." | null } ],
-  "interaction_classes": [ { "class": {handle,name}, "published": true, "subscribed": "active|passive|null",
-                             "order": "...", "transportation": "..." } ],
-  "directed_interactions": [ { "object_class": {...}, "interaction_class": {...}, "published": true, "subscribed": true } ] }
+                        "published": true, "subscribed": "active|passive", "subscribed_with_regions": false,
+                        "order": "...", "transportation": "...", "update_rate": "..." } ],
+  "interaction_classes": [ { "class": {handle,name}, "published": true, "subscribed": "active|passive",
+                             "subscribed_with_regions": false, "order": "...", "transportation": "..." } ],
+  "directed_interactions": [ { "object_class": {...}, "interaction_class": {...}, "published": true,
+                               "subscribed": "by_ownership|universal" } ] }
 ```
 
-**`GET …/{h}/ddm` [R]**
+- `subscribed` is absent when there is no subscription, `update_rate` for the default rate.
+
+**`GET …/{h}/ddm` [R]** — `Ddm`
 
 ```json
-{ "regions": [ { "handle": "5", "extents": [ { "dimension": {handle,name}, "lower": 0, "upper": 10 } ] } ],
-  "object_subscriptions": [ { "class": {...}, "attribute": {...}, "region": "5" | null, "update_rate": null, "mode": "active|passive" } ],
-  "interaction_subscriptions": [ { "class": {...}, "region": "5" | null, "mode": "active|passive" } ],
-  "update_associations": [ { "object": "101", "attribute": {...}, "region": "5" } ] }
+{ "regions": [ { "handle": "5", "specification": true,
+                 "extents": [ { "dimension": {handle,name}, "lower": 0, "upper": 10, "pending": { "lower": 1, "upper": 2 } } ] } ],
+  "object_subscriptions": [ { "class": {...}, "attribute": {...}, "region": "5", "update_rate": "...", "mode": "active|passive" } ],
+  "interaction_subscriptions": [ { "class": {...}, "region": "5", "mode": "active|passive" } ],
+  "update_associations": [ { "object": "101", "attribute": {...}, "region": "5", "in_effect": true } ] }
 ```
 
-**`GET …/{h}/known-objects` [R]**
+- `region` is absent for a subscription without region, `lower` and `upper` for a template, `pending` when
+  no bound waits to be committed.
+
+**`GET …/{h}/known-objects` [R]** — `KnownObjectPage`
 
 - Paginated; `total` is the count.
 
@@ -522,24 +587,27 @@ The paths below are relative to `/v1/federations/{f}/federates`.
 { "handle": "101", "name": "...", "registered_class": {...}, "known_class": {...}, "owned_attributes": [ {handle,name} ] }
 ```
 
-**`GET …/{h}/performance` [R]**
+**`GET …/{h}/performance` [R]** — `Performance`
 
-- Measured by the server. Each `windows` entry holds averages over 1 s, 10 s and 60 s. Rates are rounded to
-  the hundredth, times in milliseconds to the thousandth (the microsecond).
+- Measured by the server. `windows` holds the averages over the last 1, 10 and 60 seconds, in that order.
+  Rates are rounded to the hundredth, times in milliseconds to the thousandth (the microsecond).
 
 ```json
-{ "windows": { "1s": { "calls_per_second": 0, "callbacks_per_second": 0,
-                       "callback_response_ms_avg": 0 | null, "callback_response_ms_max": 0 | null,
-                       "queue_ms_avg": 0 | null, "queue_ms_max": 0 | null }, "10s": {...}, "60s": {...} },
-  "queue": { "callbacks_waiting": 0, "callbacks_awaiting_response": 0 },
-  "totals": { "calls": 50, "callbacks": 120, "exceptions": 1 },
-  "status": { "connection": "ok|inactive", "performance": "ok|warn", "reason": "..." | null } }
+{ "windows": [ { "seconds": 1, "calls_per_second": 0.0, "callbacks_per_second": 0.0,
+                 "callback_response_ms_avg": 0.2, "callback_response_ms_max": 0.5,
+                 "queue_ms_avg": 0.1, "queue_ms_max": 0.3 },
+               { "seconds": 10, ... }, { "seconds": 60, ... } ],
+  "queue": { "callbacks_waiting": "0", "callbacks_awaiting_response": "0" },
+  "totals": { "calls": "50", "callbacks": "120", "exceptions": "1" },
+  "status": { "connection": "ok|inactive", "performance": "ok|warn", "reason": "..." } }
 ```
+
+- The averages and maxima are absent without a measure in the window; `reason` when all is well.
 
 - `performance` is `warn` when callbacks have waited for more than 1 s on average over 10 s, or when more than
   1000 wait.
 
-**`GET …/{h}/exceptions` [R]**
+**`GET …/{h}/exceptions` [R]** — `RaisedExceptionPage`
 
 - The last 100 exceptions raised to this federate's calls, newest first.
 
@@ -550,14 +618,15 @@ The paths below are relative to `/v1/federations/{f}/federates`.
 - Hints come from a table of the server keyed by exception kind (for example, for `AttributeNotOwned`: check
   ownership with `federation object`).
 
-**`GET …/{h}/trace` [R]** and **`PUT …/{h}/trace` [A]**
+**`GET …/{h}/trace` [R]** and **`PUT …/{h}/trace` [A]** — `TraceConfig`; the body of `PUT` is a
+`TraceConfigRequest`
 
 - The `PUT` takes and returns the configuration:
 
 ```json
 { "enabled": true, "services": ["UpdateAttributeValues", "group:time_management"] | [],
   "callbacks": true, "destination": "stream|file|both",
-  "file": { "directory": "traces", "files_to_keep": 10, "max_file_size_mb": 100 } }
+  "file": { "directory": "traces", "files_to_keep": 10, "max_file_size_mb": "100" } }
 ```
 
 - An empty `services` means every service.
@@ -569,17 +638,21 @@ The paths below are relative to `/v1/federations/{f}/federates`.
 - `file` writes `trace-<federation>-<handle>-<start time>-<n>.jsonl` with rotation; `stream` feeds the
   stream only; `both` does both.
 
-**`GET …/{h}/trace/stream` [R]**
+**`GET …/{h}/trace/stream` [R]** — `TraceRecord`
 
 ```json
-{ "seq": 1, "time": "...", "federate": 2, "direction": "call|callback", "service": "UpdateAttributeValues",
-  "arguments": {...}, "result": {...} | null, "exception": { "kind": "...", "message": "..." } | null,
-  "duration_us": 120 | null }
+{ "seq": "1", "time": "...", "federation": "Restaurant", "federate": 2, "kind": "call|callback",
+  "direction": "call|callback", "service": "UpdateAttributeValues",
+  "arguments": { "object": { "handle": "101", "class": "HLAobjectRoot.Food.Drink.Soda" }, "tag": "hex",
+                 "values": { "Flavor": {Value} }, "parameters": {} },
+  "result": { "object": "101" }, "exception": { "kind": "...", "message": "..." },
+  "duration_us": "120" }
 ```
 
-- `arguments` and `result` render the request and response messages as JSON. Handles carry their names where
-  the engine knows them. Attribute and parameter values are `Value` objects.
-- Every record also carries `federation` and `kind` (the same as `direction`).
+- `arguments` (`TraceArguments`) is the content of the call or the callback; `result` (`TraceResult`) the
+  answer of a call that succeeded; `exception` the exception it raised; `duration_us` the time a call took.
+  Each is absent when it does not apply. Handles carry their names where the engine knows them. Attribute
+  and parameter values are `Value` messages.
 - The structured form covers the services that carry data: Update Attribute Values, Send Interaction,
   Register Object Instance and Delete Object Instance, and the callbacks Discover Object Instance, Reflect
   Attribute Values, Receive Interaction and Remove Object Instance, each with its timed variant. The others
@@ -590,12 +663,12 @@ The paths below are relative to `/v1/federations/{f}/federates`.
 
 **`POST …/{h}/resign` [A]**
 
-- Body: `{"resign_action": "<action>"}`; the action is mandatory.
+- Body: `ResignRequest`, `{"resign_action": "<action>"}`; the action is mandatory.
 - Resign Federation Execution (4.12) on behalf of the federate, through the path of the MOM interaction
   `HLAresignFederationExecution`. Its session stays connected.
 - The federate is told with Federate Resigned (4.13), reason `resigned by the administrator of the RTI`. A
   federate that drops this callback learns it at its next call, from `FederateNotExecutionMember`.
-- Answer: `{"resigned": true}`.
+- Answer: `Resigned`, `{"resigned": true}`.
 
 ## 4. microrti-cli
 
@@ -608,8 +681,8 @@ The paths below are relative to `/v1/federations/{f}/federates`.
 - **Global options.**
   - `--rti URL`: the admin API. Default `http://127.0.0.1:15170`; environment `MICRORTI_RTI`.
   - `--token-file FILE`: environment `MICRORTI_TOKEN`.
-  - `--json`: environment `MICRORTI_CLI_FORMAT=json`. JSON output is the API `data`, unchanged; a stream prints
-    one record per line.
+  - `--json`: environment `MICRORTI_CLI_FORMAT=json`. JSON output is the API `data`, unchanged: ProtoJSON of
+    the schema, integers of 64 bits as strings, exact for any reader; a stream prints one record per line.
   - `--timeout SECONDS`: default 10.
   - TLS options: `--tls-trust-anchors FILE`, `--tls-insecure` for self-signed certificates on test benches.
 - **Text output.** Aligned tables for lists, `key: value` blocks for records.
@@ -632,7 +705,8 @@ The paths below are relative to `/v1/federations/{f}/federates`.
   runs until Ctrl-C.
 - **Self-description.**
   - `microrti-cli describe` prints, as JSON, the command tree (every command, argument and option, with its
-    help) and the API's `openapi.json`.
+    help), the schema of the API (`schema`: the package and the text of its `.proto` files) and the API's
+    `openapi.json`.
   - `microrti-cli api METHOD PATH [--data JSON|@file]` calls any operation and prints the response.
 - **Update notice.** It keeps its current behaviour.
 

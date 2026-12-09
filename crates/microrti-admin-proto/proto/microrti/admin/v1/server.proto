@@ -1,0 +1,330 @@
+// The MicroRTI administration API, version 1: the server, its sessions and the bodies of the actions. See
+// values.proto for the conventions of the JSON form.
+
+syntax = "proto3";
+
+package microrti.admin.v1;
+
+import "microrti/admin/v1/federations.proto";
+
+// `GET /healthz`, without envelope.
+message Health {
+  // Always `ok`.
+  string status = 1;
+}
+
+// The body of every error, without envelope.
+message ErrorBody {
+  Error error = 1;
+}
+
+message Error {
+  enum Code {
+    code_unspecified = 0;
+    // 400
+    bad_request = 1;
+    invalid_parameter = 2;
+    // 401
+    unauthenticated = 3;
+    // 403
+    forbidden = 4;
+    origin_not_allowed = 5;
+    // 404
+    not_found = 6;
+    federation_not_found = 7;
+    federate_not_found = 8;
+    object_not_found = 9;
+    session_not_found = 10;
+    event_not_found = 11;
+    module_not_found = 12;
+    // 405: the path exists, not with this method.
+    method_not_allowed = 13;
+    // 409
+    federates_currently_joined = 14;
+    conflict = 15;
+    // 413: a request body above 64 KiB.
+    payload_too_large = 16;
+    // 429
+    rate_limited = 17;
+    // 500
+    internal = 18;
+    // 501: the program that embeds the server gives no log control or stop handler.
+    not_implemented = 19;
+  }
+  Code code = 1;
+  string message = 2;
+  // What to do about it, when the server knows.
+  optional string hint = 3;
+}
+
+// `GET /v1/server`.
+message Server {
+  // The RID key `name`, `microrti` by default.
+  string name = 1;
+  string version = 2;
+  optional string commit = 3;
+  // RFC 3339.
+  string started_at = 4;
+  double uptime_seconds = 5;
+  repeated Listener listeners = 6;
+  ServerAuthorization authorization = 7;
+  ServerCounts counts = 8;
+  ServerTotals totals = 9;
+  // The log filter in force, in the syntax of `RUST_LOG`.
+  string log_level = 10;
+  string license = 11;
+}
+
+// A listener of the server.
+message Listener {
+  // `tcp`, `tls`, `ws`, `wss`, `admin` or `admin-tls`.
+  string transport = 1;
+  // A URL: `tcp://127.0.0.1:15164`, `http://127.0.0.1:15170`...
+  string endpoint = 2;
+}
+
+message ServerAuthorization {
+  bool enabled = 1;
+  string authorizer = 2;
+}
+
+message ServerCounts {
+  uint32 sessions = 1;
+  uint32 connected = 2;
+  uint32 federates = 3;
+  uint32 federations = 4;
+}
+
+// Since the server started.
+message ServerTotals {
+  uint64 sessions_opened = 1;
+  uint64 sessions_lost = 2;
+  uint64 calls = 3;
+  uint64 callbacks = 4;
+}
+
+// Where an effective setting comes from.
+enum SettingSource {
+  setting_source_unspecified = 0;
+  default = 1;
+  rid = 2;
+  environment = 3;
+  command_line = 4;
+  // Changed through the API (`PUT /v1/server/log`).
+  api = 5;
+}
+
+// `GET /v1/server/settings`.
+message Settings {
+  // The RID file, when the server read one.
+  optional string rid_file = 1;
+  repeated Setting settings = 2;
+}
+
+// One effective setting. Secrets are `<redacted>` when they are set.
+message Setting {
+  // `rti_timeout_heart`, `admin.listen`...
+  string key = 1;
+  // Absent when the setting has no value.
+  SettingValue value = 2;
+  SettingSource source = 3;
+  // Only `log_level` changes while the server runs.
+  bool runtime_changeable = 4;
+}
+
+message SettingValue {
+  oneof value {
+    string text = 1;
+    uint64 integer = 2;
+    // Seconds, for the timeouts.
+    double number = 3;
+    bool flag = 4;
+    TextList texts = 5;
+    TextMap map = 6;
+  }
+}
+
+message TextList {
+  repeated string items = 1;
+}
+
+message TextMap {
+  map<string, string> entries = 1;
+}
+
+// `GET /v1/server/environment`. Environment variables are never shown.
+message Environment {
+  Host host = 1;
+  Process process = 2;
+  Build build = 3;
+}
+
+message Host {
+  string name = 1;
+  string os = 2;
+  string arch = 3;
+  uint32 cpus = 4;
+  optional uint64 memory_bytes = 5;
+  repeated string addresses = 6;
+}
+
+message Process {
+  uint32 pid = 1;
+  optional string executable = 2;
+  optional string working_directory = 3;
+  optional string user = 4;
+  optional uint64 resident_memory_bytes = 5;
+}
+
+message Build {
+  optional string rustc = 1;
+  string target = 2;
+  repeated string features = 3;
+}
+
+// `PUT /v1/server/log`: the body and the answer. A filter in the syntax of `RUST_LOG`.
+message LogFilter {
+  string filter = 1;
+}
+
+// `POST /v1/server/shutdown`: the body, optional.
+message ShutdownRequest {
+  // From 0 to 3600 seconds; 0 when absent.
+  optional double grace_seconds = 1;
+}
+
+// `POST /v1/server/shutdown`: the answer, with status 202.
+message ShuttingDown {
+  bool shutting_down = 1;
+}
+
+// `GET /v1/sessions`: one Federate Protocol session.
+message Session {
+  enum State {
+    state_unspecified = 0;
+    active = 1;
+    inactive = 2;
+    resuming = 3;
+    closing = 4;
+  }
+  // The public id of the session: 16 lowercase hexadecimal digits.
+  string id = 1;
+  // `tcp`, `tls`, `ws` or `wss`; this and the fields below are absent when the session layer has no
+  // information about the session any more.
+  optional string transport = 2;
+  optional string peer = 3;
+  optional string local = 4;
+  optional State state = 5;
+  // RFC 3339.
+  optional string opened_at = 6;
+  optional string last_activity_at = 7;
+  bool connected = 8;
+  // The federate joined on the session.
+  SessionFederate federate = 9;
+}
+
+message SessionFederate {
+  string federation = 1;
+  optional uint32 handle = 2;
+  string name = 3;
+}
+
+// `GET /v1/sessions/{id}`.
+message SessionDetail {
+  string id = 1;
+  optional string transport = 2;
+  optional string peer = 3;
+  optional string local = 4;
+  optional Session.State state = 5;
+  optional string opened_at = 6;
+  optional string last_activity_at = 7;
+  bool connected = 8;
+  SessionFederate federate = 9;
+  SessionCounters counters = 10;
+  SessionQueue queue = 11;
+  // What the federate gave at Connect; absent before.
+  SessionConfiguration configuration = 12;
+}
+
+message SessionCounters {
+  uint64 messages_in = 1;
+  uint64 messages_out = 2;
+  uint64 bytes_in = 3;
+  uint64 bytes_out = 4;
+  uint64 calls = 5;
+  uint64 callbacks = 6;
+  uint64 callback_responses = 7;
+  uint64 heartbeats_in = 8;
+  // The RTI never sends heartbeats of its own (12.13.4.5.3); this counts its answers.
+  uint64 heartbeat_responses_out = 9;
+  uint64 resumes = 10;
+}
+
+message SessionQueue {
+  uint64 callbacks_waiting = 1;
+  uint64 bytes_waiting = 2;
+  uint64 callbacks_awaiting_response = 3;
+  uint64 messages_waiting = 4;
+}
+
+// The RTI configuration a federate gave at Connect (12.13.3); the credentials are never shown.
+message SessionConfiguration {
+  string configuration_name = 1;
+  string rti_address = 2;
+  string additional_settings = 3;
+  optional string credentials_type = 4;
+}
+
+// `DELETE /v1/sessions/{id}`.
+message Closed {
+  bool closed = 1;
+}
+
+// `DELETE /v1/federations/{f}`.
+message Destroyed {
+  bool destroyed = 1;
+  // The federates resigned first, with `force`.
+  repeated uint32 resigned = 2;
+}
+
+// `POST /v1/federations/{f}/federates/{h}/resign`: the body.
+message ResignRequest {
+  ResignAction resign_action = 1;
+}
+
+// `POST /v1/federations/{f}/federates/{h}/resign`: the answer.
+message Resigned {
+  bool resigned = 1;
+}
+
+// `GET /v1/server/dump`: every resource in one document, for diagnosis.
+message Dump {
+  DumpServer server = 1;
+  Authorization authorization = 2;
+  repeated SessionDetail sessions = 3;
+  repeated FederationDump federations = 4;
+}
+
+message DumpServer {
+  string name = 1;
+  string version = 2;
+  string started_at = 3;
+  repeated Listener listeners = 4;
+  ServerCounts counts = 5;
+}
+
+message FederationDump {
+  Federation federation = 1;
+  repeated Module modules = 2;
+  repeated TimeRow time = 3;
+  repeated SyncPoint sync_points = 4;
+  repeated ObjectDetail objects = 5;
+  repeated FederateDump federates = 6;
+}
+
+message FederateDump {
+  FederateDetail federate = 1;
+  Declarations declarations = 2;
+  Ddm ddm = 3;
+  repeated KnownObject known_objects = 4;
+}

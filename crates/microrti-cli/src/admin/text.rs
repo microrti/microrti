@@ -1,6 +1,7 @@
 //! The text output: aligned tables for lists, `key: value` blocks for records, and attribute or
 //! parameter values decoded.
 
+use microrti_admin_proto::v1;
 use microrti_encoding::fom::Value;
 
 use super::json::Node;
@@ -19,20 +20,26 @@ pub const fn column(header: &'static str, path: &'static [&'static str]) -> Colu
     Column { header, path }
 }
 
-/// Whether `node` is a value of the API: an object with `raw` (hex octets), `decoded` and `error`.
+/// Whether `node` is a value of the API, the message `Value`: `raw` (hex octets) with `decoded` or
+/// `error`, and nothing else.
 pub fn is_value(node: &Node) -> bool {
-    node.get("raw").is_some_and(|raw| raw.as_str().is_some()) && node.get("decoded").is_some()
+    node.get("raw").is_some_and(|raw| raw.as_str().is_some())
+        && (node.get("decoded").is_some() || node.get("error").is_some())
+        && node.as_object().is_some_and(|entries| {
+            entries.iter().all(|(key, _)| matches!(key.as_str(), "raw" | "decoded" | "error"))
+        })
 }
 
 /// A value of the API as text: decoded when the server could decode it, in the notation of the FOM
-/// codec (`"text"`, `Cola(101)`, `{EntreeOk: true, ...}`); otherwise the octets and the reason.
+/// codec (`"text"`, `Cola(101)`, `{EntreeOk: true, ...}`); otherwise the octets and the reason. The
+/// decoded value is the message `HlaValue`, read exactly (integers of 64 bits included).
 pub fn value_text(value: &Node) -> String {
     let decoded = value.field("decoded");
     if !decoded.is_null() {
-        return match serde_json::from_str::<Value>(&decoded.to_json()) {
-            Ok(value) => value.to_string(),
-            Err(_) => decoded.to_json(),
-        };
+        return serde_json::from_str::<v1::HlaValue>(&decoded.to_json())
+            .ok()
+            .and_then(|message| Value::try_from(&message).ok())
+            .map_or_else(|| decoded.to_json(), |value| value.to_string());
     }
     let raw = value.field("raw").as_str().unwrap_or_default();
     match value.field("error").as_str() {
@@ -41,13 +48,44 @@ pub fn value_text(value: &Node) -> String {
     }
 }
 
-/// A value in a table cell or after `key: `: on one line, `-` for `null` and for empty arrays.
+/// The one member of a message that wraps a single value: a logical time (`{"integer": "10"}`), the
+/// value of a setting (`{"text": "info"}`, `{"texts": {"items": [...]}}`), the registrant of an object
+/// (`{"rti": true}`, `{"federate": {...}}`). Shown as the value it wraps.
+fn wrapped(node: &Node) -> Option<String> {
+    let [(key, inner)] = node.as_object()? else { return None };
+    Some(match key.as_str() {
+        "integer" | "float" | "number" | "text" | "flag" => cell(inner),
+        "float_non_finite" => match inner.as_str() {
+            Some("nan") => "NaN".into(),
+            Some("infinity") => "inf".into(),
+            Some("negative_infinity") => "-inf".into(),
+            _ => cell(inner),
+        },
+        "texts" => cell(inner.field("items")),
+        "map" => cell(inner.field("entries")),
+        "rti" => "rti".into(),
+        "federate" => cell(inner),
+        _ => return None,
+    })
+}
+
+/// Whether an entry says nothing on one line: an empty map or list.
+fn empty(node: &Node) -> bool {
+    match node {
+        Node::Array(items) => items.is_empty(),
+        Node::Object(entries) => entries.is_empty(),
+        _ => false,
+    }
+}
+
+/// A value in a table cell or after `key: `: on one line, `-` for `null`, absent and empty.
 pub fn cell(node: &Node) -> String {
     match node {
         Node::Null => "-".into(),
         Node::Array(items) if items.is_empty() => "-".into(),
         Node::Array(items) => items.iter().map(cell).collect::<Vec<_>>().join(", "),
         Node::Object(_) if is_value(node) => value_text(node),
+        Node::Object(_) if wrapped(node).is_some() => wrapped(node).unwrap_or_default(),
         Node::Object(entries) => {
             if let (Some(name), Some(handle)) = (node.get("name"), node.get("handle"))
                 && name.is_scalar()
@@ -60,6 +98,8 @@ pub fn cell(node: &Node) -> String {
             }
             entries
                 .iter()
+                // Maps and lists with nothing in them (the `values` of an interaction...) say nothing.
+                .filter(|(_, value)| !empty(value))
                 .filter_map(|(key, value)| match tag_of(key, value) {
                     // An empty tag says nothing on one line, as in the traffic stream.
                     Some(tag) => tag.map(|tag| format!("{key}={tag}")),
@@ -123,7 +163,7 @@ fn record_into(node: &Node, indent: usize, lines: &mut Vec<String>) {
     };
     for (key, value) in entries {
         match value {
-            Node::Object(inner) if !inner.is_empty() && !inline(value) => {
+            Node::Object(inner) if !inner.is_empty() && !inline(value) && wrapped(value).is_none() => {
                 lines.push(format!("{pad}{key}:"));
                 record_into(value, indent + 2, lines);
             }
@@ -153,10 +193,11 @@ fn tag_of(key: &str, value: &Node) -> Option<Option<String>> {
     (key == "tag").then(|| value.as_str().map(tag_text))?
 }
 
-/// Whether an object reads well on one line without losing anything: a value, or a reference that is
-/// only `{handle, name}`.
+/// Whether an object reads well on one line without losing anything: a value, a wrapper of one value,
+/// or a reference that is only `{handle, name}`.
 fn inline(node: &Node) -> bool {
     is_value(node)
+        || wrapped(node).is_some()
         || node.as_object().is_some_and(|entries| {
             entries.len() == 2
                 && node.get("name").is_some_and(Node::is_scalar)
@@ -207,21 +248,49 @@ mod tests {
 
     #[test]
     fn values_are_shown_decoded_or_as_octets_with_the_reason() {
-        let soda = node(r#"{"raw":"0065","decoded":{"$enum":{"name":"Cola","value":101}},"error":null}"#);
+        // The decoded value is the message `HlaValue` in ProtoJSON.
+        let soda = node(r#"{"raw":"0065","decoded":{"enumerator":{"name":"Cola","value":"101"}}}"#);
         assert_eq!(value_text(&soda), "Cola(101)");
-        let record = node(r#"{"raw":"01","decoded":{"EntreeOk":true,"Veggy1Ok":false},"error":null}"#);
+        let record = node(
+            r#"{"raw":"01","decoded":{"record":{"fields":[{"name":"EntreeOk","value":{"boolean":true}},
+                {"name":"Veggy1Ok","value":{"boolean":false}}]}}}"#,
+        );
         assert_eq!(value_text(&record), "{EntreeOk: true, Veggy1Ok: false}");
-        let text = node(r#"{"raw":"00","decoded":"lunch is ready","error":null}"#);
+        let text = node(r#"{"raw":"00","decoded":{"text":"lunch is ready"}}"#);
         assert_eq!(value_text(&text), "\"lunch is ready\"");
-        let raw = node(r#"{"raw":"0a0b","decoded":null,"error":"2 octets left over"}"#);
+        let raw = node(r#"{"raw":"0a0b","error":"2 octets left over"}"#);
         assert_eq!(value_text(&raw), "0x0a0b (2 octets left over)");
         assert_eq!(cell(&raw), "0x0a0b (2 octets left over)");
-        // Integers of 64-bit data types come as decimal digits, exact beyond 2^53, and read as numbers.
-        let now =
-            node(r#"{"raw":"0020000000000001","decoded":{"$integer":"9007199254740993"},"error":null}"#);
+        // Integers of 64 bits come as decimal digits, exact beyond 2^53, and read as numbers.
+        let now = node(r#"{"raw":"0020000000000001","decoded":{"integer":"9007199254740993"}}"#);
         assert_eq!(value_text(&now), "9007199254740993");
-        let far = r#"{"raw":"0020000000000001","decoded":{"$enum":{"name":"Far","value":"9007199254740993"}},"error":null}"#;
+        let top = node(r#"{"raw":"ffffffffffffffff","decoded":{"unsigned_integer":"18446744073709551615"}}"#);
+        assert_eq!(value_text(&top), "18446744073709551615");
+        let far = r#"{"raw":"0020000000000001","decoded":{"enumerator":{"name":"Far","value":"9007199254740993"}}}"#;
         assert_eq!(value_text(&node(far)), "Far(9007199254740993)");
+        // What is no value of the codec is shown as the server wrote it.
+        let odd = node(r#"{"raw":"00","decoded":{"octet":300}}"#);
+        assert_eq!(value_text(&odd), r#"{"octet":300}"#);
+    }
+
+    #[test]
+    fn wrappers_of_one_value_show_the_value() {
+        assert_eq!(cell(&node(r#"{"integer":"9007199254740993"}"#)), "9007199254740993");
+        assert_eq!(cell(&node(r#"{"float":0.5}"#)), "0.5");
+        assert_eq!(cell(&node(r#"{"float_non_finite":"infinity"}"#)), "inf");
+        assert_eq!(cell(&node(r#"{"text":"info"}"#)), "info");
+        assert_eq!(cell(&node(r#"{"number":45.0}"#)), "45.0");
+        assert_eq!(cell(&node(r#"{"flag":true}"#)), "true");
+        assert_eq!(cell(&node(r#"{"texts":{"items":["a","b"]}}"#)), "a, b");
+        assert_eq!(cell(&node(r#"{"map":{"entries":{"Lunch":"<redacted>"}}}"#)), "Lunch=<redacted>");
+        assert_eq!(cell(&node(r#"{"rti":true}"#)), "rti");
+        assert_eq!(cell(&node(r#"{"federate":{"handle":1,"name":"A"}}"#)), "A (1)");
+        assert_eq!(
+            record(&node(r#"{"logical_time":{"integer":"10"},"galt":null}"#)),
+            ["logical_time: 10", "galt: -"]
+        );
+        // Any other object of one member is not a wrapper.
+        assert_eq!(cell(&node(r#"{"kind":"tar"}"#)), "kind=tar");
     }
 
     #[test]
@@ -230,7 +299,12 @@ mod tests {
         assert_eq!(cell(&node("[]")), "-");
         assert_eq!(cell(&node("[1,2]")), "1, 2");
         assert_eq!(cell(&node(r#"{"handle":2,"name":"Waiter"}"#)), "Waiter (2)");
-        assert_eq!(cell(&node(r#"{"kind":"tar","time":"12"}"#)), "kind=tar time=12");
+        assert_eq!(cell(&node(r#"{"kind":"tar","time":{"integer":"12"}}"#)), "kind=tar time=12");
+        assert_eq!(
+            cell(&node(r#"{"kind":"tar","values":{},"parameters":{}}"#)),
+            "kind=tar",
+            "empty maps say nothing"
+        );
         assert_eq!(cell(&node(r#""text""#)), "text");
     }
 
@@ -277,7 +351,9 @@ mod tests {
 
     #[test]
     fn a_tag_reads_the_same_in_a_record_and_on_one_line() {
-        let call = node(r#"{"object":{"handle":"101","class":"Food.Drink.Soda"},"tag":"726f756e642033"}"#);
+        let call = node(
+            r#"{"object":{"handle":"101","class":"Food.Drink.Soda"},"tag":"726f756e642033","values":{},"parameters":{}}"#,
+        );
         assert_eq!(cell(&call), r#"object=handle=101 class=Food.Drink.Soda tag="round 3""#);
         let binary = node(r#"{"tag":"00ff","label":"go"}"#);
         assert_eq!(cell(&binary), "tag=0x00ff label=go");
