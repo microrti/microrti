@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use microrti_encoding::fom::{FomCodec, Value as Decoded};
+use microrti_encoding::fom::{Exact, FomCodec};
 use microrti_fom::{AttributeId, Fdd, ParameterId};
 use serde_json::{Value, json};
 
@@ -60,11 +60,13 @@ impl Digest {
         self.parameters.get(id as usize).cloned().unwrap_or_else(|| format!("parameter {id}"))
     }
 
-    /// A logical time as the API gives it: an integer or a float by the time representation.
+    /// A logical time as the API gives it, by the time representation: an `HLAinteger64Time` as a
+    /// string of decimal digits (exact for any reader, see the handles of 64 bits), an
+    /// `HLAfloat64Time` as a number.
     pub(crate) fn time(&self, bytes: &[u8]) -> Value {
         let Ok(bytes) = <[u8; 8]>::try_from(bytes) else { return Value::Null };
         if self.integer_time {
-            Value::from(i64::from_be_bytes(bytes))
+            Value::from(i64::from_be_bytes(bytes).to_string())
         } else {
             Value::from(f64::from_be_bytes(bytes))
         }
@@ -72,15 +74,31 @@ impl Digest {
 
     /// The value of an attribute: `{raw, decoded, error}`.
     pub(crate) fn attribute_value(&self, id: u32, bytes: &[u8]) -> Value {
-        let decoded = self.codec.as_ref().map(|codec| codec.decode_attribute(AttributeId(id), bytes));
+        let attribute = AttributeId(id);
+        let decoded = self.codec.as_ref().map(|codec| {
+            codec
+                .decode_attribute(attribute, bytes)
+                .map(|decoded| exact(codec.exact_attribute(attribute, &decoded)))
+        });
         value(bytes, decoded)
     }
 
     /// The value of a parameter: `{raw, decoded, error}`.
     pub(crate) fn parameter_value(&self, id: u32, bytes: &[u8]) -> Value {
-        let decoded = self.codec.as_ref().map(|codec| codec.decode_parameter(ParameterId(id), bytes));
+        let parameter = ParameterId(id);
+        let decoded = self.codec.as_ref().map(|codec| {
+            codec
+                .decode_parameter(parameter, bytes)
+                .map(|decoded| exact(codec.exact_parameter(parameter, &decoded)))
+        });
         value(bytes, decoded)
     }
+}
+
+/// A decoded value in the exact form of the codec: an integer of a data type wider than 53 bits is
+/// `{"$integer": "<decimal digits>"}`, so that a reader that holds numbers as doubles loses nothing.
+fn exact(decoded: Exact<'_>) -> Value {
+    serde_json::to_value(decoded).unwrap_or(Value::Null)
 }
 
 /// Lowercase hexadecimal.
@@ -88,9 +106,9 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-fn value<E: std::fmt::Display>(bytes: &[u8], decoded: Option<Result<Decoded, E>>) -> Value {
+fn value<E: std::fmt::Display>(bytes: &[u8], decoded: Option<Result<Value, E>>) -> Value {
     let (decoded, error) = match decoded {
-        Some(Ok(decoded)) => (serde_json::to_value(&decoded).unwrap_or(Value::Null), Value::Null),
+        Some(Ok(decoded)) => (decoded, Value::Null),
         Some(Err(error)) => (Value::Null, Value::from(error.to_string())),
         None => (Value::Null, Value::from("the data types of the FOM could not be resolved")),
     };

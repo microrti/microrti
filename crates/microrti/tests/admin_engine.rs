@@ -96,8 +96,8 @@ fn time_sync_points_objects_and_federates() {
     assert_eq!(time["total"], 2);
     let row = find(&time["items"], "name", "Waiter");
     assert_eq!(
-        (row["regulating"].as_bool(), row["logical_time"].as_i64(), row["lookahead"].as_i64()),
-        (Some(true), Some(5), Some(1))
+        (row["regulating"].as_bool(), row["logical_time"].as_str(), row["lookahead"].as_str()),
+        (Some(true), Some("5"), Some("1"))
     );
     assert_eq!(row["grants"], 1, "the server counts the grants");
     let row = find(&time["items"], "name", "Cook");

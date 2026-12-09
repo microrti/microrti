@@ -252,8 +252,8 @@ fn the_last_value_of_each_attribute_is_kept_and_decoded() {
         .unwrap()
         .clone();
     assert_eq!(
-        (flavor["last_value"]["value"]["raw"].as_str(), flavor["last_value"]["timestamp"].as_i64()),
-        (Some("00000067"), Some(9))
+        (flavor["last_value"]["value"]["raw"].as_str(), flavor["last_value"]["timestamp"].as_str()),
+        (Some("00000067"), Some("9"))
     );
     lunch.end();
     rti.shutdown();
@@ -270,5 +270,100 @@ fn the_last_value_of_each_attribute_is_kept_and_decoded() {
         object["attributes"].as_array().unwrap().iter().all(|attribute| attribute["last_value"].is_null())
     );
     lunch.end();
+    rti.shutdown();
+}
+
+/// A FOM with integers of 64 bits: an attribute `Clock.Now` (a simple data type on `HLAinteger64BE`),
+/// an attribute `Clock.Ticks` (`HLAinteger32BE`) and an interaction `Tick` with a parameter `At`
+/// (`HLAunsignedInteger64BE`).
+const CLOCK_FOM: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+    <objectModel xmlns=\"http://standards.ieee.org/IEEE1516-2025\"><objects><objectClass>\
+    <name>HLAobjectRoot</name><objectClass><name>Clock</name><sharing>PublishSubscribe</sharing>\
+    <attribute><name>Now</name><dataType>Nanoseconds</dataType><updateType>Conditional</updateType>\
+    <updateCondition>NA</updateCondition><ownership>NoTransfer</ownership><sharing>PublishSubscribe</sharing>\
+    <transportation>HLAreliable</transportation><order>Receive</order></attribute>\
+    <attribute><name>Ticks</name><dataType>HLAinteger32BE</dataType><updateType>Conditional</updateType>\
+    <updateCondition>NA</updateCondition><ownership>NoTransfer</ownership><sharing>PublishSubscribe</sharing>\
+    <transportation>HLAreliable</transportation><order>Receive</order></attribute>\
+    </objectClass></objectClass></objects><interactions><interactionClass><name>HLAinteractionRoot</name>\
+    <interactionClass><name>Tick</name><sharing>PublishSubscribe</sharing>\
+    <transportation>HLAreliable</transportation><order>Receive</order><parameter><name>At</name>\
+    <dataType>HLAunsignedInteger64BE</dataType></parameter></interactionClass></interactionClass>\
+    </interactions><dataTypes><simpleDataTypes><simpleData><name>Nanoseconds</name>\
+    <representation>HLAinteger64BE</representation></simpleData></simpleDataTypes></dataTypes></objectModel>";
+
+/// Integers of 64 bits stay exact for a reader that holds numbers as doubles (JavaScript, exact up to
+/// 2^53): decoded values of such data types are `{"$integer": "<digits>"}`, `HLAinteger64Time` values
+/// strings of digits, in the traffic, the last values and the time of the federates.
+#[test]
+fn integers_of_64_bits_are_exact_in_every_view() {
+    use microrti_client::{
+        AttributeHandleSet, FomModule, LogicalTimeInterval, ParameterHandleValueMap, ResignAction,
+    };
+    const BEYOND: i64 = 9_007_199_254_740_993; // 2^53 + 1: a double takes it for 2^53.
+    let (rti, api) = admin::start(|_| {});
+    let keeper = common::Federate::connect(&rti.address(microrti::TransportKind::Tcp));
+    let fom = FomModule::content("ClockFOM.xml", Bytes::from_static(CLOCK_FOM.as_bytes()));
+    keeper.rti.create_federation_execution_with_time("Clock", &fom, "HLAinteger64Time").unwrap();
+    keeper.rti.join_federation_execution_with_name("Keeper", "Keeper", "Clock").unwrap();
+    let clock = keeper.rti.get_object_class_handle("HLAobjectRoot.Clock").unwrap();
+    let now = keeper.rti.get_attribute_handle(&clock, "Now").unwrap();
+    let ticks = keeper.rti.get_attribute_handle(&clock, "Ticks").unwrap();
+    keeper
+        .rti
+        .publish_object_class_attributes(&clock, &AttributeHandleSet::from([now.clone(), ticks.clone()]))
+        .unwrap();
+    let tick = keeper.rti.get_interaction_class_handle("HLAinteractionRoot.Tick").unwrap();
+    let at = keeper.rti.get_parameter_handle(&tick, "At").unwrap();
+    keeper.rti.publish_interaction_class(&tick).unwrap();
+    let instance = keeper.rti.register_object_instance(&clock).unwrap();
+
+    let (_, _, mut traffic) = api
+        .stream("/v1/federations/Clock/traffic/stream?max_records=2", &[("accept", "application/x-ndjson")]);
+    let reading = std::thread::spawn(move || read_records(&mut traffic, false));
+    let values = AttributeHandleValueMap::from([
+        (now.clone(), Bytes::copy_from_slice(&BEYOND.to_be_bytes())),
+        (ticks.clone(), Bytes::from_static(&[0, 0, 0, 7])),
+    ]);
+    keeper.rti.update_attribute_values(&instance, &values, b"").unwrap();
+    let parameters =
+        ParameterHandleValueMap::from([(at.clone(), Bytes::copy_from_slice(&u64::MAX.to_be_bytes()))]);
+    keeper.rti.send_interaction(&tick, &parameters, b"").unwrap();
+    let records = reading.join().unwrap();
+    let kinds: Vec<&str> = records.iter().map(|record| record["kind"].as_str().unwrap()).collect();
+    assert_eq!(kinds, ["update", "interaction"]);
+    // The data type decides: a 64-bit integer is a string whatever its size, a 32-bit one a number.
+    assert_eq!(records[0]["values"]["Now"]["decoded"], serde_json::json!({"$integer": "9007199254740993"}));
+    assert_eq!(records[0]["values"]["Ticks"]["decoded"], 7);
+    assert_eq!(
+        records[1]["parameters"]["At"]["decoded"],
+        serde_json::json!({"$integer": "18446744073709551615"})
+    );
+
+    let handle = records[0]["object"].as_str().expect("a string of digits");
+    let object = api.get(&format!("/v1/federations/Clock/objects/{handle}")).data();
+    let last = |name: &str| {
+        object["attributes"].as_array().unwrap().iter().find(|attribute| attribute["name"] == name).unwrap()
+            ["last_value"]["value"]["decoded"]
+            .clone()
+    };
+    assert_eq!(last("Now"), serde_json::json!({"$integer": "9007199254740993"}));
+    assert_eq!(last("Ticks"), 7);
+
+    // A logical time beyond 2^53 and a lookahead of HLAinteger64Time.
+    keeper.rti.enable_time_regulation(LogicalTimeInterval::Integer64(1)).unwrap();
+    keeper.wait_for("time regulation", |c| matches!(c, Callback::TimeRegulationEnabled { .. }));
+    keeper.rti.time_advance_request(LogicalTime::Integer64(BEYOND)).unwrap();
+    keeper.wait_for("the grant", |c| matches!(c, Callback::TimeAdvanceGrant { .. }));
+    let time = api.get("/v1/federations/Clock/time").data();
+    let row = &time["items"][0];
+    assert_eq!(
+        (&row["logical_time"], &row["lookahead"]),
+        (&serde_json::json!("9007199254740993"), &serde_json::json!("1"))
+    );
+
+    keeper.rti.resign_federation_execution(ResignAction::DeleteObjects).unwrap();
+    keeper.rti.destroy_federation_execution("Clock").unwrap();
+    keeper.disconnect();
     rti.shutdown();
 }

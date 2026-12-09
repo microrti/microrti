@@ -112,16 +112,26 @@ Command-line overrides: `--admin-listen`, `--admin-token-file`, `--admin-reader-
     handle, as the engine numbers them. Every record also carries the name.
   - Handles of 32 bits (federates, classes, attributes, parameters, dimensions) are JSON numbers. Handles of
     64 bits (object instances, regions) are JSON strings of decimal digits, `"9223372036854775808"`, as in
-    the JSON mapping of protobuf: a reader that holds numbers as doubles, JavaScript among them, is exact
-    only up to 2^53, and MOM object instances have handles from 2^63 on. Paths take the same digits.
+    the JSON mapping of protobuf: MOM object instances have handles from 2^63 on. Paths take the same digits.
+- **Integers of 64 bits.** A reader that holds numbers as doubles, JavaScript among them, is exact only up to
+  2^53. Every integer whose domain is 64 bits wide is therefore written so that such a reader loses nothing,
+  and its data type decides, never the size of the number: a field has the same shape whatever it holds.
+  - Object instance and region handles, `HLAinteger64Time` values and intervals: strings of decimal digits.
+  - Decoded values of data types wider than 53 bits (`HLAinteger64BE`, `HLAunsignedInteger64BE`...):
+    `{"$integer": "9007199254740993"}`; see the values below.
+  - Counters, sizes and durations of the server are numbers: they cannot reach 2^53 (2^53 octets are 8 PiB,
+    2^53 messages take 285 years at a million a second).
 - **Logical time.**
-  - A time value is a JSON number: an integer for `HLAinteger64Time`, a float for `HLAfloat64Time`.
+  - An `HLAinteger64Time` value or interval is a string of decimal digits (`"10"`), an `HLAfloat64Time` one
+    a JSON number (`10.5`), which every reader holds exactly.
   - `null` stands for an undefined or infinite bound (for example GALT when no federate is regulating).
   - The representation is given once per federation, as `time_representation`.
 - **Values (attribute or parameter octets).** An object with:
   - `raw`: the octets in lowercase hex;
-  - `decoded`: the value decoded by the FOM data type, in the JSON shapes of `microrti_encoding::fom::Value`
-    (its `Serialize`), or `null`;
+  - `decoded`: the value decoded by the FOM data type, or `null`. Its JSON shapes are those of
+    `microrti_encoding::fom::Value` in the exact form of `FomCodec::exact`: an integer of a data type wider
+    than 53 bits is `{"$integer": "<decimal digits>"}`, the number of an enumerator of such a data type a
+    string of digits, so that nothing is lost beyond 2^53. `Value` reads this form back;
   - `error`: why it is not decoded, or `null`.
 - **Rate limit.** At most 50 requests per second per client address; above that, `429 rate_limited`.
 - **Streams.**
@@ -313,7 +323,7 @@ Kinds, with their `details`:
   "automatic_resign_action": "cancel_then_delete_then_divest",
   "federates": [ { "handle": 1, "name": "Waiter", "type": "Waiter", "host": "192.168.1.20", "transport": "tcp" } ],
   "save": { "in_progress": null | { "label": "...", "state": "..." },
-            "last": { "label": "...", "time": 10 } | null, "next": { "label": "...", "time": 20 } | null },
+            "last": { "label": "...", "time": "10" } | null, "next": { "label": "...", "time": "20" } | null },
   "restore": { "in_progress": null | { "label": "...", "state": "..." } },
   "sync_points": 2, "objects": 15 }
 ```
@@ -362,9 +372,9 @@ Kinds, with their `details`:
 
 ```json
 { "handle": 1, "name": "Waiter", "regulating": true, "constrained": true,
-  "logical_time": 10, "lookahead": 1, "galt": 11 | null, "lits": 12 | null,
+  "logical_time": "10", "lookahead": "1", "galt": "11" | null, "lits": "12" | null,
   "state": "granted|advancing",
-  "request": { "kind": "tar|tara|nmr|nmra|fqr", "time": 12 } | null,
+  "request": { "kind": "tar|tara|nmr|nmra|fqr", "time": "12" } | null,
   "grants": 7, "asynchronous_delivery": false,
   "queues": { "receive_order": 0, "timestamp_order": 0 } }
 ```
@@ -394,7 +404,7 @@ Kinds, with their `details`:
                     "ownership": "owned|owned_by_rti|unowned|divesting|acquiring",
                     "transportation": "HLAreliable", "order": "Receive",
                     "last_value": { "value": {Value}, "updated_at": "...", "producer": 2,
-                                    "timestamp": 10 | null } | null } ],
+                                    "timestamp": "10" | null } | null } ],
   "known_by": [ { "federate": 3, "known_class": { "handle": 7, "name": "Food.Drink" } } ] }
 ```
 
@@ -438,7 +448,7 @@ Kinds, with their `details`:
 
 ```json
 { "seq": 1, "kind": "update", "time": "...", "federate": 2, "object": "101",
-  "class": "Food.Drink.Soda", "timestamp": 10 | null, "tag": "hex",
+  "class": "Food.Drink.Soda", "timestamp": "10" | null, "tag": "hex",
   "values": { "Flavor": {Value} } }
 { "kind": "interaction", "class": "CustomerTransactions.FoodServed", "federate": 2,
   "parameters": { "TimelinessOk": {Value} }, "timestamp": null, "tag": "hex" }

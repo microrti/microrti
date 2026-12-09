@@ -88,6 +88,13 @@
 //! starts with `$` is written with a second `$`. Binary formats (postcard) get a tagged enum instead.
 //! Deserializing refuses values that nest deeper than 128 levels, in any format.
 //!
+//! A reader that holds numbers as IEEE 754 doubles, JavaScript among them, reads integers exactly up to
+//! 2^53 only. [`FomCodec::exact`] writes a value with its data type, so that such a reader loses
+//! nothing: an integer whose representation is wider than 53 bits (`HLAinteger64BE`...) becomes
+//! `{"$integer": "9223372036854775807"}` whatever its size, and the number of an enumerator of such a
+//! representation a string of decimal digits. The data type decides, not the size of the number, so a
+//! reader finds the same shape in every value of an attribute. Deserializing reads both forms.
+//!
 //! A generic JSON tree that sorts object keys (`serde_json::Value` by default) returns the fields of a
 //! record in another order; the encoder does not mind. `serde_json` reads floats exactly only with its
 //! feature `float_roundtrip` (the workspace enables it); without it a float may come back one unit in
@@ -103,4 +110,5 @@ mod value;
 
 pub use codec::FomCodec;
 pub use error::{CodecError, Failure, Reason};
+pub use serde_impl::Exact;
 pub use value::{Enumerator, Value, VariantValue};

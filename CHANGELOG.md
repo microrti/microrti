@@ -39,6 +39,15 @@ for what counts as a breaking change.
   `set_log_control` and `on_stop_request` tie it to the program that embeds the server.
 - The RID takes `name` (the name the API shows) and `[authorization.federation_passwords]` (a password of
   their own for some federation executions, in the RID, a file or an environment variable).
+- The administration API keeps every integer of 64 bits exact for a reader that holds numbers as doubles
+  (JavaScript, exact up to 2^53): object instance and region handles and `HLAinteger64Time` values are
+  strings of decimal digits, decoded values of data types wider than 53 bits `{"$integer": "<digits>"}`.
+  The data type decides, not the size of the number. Counters, sizes and durations stay numbers.
+- `microrti-encoding` writes a value with its data type so that such a reader loses nothing:
+  `FomCodec::exact`, `exact_attribute` and `exact_parameter` give an `Exact`, serialized as `Value` is
+  except that an integer of a basic representation wider than 53 bits is `{"$integer": "<digits>"}` and
+  the number of an enumerator of one a string of digits. `Value` reads both back, and `Enumerator::value`
+  takes a number or a string of decimal digits in human-readable formats.
 - `microrti-fedpro` gives statistics of every session (`ServerHandle::session_infos`, `take_peaks`), ends
   a session for the operator (`ServerHandle::terminate`), reports the events of the session layer
   (`subscribe_events`) and lets the server name sessions in its log (`ServerConfig::session_labels`).

@@ -226,11 +226,20 @@ fn time_rows_follow_regulation_requests_and_queues() {
     assert_eq!(rb.lits, Some(TimeValue::Integer(1)), "the smaller of GALT and the queued message at 3");
     assert_eq!(rb.logical_time, TimeValue::Integer(0));
 
+    // HLAinteger64Time is 64 bits wide: its values are strings of decimal digits, which a reader that
+    // holds numbers as doubles (JavaScript) reads exactly beyond 2^53 as well.
     let json = to_json(&rows);
-    assert_eq!(json[1]["request"], json!({"kind": "tar", "time": 5}));
+    assert_eq!(json[1]["request"], json!({"kind": "tar", "time": "5"}));
     assert_eq!(json[1]["state"], "advancing");
     assert_eq!(json[1]["queues"], json!({"receive_order": 0, "timestamp_order": 1}));
-    assert!(json[1]["galt"].is_i64() && json[0]["galt"].is_null() && json[1]["logical_time"].is_i64());
+    assert_eq!(
+        (&json[1]["galt"], &json[0]["galt"], &json[1]["logical_time"]),
+        (&json!("1"), &Value::Null, &json!("0"))
+    );
+    assert_eq!(json[0]["lookahead"], json!("1"));
+    let beyond = to_json(&TimeValue::Integer(9_007_199_254_740_993));
+    assert_eq!(beyond, json!("9007199254740993"));
+    assert_eq!(to_json(&TimeValue::Integer(i64::MIN)), json!("-9223372036854775808"));
 
     // Asynchronous delivery shows as well.
     a.call_ok(proto::EnableAsynchronousDeliveryRequest {});
@@ -324,7 +333,7 @@ fn a_save_with_timestamp_that_waits_for_its_federates_is_requested() {
     );
     let json = to_json(&save);
     assert_eq!(json["in_progress"]["state"], "requested");
-    assert_eq!(json["in_progress"]["time"], json!(10));
+    assert_eq!(json["in_progress"]["time"], json!("10"));
     let federate = inspect(&rti, |rti| rti.inspect_federate("F", b.handle)).expect("B is joined");
     assert_eq!(
         (federate.federate_state, federate.save_state.as_str()),

@@ -17,8 +17,9 @@
 //!   64 bits (object instances, regions) are strings of decimal digits, as in the JSON mapping of
 //!   protobuf: a reader that holds numbers as doubles, JavaScript among them, is exact only up to 2^53,
 //!   and MOM object instances have handles from 2^63 on ([`wide`]).
-//! * A logical time is a [`TimeValue`]: a JSON integer for `HLAinteger64Time`, a float for
-//!   `HLAfloat64Time`. A bound that is undefined or infinite (GALT without regulating federate, LITS
+//! * A logical time is a [`TimeValue`]: a string of decimal digits for `HLAinteger64Time`, for the same
+//!   reason as the handles of 64 bits (a time in nanoseconds since 1970 passes 2^53), a number for
+//!   `HLAfloat64Time`, which every reader holds exactly. A bound that is undefined or infinite (GALT without regulating federate, LITS
 //!   with nothing queued) is `None`.
 //! * A federation execution or a handle that does not exist gives `None`, never a panic.
 //!
@@ -79,10 +80,9 @@ pub mod wide {
 /// The version of the HLA standard this engine implements, as the inspection reports it.
 pub const HLA_VERSION: &str = "1516-2025";
 
-/// A logical time or a lookahead: an integer for `HLAinteger64Time`, a float for `HLAfloat64Time`. It
-/// serializes as a bare number.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
-#[serde(untagged)]
+/// A logical time or a lookahead: an integer for `HLAinteger64Time`, a float for `HLAfloat64Time`. The
+/// integer serializes as a string of decimal digits, the float as a bare number.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum TimeValue {
     /// An `HLAinteger64Time` value or `HLAinteger64Interval`.
     Integer(i64),
@@ -94,6 +94,15 @@ impl TimeValue {
     /// A bound: `None` for the final time of the representation, which stands for "no bound".
     pub(crate) fn bound(time: LogicalTime) -> Option<Self> {
         (!time.is_final()).then(|| Self::from(time))
+    }
+}
+
+impl Serialize for TimeValue {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Integer(value) => serializer.collect_str(value),
+            Self::Float(value) => serializer.serialize_f64(*value),
+        }
     }
 }
 

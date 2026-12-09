@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use microrti_fom::{AttributeId, Fdd, InteractionClassId, ObjectClassId, ParameterId};
 
 use super::error::{CodecError, Fail, Reason};
+use super::serde_impl::Exact;
 use super::types::{self, Kind, TypeTable};
 use super::value::Value;
 use crate::buffer::{ByteReader, ByteWriter};
@@ -243,6 +244,23 @@ impl FomCodec {
     /// Decodes the value of a parameter; strict like [`FomCodec::decode`].
     pub fn decode_parameter(&self, parameter: ParameterId, bytes: &[u8]) -> Result<Value, CodecError> {
         self.decode_member(&self.parameters, self.parameters.member(parameter.0)?, bytes)
+    }
+
+    /// `value`, a value of the data type called `data_type`, ready to be serialized so that a reader
+    /// which holds numbers as doubles (JavaScript among them) reads it exactly; see [`Exact`]. A data
+    /// type the codec does not know leaves the value as [`Value`] serializes it.
+    pub fn exact<'a>(&'a self, data_type: &str, value: &'a Value) -> Exact<'a> {
+        Exact::new(value, &self.table, self.table.by_name.get(data_type).copied())
+    }
+
+    /// The value of an attribute, ready to be serialized exactly, like [`FomCodec::exact`].
+    pub fn exact_attribute<'a>(&'a self, attribute: AttributeId, value: &'a Value) -> Exact<'a> {
+        Exact::new(value, &self.table, self.attributes.member(attribute.0).ok().map(|member| member.node))
+    }
+
+    /// The value of a parameter, ready to be serialized exactly, like [`FomCodec::exact`].
+    pub fn exact_parameter<'a>(&'a self, parameter: ParameterId, value: &'a Value) -> Exact<'a> {
+        Exact::new(value, &self.table, self.parameters.member(parameter.0).ok().map(|member| member.node))
     }
 
     /// Encodes attribute values given by attribute name, for example a `&BTreeMap<String, Value>`.

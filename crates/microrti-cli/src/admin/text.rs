@@ -216,6 +216,12 @@ mod tests {
         let raw = node(r#"{"raw":"0a0b","decoded":null,"error":"2 octets left over"}"#);
         assert_eq!(value_text(&raw), "0x0a0b (2 octets left over)");
         assert_eq!(cell(&raw), "0x0a0b (2 octets left over)");
+        // Integers of 64-bit data types come as decimal digits, exact beyond 2^53, and read as numbers.
+        let now =
+            node(r#"{"raw":"0020000000000001","decoded":{"$integer":"9007199254740993"},"error":null}"#);
+        assert_eq!(value_text(&now), "9007199254740993");
+        let far = r#"{"raw":"0020000000000001","decoded":{"$enum":{"name":"Far","value":"9007199254740993"}},"error":null}"#;
+        assert_eq!(value_text(&node(far)), "Far(9007199254740993)");
     }
 
     #[test]
@@ -224,7 +230,7 @@ mod tests {
         assert_eq!(cell(&node("[]")), "-");
         assert_eq!(cell(&node("[1,2]")), "1, 2");
         assert_eq!(cell(&node(r#"{"handle":2,"name":"Waiter"}"#)), "Waiter (2)");
-        assert_eq!(cell(&node(r#"{"kind":"tar","time":12}"#)), "kind=tar time=12");
+        assert_eq!(cell(&node(r#"{"kind":"tar","time":"12"}"#)), "kind=tar time=12");
         assert_eq!(cell(&node(r#""text""#)), "text");
     }
 

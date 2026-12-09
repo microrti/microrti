@@ -1837,6 +1837,113 @@ fn user_defined_encodings_are_raw() {
     assert_eq!(all, Ok(BTreeMap::from(expected)));
 }
 
+/// The exact form: the data type, not the size of the number, makes an integer of more than 53 bits a
+/// string, so that a reader that holds numbers as doubles (JavaScript) loses nothing.
+#[test]
+fn the_exact_form_writes_wide_integers_as_strings_by_their_data_type() {
+    let objects = "<objects><objectClass><name>HLAobjectRoot</name><objectClass><name>Thing</name>\
+         <sharing>PublishSubscribe</sharing><attribute><name>At</name><dataType>Nanoseconds</dataType>\
+         <updateType>Static</updateType><updateCondition>NA</updateCondition><ownership>NoTransfer</ownership>\
+         <sharing>PublishSubscribe</sharing><transportation>HLAreliable</transportation><order>Receive</order>\
+         </attribute></objectClass></objectClass></objects>";
+    let interactions = "<interactions><interactionClass><name>HLAinteractionRoot</name><interactionClass>\
+         <name>Tick</name><sharing>PublishSubscribe</sharing><transportation>HLAreliable</transportation>\
+         <order>Receive</order><parameter><name>Count</name><dataType>HLAinteger32BE</dataType></parameter>\
+         <parameter><name>At</name><dataType>Nanoseconds</dataType></parameter></interactionClass>\
+         </interactionClass></interactions>";
+    let tables = Tables::default()
+        .simple("Nanoseconds", "HLAinteger64BE")
+        .enumerated("Far", "HLAinteger64BE", &[("Beyond", 9_007_199_254_740_993)])
+        .enumerated("Width", "HLAinteger32BE", &[("Wide", 0), ("Narrow", 1)])
+        .enumerated("Gauge", "HLAinteger64BE", &[("Big", 0), ("Small", 1)])
+        .array("Stamps", "HLAunsignedInteger64BE", "Dynamic", "HLAvariableArray")
+        .record(
+            "Sample",
+            "HLAfixedRecord",
+            &[
+                ("Count", "HLAinteger32BE"),
+                ("At", "Nanoseconds"),
+                ("Stamps", "Stamps"),
+                ("Far", "Far"),
+                ("Choice", "Choice"),
+                ("Other", "Choice"),
+                ("Measured", "Measured"),
+            ],
+        )
+        .variant(
+            "Choice",
+            "HLAvariantRecord",
+            ("Width", "Width"),
+            &[("Wide", "Wide", "HLAinteger64BE"), ("Narrow", "Narrow", "HLAinteger32BE")],
+        )
+        .variant("Measured", "HLAvariantRecord", ("Gauge", "Gauge"), &[("Big", "Big", "HLAinteger32BE")]);
+    let fdd = fdd_with(&format!("{objects}{interactions}{}", tables.xml()));
+    let codec = FomCodec::new(&fdd).unwrap();
+
+    let sample = Value::record([
+        ("Count", Value::from(7)),
+        ("At", Value::from(1)),
+        ("Stamps", Value::array([Value::from(u64::MAX), Value::from(0)])),
+        ("Far", Value::enumerator_with("Beyond", 9_007_199_254_740_993_i64)),
+        ("Choice", Value::variant_named(Enumerator::new("Wide", 0), "Wide", 9_007_199_254_740_993_i64)),
+        ("Other", Value::variant_named(Enumerator::new("Narrow", 1), "Narrow", 5)),
+        ("Measured", Value::variant_named(Enumerator::new("Big", 0), "Big", 6)),
+    ]);
+    let octets = codec.encode("Sample", &sample).unwrap();
+    let decoded = codec.decode("Sample", &octets).unwrap();
+    assert_eq!(decoded, sample);
+
+    let exact = serde_json::to_string(&codec.exact("Sample", &decoded)).unwrap();
+    assert_eq!(
+        exact,
+        concat!(
+            r#"{"Count":7,"At":{"$integer":"1"},"#,
+            r#""Stamps":[{"$integer":"18446744073709551615"},{"$integer":"0"}],"#,
+            r#""Far":{"$enum":{"name":"Beyond","value":"9007199254740993"}},"#,
+            r#""Choice":{"$variant":{"discriminant":{"name":"Wide","value":0},"alternative":"Wide","#,
+            r#""value":{"$integer":"9007199254740993"}}},"#,
+            r#""Other":{"$variant":{"discriminant":{"name":"Narrow","value":1},"alternative":"Narrow","#,
+            r#""value":5}},"#,
+            r#""Measured":{"$variant":{"discriminant":{"name":"Big","value":"0"},"alternative":"Big","#,
+            r#""value":6}}}"#
+        )
+    );
+    // The plain form writes the same value with numbers, which a double holds only up to 2^53: a
+    // JavaScript reader would take 9007199254740993 for 9007199254740992.
+    let plain = serde_json::to_string(&decoded).unwrap();
+    assert!(plain.contains(r#""Stamps":[18446744073709551615,0]"#), "{plain}");
+    assert_eq!(9_007_199_254_740_993_i64 as f64, 9_007_199_254_740_992_f64);
+    // The exact form reads back as the same value, and so encodes to the same octets.
+    let read: Value = serde_json::from_str(&exact).unwrap();
+    assert_eq!(read, decoded);
+    assert_eq!(codec.encode("Sample", &read).as_ref(), Ok(&octets));
+    // Binary formats are exact already: they get the form of the value.
+    assert_eq!(
+        postcard::to_allocvec(&codec.exact("Sample", &decoded)).unwrap(),
+        postcard::to_allocvec(&decoded).unwrap()
+    );
+
+    // Attributes and parameters take the data type the FDD gives them.
+    let at = Value::from(1_700_000_000_123_456_789_i64);
+    let attribute = attribute(&fdd, "Thing", "At");
+    let shown = serde_json::to_string(&codec.exact_attribute(attribute, &at)).unwrap();
+    assert_eq!(shown, r#"{"$integer":"1700000000123456789"}"#);
+    let count = parameter(&fdd, "Tick", "Count");
+    assert_eq!(serde_json::to_string(&codec.exact_parameter(count, &Value::from(3))).unwrap(), "3");
+    let tick = parameter(&fdd, "Tick", "At");
+    let shown = serde_json::to_string(&codec.exact_parameter(tick, &at)).unwrap();
+    assert_eq!(shown, r#"{"$integer":"1700000000123456789"}"#);
+
+    // What the data type does not explain is written as the value writes it: an unknown data type, an
+    // unknown handle, a value of another shape.
+    assert_eq!(serde_json::to_string(&codec.exact("NoSuchType", &at)).unwrap(), "1700000000123456789");
+    let stranger = AttributeId(u32::MAX);
+    assert_eq!(serde_json::to_string(&codec.exact_attribute(stranger, &at)).unwrap(), "1700000000123456789");
+    assert_eq!(serde_json::to_string(&codec.exact("HLAinteger64BE", &Value::from("x"))).unwrap(), r#""x""#);
+    assert_eq!(serde_json::to_string(&codec.exact("HLAfloat64BE", &Value::from(2))).unwrap(), "2");
+    assert_eq!(serde_json::to_string(&codec.exact("HLAinteger32BE", &Value::from(2))).unwrap(), "2");
+}
+
 fn attribute_id(fdd: &Fdd, name: &str) -> AttributeId {
     attribute(fdd, "Thing", name)
 }

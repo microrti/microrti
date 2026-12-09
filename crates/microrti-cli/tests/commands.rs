@@ -221,8 +221,8 @@ fn health_events_and_sessions_call_their_operation() {
 fn federation_commands_call_their_operation() {
     let server = ApiServer::start();
     let options = Options::new(&server);
-    let time_row = r#"{"handle":1,"name":"Waiter","regulating":true,"constrained":true,"logical_time":10,
-        "lookahead":1,"galt":11,"lits":12,"state":"granted","request":null,"grants":7,
+    let time_row = r#"{"handle":1,"name":"Waiter","regulating":true,"constrained":true,"logical_time":"10",
+        "lookahead":"1","galt":"11","lits":"12","state":"granted","request":null,"grants":7,
         "asynchronous_delivery":false,"queues":{"receive_order":0,"timestamp_order":0}}"#;
     let object = r#"{"handle":"101","name":"HLAobjectInstance101","class":{"handle":7,"name":"Food.Drink.Soda"},
         "registered_by":{"handle":2,"name":"Waiter"},"attributes":[],"known_by":[]}"#;

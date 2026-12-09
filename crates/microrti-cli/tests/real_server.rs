@@ -186,7 +186,7 @@ fn federations_and_federates_against_a_real_server() {
     let time = lunch.json(&["federation", "time", "Lunch"]);
     let waiter_row =
         time["items"].as_array().unwrap().iter().find(|row| row["name"] == "Waiter").unwrap().clone();
-    assert_eq!((waiter_row["logical_time"].as_i64(), waiter_row["grants"].as_u64()), (Some(5), Some(1)));
+    assert_eq!((waiter_row["logical_time"].as_str(), waiter_row["grants"].as_u64()), (Some("5"), Some(1)));
     assert!(lunch.cli(&["federation", "time", "Lunch"]).success().stdout.contains("Waiter"));
     assert!(lunch.cli(&["federation", "sync-points", "Lunch"]).success().stdout.contains("Ready"));
     let objects = lunch.json(&["federation", "objects", "Lunch", "--class", "Food.Drink"]);
