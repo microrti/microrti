@@ -498,7 +498,7 @@ impl AdminSettings {
             ));
         }
         for origin in &self.allowed_origins {
-            check_origin(origin)?;
+            super::check_origin("admin.allowed_origins", origin)?;
         }
         if self.event_log_capacity > MAX_EVENT_LOG_CAPACITY {
             return Err(invalid(
@@ -569,22 +569,4 @@ impl AdminSettings {
         writeln!(f, "event_log_max_file_size_mb = {}", self.event_log_max_file_size_mb)?;
         writeln!(f, "trace_directory = {}", quoted(&self.trace_directory.display().to_string()))
     }
-}
-
-/// An allowed origin is what a browser sends in `Origin`: `scheme://host[:port]`, without a path.
-fn check_origin(origin: &str) -> Result<(), SettingsError> {
-    let key = "admin.allowed_origins";
-    let Some((scheme, host)) = origin.split_once("://") else {
-        return Err(invalid(key, format!("`{origin}` is not an origin: write scheme://host[:port]")));
-    };
-    let valid_scheme = !scheme.is_empty()
-        && scheme.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"+-.".contains(&byte));
-    let valid_host = !host.is_empty() && !host.contains(['/', '?', '#', ' ', '*']);
-    if !valid_scheme || !valid_host || !origin.is_ascii() {
-        return Err(invalid(
-            key,
-            format!("`{origin}` is not an origin: write scheme://host[:port], without a path or a wildcard"),
-        ));
-    }
-    Ok(())
 }

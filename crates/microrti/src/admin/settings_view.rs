@@ -35,6 +35,7 @@ pub(crate) fn rows(settings: &ServerSettings, filter: &str, changed: bool) -> Ve
         ("name", Value::from(settings.name.clone())),
         ("log_level", Value::from(filter)),
         ("listener", settings.listeners.iter().map(|listener| Value::from(listener.url())).collect()),
+        ("websocket_allowed_origins", Value::from(settings.websocket_allowed_origins.clone())),
         ("tls_certificate_chain", chain),
         ("tls_private_key", key),
         ("tls_self_signed", Value::from(matches!(settings.tls, TlsSettings::SelfSigned))),

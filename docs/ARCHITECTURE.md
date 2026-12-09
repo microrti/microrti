@@ -404,6 +404,8 @@ listeners and serves on its own threads; `RunningServer` gives `local_addrs()`, 
 
 * RID (`settings`): a TOML file (`Rid`) with command line options laid over it, resolved into
   `ServerSettings`. Keys: `[[listener]]` (`transport` = tcp / tls / ws / wss, `address`),
+  `websocket_allowed_origins` (browser origins the ws and wss listeners accept; a WebSocket handshake
+  from another `Origin` is refused with 403, one without `Origin` accepted),
   `tls_certificate_chain`, `tls_private_key`, `tls_self_signed`, `rti_timeout_heart`, `rti_timeout_purge`
   (Table 31, seconds), `max_message_size`, `tick_period_ms`, `service_report_directory` (one MOM service
   report log file per federate, 11.5.2), `save_directory` (federation saves as files, 4.1.2:

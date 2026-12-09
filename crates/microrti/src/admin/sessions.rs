@@ -342,6 +342,12 @@ fn draft(service: &EngineService, event: &SessionEvent) -> Option<EventDraft> {
                 .detail("peer", peer.clone())
                 .detail("error", error.clone())
         }
+        SessionEventKind::OriginRefused { origin } => EventDraft::new(
+            EventKind::OriginRefused,
+            format!("WebSocket handshake refused: the origin {origin} is not in websocket_allowed_origins"),
+        )
+        .detail("peer", peer.clone())
+        .detail("origin", origin.clone()),
         SessionEventKind::ProtocolError { error } => {
             EventDraft::new(EventKind::ProtocolError, format!("{named}protocol error: {error}"))
                 .detail("peer", peer.clone())

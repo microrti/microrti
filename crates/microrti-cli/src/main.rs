@@ -112,6 +112,7 @@ Kinds of events, with their level:
   session_opened, session_closed, session_resumed       info
   session_inactive, session_lost, connect_refused       warn
   tls_handshake_failed, protocol_error                  warn
+  origin_refused                                        warn
   federation_created, federation_destroyed              info
   federate_joined, federate_resigned                    info
   federate_lost                                         warn

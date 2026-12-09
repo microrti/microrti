@@ -82,6 +82,12 @@ struct Options {
     #[arg(short, long = "listen", global = true, value_name = "[TRANSPORT://]IP[:PORT]")]
     listen: Vec<String>,
 
+    /// Allow web pages of this origin (scheme://host[:port], as a browser sends it in Origin) to connect
+    /// to the ws and wss listeners; may be given several times. A WebSocket handshake from another
+    /// origin is refused; one without Origin (not a browser) is accepted [default: none]
+    #[arg(long = "websocket-allowed-origin", global = true, value_name = "ORIGIN")]
+    websocket_allowed_origins: Vec<String>,
+
     /// PEM file with the certificate chain of the tls and wss listeners (leaf certificate first)
     #[arg(long, global = true, value_name = "FILE", requires = "tls_key")]
     tls_cert: Option<PathBuf>,
@@ -180,6 +186,11 @@ impl Options {
                 None
             } else {
                 Some(self.listen.iter().map(|text| RidListener::from_url(text)).collect())
+            },
+            websocket_allowed_origins: if self.websocket_allowed_origins.is_empty() {
+                None
+            } else {
+                Some(self.websocket_allowed_origins)
             },
             tls_certificate_chain: self.tls_cert,
             tls_private_key: self.tls_key,

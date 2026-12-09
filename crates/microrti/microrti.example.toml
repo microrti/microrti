@@ -153,6 +153,13 @@
 # the RTI (federates cannot validate it; they must connect in their encryption-only mode):
 # tls_self_signed = true
 
+# Browser origins (scheme://host[:port], as a browser sends them in the Origin header) allowed to connect
+# to the "ws" and "wss" listeners. A WebSocket handshake from a web page of another origin is refused with
+# 403 Forbidden, so that a page the user happens to open cannot reach the RTI through the browser. A
+# federate that is not a browser sends no Origin and is not concerned. Empty by default: no web page may
+# connect. Also --websocket-allowed-origin on the command line.
+# websocket_allowed_origins = ["https://console.example:8443"]
+
 # Listeners: any number of [[listener]] tables. transport is "tcp", "tls", "ws" (WebSocket) or "wss"
 # (secure WebSocket). address is the IP address to bind, with an optional port: "0.0.0.0:15164",
 # "[::]:15164", "127.0.0.1", "localhost:15164". A missing port is the standard port of the transport
