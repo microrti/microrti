@@ -6,8 +6,9 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use microrti_admin_proto::convert::hla_value;
 use microrti_admin_proto::v1;
-use microrti_encoding::fom::{FomCodec, Value as Decoded};
+use microrti_encoding::fom::FomCodec;
 use microrti_engine::inspect::TimeValue;
 use microrti_fom::{AttributeId, Fdd, ParameterId};
 
@@ -74,13 +75,19 @@ impl Digest {
 
     /// The value of an attribute: its octets, decoded by the data type the FOM gives the attribute.
     pub(crate) fn attribute_value(&self, id: u32, bytes: &[u8]) -> v1::Value {
-        let decoded = self.codec.as_ref().map(|codec| codec.decode_attribute(AttributeId(id), bytes));
+        let decoded = self.codec.as_ref().map(|codec| {
+            let decoded = codec.decode_attribute(AttributeId(id), bytes);
+            decoded.map(|value| hla_value(&value, codec.resolved_attribute(AttributeId(id))))
+        });
         value(bytes, decoded)
     }
 
     /// The value of a parameter: its octets, decoded by the data type the FOM gives the parameter.
     pub(crate) fn parameter_value(&self, id: u32, bytes: &[u8]) -> v1::Value {
-        let decoded = self.codec.as_ref().map(|codec| codec.decode_parameter(ParameterId(id), bytes));
+        let decoded = self.codec.as_ref().map(|codec| {
+            let decoded = codec.decode_parameter(ParameterId(id), bytes);
+            decoded.map(|value| hla_value(&value, codec.resolved_parameter(ParameterId(id))))
+        });
         value(bytes, decoded)
     }
 }
@@ -90,9 +97,11 @@ pub(crate) fn undecoded(bytes: &[u8]) -> v1::Value {
     v1::Value { raw: hex(bytes), decoded: None, error: Some("no FOM".to_owned()) }
 }
 
-fn value<E: std::fmt::Display>(bytes: &[u8], decoded: Option<Result<Decoded, E>>) -> v1::Value {
+/// The octets with their decoded value; integers have the width of their data type (see
+/// [`hla_value`]).
+fn value<E: std::fmt::Display>(bytes: &[u8], decoded: Option<Result<v1::HlaValue, E>>) -> v1::Value {
     let (decoded, error) = match decoded {
-        Some(Ok(decoded)) => (Some(v1::HlaValue::from(&decoded)), None),
+        Some(Ok(decoded)) => (Some(decoded), None),
         Some(Err(error)) => (None, Some(error.to_string())),
         None => (None, Some("the data types of the FOM could not be resolved".to_owned())),
     };

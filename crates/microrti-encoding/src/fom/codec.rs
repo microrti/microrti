@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use microrti_fom::{AttributeId, Fdd, InteractionClassId, ObjectClassId, ParameterId};
 
 use super::error::{CodecError, Fail, Reason};
+use super::resolved::ResolvedType;
 use super::types::{self, Kind, TypeTable};
 use super::value::Value;
 use crate::buffer::{ByteReader, ByteWriter};
@@ -204,6 +205,26 @@ impl FomCodec {
     /// Name of the data type of a parameter, as the FDD gives it.
     pub fn parameter_data_type(&self, parameter: ParameterId) -> Option<&str> {
         self.parameters.member(parameter.0).ok()?.data_type.as_deref()
+    }
+
+    /// The data type called `data_type`, as the codec resolved it; `None` when the FDD has none of that
+    /// name.
+    pub fn resolved(&self, data_type: &str) -> Option<ResolvedType<'_>> {
+        self.table.by_name.get(data_type).map(|node| ResolvedType::new(&self.table, *node))
+    }
+
+    /// The data type of an attribute, as the codec resolved it and as [`FomCodec::decode_attribute`]
+    /// decodes it; `None` for a handle the FDD does not have.
+    pub fn resolved_attribute(&self, attribute: AttributeId) -> Option<ResolvedType<'_>> {
+        let member = self.attributes.member(attribute.0).ok()?;
+        Some(ResolvedType::new(&self.table, member.node))
+    }
+
+    /// The data type of a parameter, as the codec resolved it and as [`FomCodec::decode_parameter`]
+    /// decodes it; `None` for a handle the FDD does not have.
+    pub fn resolved_parameter(&self, parameter: ParameterId) -> Option<ResolvedType<'_>> {
+        let member = self.parameters.member(parameter.0).ok()?;
+        Some(ResolvedType::new(&self.table, member.node))
     }
 
     /// Encodes `value` as the data type called `data_type`.

@@ -46,12 +46,18 @@ for what counts as a breaking change.
   presence written, a field with presence absent rather than `null`, integers of 64 bits (handles of object
   instances and regions, logical times, counters, sequence numbers, the revision) as strings of decimal
   digits, so that any reader, JavaScript included, reads them exactly. Logical times are `LogicalTime`
-  messages, decoded attribute and parameter values `HlaValue` messages, event details one message per kind.
+  messages, decoded attribute and parameter values `HlaValue` messages, whose integers take the width of
+  their FOM data type (`int32`/`uint32` numbers up to 32 bits, `int64`/`uint64` strings above), event
+  details one message per kind.
   The OpenAPI document is generated from the schema, comments included; `microrti-cli describe` prints the
   `.proto` files, and `--json` prints the ProtoJSON of the API unchanged.
   Known issue: pbjson 0.9 writes a floating-point value that is not finite as `null` rather than `"NaN"`
   or `"Infinity"` ([influxdata/pbjson#106](https://github.com/influxdata/pbjson/issues/106), fix proposed
   in [#165](https://github.com/influxdata/pbjson/pull/165)).
+- `microrti-encoding`: `FomCodec::resolved`, `resolved_attribute` and `resolved_parameter` give a data type
+  as the codec resolved it (`ResolvedType`, `Shape`): the size and sign of its integers, the element of an
+  array, the fields of a record, the alternative a discriminant selects. A decoded `Value` does not keep
+  the width of its integers; walking it along with its data type gives it back.
 - `microrti-fedpro` gives statistics of every session (`ServerHandle::session_infos`, `take_peaks`), ends
   a session for the operator (`ServerHandle::terminate`), reports the events of the session layer
   (`subscribe_events`) and lets the server name sessions in its log (`ServerConfig::session_labels`).

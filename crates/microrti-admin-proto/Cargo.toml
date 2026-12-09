@@ -25,6 +25,7 @@ protox.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
+microrti-fom.workspace = true
 serde_json.workspace = true
 
 [lints]

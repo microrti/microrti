@@ -6,7 +6,8 @@
 // field without presence written even when it holds its default (`0`, `false`, `""`, `[]`). A field with
 // presence (a message, an `optional` scalar, a member of a `oneof`) is absent when it has no value.
 // Integers of 64 bits are JSON strings of decimal digits, so that a reader that holds numbers as doubles
-// (JavaScript) reads them exactly; integers of 32 bits are numbers. Enumerations are written by the names
+// (JavaScript) reads them exactly; integers of 32 bits are numbers. A decoded HLA value follows the width
+// of its data type the same way (see `HlaValue`). Enumerations are written by the names
 // of their values, which this schema gives in lower case. Octets are lowercase hexadecimal strings.
 //
 // Known issue: ProtoJSON writes a `double` that is not finite as "NaN", "Infinity" or "-Infinity", but
@@ -55,48 +56,59 @@ message Value {
 }
 
 // A value of a FOM data type (IEEE 1516.2-2025, 4.14), as the FOM codec of `microrti-encoding` decodes it.
+//
+// An integer takes the member of its data type: a basic representation (4.14.3) of 32 bits or less is
+// `int32` or `uint32`, a JSON number; one of 33 to 64 bits is `int64` or `uint64`, a JSON string of
+// decimal digits. The member depends on the data type, never on the number: an `HLAinteger64BE` that
+// holds 7 is `{"int64": "7"}`.
 message HlaValue {
   oneof kind {
     // `HLAboolean`.
     bool boolean = 1;
-    // An integer of a basic representation of at most 64 bits, from -2^63 to 2^63 - 1.
-    int64 integer = 2;
-    // An unsigned integer above 2^63 - 1 (`HLAunsignedInteger64BE`...).
-    uint64 unsigned_integer = 3;
+    // A signed integer of 32 bits or less (`HLAinteger16BE`, `HLAinteger32LE`...).
+    int32 int32 = 2;
+    // An unsigned integer of 32 bits or less (`HLAunsignedInteger32BE`...).
+    uint32 uint32 = 3;
+    // A signed integer of 33 to 64 bits (`HLAinteger64BE`...).
+    int64 int64 = 4;
+    // An unsigned integer of 33 to 64 bits (`HLAunsignedInteger64BE`...).
+    uint64 uint64 = 5;
     // A floating-point number of 32 or 64 bits.
-    double float = 4;
+    double float = 6;
     // One uninterpreted octet (`HLAoctet`, `HLAbyte`), 0 to 255.
-    uint32 octet = 5;
+    uint32 octet = 7;
     // One character (`HLAASCIIchar`, `HLAunicodeChar`).
-    string character = 6;
+    string character = 8;
     // An array of characters (`HLAASCIIstring`, `HLAunicodeString`...).
-    string text = 7;
+    string text = 9;
     // An array of octets (`HLAopaqueData`, `HLAlogicalTime`...), in lowercase hexadecimal.
-    string bytes = 8;
+    string bytes = 10;
     // An enumerator of an enumerated data type.
-    Enumerator enumerator = 9;
+    Enumerator enumerator = 11;
     // An array of any other element data type.
-    HlaArray array = 10;
+    HlaArray array = 12;
     // A fixed record, its fields in the order of the data type.
-    HlaRecord record = 11;
+    HlaRecord record = 13;
     // A variant record.
-    HlaVariant variant = 12;
+    HlaVariant variant = 14;
     // The encoded form of a handle (`HLAfederateHandle`...), in lowercase hexadecimal.
-    string handle = 13;
+    string handle = 15;
     // The octets of a value whose data type cannot be resolved, in lowercase hexadecimal.
-    string raw = 14;
+    string raw = 16;
   }
 }
 
-// An enumerator: its name and its number, either of which may be missing.
+// An enumerator: its name and its number, either of which may be missing. The number takes the member of
+// the integer that represents the enumerated data type (4.14.5), as in `HlaValue`: `HLAboolean` and most
+// enumerations are represented by `HLAinteger32BE`, so their number is `int32`.
 message Enumerator {
   // Absent for a number that is no enumerator of the data type.
   optional string name = 1;
   oneof number {
-    // The number, from -2^63 to 2^63 - 1.
-    int64 value = 2;
-    // The number, above 2^63 - 1.
-    uint64 unsigned_value = 3;
+    int32 int32 = 2;
+    uint32 uint32 = 3;
+    int64 int64 = 4;
+    uint64 uint64 = 5;
   }
 }
 

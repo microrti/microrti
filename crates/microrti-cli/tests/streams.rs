@@ -13,8 +13,8 @@ use serde_json::json;
 
 const SODA: &str = r#"{"seq":1,"kind":"update","time":"2026-12-08T10:00:00Z","federate":2,"object":"101",
     "class":"Food.Drink.Soda","timestamp":null,"tag":"726f756e642033",
-    "values":{"Flavor":{"raw":"00000065","decoded":{"enumerator":{"name":"Cola","value":"101"}}},
-              "NumberCups":{"raw":"00000003","decoded":{"integer":"3"}}}}"#;
+    "values":{"Flavor":{"raw":"00000065","decoded":{"enumerator":{"name":"Cola","int32":101}}},
+              "NumberCups":{"raw":"00000003","decoded":{"int32":3}}}}"#;
 const SERVED: &str = r#"{"seq":2,"kind":"interaction","time":"2026-12-08T10:00:01Z","class":"CustomerTransactions.FoodServed",
     "federate":2,"parameters":{"TimelinessOk":{"raw":"01","decoded":{"boolean":true}},
                                "Note":{"raw":"0a0b","error":"not an HLAunicodeString"}},
@@ -343,7 +343,7 @@ fn a_trace_to_this_command_puts_the_configuration_of_before_back() {
     server.on("PUT", path, ok(r#"{"enabled":true}"#));
     let call = r#"{"seq":1,"time":"10:00:00","federate":2,"direction":"call","service":"UpdateAttributeValues",
         "arguments":{"object":{"handle":"101","class":"Food.Drink.Soda"},
-                     "values":{"Flavor":{"raw":"00000065","decoded":{"enumerator":{"name":"Cola","value":"101"}}}},
+                     "values":{"Flavor":{"raw":"00000065","decoded":{"enumerator":{"name":"Cola","int32":101}}}},
                      "tag":"726f756e642033"},
         "result":null,"exception":{"kind":"AttributeNotOwned","message":"Flavor"},"duration_us":120}"#;
     let callback = r#"{"seq":2,"time":"10:00:01","federate":2,"direction":"callback","service":"TimeAdvanceGrant",

@@ -8,7 +8,9 @@ use std::collections::BTreeMap;
 
 use common::XorShift;
 use microrti_core::{ExceptionKind, RtiError};
-use microrti_encoding::fom::{CodecError, Enumerator, FomCodec, Reason, Value, VariantValue};
+use microrti_encoding::fom::{
+    CodecError, Enumerator, FomCodec, Reason, ResolvedType, Shape, Value, VariantValue,
+};
 use microrti_encoding::*;
 use microrti_fom::{AttributeId, DataType, Fdd, FomModule, ObjectClassId, ParameterId, parse_module};
 
@@ -1443,6 +1445,89 @@ fn a_codec_without_the_extension_module_passes_unknown_alternatives_on() {
 // ---------------------------------------------------------------------------------------------------
 // Encoding rules one by one
 // ---------------------------------------------------------------------------------------------------
+
+/// The size in bits and the sign of an integer data type, or of the representation of an enumerated one.
+fn width(data_type: Option<ResolvedType<'_>>) -> (&'static str, u32, bool) {
+    match data_type.map(|data_type| data_type.shape()) {
+        Some(Shape::Integer { bits, signed }) => ("integer", bits, signed),
+        Some(Shape::Enumerated { bits, signed }) => ("enumerated", bits, signed),
+        other => panic!("not an integer: {other:?}"),
+    }
+}
+
+#[test]
+fn resolved_data_types_give_the_width_of_their_integers() {
+    let codec = Tables::default()
+        .basic("Int40", 40, "Integer", "Big")
+        .enumerated("Color", "HLAinteger32BE", &[("Red", 1), ("Green", 2), ("Blue", 3)])
+        .enumerated("Wide", "HLAunsignedInteger64BE", &[("Far", 1)])
+        .array("Counts", "HLAunsignedInteger16BE", "Dynamic", "HLAvariableArray")
+        .record("Pair", "HLAfixedRecord", &[("Big", "HLAinteger64BE"), ("Hue", "Color"), ("Odd", "Int40")])
+        .variant(
+            "Choice",
+            "HLAvariantRecord",
+            ("Hue", "Color"),
+            &[
+                ("Red", "Small", "HLAinteger16BE"),
+                ("Green", "", ""),
+                ("Blue", "Large", "HLAunsignedInteger64LE"),
+            ],
+        )
+        .codec();
+
+    assert_eq!(width(codec.resolved("HLAinteger16BE")), ("integer", 16, true));
+    assert_eq!(width(codec.resolved("HLAunsignedInteger32BE")), ("integer", 32, false));
+    assert_eq!(width(codec.resolved("HLAinteger64LE")), ("integer", 64, true));
+    assert_eq!(width(codec.resolved("Int40")), ("integer", 40, true));
+    assert_eq!(width(codec.resolved("Color")), ("enumerated", 32, true));
+    assert_eq!(width(codec.resolved("Wide")), ("enumerated", 64, false));
+    assert_eq!(width(codec.resolved("HLAboolean")), ("enumerated", 32, true));
+    for other in
+        ["HLAoctet", "HLAfloat32BE", "HLAASCIIchar", "HLAASCIIstring", "HLAopaqueData", "HLAfederateHandle"]
+    {
+        let shape = codec.resolved(other).map(|data_type| data_type.shape());
+        assert!(matches!(shape, Some(Shape::Other)), "{other}: {shape:?}");
+    }
+    assert!(codec.resolved("Nowhere").is_none());
+
+    let Some(Shape::Array(element)) = codec.resolved("Counts").map(|data_type| data_type.shape()) else {
+        panic!("Counts is an array")
+    };
+    assert_eq!(element.name(), "HLAunsignedInteger16BE");
+    assert_eq!(width(Some(element)), ("integer", 16, false));
+
+    let Some(Shape::Record(fields)) = codec.resolved("Pair").map(|data_type| data_type.shape()) else {
+        panic!("Pair is a record")
+    };
+    let widths: Vec<_> = fields.into_iter().map(|field| width(Some(field))).collect();
+    assert_eq!(widths, [("integer", 64, true), ("enumerated", 32, true), ("integer", 40, true)]);
+
+    // A variant record: its discriminant, and the alternative each enumerator selects, by number or by
+    // name, as decoding selects it.
+    let choice = codec.resolved("Choice").expect("Choice resolves");
+    let Shape::Variant { discriminant } = choice.shape() else { panic!("Choice is a variant record") };
+    assert_eq!(discriminant.name(), "Color");
+    let alternative =
+        |enumerator: Enumerator| choice.alternative(&enumerator).map(|data_type| width(Some(data_type)));
+    assert_eq!(alternative(Enumerator::numbered(1)), Some(("integer", 16, true)));
+    assert_eq!(alternative(Enumerator::named("Blue")), Some(("integer", 64, false)));
+    assert_eq!(alternative(Enumerator::new("Blue", 3)), Some(("integer", 64, false)));
+    assert_eq!(alternative(Enumerator::numbered(2)), None, "Green carries no data");
+    assert_eq!(alternative(Enumerator::numbered(9)), None, "no enumerator has 9");
+    assert!(codec.resolved("Pair").and_then(|pair| pair.alternative(&Enumerator::numbered(1))).is_none());
+
+    // The data types of attributes and parameters, as decoding uses them.
+    let fdd = base_restaurant_fdd();
+    let codec = FomCodec::new(&fdd).unwrap();
+    let constrained = attribute(&fdd, "HLAmanager.HLAfederate", "HLAtimeConstrained");
+    assert_eq!(width(codec.resolved_attribute(constrained)), ("enumerated", 32, true));
+    let period = parameter(&fdd, "HLAmanager.HLAfederate.HLAadjust.HLAsetTiming", "HLAreportPeriod");
+    assert_eq!(width(codec.resolved_parameter(period)), ("integer", 32, true));
+    // HLAseconds is a simple data type: it is its representation.
+    assert_eq!(codec.resolved_parameter(period).map(|data_type| data_type.name()), Some("HLAinteger32BE"));
+    assert!(codec.resolved_attribute(AttributeId(u32::MAX)).is_none());
+    assert!(codec.resolved_parameter(ParameterId(u32::MAX)).is_none());
+}
 
 #[test]
 fn basic_representations_by_name() {

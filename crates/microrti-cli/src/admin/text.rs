@@ -243,7 +243,7 @@ mod tests {
     #[test]
     fn values_are_shown_decoded_or_as_octets_with_the_reason() {
         // The decoded value is the message `HlaValue` in ProtoJSON.
-        let soda = node(r#"{"raw":"0065","decoded":{"enumerator":{"name":"Cola","value":"101"}}}"#);
+        let soda = node(r#"{"raw":"00000065","decoded":{"enumerator":{"name":"Cola","int32":101}}}"#);
         assert_eq!(value_text(&soda), "Cola(101)");
         let record = node(
             r#"{"raw":"01","decoded":{"record":{"fields":[{"name":"EntreeOk","value":{"boolean":true}},
@@ -255,12 +255,17 @@ mod tests {
         let raw = node(r#"{"raw":"0a0b","error":"2 octets left over"}"#);
         assert_eq!(value_text(&raw), "0x0a0b (2 octets left over)");
         assert_eq!(cell(&raw), "0x0a0b (2 octets left over)");
-        // Integers of 64 bits come as decimal digits, exact beyond 2^53, and read as numbers.
-        let now = node(r#"{"raw":"0020000000000001","decoded":{"integer":"9007199254740993"}}"#);
+        // Integers of 32 bits come as numbers; those of 64 bits as decimal digits, exact beyond 2^53. All
+        // are shown as numbers.
+        let ticks = node(r#"{"raw":"fffffff9","decoded":{"int32":-7}}"#);
+        assert_eq!(value_text(&ticks), "-7");
+        let cups = node(r#"{"raw":"ffffffff","decoded":{"uint32":4294967295}}"#);
+        assert_eq!(value_text(&cups), "4294967295");
+        let now = node(r#"{"raw":"0020000000000001","decoded":{"int64":"9007199254740993"}}"#);
         assert_eq!(value_text(&now), "9007199254740993");
-        let top = node(r#"{"raw":"ffffffffffffffff","decoded":{"unsigned_integer":"18446744073709551615"}}"#);
+        let top = node(r#"{"raw":"ffffffffffffffff","decoded":{"uint64":"18446744073709551615"}}"#);
         assert_eq!(value_text(&top), "18446744073709551615");
-        let far = r#"{"raw":"0020000000000001","decoded":{"enumerator":{"name":"Far","value":"9007199254740993"}}}"#;
+        let far = r#"{"raw":"0020000000000001","decoded":{"enumerator":{"name":"Far","uint64":"9007199254740993"}}}"#;
         assert_eq!(value_text(&node(far)), "Far(9007199254740993)");
         // What is no value of the codec is shown as the server wrote it.
         let odd = node(r#"{"raw":"00","decoded":{"octet":300}}"#);

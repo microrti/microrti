@@ -101,7 +101,7 @@ fn an_object_shows_its_attribute_values_decoded() {
               "registered_by":{"federate":{"handle":2,"name":"Waiter"}},
               "attributes":[
                 {"handle":1,"name":"Flavor","owner":2,"ownership":"owned","transportation":"HLAreliable","order":"Receive",
-                 "last_value":{"value":{"raw":"00000065","decoded":{"enumerator":{"name":"Cola","value":"101"}}},
+                 "last_value":{"value":{"raw":"00000065","decoded":{"enumerator":{"name":"Cola","int32":101}}},
                                "updated_at":"2026-12-08T10:00:01Z","producer":2,"timestamp":null}},
                 {"handle":2,"name":"NumberCups","owner":2,"ownership":"owned","transportation":"HLAreliable","order":"Receive",
                  "last_value":{"value":{"raw":"0a0b","error":"2 octets, 4 expected"},

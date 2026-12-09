@@ -986,6 +986,7 @@ name = "microrti-admin-proto"
 version = "0.5.1"
 dependencies = [
  "microrti-encoding",
+ "microrti-fom",
  "pbjson",
  "pbjson-build",
  "prost",

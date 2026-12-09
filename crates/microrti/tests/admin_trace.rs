@@ -226,7 +226,7 @@ fn the_last_value_of_each_attribute_is_kept_and_decoded() {
     assert_eq!(last["value"]["raw"], "00000065");
     assert_eq!(
         last["value"]["decoded"],
-        serde_json::json!({ "enumerator": { "name": "Cola", "value": "101" } }),
+        serde_json::json!({ "enumerator": { "name": "Cola", "int32": 101 } }),
         "{last}"
     );
     assert_eq!(last["value"].get("error"), None, "decoded: no error");
@@ -302,9 +302,9 @@ const CLOCK_FOM: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
     <representation>HLAinteger64BE</representation></simpleData></simpleDataTypes></dataTypes></objectModel>";
 
 /// Integers of 64 bits stay exact for a reader that holds numbers as doubles (JavaScript, exact up to
-/// 2^53): decoded integers are `{"integer": "<digits>"}` (`{"unsigned_integer": "<digits>"}` above
-/// 2^63 - 1), `HLAinteger64Time` values `{"integer": "<digits>"}`, in the traffic, the last values and the
-/// time of the federates.
+/// 2^53), in the traffic, the last values and the time of the federates: a decoded integer of a 64-bit
+/// data type is `{"int64": "<digits>"}` or `{"uint64": "<digits>"}`, one of 32 bits `{"int32": <number>}`,
+/// an `HLAinteger64Time` value `{"integer": "<digits>"}`.
 #[test]
 fn integers_of_64_bits_are_exact_in_every_view() {
     use microrti_client::{
@@ -342,13 +342,13 @@ fn integers_of_64_bits_are_exact_in_every_view() {
     let records = reading.join().unwrap();
     let kinds: Vec<&str> = records.iter().map(|record| record["kind"].as_str().unwrap()).collect();
     assert_eq!(kinds, ["update", "interaction"]);
-    // Every decoded integer is a string of digits (HlaValue.integer is an int64), whatever its size; an
-    // unsigned one beyond 2^63 - 1 is `unsigned_integer`.
-    assert_eq!(records[0]["values"]["Now"]["decoded"], serde_json::json!({"integer": "9007199254740993"}));
-    assert_eq!(records[0]["values"]["Ticks"]["decoded"], serde_json::json!({"integer": "7"}));
+    // The data type gives the width: Now (a simple data type on HLAinteger64BE) and At
+    // (HLAunsignedInteger64BE) are strings of digits, Ticks (HLAinteger32BE) a number.
+    assert_eq!(records[0]["values"]["Now"]["decoded"], serde_json::json!({"int64": "9007199254740993"}));
+    assert_eq!(records[0]["values"]["Ticks"]["decoded"], serde_json::json!({"int32": 7}));
     assert_eq!(
         records[1]["parameters"]["At"]["decoded"],
-        serde_json::json!({"unsigned_integer": "18446744073709551615"})
+        serde_json::json!({"uint64": "18446744073709551615"})
     );
 
     let handle = records[0]["object"].as_str().expect("a string of digits");
@@ -358,8 +358,8 @@ fn integers_of_64_bits_are_exact_in_every_view() {
             ["last_value"]["value"]["decoded"]
             .clone()
     };
-    assert_eq!(last("Now"), serde_json::json!({"integer": "9007199254740993"}));
-    assert_eq!(last("Ticks"), serde_json::json!({"integer": "7"}));
+    assert_eq!(last("Now"), serde_json::json!({"int64": "9007199254740993"}));
+    assert_eq!(last("Ticks"), serde_json::json!({"int32": 7}));
 
     // A logical time beyond 2^53 and a lookahead of HLAinteger64Time.
     keeper.rti.enable_time_regulation(LogicalTimeInterval::Integer64(1)).unwrap();

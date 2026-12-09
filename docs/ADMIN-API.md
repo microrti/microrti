@@ -146,11 +146,14 @@ Command-line overrides: `--admin-listen`, `--admin-token-file`, `--admin-reader-
 - **Values (attribute or parameter octets).** The message `Value`:
   - `raw`: the octets in lowercase hex;
   - `decoded`: the message `HlaValue`, the value decoded by the FOM data type; absent when it is not decoded.
-    One member per kind of value: `boolean`, `integer` (a string), `unsigned_integer` (above 2^63 - 1),
-    `float`, `octet`, `character`, `text`, `bytes` (hex), `enumerator` (`{name, value}`),
-    `array` (`{items}`), `record` (`{fields: [{name, value}]}`, in the order of the data type), `variant`
-    (`{discriminant, alternative, value}`), `handle` (hex) and `raw` (hex). For example
-    `{"enumerator": {"name": "Cola", "value": "101"}}`;
+    One member per kind of value: `boolean`, `int32`, `uint32`, `int64`, `uint64`, `float`, `octet`,
+    `character`, `text`, `bytes` (hex), `enumerator` (`{name, <number>}`), `array` (`{items}`), `record`
+    (`{fields: [{name, value}]}`, in the order of the data type), `variant` (`{discriminant, alternative,
+    value}`), `handle` (hex) and `raw` (hex). The data type gives an integer its member, never the number:
+    a basic representation of 32 bits or less is `int32` or `uint32`, a number (`{"int32": 7}`); one of 33
+    to 64 bits is `int64` or `uint64`, a string (`{"int64": "7"}` for an `HLAinteger64BE` that holds 7).
+    The number of an enumerator follows the representation of its data type the same way:
+    `{"enumerator": {"name": "Cola", "int32": 101}}`;
   - `error`: why it is not decoded; absent when it is.
 - **Rate limit.** At most 50 requests per second per client address; above that, `429 rate_limited`.
 - **Streams.**
