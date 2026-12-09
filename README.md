@@ -1,5 +1,3 @@
-<p align="center"><img src="assets/microrti.svg" width="96" height="96" alt="MicroRTI logo"></p>
-
 # MicroRTI
 
 MicroRTI is an implementation of HLA 4, the High Level Architecture of IEEE Std 1516-2025 (Framework and
