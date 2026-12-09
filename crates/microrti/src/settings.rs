@@ -57,10 +57,11 @@ pub const DEFAULT_SERVER_NAME: &str = "microrti";
 pub const MAX_SERVER_NAME: usize = 128;
 
 /// The top-level RID keys that belong to the server; every other accepted key belongs to the engine.
-const SERVER_KEYS: [&str; 19] = [
+const SERVER_KEYS: [&str; 20] = [
     "name",
     "admin",
     "listener",
+    "websocket_allowed_origins",
     "tls_certificate_chain",
     "tls_private_key",
     "tls_self_signed",
@@ -442,6 +443,8 @@ pub struct Rid {
     /// The `[[listener]]` tables. `None` selects the default listeners.
     #[serde(rename = "listener")]
     pub listeners: Option<Vec<RidListener>>,
+    /// Browser origins (`scheme://host[:port]`) allowed to connect to the `ws` and `wss` listeners.
+    pub websocket_allowed_origins: Option<Vec<String>>,
     /// PEM file with the certificate chain of the `tls` and `wss` listeners.
     pub tls_certificate_chain: Option<PathBuf>,
     /// PEM file with the private key of the certificate.
@@ -560,6 +563,7 @@ impl Rid {
         } else if overrides.tls_certificate_chain.is_some() || overrides.tls_private_key.is_some() {
             self.tls_self_signed = None;
         }
+        take(&mut self.websocket_allowed_origins, overrides.websocket_allowed_origins);
         take(&mut self.tls_certificate_chain, overrides.tls_certificate_chain);
         take(&mut self.tls_private_key, overrides.tls_private_key);
         take(&mut self.tls_self_signed, overrides.tls_self_signed);
@@ -604,6 +608,7 @@ impl Rid {
         };
         note("name", self.name.is_some());
         note("listener", self.listeners.is_some());
+        note("websocket_allowed_origins", self.websocket_allowed_origins.is_some());
         note("tls_certificate_chain", self.tls_certificate_chain.is_some());
         note("tls_private_key", self.tls_private_key.is_some());
         note("tls_self_signed", self.tls_self_signed.is_some());
@@ -756,6 +761,7 @@ impl Rid {
         };
         let settings = ServerSettings {
             listeners,
+            websocket_allowed_origins: self.websocket_allowed_origins.unwrap_or_default(),
             tls,
             rti_timeout_heart: match self.rti_timeout_heart {
                 Some(seconds) => timeout("rti_timeout_heart", seconds)?,
@@ -1083,6 +1089,11 @@ pub struct ServerSettings {
     pub listeners: Vec<ListenerSettings>,
     /// The certificate of the `tls` and `wss` listeners. Default: none.
     pub tls: TlsSettings,
+    /// The browser origins allowed to connect to the `ws` and `wss` listeners, as a browser sends them in
+    /// `Origin` (`scheme://host[:port]`). A WebSocket handshake from a page of another origin is refused
+    /// with `403 Forbidden`; one without `Origin` (a federate that is not a browser) is accepted. Empty by
+    /// default: no web page may reach the RTI through the browser of a user.
+    pub websocket_allowed_origins: Vec<String>,
     /// `RTI_TIMEOUT_HEART` (Table 31): a session whose federate was silent for this long becomes inactive
     /// and may be resumed. Default 180 s.
     pub rti_timeout_heart: Duration,
@@ -1132,6 +1143,7 @@ impl Default for ServerSettings {
     fn default() -> Self {
         ServerSettings {
             listeners: default_listeners(false),
+            websocket_allowed_origins: Vec::new(),
             tls: TlsSettings::None,
             rti_timeout_heart: RTI_TIMEOUT_HEART,
             rti_timeout_purge: RTI_TIMEOUT_PURGE,
@@ -1296,6 +1308,9 @@ impl ServerSettings {
                 return Err(invalid(key, "the time must be greater than zero"));
             }
         }
+        for origin in &self.websocket_allowed_origins {
+            check_origin("websocket_allowed_origins", origin)?;
+        }
         if !(MIN_MESSAGE_SIZE..=MAX_MESSAGE_SIZE).contains(&self.max_message_size) {
             return Err(invalid(
                 "max_message_size",
@@ -1322,6 +1337,7 @@ impl ServerSettings {
                 kind: listener.transport,
                 addr: listener.address,
                 tls: if listener.transport.is_secure() { tls.clone() } else { None },
+                allowed_origins: self.websocket_allowed_origins.clone(),
             })
             .collect();
         let mut config = ServerConfig::new(listeners);
@@ -1330,6 +1346,24 @@ impl ServerSettings {
         config.max_message_size = self.max_message_size;
         Ok((config, tls))
     }
+}
+
+/// An allowed origin is what a browser sends in `Origin`: `scheme://host[:port]`, without a path or a
+/// wildcard (`key` names the setting in the error).
+pub(crate) fn check_origin(key: &str, origin: &str) -> Result<(), SettingsError> {
+    let Some((scheme, host)) = origin.split_once("://") else {
+        return Err(invalid(key, format!("`{origin}` is not an origin: write scheme://host[:port]")));
+    };
+    let valid_scheme = !scheme.is_empty()
+        && scheme.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"+-.".contains(&byte));
+    let valid_host = !host.is_empty() && !host.contains(['/', '?', '#', ' ', '*']);
+    if !valid_scheme || !valid_host || !origin.is_ascii() {
+        return Err(invalid(
+            key,
+            format!("`{origin}` is not an origin: write scheme://host[:port], without a path or a wildcard"),
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn quoted(text: &str) -> String {
@@ -1374,6 +1408,9 @@ impl fmt::Display for ServerSettings {
                  system"
             )?,
         }
+        let origins: Vec<String> =
+            self.websocket_allowed_origins.iter().map(|origin| quoted(origin)).collect();
+        writeln!(f, "websocket_allowed_origins = [{}]", origins.join(", "))?;
         writeln!(f, "max_message_size = {}", self.max_message_size)?;
         writeln!(f, "rti_timeout_heart = {}", self.rti_timeout_heart.as_secs_f64())?;
         writeln!(f, "rti_timeout_purge = {}", self.rti_timeout_purge.as_secs_f64())?;
@@ -1480,6 +1517,46 @@ mod tests {
         let config = settings.fedpro_config().unwrap();
         assert_eq!(config.rti_timeout_heart, Duration::from_secs(180));
         assert_eq!(config.listeners.len(), 1);
+    }
+
+    #[test]
+    fn websocket_listeners_take_the_allowed_browser_origins() {
+        assert!(ServerSettings::default().websocket_allowed_origins.is_empty(), "no web page by default");
+        let text = r#"
+            websocket_allowed_origins = ["https://console.example:8443", "http://localhost:3000"]
+
+            [[listener]]
+            transport = "ws"
+            address = "127.0.0.1:0"
+
+            [[listener]]
+            transport = "tcp"
+            address = "127.0.0.1:0"
+        "#;
+        let settings = ServerSettings::from_toml(text).unwrap();
+        let origins = ["https://console.example:8443", "http://localhost:3000"];
+        assert_eq!(settings.websocket_allowed_origins, origins);
+        let config = settings.fedpro_config().unwrap();
+        assert!(config.listeners.iter().all(|listener| listener.allowed_origins == origins));
+        // The effective settings read back the same.
+        let shown = settings.to_string();
+        assert!(
+            shown.contains(
+                r#"websocket_allowed_origins = ["https://console.example:8443", "http://localhost:3000"]"#
+            ),
+            "{shown}"
+        );
+        assert_eq!(ServerSettings::from_toml(&shown).unwrap().websocket_allowed_origins, origins);
+
+        for (wrong, fragment) in [
+            ("*", "not an origin"),
+            ("https://*.example", "without a path or a wildcard"),
+            ("https://console.example/app", "without a path or a wildcard"),
+            ("console.example", "write scheme://host[:port]"),
+        ] {
+            let text = format!("websocket_allowed_origins = [{}]", quoted(wrong));
+            assert_invalid(&text, "websocket_allowed_origins", fragment);
+        }
     }
 
     #[test]

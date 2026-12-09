@@ -4,8 +4,8 @@
 
 mod common;
 
-use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpStream};
 
 use common::admin::{self, Lunch, raw_session, wait_for_event};
 use common::{TcpProxy, TempFile};
@@ -128,6 +128,54 @@ fn sessions_are_listed_shown_and_closed() {
     assert_eq!(api.get("/v1/sessions").data()["total"], 1);
     lunch.cook.rti.resign_federation_execution(ResignAction::NoAction).unwrap();
     lunch.cook.disconnect();
+    rti.shutdown();
+}
+
+/// The status line a WebSocket handshake gets from `address`, with an `Origin` header when one is given.
+fn websocket_status(address: SocketAddr, origin: Option<&str>) -> String {
+    let mut stream = TcpStream::connect(address).unwrap();
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+    let origin = origin.map(|origin| format!("Origin: {origin}\r\n")).unwrap_or_default();
+    write!(
+        stream,
+        "GET / HTTP/1.1\r\nHost: {address}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n{origin}\r\n"
+    )
+    .unwrap();
+    let mut line = String::new();
+    BufReader::new(stream).read_line(&mut line).unwrap();
+    line.trim_end().to_owned()
+}
+
+/// A web page opened in the browser of a user cannot reach the RTI through a WebSocket listener unless
+/// its origin is allowed; federates that are not browsers send no `Origin` and are not concerned.
+#[test]
+fn web_pages_of_an_origin_not_allowed_cannot_reach_the_rti() {
+    let (rti, api) = admin::start(|settings| {
+        settings.websocket_allowed_origins = vec!["https://console.example:8443".into()]
+    });
+    let ws = rti.socket_addr(TransportKind::WebSocket);
+    assert!(websocket_status(ws, None).starts_with("HTTP/1.1 101 "), "not a browser: accepted");
+    assert!(websocket_status(ws, Some("https://console.example:8443")).starts_with("HTTP/1.1 101 "));
+    assert_eq!(websocket_status(ws, Some("https://evil.example")), "HTTP/1.1 403 Forbidden");
+
+    let refused = wait_for_event(&api, "kind=origin_refused", |_| true);
+    assert_eq!(refused["level"], "warn");
+    let details = &refused["details"]["origin_refused"];
+    assert_eq!(
+        (details["origin"].as_str(), details["transport"].as_str()),
+        (Some("https://evil.example"), Some("ws"))
+    );
+    assert!(details["peer"].as_str().unwrap().starts_with("127.0.0.1:"), "{refused}");
+    assert!(refused["message"].as_str().unwrap().contains("websocket_allowed_origins"), "{refused}");
+
+    // The same origin from the same address again is refused but not reported again; another one is.
+    assert_eq!(websocket_status(ws, Some("https://evil.example")), "HTTP/1.1 403 Forbidden");
+    assert_eq!(websocket_status(ws, Some("null")), "HTTP/1.1 403 Forbidden");
+    wait_for_event(&api, "kind=origin_refused", |event| {
+        event["details"]["origin_refused"]["origin"] == "null"
+    });
+    assert_eq!(api.get("/v1/events?kind=origin_refused").data()["items"].as_array().unwrap().len(), 2);
     rti.shutdown();
 }
 

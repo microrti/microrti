@@ -46,6 +46,8 @@ message Event {
     diagnostic_report = 25;
     log_filter_changed = 26;
     admin_action = 27;
+    // A WebSocket handshake from a browser page whose origin is not in `websocket_allowed_origins`.
+    origin_refused = 28;
   }
   // From 1, without gaps, for the life of the server.
   uint64 seq = 1;
@@ -99,6 +101,7 @@ message EventDetails {
     DiagnosticReport diagnostic_report = 25;
     LogFilter log_filter_changed = 26;
     AdminAction admin_action = 27;
+    OriginRefused origin_refused = 28;
   }
 }
 
@@ -142,6 +145,15 @@ message TransportFailure {
   string transport = 1;
   optional string peer = 2;
   string error = 3;
+}
+
+// The WebSocket handshake of a browser page refused with 403 Forbidden: its origin is not in
+// `websocket_allowed_origins`. The same origin from the same address is reported once a minute at most.
+message OriginRefused {
+  string transport = 1;
+  optional string peer = 2;
+  // As the `Origin` header gave it.
+  string origin = 3;
 }
 
 message FederationCreated {

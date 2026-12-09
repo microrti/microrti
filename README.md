@@ -90,6 +90,10 @@ save_directory = "/var/lib/microrti/saves"
 tls_certificate_chain = "certs/rti-chain.pem"
 tls_private_key = "certs/rti-key.pem"
 
+# The web pages allowed to reach the ws and wss listeners from a browser (none by default); federates
+# that are not browsers send no Origin and are not concerned.
+websocket_allowed_origins = ["https://console.example:8443"]
+
 [[listener]]
 transport = "tcp"
 address = "0.0.0.0:15164"

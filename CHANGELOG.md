@@ -64,6 +64,16 @@ for what counts as a breaking change.
 
 ### Changed
 
+- **Security: the WebSocket listeners refuse web pages of other origins.** The `ws` and `wss` listeners
+  did not look at the `Origin` header of the handshake, so that any web page the user opened (at least
+  towards an RTI on the same machine) could connect through the browser and, with authorization off (the
+  default), create and join federation executions, read and send data, and have the RTI read FOM URLs. A
+  handshake whose `Origin` is not in the new setting `websocket_allowed_origins` (RID, or
+  `--websocket-allowed-origin`) is now refused with `403 Forbidden`; one without `Origin`, from a
+  federate that is not a browser, is accepted as before. The list is empty by default: a federate running
+  in a browser page needs its origin listed. `microrti-fedpro`: `ListenerConfig::allowed_origins` (a new
+  field) and `with_allowed_origins`, and the session event `SessionEventKind::OriginRefused`; the event
+  log of the server has the kind `origin_refused`.
 - The log of the server, its event log and its administration API name a session by a public id (16
   hexadecimal digits derived from the session identifier with a key of the process), never by the session
   identifier of the Federate Protocol, which is enough to resume a session. `StatusSnapshot::session_ids`

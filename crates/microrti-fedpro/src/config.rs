@@ -407,27 +407,50 @@ pub struct ListenerConfig {
     pub addr: SocketAddr,
     /// Certificate and key; required by the TLS and secure WebSocket transports.
     pub tls: Option<ServerTls>,
+    /// The WebSocket transports: the browser origins allowed to connect, each as a browser sends it in
+    /// the `Origin` header (`scheme://host[:port]`), compared exactly. A WebSocket handshake whose
+    /// `Origin` is not in the list is refused with `403 Forbidden`, so that a web page the user happens to
+    /// open cannot reach the RTI through the browser; a handshake without `Origin`, from a program that is
+    /// not a browser, is accepted. Empty by default: no browser page may connect. The TCP and TLS
+    /// transports ignore the list.
+    pub allowed_origins: Vec<String>,
 }
 
 impl ListenerConfig {
     /// A plain TCP listener.
     pub fn tcp(addr: SocketAddr) -> ListenerConfig {
-        ListenerConfig { kind: TransportKind::Tcp, addr, tls: None }
+        ListenerConfig { kind: TransportKind::Tcp, addr, tls: None, allowed_origins: Vec::new() }
     }
 
     /// A TLS listener.
     pub fn tls(addr: SocketAddr, tls: ServerTls) -> ListenerConfig {
-        ListenerConfig { kind: TransportKind::Tls, addr, tls: Some(tls) }
+        ListenerConfig { kind: TransportKind::Tls, addr, tls: Some(tls), allowed_origins: Vec::new() }
     }
 
-    /// A WebSocket listener.
+    /// A WebSocket listener; no browser origin is allowed (see [`ListenerConfig::with_allowed_origins`]).
     pub fn ws(addr: SocketAddr) -> ListenerConfig {
-        ListenerConfig { kind: TransportKind::WebSocket, addr, tls: None }
+        ListenerConfig { kind: TransportKind::WebSocket, addr, tls: None, allowed_origins: Vec::new() }
     }
 
-    /// A secure WebSocket listener.
+    /// A secure WebSocket listener; no browser origin is allowed (see
+    /// [`ListenerConfig::with_allowed_origins`]).
     pub fn wss(addr: SocketAddr, tls: ServerTls) -> ListenerConfig {
-        ListenerConfig { kind: TransportKind::WebSocketSecure, addr, tls: Some(tls) }
+        ListenerConfig {
+            kind: TransportKind::WebSocketSecure,
+            addr,
+            tls: Some(tls),
+            allowed_origins: Vec::new(),
+        }
+    }
+
+    /// The listener with these browser origins allowed (see [`ListenerConfig::allowed_origins`]).
+    pub fn with_allowed_origins<I, S>(mut self, origins: I) -> ListenerConfig
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.allowed_origins = origins.into_iter().map(Into::into).collect();
+        self
     }
 }
 
@@ -665,7 +688,7 @@ mod tests {
         let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
         let mut server = ServerConfig::new(vec![ListenerConfig::tcp(addr), ListenerConfig::ws(addr)]);
         assert_eq!(server.validate(), Ok(()));
-        server.listeners.push(ListenerConfig { kind: TransportKind::Tls, addr, tls: None });
+        server.listeners.push(ListenerConfig { kind: TransportKind::Tls, ..ListenerConfig::tcp(addr) });
         assert!(matches!(server.validate(), Err(FedProError::Config(text)) if text.contains("certificate")));
         let tls = ServerTls::from_pem("cert", "secret key");
         assert!(!format!("{tls:?}").contains("secret"));

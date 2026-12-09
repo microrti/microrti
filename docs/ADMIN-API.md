@@ -295,6 +295,7 @@ Kinds, with the fields of their details:
 | `session_lost` | warn | `{cause}` |
 | `connect_refused` | warn | `{reason, transport}`: authorization refused, unsupported protocol version… |
 | `tls_handshake_failed`, `protocol_error` | warn | `{transport, peer, error}` |
+| `origin_refused` | warn | `{transport, peer, origin}`: a browser page whose origin is not in `websocket_allowed_origins` |
 | `federation_created` | info | `{time_representation, modules: [designator]}` |
 | `federation_destroyed` | info | `{by_admin}` |
 | `federate_joined` | info | `{federate_type, join_milliseconds}` |

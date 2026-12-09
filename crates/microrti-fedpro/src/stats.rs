@@ -293,6 +293,13 @@ pub enum SessionEventKind {
         /// The error.
         error: String,
     },
+    /// A WebSocket handshake came from a browser page whose origin the listener does not allow
+    /// ([`ListenerConfig::allowed_origins`](crate::ListenerConfig::allowed_origins)); it was refused with
+    /// `403 Forbidden`. The same origin from the same address is reported once a minute at most.
+    OriginRefused {
+        /// The origin, as the `Origin` header gave it.
+        origin: String,
+    },
     /// A peer broke the protocol. Inside a session this is a bad message (12.13.4.7) and the session is
     /// lost ([`LossCause::BadMessage`](crate::server::LossCause::BadMessage)); before a session is
     /// identified only the connection is dropped.
@@ -366,6 +373,7 @@ impl fmt::Display for SessionEvent {
             }
             SessionEventKind::Resumed { resent } => write!(f, ": resumed, {resent} messages sent again"),
             SessionEventKind::TlsHandshakeFailed { error } => write!(f, ": TLS handshake failed: {error}"),
+            SessionEventKind::OriginRefused { origin } => write!(f, ": WebSocket origin {origin:?} refused"),
             SessionEventKind::ProtocolError { error } => write!(f, ": protocol error: {error}"),
             SessionEventKind::Refused(refusal) => write!(f, ": {refusal}"),
         }

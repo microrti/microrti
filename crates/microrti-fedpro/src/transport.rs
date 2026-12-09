@@ -539,6 +539,7 @@ pub struct Listener {
     kind: TransportKind,
     tls: Option<TlsAcceptor>,
     local_addr: SocketAddr,
+    allowed_origins: Arc<[String]>,
 }
 
 impl std::fmt::Debug for Listener {
@@ -566,7 +567,13 @@ impl Listener {
             .await
             .map_err(|error| FedProError::Transport(format!("cannot listen on {}: {error}", config.addr)))?;
         let local_addr = tcp.local_addr().map_err(|error| FedProError::transport("local address", error))?;
-        Ok(Listener { tcp, kind: config.kind, tls, local_addr })
+        Ok(Listener {
+            tcp,
+            kind: config.kind,
+            tls,
+            local_addr,
+            allowed_origins: config.allowed_origins.clone().into(),
+        })
     }
 
     /// The bound address, with the port the system chose when port 0 was requested.
@@ -586,7 +593,14 @@ impl Listener {
             self.tcp.accept().await.map_err(|error| FedProError::transport("accept", error))?;
         let _ = tcp.set_nodelay(true);
         let local_addr = tcp.local_addr().ok();
-        Ok(Incoming { tcp, peer_addr, local_addr, kind: self.kind, tls: self.tls.clone() })
+        Ok(Incoming {
+            tcp,
+            peer_addr,
+            local_addr,
+            kind: self.kind,
+            tls: self.tls.clone(),
+            allowed_origins: Arc::clone(&self.allowed_origins),
+        })
     }
 }
 
@@ -656,6 +670,7 @@ pub struct Incoming {
     local_addr: Option<SocketAddr>,
     kind: TransportKind,
     tls: Option<TlsAcceptor>,
+    allowed_origins: Arc<[String]>,
 }
 
 impl Incoming {
@@ -686,13 +701,13 @@ impl Incoming {
         self,
         max_message_size: usize,
     ) -> Result<MessageStream, HandshakeError> {
-        let Incoming { tcp, peer_addr, local_addr, kind, tls } = self;
+        let Incoming { tcp, peer_addr, local_addr, kind, tls, allowed_origins } = self;
         let (reader, writer) = match (kind, tls) {
             (TransportKind::Tcp, _) => split_bytes(tcp),
-            (TransportKind::WebSocket, _) => ws_accept(tcp, max_message_size).await?,
+            (TransportKind::WebSocket, _) => ws_accept(tcp, max_message_size, &allowed_origins).await?,
             (TransportKind::Tls, Some(acceptor)) => split_bytes(tls_accept(&acceptor, tcp).await?),
             (TransportKind::WebSocketSecure, Some(acceptor)) => {
-                ws_accept(tls_accept(&acceptor, tcp).await?, max_message_size).await?
+                ws_accept(tls_accept(&acceptor, tcp).await?, max_message_size, &allowed_origins).await?
             }
             (TransportKind::Tls | TransportKind::WebSocketSecure, None) => {
                 return Err(FedProError::Config("secure listener without TLS material".to_owned()).into());
@@ -708,6 +723,9 @@ pub(crate) enum HandshakeError {
     /// The peer sent something that is not an acceptable TLS handshake, or refused the certificate of the
     /// RTI with an alert: worth telling the operator.
     Tls(FedProError),
+    /// A WebSocket handshake from a browser page whose origin the listener does not allow: worth telling
+    /// the operator too. The origin, as the `Origin` header gave it.
+    OriginRefused(String),
     /// Anything else, among which a peer that closed or reset the connection in the middle of the TLS
     /// handshake, as port scans do.
     Other(FedProError),
@@ -717,6 +735,9 @@ impl HandshakeError {
     pub(crate) fn into_error(self) -> FedProError {
         match self {
             HandshakeError::Tls(error) | HandshakeError::Other(error) => error,
+            HandshakeError::OriginRefused(origin) => FedProError::Transport(format!(
+                "WebSocket handshake refused: the origin {origin:?} is not allowed on this listener"
+            )),
         }
     }
 }
@@ -744,14 +765,45 @@ async fn tls_accept(
     })
 }
 
-async fn ws_accept<S>(io: S, max_message_size: usize) -> Result<(ReadHalf, WriteHalf), FedProError>
+/// The WebSocket handshake (RFC 6455, 4.2), refusing with `403 Forbidden` a browser page whose origin is not
+/// in `allowed_origins` (RFC 6455, 10.2: the `Origin` header is how a server tells which page connects).
+async fn ws_accept<S>(
+    io: S,
+    max_message_size: usize,
+    allowed_origins: &[String],
+) -> Result<(ReadHalf, WriteHalf), HandshakeError>
 where
     S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
-    let websocket = tokio_tungstenite::accept_async_with_config(io, Some(websocket_config(max_message_size)))
-        .await
-        .map_err(|error| FedProError::transport("WebSocket handshake", error))?;
-    Ok(split_websocket(websocket))
+    use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+    use tokio_tungstenite::tungstenite::http::{StatusCode, header};
+
+    let mut refused = None;
+    // The signature is the one of the `Callback` trait of tungstenite: its error is the HTTP response.
+    #[allow(clippy::result_large_err)]
+    let check_origin = |request: &Request, response: Response| -> Result<Response, ErrorResponse> {
+        let Some(origin) = request.headers().get(header::ORIGIN) else { return Ok(response) };
+        if origin.to_str().is_ok_and(|origin| allowed_origins.iter().any(|allowed| allowed == origin)) {
+            return Ok(response);
+        }
+        refused = Some(String::from_utf8_lossy(origin.as_bytes()).into_owned());
+        let mut forbidden = ErrorResponse::new(Some("this origin is not allowed to connect".to_owned()));
+        *forbidden.status_mut() = StatusCode::FORBIDDEN;
+        Err(forbidden)
+    };
+    let accepted = tokio_tungstenite::accept_hdr_async_with_config(
+        io,
+        check_origin,
+        Some(websocket_config(max_message_size)),
+    )
+    .await;
+    match (accepted, refused) {
+        (Ok(websocket), _) => Ok(split_websocket(websocket)),
+        (Err(_), Some(origin)) => Err(HandshakeError::OriginRefused(origin)),
+        (Err(error), None) => {
+            Err(HandshakeError::Other(FedProError::transport("WebSocket handshake", error)))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -773,6 +825,62 @@ mod tests {
         let server = async { listener.accept().await.unwrap().accept_transport(MAX).await.err() };
         let both = async { tokio::join!(server, peer).0 };
         tokio::time::timeout(Duration::from_secs(20), both).await.expect("the handshakes end")
+    }
+
+    /// The status a WebSocket handshake from `origin` (none: no `Origin` header) gets from `listener`, and
+    /// what the listener made of it.
+    async fn websocket_from(
+        listener: &Listener,
+        origin: Option<&'static str>,
+    ) -> (Result<(), u16>, Option<HandshakeError>) {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        use tokio_tungstenite::tungstenite::http::{HeaderValue, header};
+        let addr = listener.local_addr();
+        let client = async {
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let mut request = format!("ws://{addr}/").into_client_request().unwrap();
+            if let Some(origin) = origin {
+                request.headers_mut().insert(header::ORIGIN, HeaderValue::from_static(origin));
+            }
+            match tokio_tungstenite::client_async(request, tcp).await {
+                Ok(_) => Ok(()),
+                Err(WsError::Http(response)) => Err(response.status().as_u16()),
+                Err(other) => panic!("the handshake broke: {other}"),
+            }
+        };
+        let server = async { listener.accept().await.unwrap().accept_transport(MAX).await.err() };
+        let both = async { tokio::join!(client, server) };
+        tokio::time::timeout(Duration::from_secs(20), both).await.expect("the handshakes end")
+    }
+
+    #[tokio::test]
+    async fn websocket_handshakes_from_an_origin_not_allowed_are_refused() {
+        let allowed = ListenerConfig::ws(([127, 0, 0, 1], 0).into())
+            .with_allowed_origins(["https://console.example:8443"]);
+        let listener = Listener::bind(&allowed).await.unwrap();
+        // A federate that is not a browser sends no Origin: accepted.
+        assert!(matches!(websocket_from(&listener, None).await, (Ok(()), None)));
+        assert!(matches!(
+            websocket_from(&listener, Some("https://console.example:8443")).await,
+            (Ok(()), None)
+        ));
+        // A page of another origin, a page opened from a file (`null`), another port, another scheme.
+        for origin in
+            ["https://evil.example", "null", "https://console.example", "http://console.example:8443"]
+        {
+            match websocket_from(&listener, Some(origin)).await {
+                (Err(403), Some(HandshakeError::OriginRefused(refused))) => assert_eq!(refused, origin),
+                other => panic!("{origin}: {other:?}"),
+            }
+        }
+
+        // By default no browser page may connect, and the refusal names the origin.
+        let listener = Listener::bind(&ListenerConfig::ws(([127, 0, 0, 1], 0).into())).await.unwrap();
+        assert!(matches!(websocket_from(&listener, None).await, (Ok(()), None)));
+        let (status, refused) = websocket_from(&listener, Some("http://localhost:3000")).await;
+        assert_eq!(status, Err(403));
+        let error = refused.expect("refused").into_error().to_string();
+        assert!(error.contains("\"http://localhost:3000\" is not allowed"), "{error}");
     }
 
     #[tokio::test]

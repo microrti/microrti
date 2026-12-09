@@ -62,6 +62,7 @@ pub(crate) enum EventKind {
     ConnectRefused,
     TlsHandshakeFailed,
     ProtocolError,
+    OriginRefused,
     FederationCreated,
     FederationDestroyed,
     FederateJoined,
@@ -83,7 +84,7 @@ pub(crate) enum EventKind {
 
 impl EventKind {
     /// Every kind, for the filters and the documentation.
-    pub(crate) const ALL: [EventKind; 27] = [
+    pub(crate) const ALL: [EventKind; 28] = [
         EventKind::ServerStarted,
         EventKind::ServerStopping,
         EventKind::SessionOpened,
@@ -94,6 +95,7 @@ impl EventKind {
         EventKind::ConnectRefused,
         EventKind::TlsHandshakeFailed,
         EventKind::ProtocolError,
+        EventKind::OriginRefused,
         EventKind::FederationCreated,
         EventKind::FederationDestroyed,
         EventKind::FederateJoined,
@@ -125,6 +127,7 @@ impl EventKind {
             EventKind::ConnectRefused => "connect_refused",
             EventKind::TlsHandshakeFailed => "tls_handshake_failed",
             EventKind::ProtocolError => "protocol_error",
+            EventKind::OriginRefused => "origin_refused",
             EventKind::FederationCreated => "federation_created",
             EventKind::FederationDestroyed => "federation_destroyed",
             EventKind::FederateJoined => "federate_joined",
@@ -153,6 +156,7 @@ impl EventKind {
             | EventKind::ConnectRefused
             | EventKind::TlsHandshakeFailed
             | EventKind::ProtocolError
+            | EventKind::OriginRefused
             | EventKind::FederateLost
             | EventKind::FomUrlFailed
             | EventKind::SaveFailed
@@ -280,6 +284,7 @@ pub(crate) fn typed_details(kind: EventKind, details: &Map<String, Value>) -> v1
         EventKind::ConnectRefused => D::ConnectRefused(read(kind, details)),
         EventKind::TlsHandshakeFailed => D::TlsHandshakeFailed(read(kind, details)),
         EventKind::ProtocolError => D::ProtocolError(read(kind, details)),
+        EventKind::OriginRefused => D::OriginRefused(read(kind, details)),
         EventKind::FederationCreated => D::FederationCreated(read(kind, details)),
         EventKind::FederationDestroyed => D::FederationDestroyed(read(kind, details)),
         EventKind::FederateJoined => D::FederateJoined(read(kind, details)),

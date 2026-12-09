@@ -654,6 +654,24 @@ async fn handle_connection(incoming: Incoming, context: ServerContext) {
             }
             return;
         }
+        Ok(Err(HandshakeError::OriginRefused(origin))) => {
+            // A web page that tries to reach the RTI through the browser of a user (see
+            // `ListenerConfig::allowed_origins`); reported like a failed TLS handshake.
+            let first = context
+                .shared
+                .handshake_failures
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .first(peer.ip(), format!("origin {origin}"), Instant::now());
+            if first {
+                warn!(%peer, %transport, %origin, "WebSocket handshake refused: origin not allowed");
+                let kind = SessionEventKind::OriginRefused { origin };
+                context.shared.emit_connection(Some(peer), transport, kind);
+            } else {
+                debug!(%peer, %transport, %origin, repeated = true, "WebSocket handshake refused: origin not allowed");
+            }
+            return;
+        }
         Ok(Err(HandshakeError::Other(error))) => {
             debug!(%peer, %error, "connection dropped before a session was identified");
             // A first message that is not a protocol message; a broken connection is not reported.
