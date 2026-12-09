@@ -249,7 +249,8 @@ impl AdminClient {
     }
 
     /// Every page of a list: follows `next_cursor` and answers with one envelope whose `data` holds all
-    /// the items, `next_cursor` `null` and the `total` of the last page.
+    /// the items and the `total` of the last page, without `next_cursor`: in ProtoJSON a field with
+    /// presence is absent, never `null`, as on the last page of the API.
     pub fn get_all(&self, path: &str, query: &Query) -> Result<Envelope, Failure> {
         let mut items = Vec::new();
         let mut cursor: Option<String> = None;
@@ -281,11 +282,8 @@ impl AdminClient {
                 None => {
                     let total = page.data.field("total").clone();
                     let total = if total.is_null() { Node::from(items.len() as u64) } else { total };
-                    let data = Node::Object(vec![
-                        ("items".into(), Node::Array(items)),
-                        ("next_cursor".into(), Node::Null),
-                        ("total".into(), total),
-                    ]);
+                    let data =
+                        Node::Object(vec![("items".into(), Node::Array(items)), ("total".into(), total)]);
                     return Ok(Envelope { as_of: page.as_of, revision: page.revision, data });
                 }
             }

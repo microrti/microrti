@@ -29,7 +29,7 @@ pub fn envelope(data: &str) -> String {
 /// A list in its envelope.
 pub fn list(items: &str) -> String {
     let count = serde_json::from_str::<Value>(items).ok().and_then(|items| items.as_array().map(Vec::len));
-    envelope(&format!(r#"{{"items":{items},"next_cursor":null,"total":{}}}"#, count.unwrap_or(0)))
+    envelope(&format!(r#"{{"items":{items},"total":{}}}"#, count.unwrap_or(0)))
 }
 
 /// What the test server answers to a route.

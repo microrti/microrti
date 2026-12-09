@@ -295,7 +295,7 @@ fn federation_commands_call_their_operation() {
             ],
             "GET",
             "/v1/federations/Restaurant/objects?class=Food.Drink&registered_by=2&limit=10&cursor=c9",
-            r#"{"items":[],"next_cursor":null,"total":0}"#,
+            r#"{"items":[],"total":0}"#,
         ),
         case(
             &["federation", "object", "Restaurant", "101"],
@@ -451,12 +451,8 @@ fn a_federate_is_found_by_name_with_by_name() {
     assert_eq!(output.json(), json!({"handle": 2, "name": "Waiter"}));
 
     // In events and objects too.
-    server.on("GET", "/v1/events", ok(r#"{"items":[],"next_cursor":null,"total":0}"#));
-    server.on(
-        "GET",
-        "/v1/federations/Restaurant/objects",
-        ok(r#"{"items":[],"next_cursor":null,"total":0}"#),
-    );
+    server.on("GET", "/v1/events", ok(r#"{"items":[],"total":0}"#));
+    server.on("GET", "/v1/federations/Restaurant/objects", ok(r#"{"items":[],"total":0}"#));
     server.clear();
     run(&options.args(&["events", "--federation", "Restaurant", "--federate", "Cook", "--by-name"]))
         .success();
@@ -482,10 +478,7 @@ fn every_page_of_a_list_is_read() {
     let paged = PagedServer::start();
     let options = Options { url: paged.url.clone(), token: common::TempFile::new("token", TOKEN) };
     let output = run(&options.args(&["--json", "sessions", "list"])).success();
-    assert_eq!(
-        output.json(),
-        json!({"items": [{"id": 1}, {"id": 2}, {"id": 3}], "next_cursor": null, "total": 3})
-    );
+    assert_eq!(output.json(), json!({"items": [{"id": 1}, {"id": 2}, {"id": 3}], "total": 3}));
     assert_eq!(
         paged.targets(),
         ["/v1/sessions?limit=1000", "/v1/sessions?limit=1000&cursor=p2", "/v1/sessions?limit=1000&cursor=p3"]
@@ -523,7 +516,7 @@ impl PagedServer {
                 let data = if target.ends_with("cursor=p2") {
                     r#"{"items":[{"id":2}],"next_cursor":"p3","total":3}"#
                 } else if target.ends_with("cursor=p3") {
-                    r#"{"items":[{"id":3}],"next_cursor":null,"total":3}"#
+                    r#"{"items":[{"id":3}],"total":3}"#
                 } else {
                     r#"{"items":[{"id":1}],"next_cursor":"p2","total":3}"#
                 };
@@ -647,7 +640,7 @@ fn api_calls_any_operation_and_prints_the_whole_answer() {
     assert_eq!(output.json(), serde_json::from_str::<Value>(&body).unwrap());
 
     // From a file, and a query string passed as written.
-    server.on("GET", "/v1/events", ok(r#"{"items":[],"next_cursor":null,"total":0}"#));
+    server.on("GET", "/v1/events", ok(r#"{"items":[],"total":0}"#));
     server.clear();
     let file = common::TempFile::new("body.json", r#"{"a":1}"#);
     server.on("POST", "/v1/anything", ok("{}"));

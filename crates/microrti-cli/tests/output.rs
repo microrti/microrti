@@ -63,7 +63,8 @@ fn an_empty_list_prints_nothing_and_says_so_on_the_standard_error() {
     assert_eq!((output.stdout.as_str(), output.stderr.trim()), ("", "no federation executions"));
     // As JSON, the list itself, and nothing on the standard error.
     let output = run(&options.args(&["--json", "federations", "list"])).success();
-    assert_eq!(output.json(), serde_json::json!({"items": [], "next_cursor": null, "total": 0}));
+    // ProtoJSON: the field next_cursor of the last page is absent, never null.
+    assert_eq!(output.json(), serde_json::json!({"items": [], "total": 0}));
     assert_eq!(output.stderr, "");
 }
 

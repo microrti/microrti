@@ -243,6 +243,8 @@ fn federations_and_federates_against_a_real_server() {
     let events = lunch.json(&["events", "--kind", "federate_joined"]);
     assert_eq!(events["total"], 2);
     let sessions = lunch.json(&["sessions", "list"]);
+    // Every page read, as one list in ProtoJSON: no next_cursor, rather than a null one.
+    assert_eq!(sessions.get("next_cursor"), None, "{sessions}");
     let id = sessions["items"][0]["id"].as_str().unwrap().to_owned();
     // A counter of 64 bits: a string of decimal digits in ProtoJSON, read exactly.
     let calls = lunch.json(&["sessions", "show", &id])["counters"]["calls"].clone();
