@@ -6,5 +6,5 @@ The cargo feature `embedded` adds an RTI that runs inside the federate's process
 
 Attribute and parameter values are byte strings: the HLA data encoding is in `microrti-encoding`, and FOM modules are read by `microrti-fom`. This crate re-exports neither; a federate that needs them depends on them itself.
 
-Part of [MicroRTI](https://github.com/microrti/microrti), an implementation of HLA 4 (IEEE Std
+Part of [MicroRTI](https://microrti.org), an open-source implementation of HLA 4 (IEEE Std
 1516-2025, 1516.1-2025 and 1516.2-2025) in Rust. Licensed under Apache-2.0.

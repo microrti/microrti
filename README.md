@@ -1,11 +1,17 @@
 # MicroRTI
 
-MicroRTI is an implementation of HLA 4, the High Level Architecture of IEEE Std 1516-2025 (Framework and
-Rules), IEEE Std 1516.1-2025 (Federate Interface Specification) and IEEE Std 1516.2-2025 (Object Model
-Template), in Rust: a Run-Time Infrastructure (the server `microrti`) and a federate client library. The
-two talk to each other over the standard HLA Federate Protocol (clause 12.13 of IEEE 1516.1), on TCP, TLS,
-WebSocket and secure WebSocket, so each of them is meant to work with the other side of any HLA 4 product
-that speaks the protocol.
+MicroRTI is an open-source implementation of HLA 4, the High Level Architecture of IEEE Std 1516-2025
+(Framework and Rules), IEEE Std 1516.1-2025 (Federate Interface Specification) and IEEE Std 1516.2-2025
+(Object Model Template), in Rust: a Run-Time Infrastructure (the server `microrti`) and a federate
+client library. The two talk to each other over the standard HLA Federate Protocol (clause 12.13 of IEEE
+1516.1), on TCP, TLS, WebSocket and secure WebSocket, so each of them is meant to work with the other
+side of any HLA 4 product that speaks the protocol.
+
+The documentation is at [microrti.org](https://microrti.org): how to
+[install the RTI](https://microrti.org/docs/start/install/), a first federate in
+[Rust](https://microrti.org/docs/start/first-federate-rust/) or
+[Python](https://microrti.org/docs/start/first-federate-python/), and what
+[HLA](https://microrti.org/docs/learn/) is for those new to it.
 
 ## Crates
 

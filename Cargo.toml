@@ -10,6 +10,7 @@ keywords = ["hla", "rti", "simulation", "ieee-1516", "federate"]
 categories = ["simulation", "network-programming"]
 license = "Apache-2.0"
 repository = "https://github.com/microrti/microrti"
+homepage = "https://microrti.org"
 
 [workspace.dependencies]
 # internal crates

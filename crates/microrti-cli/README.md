@@ -50,5 +50,5 @@ The library of this crate holds the client of the administration API (`admin`) a
 and session of a federate (`session`, for `ping --fedpro`), which the example federates of
 `microrti-examples` use too.
 
-Part of [MicroRTI](https://github.com/microrti/microrti), an implementation of HLA 4 (IEEE Std
+Part of [MicroRTI](https://microrti.org), an open-source implementation of HLA 4 (IEEE Std
 1516-2025, 1516.1-2025 and 1516.2-2025) in Rust. Licensed under Apache-2.0.

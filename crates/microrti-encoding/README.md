@@ -10,5 +10,5 @@ standard asks it of the sender only, and decoding ignores what padding holds. Wh
 say what a receiver does with octets that make the layout unreadable (a negative count or length, an
 alternative that does not fill its announced length), decoding refuses them without panicking.
 
-Part of [MicroRTI](https://github.com/microrti/microrti), an implementation of HLA 4 (IEEE Std
+Part of [MicroRTI](https://microrti.org), an open-source implementation of HLA 4 (IEEE Std
 1516-2025, 1516.1-2025 and 1516.2-2025) in Rust. Licensed under Apache-2.0.

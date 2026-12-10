@@ -21,5 +21,5 @@ minimal_federate`. The operator tool `microrti-cli` has a crate of its own.
 The file `fom/RestaurantFOMmodule-2025.xml` is the sample FOM module of IEEE 1516.2-2025, IEEE material
 used under its royalty-free licence (see `NOTICE`).
 
-Part of [MicroRTI](https://github.com/microrti/microrti), an implementation of HLA 4 (IEEE Std
+Part of [MicroRTI](https://microrti.org), an open-source implementation of HLA 4 (IEEE Std
 1516-2025, 1516.1-2025 and 1516.2-2025) in Rust. Licensed under Apache-2.0.

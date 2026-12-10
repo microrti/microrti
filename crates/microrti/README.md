@@ -19,5 +19,5 @@ Any federate that reaches the RTI can therefore have it read the files its proce
 
 `https:` verifies servers against the trust store of the system. A host without one (a container image without its certificate package) fails every `https:` module: give `fom_url_root_certificates` (`--fom-url-root-certificates`) a PEM file of the certificates to trust, or set `SSL_CERT_FILE` on Linux.
 
-Part of [MicroRTI](https://github.com/microrti/microrti), an implementation of HLA 4 (IEEE Std
+Part of [MicroRTI](https://microrti.org), an open-source implementation of HLA 4 (IEEE Std
 1516-2025, 1516.1-2025 and 1516.2-2025) in Rust. Licensed under Apache-2.0.

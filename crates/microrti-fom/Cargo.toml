@@ -9,6 +9,7 @@ keywords.workspace = true
 categories.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 
 [features]
 # `FomUrlReader` and `FomUrlPolicy`: reads the FOM modules and MIMs named by `file:`, `http:` and `https:`
