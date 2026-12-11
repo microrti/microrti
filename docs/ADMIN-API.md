@@ -755,11 +755,23 @@ federates and the names of trace files keep the handle of their time.
   - `--token-file FILE`: the file of the token; else the environment variable `MICRORTI_TOKEN`, the token
     itself; else the file of the token that a server on this host generated (2.2), when the host of `--rti`
     is a loopback address or `localhost`. That last token never goes anywhere else.
+    - On Unix that file only counts when it is a regular file of this user, not a symbolic link, without
+      rights for anybody else, in a directory of this user where nobody else may write. Otherwise there is no
+      token, and the hint of the `401` says why.
+  - No proxy for a loopback address or `localhost`. Another host is reached through the one that the
+    environment names (`ALL_PROXY`, `HTTPS_PROXY`, `HTTP_PROXY`, but for the hosts of `NO_PROXY`), which
+    reads the token of a request over `http`.
   - `--json`: environment `MICRORTI_CLI_FORMAT=json`. JSON output is the API `data`, unchanged: ProtoJSON of
     the schema, integers of 64 bits as strings, exact for any reader; a stream prints one record per line.
   - `--timeout SECONDS`: default 10.
   - TLS options: `--tls-trust-anchors FILE`, `--tls-insecure` for self-signed certificates on test benches.
 - **Text output.** Aligned tables for lists, `key: value` blocks for records.
+  - Names and messages come from federates and servers. On the standard output and the standard error, the
+    control characters and the Unicode characters that change the direction of writing are written out
+    (`\u001b`, `\n`), so that none of them acts on the terminal.
+  - Two outputs stay as the server sent them: that of `--json`, and an XML document that goes to a file or
+    to a pipe.
+  - `events` shows the host of each event: the address of the client it comes from, when there is one.
 - **Exit codes.**
 
   | Code | Meaning |

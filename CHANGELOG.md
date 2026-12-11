@@ -29,7 +29,17 @@ for what counts as a breaking change.
 - The settings of the administration API that a program gives `RtiServer::start` are checked as those of a
   RID are. An address that other hosts reach, without a token, was served open to all; it is now refused.
 - `microrti-cli` finds by itself the token that a server on its host generated, when neither `--token-file`
-  nor `MICRORTI_TOKEN` gives one, and sends it to that server only.
+  nor `MICRORTI_TOKEN` gives one, and sends it to that server only. On Unix it takes that token only from a
+  regular file of its user, without rights for anybody else, in a directory where nobody else may write; the
+  hint of a 401 says where it looked and why it took none.
+- `microrti-cli` reaches `localhost` and the loopback addresses without the proxy that the environment names
+  (`HTTP_PROXY`, `ALL_PROXY`), which read the token of a server on the same host.
+- The text of `microrti-cli`, and of the tools of `microrti-examples`, shows the control characters and the
+  Unicode characters that change the direction of writing as `\u001b`, `\n`: the name of a federate could
+  command the terminal of whoever listed it. The output of `--json` is unchanged; an XML document sent to a
+  file or a pipe is now the one of the server, octet for octet.
+- `microrti-cli events` has a column HOST, and `events --follow` ends its lines with the host: where a refused
+  request or an administration action comes from.
 - **Breaking:** in the library of `microrti-cli`, `ClientOptions::token` is a `Token` (given by its user, found
   on this host, or none) and no longer an `Option<String>`.
 - The rate limit of the administration API counts the requests without a token apart from those with one, so
