@@ -12,6 +12,30 @@ import "microrti/admin/v1/federations.proto";
 import "microrti/admin/v1/server.proto";
 import "microrti/admin/v1/streams.proto";
 
+message CallerResponse {
+  // RFC 3339: the moment of the snapshot.
+  string as_of = 1;
+  // Grows with every engine call, tick and session end.
+  uint64 revision = 2;
+  Caller data = 3;
+}
+
+message PageTicketResponse {
+  // RFC 3339: the moment of the snapshot.
+  string as_of = 1;
+  // Grows with every engine call, tick and session end.
+  uint64 revision = 2;
+  PageTicket data = 3;
+}
+
+message PageTokenResponse {
+  // RFC 3339: the moment of the snapshot.
+  string as_of = 1;
+  // Grows with every engine call, tick and session end.
+  uint64 revision = 2;
+  PageToken data = 3;
+}
+
 message ServerResponse {
   // RFC 3339: the moment of the snapshot.
   string as_of = 1;

@@ -234,8 +234,11 @@ fn a_shutdown_is_asked_of_the_host() {
 }
 
 /// Every operation of the contract (docs/ADMIN-API.md, written independently of the code).
-const CONTRACT: [(&str, &str); 39] = [
+const CONTRACT: [(&str, &str); 42] = [
     ("get", "/healthz"),
+    ("get", "/v1/caller"),
+    ("post", "/v1/page/ticket"),
+    ("post", "/v1/page/token"),
     ("get", "/v1/server"),
     ("get", "/v1/server/settings"),
     ("get", "/v1/server/environment"),
@@ -320,7 +323,8 @@ fn the_openapi_document_describes_every_route_of_the_router() {
         }
         // Reading needs the reader role, acting the admin role (a diagnosis only reads; the dump is for admins).
         let expected = match (method.as_str(), path.as_str()) {
-            (_, "/healthz") => "none",
+            (_, "/healthz" | "/v1/page/token") => "none",
+            (_, "/v1/page/ticket") => "reader",
             (_, "/v1/server/dump") => "admin",
             ("post", path) if path.ends_with("/diagnose-join") => "reader",
             ("get", _) => "reader",

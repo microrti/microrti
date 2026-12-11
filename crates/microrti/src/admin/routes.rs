@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use axum::Router;
 use axum::body::Bytes;
@@ -49,6 +49,9 @@ pub(crate) enum Op {
     Event,
     EventStream,
     OpenApi,
+    Caller,
+    PageTicket,
+    PageToken,
     Federations,
     Federation,
     Fom,
@@ -230,6 +233,9 @@ const A: Option<Role> = Some(Role::Admin);
 /// Every operation of the API, in the order of the contract.
 pub(crate) const ROUTES: &[Route] = &[
     route!(GET "/healthz", None, Op::Health, "health", "server", "Health probe; no token needed.", &[], None, Answer::Plain("Health")),
+    route!(GET "/v1/caller", R, Op::Caller, "getCaller", "server", "What the token of the request may do.", &[], None, Answer::Data("Caller")),
+    route!(POST "/v1/page/ticket", R, Op::PageTicket, "createPageTicket", "page", "A ticket to sign in to the administration page with the role of the caller: good once, for a minute.", &[], None, Answer::Data("PageTicket")),
+    route!(POST "/v1/page/token", None, Op::PageToken, "createPageToken", "page", "Exchange a ticket for a token of the administration page.", &[], Some("PageTokenRequest"), Answer::Data("PageToken")),
     route!(GET "/v1/server", R, Op::Server, "getServer", "server", "The server: name, version, listeners, counts and totals.", &[], None, Answer::Data("Server")),
     route!(GET "/v1/server/settings", R, Op::Settings, "getSettings", "server", "Every effective setting with its source; secrets redacted.", &[], None, Answer::Data("Settings")),
     route!(GET "/v1/server/environment", R, Op::Environment, "getEnvironment", "server", "Host, process and build; never the environment variables.", &[], None, Answer::Data("Environment")),
@@ -316,6 +322,9 @@ fn method_router(route: &Route, filter: MethodFilter) -> MethodRouter<Arc<AdminS
         Op::Event => on(filter, event),
         Op::EventStream => on(filter, event_stream),
         Op::OpenApi => on(filter, openapi),
+        Op::Caller => on(filter, caller),
+        Op::PageTicket => on(filter, page_ticket),
+        Op::PageToken => on(filter, page_token),
         Op::Federations => on(filter, engine::federations),
         Op::Federation => on(filter, engine::federation),
         Op::Fom => on(filter, engine::fom),
@@ -381,9 +390,9 @@ async fn guard(
     let mut response = if is_open(request.uri().path()) {
         next.run(request).await
     } else {
-        match state.access.authenticate(request.headers()) {
-            Ok(role) => {
-                request.extensions_mut().insert(Caller { role, address: peer.ip() });
+        match state.access.authenticate(request.headers(), peer.ip(), Instant::now()) {
+            Ok(caller) => {
+                request.extensions_mut().insert(caller);
                 next.run(request).await
             }
             Err(error) => {
@@ -474,6 +483,69 @@ async fn method_not_allowed() -> ApiError {
 
 async fn health() -> Response {
     plain_json(&serde_json::to_value(v1::Health { status: "ok".to_owned() }).unwrap_or_default())
+}
+
+/// A role as the schema names it.
+fn role_message(role: Role) -> i32 {
+    match role {
+        Role::Reader => v1::caller::Role::Reader,
+        Role::Admin => v1::caller::Role::Admin,
+    }
+    .into()
+}
+
+async fn caller(
+    State(state): State<Arc<AdminState>>,
+    Extension(caller): Extension<Caller>,
+    RawQuery(query): RawQuery,
+) -> Result<Response, ApiError> {
+    Params::parse(query.as_deref())?.allow(&[])?;
+    Ok(envelope(state.stamp(), v1::Caller { role: role_message(caller.role) }))
+}
+
+/// The error of a server whose settings do without the page.
+fn no_page() -> ApiError {
+    ApiError::not_found("not_found", "this server has no administration page")
+        .with_hint("page = true in the [admin] table of the RID")
+}
+
+async fn page_ticket(
+    State(state): State<Arc<AdminState>>,
+    Extension(caller): Extension<Caller>,
+    RawQuery(query): RawQuery,
+) -> Result<Response, ApiError> {
+    Params::parse(query.as_deref())?.allow(&[])?;
+    if !state.settings.admin.page {
+        return Err(no_page());
+    }
+    let ticket =
+        state.access.sign_in.ticket(caller.role, caller.until, Instant::now()).map_err(ApiError::internal)?;
+    let expires_at = api::rfc3339(SystemTime::now() + ticket.life);
+    Ok(envelope(state.stamp(), v1::PageTicket { ticket: ticket.text, expires_at }))
+}
+
+async fn page_token(
+    State(state): State<Arc<AdminState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    RawQuery(query): RawQuery,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    Params::parse(query.as_deref())?.allow(&[])?;
+    if !state.settings.admin.page {
+        return Err(no_page());
+    }
+    let request: v1::PageTokenRequest =
+        json_body(&body)?.ok_or_else(|| ApiError::bad_request("the body must be {\"ticket\": \"...\"}"))?;
+    let token = state.access.sign_in.exchange(&request.ticket, Instant::now()).map_err(ApiError::internal)?;
+    let Some(token) = token else {
+        let mut error = ApiError::unauthenticated("the ticket is not valid: it is good once, for a minute");
+        error.hint = Some("ask for another ticket".to_owned());
+        state.refusals.note(peer.ip(), Refusal::of(&error, "POST", "/v1/page/token"));
+        return Err(error);
+    };
+    let expires_at = api::rfc3339(SystemTime::now() + token.life);
+    let data = v1::PageToken { token: token.text, role: role_message(token.role), expires_at };
+    Ok(envelope(state.stamp(), data))
 }
 
 async fn server(

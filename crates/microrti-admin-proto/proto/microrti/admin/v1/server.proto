@@ -59,6 +59,39 @@ message Error {
   optional string hint = 3;
 }
 
+// `GET /v1/caller`: what the token of the request may do.
+message Caller {
+  enum Role {
+    role_unspecified = 0;
+    // Every `GET` and every stream.
+    reader = 1;
+    // Everything, actions included.
+    admin = 2;
+  }
+  Role role = 1;
+}
+
+// `POST /v1/page/ticket`: what `POST /v1/page/token` exchanges for a token of the administration page, with
+// the role of the caller. It is good once.
+message PageTicket {
+  string ticket = 1;
+  // RFC 3339: a minute later.
+  string expires_at = 2;
+}
+
+// `POST /v1/page/token`: the body.
+message PageTokenRequest {
+  string ticket = 1;
+}
+
+// `POST /v1/page/token`: the answer, a token for the page alone.
+message PageToken {
+  string token = 1;
+  Caller.Role role = 2;
+  // RFC 3339: twelve hours later at most; the token also ends with the server.
+  string expires_at = 3;
+}
+
 // `GET /v1/server`.
 message Server {
   // The RID key `name`, `microrti` by default.

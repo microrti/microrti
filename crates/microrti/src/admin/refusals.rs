@@ -59,6 +59,12 @@ impl Refusal {
             asked_host: asked_host.filter(|_| error.code == "host_not_allowed").map(clipped),
         }
     }
+
+    /// What to record of a request that its operation refused with `error`.
+    pub(crate) fn of(error: &ApiError, method: &str, path: &str) -> Refusal {
+        let (method, path) = (clipped(method), clipped(path));
+        Refusal { reason: error.code, method, path, origin: None, asked_host: None }
+    }
 }
 
 /// At most [`MAX_TEXT`] characters of a text, without control characters.

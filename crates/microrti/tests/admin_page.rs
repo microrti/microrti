@@ -1,9 +1,12 @@
 //! End-to-end: the administration page: its files, which need no token and hold no data, the headers that
-//! keep it to itself, and the setting that does without it.
+//! keep it to itself, signing in to it with a ticket, and the setting that does without it.
 
 mod common;
 
-use common::admin;
+use std::sync::{Arc, Barrier};
+
+use common::admin::{self, Api, Reply};
+use microrti::AdminToken;
 
 const FILES: [(&str, &str, &str); 4] = [
     ("/", "text/html; charset=utf-8", include_str!("../ui/index.html")),
@@ -57,6 +60,126 @@ fn the_page_is_served_without_a_token_and_keeps_to_itself() {
     rti.shutdown();
 }
 
+/// A ticket asked for by `api`.
+fn ticket(api: &Api) -> String {
+    let data = api.send("POST", "/v1/page/ticket", &[], None).data();
+    assert!(data["expires_at"].as_str().unwrap().ends_with('Z'), "{data}");
+    data["ticket"].as_str().unwrap().to_owned()
+}
+
+fn exchange(page: &Api, ticket: &str) -> Reply {
+    let body = serde_json::json!({ "ticket": ticket }).to_string();
+    page.send("POST", "/v1/page/token", &[], Some(&body))
+}
+
+#[test]
+fn a_ticket_signs_the_page_in_with_the_role_of_who_asked_for_it() {
+    let (rti, api) = admin::start(|settings| {
+        settings.admin.reader_token = Some(AdminToken::new("reader-token-1").unwrap());
+        settings.admin.admin_token = Some(AdminToken::new("admin-token-2").unwrap());
+    });
+    // Nobody without a token, whatever is sent as a ticket; and that is in the event log, where the first
+    // refusal of an address comes at once.
+    for guess in ["admin-token-2", "", &"0".repeat(64)] {
+        assert_eq!(exchange(&api, guess).error(), "unauthenticated", "{guess}");
+    }
+    let administrator = api.token("admin-token-2");
+    let refused = admin::wait_for_event(&administrator, "kind=access_refused", |_| true);
+    assert_eq!(
+        refused["details"]["access_refused"],
+        serde_json::json!({
+            "reason": "unauthenticated", "method": "POST", "path": "/v1/page/token", "count": "1"
+        })
+    );
+    assert_eq!(api.send("POST", "/v1/page/ticket", &[], None).error(), "unauthenticated");
+    for body in [None, Some("{}x"), Some(r#"{"token": "admin-token-2"}"#), Some("[]")] {
+        let refused = api.send("POST", "/v1/page/token", &[], body);
+        assert_eq!((refused.status, refused.error()), (400, "bad_request".to_owned()), "{body:?}");
+    }
+
+    let mut secrets = vec!["reader-token-1".to_owned(), "admin-token-2".to_owned()];
+    for (token, role) in [("reader-token-1", "reader"), ("admin-token-2", "admin")] {
+        let caller = api.token(token);
+        assert_eq!(caller.get("/v1/caller").data(), serde_json::json!({ "role": role }));
+        let ticket = ticket(&caller);
+        assert_eq!(api.token(&ticket).get("/v1/caller").status, 401, "a ticket is not a token");
+        let signed_in = exchange(&api, &ticket);
+        assert_eq!(signed_in.header("cache-control").as_deref(), Some("no-store"));
+        let data = signed_in.data();
+        assert_eq!(data["role"], role);
+        let page = api.token(data["token"].as_str().unwrap());
+        assert_eq!(page.get("/v1/caller").data()["role"], role);
+        assert_eq!(page.get("/v1/server").status, 200);
+        let acted = page.send("PUT", "/v1/server/log", &[], Some(r#"{"filter": "debug"}"#));
+        // Nobody gave this server a log filter to change: 501 for who may.
+        assert_eq!(acted.status, if role == "admin" { 501 } else { 403 }, "{role}");
+
+        // A page signed in gives no more than it has.
+        let again = exchange(&api, &self::ticket(&page)).data();
+        assert_eq!(again["role"], role);
+        assert!(again["expires_at"].as_str() <= data["expires_at"].as_str(), "{again} {data}");
+
+        // Used.
+        let refused = exchange(&api, &ticket);
+        assert_eq!((refused.status, refused.error()), (401, "unauthenticated".to_owned()));
+        for secret in [&ticket, data["token"].as_str().unwrap(), again["token"].as_str().unwrap()] {
+            assert!(!refused.text.contains(secret), "{}", refused.text);
+            secrets.push(secret.to_owned());
+        }
+    }
+    // Nothing the server shows afterwards holds any of them.
+    for path in ["/v1/events", "/v1/server/dump", "/v1/server/settings"] {
+        let shown = administrator.get(path).text;
+        assert!(!secrets.iter().any(|secret| shown.contains(secret)), "{path}: {shown}");
+    }
+    rti.shutdown();
+}
+
+#[test]
+fn a_ticket_presented_several_times_at_once_signs_in_one_page() {
+    const PAGES: usize = 6;
+    let (rti, api) = admin::start(|_| {});
+    let ticket = ticket(&api);
+    let barrier = Arc::new(Barrier::new(PAGES));
+    let pages: Vec<_> = (0..PAGES)
+        .map(|_| {
+            let (page, ticket, barrier) = (api.without_token(), ticket.clone(), Arc::clone(&barrier));
+            std::thread::spawn(move || {
+                barrier.wait();
+                exchange(&page, &ticket).status
+            })
+        })
+        .collect();
+    let mut statuses: Vec<u16> = pages.into_iter().map(|page| page.join().unwrap()).collect();
+    statuses.sort_unstable();
+    assert_eq!(statuses, [&[200][..], &[401; PAGES - 1]].concat());
+    rti.shutdown();
+}
+
+#[test]
+fn a_page_of_another_origin_neither_asks_for_a_ticket_nor_exchanges_one() {
+    let (rti, api) = admin::start(|_| {});
+    let ticket = ticket(&api);
+    let body = serde_json::json!({ "ticket": ticket }).to_string();
+    let own = rti.server().admin_endpoint().unwrap();
+    for origin in ["https://evil.example", "null", "http://localhost:1"] {
+        let headers = [("origin", origin), ("content-type", "text/plain")];
+        for (client, path) in
+            [(&api, "/v1/page/ticket"), (&api.without_token(), "/v1/page/token"), (&api, "/v1/page/token")]
+        {
+            let refused = client.send("POST", path, &headers, Some(&body));
+            assert_eq!((refused.status, refused.error()), (403, "origin_not_allowed".to_owned()), "{path}");
+        }
+        let preflight = [("origin", origin), ("access-control-request-method", "POST")];
+        let refused = api.without_token().send("OPTIONS", "/v1/page/token", &preflight, None);
+        assert_eq!((refused.status, refused.header("access-control-allow-origin")), (403, None));
+    }
+    // The ticket is still good, for the page of the server itself.
+    let signed_in = api.without_token().send("POST", "/v1/page/token", &[("origin", &own)], Some(&body));
+    assert_eq!(signed_in.status, 200, "{}", signed_in.text);
+    rti.shutdown();
+}
+
 #[test]
 fn a_server_may_do_without_the_page() {
     let (rti, api) = admin::start(|settings| settings.admin.page = false);
@@ -65,6 +188,11 @@ fn a_server_may_do_without_the_page() {
             let reply = client.get(path);
             assert_eq!((reply.status, reply.error()), (404, "not_found".to_owned()), "{path}");
         }
+    }
+    for path in ["/v1/page/ticket", "/v1/page/token"] {
+        let reply = api.send("POST", path, &[], Some("{}"));
+        assert_eq!((reply.status, reply.error()), (404, "not_found".to_owned()), "{path}");
+        assert!(reply.json()["error"]["hint"].as_str().unwrap().contains("page = true"));
     }
     assert_eq!(api.get("/v1/server").status, 200);
     let settings = api.get("/v1/server/settings").data()["settings"].clone();

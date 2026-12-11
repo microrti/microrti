@@ -78,12 +78,14 @@ fn operation(route: &Route) -> Value {
     }
     if route.role.is_some() {
         responses.insert("401".to_owned(), error("unauthenticated: no token, or not a valid one"));
+    } else if route.body.is_some() {
+        responses.insert("401".to_owned(), error("unauthenticated: the ticket is not a valid one"));
     }
     responses.insert(
         "403".to_owned(),
         error("forbidden (the token gives too low a role), origin_not_allowed, host_not_allowed"),
     );
-    if !path_parameters(route.path).is_empty() {
+    if !path_parameters(route.path).is_empty() || route.tag == "page" {
         responses.insert("404".to_owned(), error("not found"));
     }
     responses

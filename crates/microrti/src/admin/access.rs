@@ -15,6 +15,7 @@ use ring::hmac;
 use ring::rand::SystemRandom;
 
 use super::api::ApiError;
+use super::sign_in::SignIn;
 use crate::settings::AdminSettings;
 
 /// Requests per second accepted from one client address, of each kind ([`RateLimiter`]); the bucket holds
@@ -48,6 +49,8 @@ pub(crate) struct Caller {
     pub(crate) role: Role,
     /// The address the request comes from.
     pub(crate) address: IpAddr,
+    /// When its token ends, for a page token.
+    pub(crate) until: Option<Instant>,
 }
 
 /// The checks every request goes through.
@@ -61,6 +64,8 @@ pub(crate) struct Access {
     /// On a loopback address: the host names a request may ask for, besides `localhost` and any IP
     /// address. `None` on another address: any name.
     hosts: Option<BTreeSet<String>>,
+    /// The tickets and the tokens of the page.
+    pub(crate) sign_in: SignIn,
     limiter: Mutex<RateLimiter>,
 }
 
@@ -91,6 +96,7 @@ impl Access {
         Ok(Access {
             reader: tag(&settings.reader_token),
             admin: tag(&settings.admin_token),
+            sign_in: SignIn::new(key.clone()),
             key,
             origins: settings.allowed_origins.iter().cloned().collect(),
             scheme: settings.listen.map_or("http", |listen| listen.scheme()),
@@ -137,8 +143,13 @@ impl Access {
         }
     }
 
-    /// The role the token of a request gives.
-    pub(crate) fn authenticate(&self, headers: &HeaderMap) -> Result<Role, ApiError> {
+    /// Who makes a request from `address`, by its token.
+    pub(crate) fn authenticate(
+        &self,
+        headers: &HeaderMap,
+        address: IpAddr,
+        now: Instant,
+    ) -> Result<Caller, ApiError> {
         let Some(value) = headers.get(header::AUTHORIZATION) else {
             return Err(ApiError::unauthenticated("this request needs a token"));
         };
@@ -156,13 +167,16 @@ impl Access {
         };
         // Both are verified, so that the time taken does not tell which one matched.
         let (admin, reader) = (matches(&self.admin), matches(&self.reader));
-        if admin {
-            Ok(Role::Admin)
+        let (role, until) = if admin {
+            (Role::Admin, None)
         } else if reader {
-            Ok(Role::Reader)
+            (Role::Reader, None)
+        } else if let Some((role, until)) = self.sign_in.role_of(presented, now) {
+            (role, Some(until))
         } else {
-            Err(ApiError::unauthenticated("the token is not valid"))
-        }
+            return Err(ApiError::unauthenticated("the token is not valid"));
+        };
+        Ok(Caller { role, address, until })
     }
 }
 
@@ -300,12 +314,18 @@ mod tests {
     fn tokens_give_roles() {
         let access = access(Some("read-me"), Some("run-me"), &[]);
         let bearer = |token: &str| headers(&[(header::AUTHORIZATION, &format!("Bearer {token}"))]);
-        assert_eq!(access.authenticate(&bearer("read-me")), Ok(Role::Reader));
-        assert_eq!(access.authenticate(&bearer("run-me")), Ok(Role::Admin));
-        assert_eq!(
-            access.authenticate(&headers(&[(header::AUTHORIZATION, "bearer run-me")])),
-            Ok(Role::Admin)
-        );
+        let role = |access: &Access, headers: &HeaderMap| {
+            access.authenticate(headers, [127, 0, 0, 1].into(), Instant::now()).map(|caller| caller.role)
+        };
+        assert_eq!(role(&access, &bearer("read-me")), Ok(Role::Reader));
+        assert_eq!(role(&access, &bearer("run-me")), Ok(Role::Admin));
+        assert_eq!(role(&access, &headers(&[(header::AUTHORIZATION, "bearer run-me")])), Ok(Role::Admin));
+        // The token of a page, which a ticket gives.
+        let now = Instant::now();
+        let ticket = access.sign_in.ticket(Role::Reader, None, now).unwrap().text;
+        assert!(role(&access, &bearer(&ticket)).is_err(), "a ticket is not a token");
+        let token = access.sign_in.exchange(&ticket, now).unwrap().unwrap().text;
+        assert_eq!(role(&access, &bearer(&token)), Ok(Role::Reader));
         for refused in [
             bearer("read-me2"),
             bearer(""),
@@ -313,7 +333,7 @@ mod tests {
             headers(&[]),
             headers(&[(header::AUTHORIZATION, "Basic run-me")]),
         ] {
-            let error = access.authenticate(&refused).unwrap_err();
+            let error = role(&access, &refused).unwrap_err();
             assert_eq!((error.status.as_u16(), error.code), (401, "unauthenticated"));
             assert!(!error.message.contains("run-me") && !error.message.contains("read-me"), "{error:?}");
         }
@@ -323,12 +343,12 @@ mod tests {
         // Without any token nobody passes.
         let closed = super::tests::access(None, None, &[]);
         for refused in [headers(&[]), bearer(""), bearer("run-me")] {
-            assert_eq!(closed.authenticate(&refused).unwrap_err().code, "unauthenticated");
+            assert_eq!(role(&closed, &refused).unwrap_err().code, "unauthenticated");
         }
         // A single token: the other role cannot be reached, and nothing passes without a token.
         let reader_only = super::tests::access(Some("only"), None, &[]);
-        assert_eq!(reader_only.authenticate(&bearer("only")), Ok(Role::Reader));
-        assert!(reader_only.authenticate(&headers(&[])).is_err());
+        assert_eq!(role(&reader_only, &bearer("only")), Ok(Role::Reader));
+        assert!(role(&reader_only, &headers(&[])).is_err());
     }
 
     #[test]

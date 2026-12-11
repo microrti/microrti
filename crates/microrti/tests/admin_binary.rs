@@ -237,6 +237,13 @@ fn the_server_leaves_the_token_it_generates_to_its_user_only() {
             assert!(!client.get(path).text.contains(&secret), "{path}");
         }
     }
+    // Nor what signs the page in.
+    let ticket = process.api.send("POST", "/v1/page/ticket", &[], None).data()["ticket"].clone();
+    let body = serde_json::json!({ "ticket": ticket }).to_string();
+    let token = anonymous.send("POST", "/v1/page/token", &[], Some(&body)).data()["token"].clone();
+    let page = process.api.token(token.as_str().unwrap());
+    assert_eq!(page.get("/v1/caller").data()["role"], "admin");
+    let secrets = [secret.as_str(), ticket.as_str().unwrap(), token.as_str().unwrap()];
     let path = process.token.clone();
     wait_until("the path of the token in the log", || {
         process.log_lines(&format!("file={}", path.display())) == 1
@@ -244,7 +251,7 @@ fn the_server_leaves_the_token_it_generates_to_its_user_only() {
     assert!(!process.listening.iter().any(|line| line.contains(&secret)));
     assert!(process.stop());
     let log = process.log.lock().unwrap().join("\n");
-    assert!(!log.contains(&secret), "the log shows the token");
+    assert!(!secrets.iter().any(|secret| log.contains(secret)), "the log shows a token");
     assert!(!path.exists(), "the file goes with the server");
 
     // Another start, another token.
