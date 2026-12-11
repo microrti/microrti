@@ -873,6 +873,8 @@ function rail(title, query, match, named = true) {
     { ...query, level, limit: 80 },
     (event) => match(event) && (!ui.warnings || event.level !== "info"),
   );
+  const error = problem("listEvents", {}, { ...query, level, limit: 80 });
+  const unread = error ? `They cannot be read: ${error.message}.` : null;
   return h(
     "aside.rail",
     { "aria-label": "Events" },
@@ -893,7 +895,7 @@ function rail(title, query, match, named = true) {
             "ul.events",
             shown.slice(0, 80).map((event) => eventLine(event, named)),
           )
-        : h("p.empty", ui.warnings ? "No warning." : "Nothing has happened yet."),
+        : h("p.empty", unread ?? (ui.warnings ? "No warning." : "Nothing has happened yet.")),
       h("p.more", link(toChosen("#/server/log", query), "All of them, with filters")),
     ),
   );
@@ -1090,7 +1092,9 @@ function heldBack(m, also, quiet) {
     return {
       tone: "wait",
       title: `Logical time has stood still for ${round(m.still)}`,
-      why: "The federates that ask to advance wait for each other.",
+      why: m.waiting.some((row) => row.galt)
+        ? "The federates that ask to advance wait for each other."
+        : UNREGULATED,
       brief: "time stands still",
       also,
     };
@@ -1140,6 +1144,10 @@ function saving(m, also) {
     ],
   };
 }
+
+// Without the Non-Regulated Grant switch, which is off unless the FDD sets it (8.1.6).
+const UNREGULATED =
+  "No other federate is time-regulating: the GALT is undefined, and no federate that waits is granted a time (8.1.6).";
 
 /** A sentence on the pace of logical time. */
 function going(m) {
@@ -3067,7 +3075,11 @@ function federateVerdict(m, row, load, raised) {
         ? ["Waits for ", list(m.holders.map(name)), `, for ${round(m.still)}`]
         : `Waits for ${round(m.still)}`,
       also,
-      why: `It asked for ${text(row.request?.time)} (${REQUESTS[row.request?.kind] ?? "unknown"}) and gets nothing beyond ${text(row.galt) || "its GALT"}${row.galt ? ", its GALT" : ""}.`,
+      why: [
+        `It asked for ${text(row.request?.time)} (${REQUESTS[row.request?.kind] ?? "unknown"}) and gets nothing beyond `,
+        row.galt ? `${text(row.galt)}, its GALT.` : "its logical time. ",
+        row.galt || m.holders.length ? null : UNREGULATED,
+      ],
     };
   }
   const ten = load?.windows.find((one) => one.seconds === 10);
