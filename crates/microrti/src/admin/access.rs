@@ -247,10 +247,14 @@ pub(crate) enum Kind {
 impl Kind {
     /// The kind of a request, which is for the administration page or not.
     pub(crate) fn of(for_page: bool, headers: &HeaderMap) -> Kind {
-        // What a web page of another site has a browser of this host send, as that browser says.
-        let elsewhere = headers
-            .get("sec-fetch-site")
-            .is_some_and(|site| !["none", "same-origin"].iter().any(|own| site == own));
+        // What a web page of another site has a browser of this host send, as that browser says; not an
+        // address that somebody opens there, from the file of `microrti-cli page` for example.
+        let is = |name: &str, values: &[&str]| {
+            headers.get(name).is_some_and(|value| values.iter().any(|expected| value == expected))
+        };
+        let elsewhere = headers.contains_key("sec-fetch-site")
+            && !is("sec-fetch-site", &["none", "same-origin"])
+            && !is("sec-fetch-dest", &["document"]);
         if for_page && !elsewhere {
             Kind::Page
         } else if headers.contains_key(header::AUTHORIZATION) {
@@ -516,6 +520,10 @@ mod tests {
             assert_eq!((site("none"), site("same-origin")), (kind, kind));
             let other = Kind::of(false, &headers);
             assert_eq!((site("cross-site"), site("same-site")), (other, other));
+            let mut opened = headers.clone();
+            opened.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
+            opened.insert("sec-fetch-dest", HeaderValue::from_static("document"));
+            assert_eq!(Kind::of(for_page, &opened), kind);
         }
         // Many addresses: the full buckets are forgotten, the others kept.
         let mut limiter = RateLimiter::default();

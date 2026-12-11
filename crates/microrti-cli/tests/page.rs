@@ -95,6 +95,9 @@ fn the_browser_gets_the_address_and_nothing_else() {
         }
     }
 
+    // Where macOS has the browser read the address, in a file that no other user reads.
+    let tokens = TokenDirectory::new();
+    let mac = cfg!(target_os = "macos");
     let programs =
         Programs(std::env::temp_dir().join(format!("microrti-cli-{}-programs", std::process::id())));
     std::fs::create_dir_all(&programs.0).expect("make a temporary directory");
@@ -108,15 +111,33 @@ fn the_browser_gets_the_address_and_nothing_else() {
         all.push("page");
         let mut environment =
             vec![("MICRORTI_TOKEN", TOKEN), ("PATH", path), ("DISPLAY", ":0"), ("SSH_CONNECTION", "")];
+        let directory = tokens.path.to_str().expect("a path in UTF-8");
+        environment.push(("MICRORTI_TOKEN_DIRECTORY", directory));
         environment.extend_from_slice(variables);
         common::run_with(&all, &environment).success()
     };
 
     // The address is one argument, and the token of the command is not in the environment.
-    programs.opener(&format!("printf '%s\\n' \"$@\" > '{path}/arguments'\nexport -p > '{path}/variables'"));
+    let copy = "[ -f \"$1\" ] && /bin/cp -p \"$1\" ";
+    programs.opener(&format!(
+        "printf '%s\\n' \"$@\" > '{path}/arguments'\nexport -p > '{path}/variables'\n{copy} '{path}/file'; exit 0"
+    ));
     let opened = page(&[], &[("MICRORTI_PASSWORD", "p4ssw0rd")]);
     assert_eq!(opened.stdout, "the administration page opens in the browser\n");
-    assert_eq!(programs.read("arguments"), format!("{address}\n"));
+    let arguments = programs.read("arguments");
+    if mac {
+        use std::os::unix::fs::PermissionsExt;
+
+        let [file] = arguments.lines().collect::<Vec<_>>()[..] else { panic!("{arguments}") };
+        assert!(file.starts_with(tokens.path.to_str().unwrap()) && file.ends_with(".html"), "{file}");
+        assert!(programs.read("file").contains(&format!("0;url={address}\"")), "{}", programs.read("file"));
+        let mode = std::fs::metadata(programs.0.join("file")).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    } else {
+        assert_eq!(arguments, format!("{address}\n"));
+    }
+    let left = || std::fs::read_dir(&tokens.path).unwrap().count();
+    assert_eq!(left(), 0, "nothing is left behind");
     let variables = programs.read("variables");
     assert!(variables.contains("PATH") && !variables.contains("MICRORTI_TOKEN="), "{variables}");
     assert!(!variables.contains(TOKEN) && !variables.contains("p4ssw0rd"), "{variables}");
@@ -134,6 +155,12 @@ fn the_browser_gets_the_address_and_nothing_else() {
     };
     programs.opener("exit 3");
     written(page(&[], &[]), "failed: exit status: 3");
+    assert_eq!(left(), 0);
+    if mac {
+        common::private(&tokens.path, 0o777);
+        written(page(&[], &[]), "other users may write");
+        common::private(&tokens.path, 0o700);
+    }
     assert_eq!(page(&["--json"], &[]).json()["url"], address);
     written(page(&[], &[("PATH", "/nowhere")]), "cannot run");
     // Nobody would see it.

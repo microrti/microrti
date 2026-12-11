@@ -1116,9 +1116,11 @@ fn page(client: &AdminClient, out: Output, arguments: &PageArgs) -> Result<(), F
     let url = client.page_url(ticket);
     if !arguments.print {
         match crate::browser::open(&url) {
-            Ok(()) => {
+            Ok(browser) => {
                 let opened = Node::Object(vec![("opened".into(), Node::Bool(true))]);
-                return out.data(&opened, |_| vec!["the administration page opens in the browser".into()]);
+                let told = out.data(&opened, |_| vec!["the administration page opens in the browser".into()]);
+                browser.wait();
+                return told;
             }
             Err(reason) => {
                 out.note(format!("no browser opened ({reason}): open this address within a minute"))

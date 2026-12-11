@@ -241,6 +241,29 @@ fn file_objection(owner: u32, mode: u32, user: u32) -> Option<&'static str> {
     }
 }
 
+/// Creates the file `name`, which only this user reads, in `directory`, which is made when it is missing and
+/// where nobody else may write. A file that exists is left as it is, and refused.
+#[cfg(unix)]
+pub fn private_file(directory: &Path, name: &str) -> io::Result<File> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+
+    use rustix::fs::{Mode, OFlags};
+
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(directory)?;
+    let directory = File::from(rustix::fs::open(
+        directory,
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::DIRECTORY,
+        Mode::empty(),
+    )?);
+    let metadata = directory.metadata()?;
+    let user = rustix::process::geteuid().as_raw();
+    if let Some(reason) = directory_objection(metadata.uid(), metadata.mode(), user) {
+        return Err(unusable(reason));
+    }
+    let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    Ok(File::from(rustix::fs::openat(&directory, name, flags, Mode::RUSR | Mode::WUSR)?))
+}
+
 /// Opens the file; the directory of a user is closed to the others, on Windows.
 #[cfg(not(unix))]
 fn open(directory: &Path, name: &str) -> io::Result<File> {
@@ -264,6 +287,32 @@ mod tests {
         }
         #[cfg(not(unix))]
         let _ = (path, mode);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_private_file_is_for_its_user_alone() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let outer = Directory::new("private");
+        let directory = outer.0.join("made").join("here");
+        let mode_of = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        private_file(&directory, "a").unwrap();
+        assert_eq!((mode_of(&directory), mode_of(&directory.join("a"))), (0o700, 0o600));
+        // One that is there, or a link, is not written over.
+        std::fs::write(outer.0.join("precious"), "precious").unwrap();
+        std::os::unix::fs::symlink(outer.0.join("precious"), directory.join("b")).unwrap();
+        std::os::unix::fs::symlink(outer.0.join("not-there"), directory.join("c")).unwrap();
+        for name in ["a", "b", "c"] {
+            let error = private_file(&directory, name).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{name}");
+        }
+        assert!(!outer.0.join("not-there").exists());
+        // Where others write, nothing is.
+        mode(&directory, 0o777);
+        let error = private_file(&directory, "d").unwrap_err();
+        assert!(error.to_string().contains("other users may write"), "{error}");
+        assert!(!directory.join("d").exists());
     }
 
     /// A directory of token files, removed on drop.
