@@ -139,6 +139,7 @@ Kinds of events, with their level:
   tls_handshake_failed, protocol_error                  warn
   origin_refused                                        warn
   access_refused (a request the API refused)            warn
+  trace_limit_reached (the files of a trace rule)       warn
   federation_created, federation_destroyed              info
   federate_joined, federate_resigned                    info
   federate_lost                                         warn
@@ -717,8 +718,9 @@ pub enum TraceRulesCommand {
         /// Leave the callbacks out
         #[arg(long)]
         no_callbacks: bool,
-        /// Where the trace goes: stream keeps the last records, for who follows the federate later
-        #[arg(long = "to", value_enum, value_name = "DESTINATION", default_value = "both")]
+        /// Where the trace goes: stream, to whoever follows the federate (federate trace) or looks at the
+        /// last records; file, to files of the server, the same ones for all the federates of the rule
+        #[arg(long = "to", value_enum, value_name = "DESTINATION", default_value = "stream")]
         to: Destination,
     },
     /// Remove a rule (DELETE /v1/trace-rules/{rule}; admin token). The federates it already traces

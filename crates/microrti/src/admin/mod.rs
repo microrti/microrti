@@ -439,7 +439,8 @@ impl AdminServer {
             .build()
             .map_err(|error| format!("cannot start the runtime of the administration API: {error}"))?;
         let (shutdown, stopped) = watch::channel(false);
-        let traces = Arc::new(trace::Traces::new(settings.admin.trace_directory.clone(), started_at));
+        let directory = settings.admin.trace_directory.clone();
+        let traces = Arc::new(trace::Traces::new(directory, started_at, Arc::clone(&events)));
         let trace_writer =
             trace::start_writer(Arc::clone(&traces), Arc::clone(&taps), Arc::clone(&service), captures)?;
         let refusals = Arc::new(Refusals::new(Arc::clone(&events)));

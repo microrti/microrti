@@ -52,6 +52,7 @@ message Event {
     access_refused = 29;
     sync_point_registered = 30;
     sync_point_synchronized = 31;
+    trace_limit_reached = 32;
   }
   // From 1, without gaps, for the life of the server.
   uint64 seq = 1;
@@ -112,6 +113,7 @@ message EventDetails {
     AccessRefused access_refused = 29;
     SyncPointRegistered sync_point_registered = 30;
     SyncPointSynchronized sync_point_synchronized = 31;
+    TraceLimitReached trace_limit_reached = 32;
   }
 }
 
@@ -250,6 +252,20 @@ message SyncPointSynchronized {
   string label = 1;
   // The federates that reached it without success.
   repeated uint32 unsuccessful = 2;
+}
+
+// A trace rule cannot have all it traces written to files. Once for each rule.
+message TraceLimitReached {
+  enum Limit {
+    limit_unspecified = 0;
+    // There are as many files, of the size allowed, as the rule keeps: its oldest ones go.
+    kept_files = 1;
+    // The server writes as many traces as it does at once: what this rule traces is not written.
+    open_files = 2;
+  }
+  // The number of the rule.
+  uint32 rule = 1;
+  Limit limit = 2;
 }
 
 message ServiceException {

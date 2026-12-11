@@ -4,8 +4,8 @@
 //! bounded map. Names, decoding and JSON come later, on other threads.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{SyncSender, TrySendError};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::{Duration, SystemTime};
 
@@ -16,19 +16,20 @@ use microrti_engine::{ConnId, Rti};
 use microrti_proto::call_request::CallRequest as Request;
 use microrti_proto::call_response::CallResponse as Response;
 use microrti_proto::callback_request::CallbackRequest as Callback;
-use microrti_proto::{CallRequest, CallResponse, CallbackRequest};
+use microrti_proto::{CallRequest, CallResponse, CallbackRequest, Message};
 use tokio::sync::broadcast;
 
 use super::digest::Digests;
 use super::stream::StreamRecord;
-use super::trace::{Destination, TraceConfig};
+use super::trace::{Destination, FilesOf, TraceConfig};
 use super::trace_rules::Rules;
 
 /// Records a traffic stream may fall behind before it loses some.
 const TRAFFIC_BUFFER: usize = 4096;
 
-/// Captures waiting for the trace thread before new ones are dropped.
+/// Captures waiting for the trace thread before new ones are dropped, and the octets of their messages.
 pub(crate) const TRACE_QUEUE: usize = 8192;
+const TRACE_OCTETS: usize = 64 * 1024 * 1024;
 
 /// What a traced federate has traced: every service, or these.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -82,6 +83,16 @@ pub(crate) enum TraceCapture {
     },
 }
 
+impl TraceCapture {
+    /// The size of its messages.
+    fn octets(&self) -> usize {
+        match self {
+            TraceCapture::Call { request, response, .. } => request.encoded_len() + response.encoded_len(),
+            TraceCapture::Callback { callback, .. } => callback.encoded_len(),
+        }
+    }
+}
+
 /// One record of the traffic of a federation execution, before rendering.
 #[derive(Clone, Debug)]
 pub(crate) struct TrafficRecord {
@@ -101,13 +112,6 @@ pub(crate) struct TrafficRecord {
     pub(crate) tag: Option<Bytes>,
     /// Attribute or parameter handles and their values.
     pub(crate) values: Vec<(u32, Bytes)>,
-}
-
-impl serde::Serialize for TrafficRecord {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        // Rendered by the stream with the FOM ([`super::render::traffic`]); this form is a fallback.
-        serializer.collect_map([("seq", self.seq.to_string()), ("kind", self.kind.to_owned())])
-    }
 }
 
 impl StreamRecord for TrafficRecord {
@@ -187,8 +191,8 @@ pub(crate) struct Traced {
 #[derive(Clone, Debug)]
 pub(crate) struct Configured {
     pub(crate) config: TraceConfig,
-    /// Its files are still to be opened, by the trace thread: a rule asked for them, under the engine lock.
-    pub(crate) unopened: bool,
+    /// The files it is written to, when it is.
+    pub(crate) files: Option<FilesOf>,
 }
 
 /// A federate that has just joined.
@@ -213,6 +217,8 @@ pub(crate) struct Taps {
     /// The federates to trace from their join on.
     pub(crate) rules: Rules,
     trace: Mutex<Option<SyncSender<TraceCapture>>>,
+    /// The octets of the captures that wait.
+    trace_octets: AtomicUsize,
     /// Captures dropped because the trace thread was behind.
     pub(crate) trace_dropped: AtomicU64,
     traffic: broadcast::Sender<Arc<TrafficRecord>>,
@@ -313,6 +319,7 @@ impl Taps {
             ended: Mutex::new(Vec::new()),
             rules: Rules::default(),
             trace: Mutex::new(trace),
+            trace_octets: AtomicUsize::new(0),
             trace_dropped: AtomicU64::new(0),
             traffic,
             traffic_seq: AtomicU64::new(1),
@@ -372,9 +379,9 @@ impl Taps {
     ) {
         const SERVICE: &str = "JoinFederationExecution";
         let rule = self.rules.of(joined.federation, joined.name, joined.federate_type);
-        let Some((config, filter)) = rule else { return };
-        let unopened = config.destination != Destination::Stream;
-        self.configs().insert(joined.join, Configured { config, unopened });
+        let Some((rule, config, filter)) = rule else { return };
+        let files = (config.destination != Destination::Stream).then_some(FilesOf::Rule(rule));
+        self.configs().insert(joined.join, Configured { config, files });
         if filter.call(SERVICE, ServiceGroup::FederationManagement) {
             self.push_trace(TraceCapture::Call {
                 join: joined.join,
@@ -433,13 +440,21 @@ impl Taps {
 
     fn push_trace(&self, capture: TraceCapture) {
         if let Some(sender) = self.trace.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
-            match sender.try_send(capture) {
-                Ok(()) | Err(TrySendError::Disconnected(_)) => {}
-                Err(TrySendError::Full(_)) => {
-                    self.trace_dropped.fetch_add(1, Ordering::Relaxed);
-                }
+            let octets = capture.octets();
+            // One alone is taken whatever its size.
+            let waiting = self.trace_octets.fetch_add(octets, Ordering::Relaxed);
+            let room = waiting == 0 || waiting + octets <= TRACE_OCTETS;
+            if room && sender.try_send(capture).is_ok() {
+                return;
             }
+            self.trace_octets.fetch_sub(octets, Ordering::Relaxed);
+            self.trace_dropped.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    /// The trace thread is done with a capture.
+    pub(crate) fn captured(&self, capture: &TraceCapture) {
+        self.trace_octets.fetch_sub(capture.octets(), Ordering::Relaxed);
     }
 
     /// Before a call runs, under the engine lock: what it needs of the taps. `None`, the common case,

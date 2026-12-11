@@ -85,18 +85,22 @@ impl Rules {
         self.any.load(Ordering::Acquire)
     }
 
-    /// How to trace a federate that joins; `None` not to. Of several rules that match, the last one added
-    /// counts.
+    /// How to trace a federate that joins, and the number of the rule that says it; `None` not to. Of
+    /// several rules that match, the last one added counts.
     pub(crate) fn of(
         &self,
         federation: &str,
         name: &str,
         federate_type: &str,
-    ) -> Option<(TraceConfig, TraceFilter)> {
+    ) -> Option<(u32, TraceConfig, TraceFilter)> {
         let book = self.book.read().unwrap_or_else(PoisonError::into_inner);
         let rule =
             book.rules.iter().rev().find(|rule| rule.which.matches(federation, name, federate_type))?;
-        Some((rule.config.clone(), rule.filter.clone()))
+        Some((rule.id, rule.config.clone(), rule.filter.clone()))
+    }
+
+    pub(crate) fn has(&self, id: u32) -> bool {
+        self.book.read().unwrap_or_else(PoisonError::into_inner).rules.iter().any(|rule| rule.id == id)
     }
 
     /// Adds a rule; `None` when there are too many.
@@ -267,7 +271,7 @@ mod tests {
         let second =
             rules.add(which(None, Some("Waiter"), None), config(false), TraceFilter::default()).unwrap();
         assert_eq!((first.id, second.id, rules.any()), (1, 2, true));
-        let callbacks = |name: &str| rules.of("Lunch", name, "Server").map(|(config, _)| config.callbacks);
+        let callbacks = |name: &str| rules.of("Lunch", name, "Server").map(|(_, config, _)| config.callbacks);
         assert_eq!((callbacks("Waiter"), callbacks("Cook")), (Some(false), Some(true)));
         assert_eq!(rules.remove(2).unwrap().id, 2);
         assert!(rules.remove(2).is_none());

@@ -678,7 +678,7 @@ fn a_rule_traces_federates_from_their_join_on() {
         files
     };
     assert_eq!(files().len(), 1);
-    assert!(files()[0].starts_with(&format!("trace-Lunch-{first}-")), "{:?}", files());
+    assert!(files()[0].starts_with("trace-rule-1-"), "{:?}", files());
     let file = std::path::Path::new(&directory).join(&files()[0]);
     common::wait_until("the file has the join", || {
         std::fs::read_to_string(&file).unwrap().contains("JoinFederationExecution")
@@ -692,7 +692,14 @@ fn a_rule_traces_federates_from_their_join_on() {
     let second = again();
     assert_ne!(second, first);
     assert_eq!(records(second, "JoinFederationExecution")[0]["federate"], second);
-    common::wait_until("a file of its own", || files().len() == 2);
+    common::wait_until("it goes on in the file of the rule", || {
+        let lines = std::fs::read_to_string(&file).unwrap();
+        lines.lines().any(|line| {
+            let record: Value = serde_json::from_str(line).unwrap();
+            (&record["federate"], &record["service"]) == (&second.into(), &"JoinFederationExecution".into())
+        })
+    });
+    assert_eq!(files().len(), 1);
     api.send("PUT", &trace(second), &[], Some(r#"{"enabled": false}"#)).data();
     assert_eq!(api.get(&trace(second)).data()["enabled"], false);
     twin.rti.get_object_class_handle("HLAobjectRoot.Nothing").unwrap_err();
@@ -755,6 +762,73 @@ fn a_rule_traces_federates_from_their_join_on() {
             ("remove_trace_rule", "trace rule 2"),
         ]
     );
+    twin.rti.resign_federation_execution(ResignAction::NoAction).unwrap();
+    twin.disconnect();
+    lunch.end();
+    rti.shutdown();
+}
+
+/// Federates that come and go, as one that fails at its start and is started again and again, cost the
+/// server neither a thread nor a file each, and what they write has a limit.
+#[test]
+fn what_a_rule_writes_is_bounded() {
+    use microrti_client::ResignAction;
+
+    const JOINS: usize = 40;
+    let traces = TempDirectory::new("bounded");
+    let directory = traces.0.clone();
+    let (rti, api) = admin::start(move |settings| settings.admin.trace_directory = directory);
+    let rule = serde_json::json!({ "federate_name": "Twin", "config": {
+        "destination": "file", "file": { "files_to_keep": 1, "max_file_size_mb": "1" } } });
+    assert_eq!(api.send("POST", "/v1/trace-rules", &[], Some(&rule.to_string())).data()["id"], 1);
+    let lunch = Lunch::start(&rti);
+    let twin = common::Federate::connect(&rti.address(microrti::TransportKind::Tcp));
+    let join = || twin.rti.join_federation_execution_with_name("Twin", "Server", "Lunch").unwrap();
+    for _ in 0..JOINS {
+        join();
+        twin.rti.resign_federation_execution(ResignAction::NoAction).unwrap();
+    }
+    let files = || -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(&traces.0).into_iter().flatten().map(|entry| entry.unwrap().path()).collect()
+    };
+    let joins = || {
+        let text: String = files().iter().map(|file| std::fs::read_to_string(file).unwrap()).collect();
+        text.lines().filter(|line| line.contains("\"JoinFederationExecution\"")).count()
+    };
+    common::wait_until("every join is written", || joins() == JOINS);
+    assert_eq!(files().len(), 1, "{:?}", files());
+    assert_eq!(api.get("/v1/events?kind=trace_limit_reached").data()["total"], 0);
+
+    // More than the files of the rule hold: the oldest goes, which is told once.
+    join();
+    let attributes = [lunch.flavor.clone()].into_iter().collect();
+    twin.rti.publish_object_class_attributes(&lunch.soda_class, &attributes).unwrap();
+    let soda = twin.rti.register_object_instance(&lunch.soda_class).unwrap();
+    let values = AttributeHandleValueMap::from([(lunch.flavor.clone(), Bytes::from(vec![7; 100_000]))]);
+    for _ in 0..30 {
+        twin.rti.update_attribute_values(&soda, &values, b"").unwrap();
+    }
+    let told = admin::wait_for_event(&api, "kind=trace_limit_reached", |_| true);
+    assert_eq!(told["level"], "warn");
+    assert_eq!(
+        told["details"],
+        serde_json::json!({ "trace_limit_reached": { "rule": 1, "limit": "kept_files" } })
+    );
+    twin.rti.delete_object_instance(&soda, b"the end").unwrap();
+    let last = || {
+        let all = files();
+        let newest = all.iter().max_by_key(|file| {
+            let name = file.file_stem().unwrap().to_string_lossy().into_owned();
+            name.rsplit('-').next().unwrap().parse::<u32>().unwrap()
+        });
+        // It may go at any time before.
+        newest.and_then(|file| std::fs::read_to_string(file).ok()).unwrap_or_default()
+    };
+    common::wait_until("the last call is written", || last().contains("\"DeleteObjectInstance\""));
+    let sizes: Vec<u64> = files().iter().map(|file| file.metadata().unwrap().len()).collect();
+    assert_eq!(sizes.len(), 1, "{:?}", files());
+    assert!(sizes[0] <= 1024 * 1024, "{sizes:?}");
+    assert_eq!(api.get("/v1/events?kind=trace_limit_reached").data()["total"], 1);
     twin.rti.resign_federation_execution(ResignAction::NoAction).unwrap();
     twin.disconnect();
     lunch.end();

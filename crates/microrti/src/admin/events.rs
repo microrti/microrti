@@ -83,11 +83,12 @@ pub(crate) enum EventKind {
     AccessRefused,
     SyncPointRegistered,
     SyncPointSynchronized,
+    TraceLimitReached,
 }
 
 impl EventKind {
     /// Every kind, for the filters and the documentation.
-    pub(crate) const ALL: [EventKind; 31] = [
+    pub(crate) const ALL: [EventKind; 32] = [
         EventKind::ServerStarted,
         EventKind::ServerStopping,
         EventKind::SessionOpened,
@@ -119,6 +120,7 @@ impl EventKind {
         EventKind::AccessRefused,
         EventKind::SyncPointRegistered,
         EventKind::SyncPointSynchronized,
+        EventKind::TraceLimitReached,
     ];
 
     pub(crate) const fn as_str(self) -> &'static str {
@@ -154,6 +156,7 @@ impl EventKind {
             EventKind::AccessRefused => "access_refused",
             EventKind::SyncPointRegistered => "sync_point_registered",
             EventKind::SyncPointSynchronized => "sync_point_synchronized",
+            EventKind::TraceLimitReached => "trace_limit_reached",
         }
     }
 
@@ -171,7 +174,8 @@ impl EventKind {
             | EventKind::SaveFailed
             | EventKind::RestoreFailed
             | EventKind::ServiceException
-            | EventKind::AccessRefused => Level::Warn,
+            | EventKind::AccessRefused
+            | EventKind::TraceLimitReached => Level::Warn,
             _ => Level::Info,
         }
     }
@@ -319,6 +323,7 @@ pub(crate) fn typed_details(kind: EventKind, details: &Map<String, Value>) -> v1
         EventKind::AccessRefused => D::AccessRefused(read(kind, details)),
         EventKind::SyncPointRegistered => D::SyncPointRegistered(read(kind, details)),
         EventKind::SyncPointSynchronized => D::SyncPointSynchronized(read(kind, details)),
+        EventKind::TraceLimitReached => D::TraceLimitReached(read(kind, details)),
     };
     v1::EventDetails { details: Some(details) }
 }
@@ -482,8 +487,7 @@ impl EventLog {
     }
 }
 
-/// Files of JSON lines with rotation, `<family><start time>-<n>.jsonl` in a directory, written by a thread
-/// of its own behind a bounded queue: the event files (`events-`) and the trace files of a federate.
+/// Files of JSON lines with rotation ([`Rotation`]), written by a thread of its own behind a bounded queue.
 pub(crate) struct FileSink<T> {
     queue: SyncSender<Arc<T>>,
     dropped: Arc<AtomicU64>,
@@ -498,36 +502,13 @@ impl FileSink<EventRecord> {
         max_file_bytes: u64,
         files_to_keep: usize,
     ) -> Result<FileSink<EventRecord>, String> {
-        FileSink::start_family(directory, "events-", started, max_file_bytes, files_to_keep)
+        let writer = Rotation::start(directory, "events-", Some(started), max_file_bytes, files_to_keep)?;
+        FileSink::spawn(writer)
     }
 }
 
 impl<T: Serialize + Send + Sync + 'static> FileSink<T> {
-    /// Creates the directory when it is missing and starts the writer. A file is closed and the next one
-    /// started beyond `max_file_bytes`; only the `files_to_keep` newest files of the family are kept. A file
-    /// that exists is never written over: the first one takes the next number.
-    pub(crate) fn start_family(
-        directory: &Path,
-        family: &str,
-        started: SystemTime,
-        max_file_bytes: u64,
-        files_to_keep: usize,
-    ) -> Result<FileSink<T>, String> {
-        fs::create_dir_all(directory)
-            .map_err(|error| format!("cannot create {}: {error}", directory.display()))?;
-        let mut writer = Rotation {
-            directory: directory.to_owned(),
-            family: family.to_owned(),
-            prefix: format!("{family}{}-", compact_utc(started)),
-            max_file_bytes,
-            files_to_keep: files_to_keep.max(1),
-            index: 0,
-            current: None,
-            written: 0,
-            failed: false,
-        };
-        writer.index = writer.last_index();
-        writer.open_next().map_err(|error| format!("cannot write in {}: {error}", directory.display()))?;
+    fn spawn(mut writer: Rotation) -> Result<FileSink<T>, String> {
         let (queue, lines) = mpsc::sync_channel::<Arc<T>>(FILE_QUEUE);
         let dropped = Arc::new(AtomicU64::new(0));
         let counted = Arc::clone(&dropped);
@@ -554,11 +535,15 @@ impl<T: Serialize + Send + Sync + 'static> FileSink<T> {
     }
 }
 
-struct Rotation {
+/// Files of JSON lines, `<family><start time>-<n>.jsonl` or `<family><n>.jsonl` in a directory. A file is
+/// closed and the next one started beyond a size; only the newest files of the family are kept.
+#[derive(Debug)]
+pub(crate) struct Rotation {
     directory: PathBuf,
     /// What every file of the family starts with, `events-` for example.
     family: String,
-    prefix: String,
+    /// The start time in the names, with its `-`; empty in a family without.
+    start: String,
     max_file_bytes: u64,
     files_to_keep: usize,
     index: u64,
@@ -566,9 +551,45 @@ struct Rotation {
     written: u64,
     /// A write failed: said once in the log.
     failed: bool,
+    /// Old files went to make room for new ones.
+    full: bool,
 }
 
 impl Rotation {
+    /// Creates the directory when it is missing and the first file. A file that exists is never written
+    /// over: the first one takes the next number. With the start time of the server in the names, the files
+    /// of former starts are of the family too.
+    pub(crate) fn start(
+        directory: &Path,
+        family: &str,
+        started: Option<SystemTime>,
+        max_file_bytes: u64,
+        files_to_keep: usize,
+    ) -> Result<Rotation, String> {
+        fs::create_dir_all(directory)
+            .map_err(|error| format!("cannot create {}: {error}", directory.display()))?;
+        let mut files = Rotation {
+            directory: directory.to_owned(),
+            family: family.to_owned(),
+            start: started.map(|started| format!("{}-", compact_utc(started))).unwrap_or_default(),
+            max_file_bytes,
+            files_to_keep: files_to_keep.max(1),
+            index: 0,
+            current: None,
+            written: 0,
+            failed: false,
+            full: false,
+        };
+        files.index = files.last_index();
+        files.open_next().map_err(|error| format!("cannot write in {}: {error}", directory.display()))?;
+        Ok(files)
+    }
+
+    /// Whether there were as many files as are kept: the oldest ones have gone since.
+    pub(crate) fn is_full(&self) -> bool {
+        self.full
+    }
+
     fn run<T: Serialize>(&mut self, lines: &Receiver<Arc<T>>, dropped: &AtomicU64) {
         let mut reported = 0;
         while let Ok(record) = lines.recv() {
@@ -588,8 +609,14 @@ impl Rotation {
     }
 
     fn write<T: Serialize>(&mut self, record: &T) {
-        let Ok(mut line) = serde_json::to_vec(record) else { return };
-        line.push(b'\n');
+        if let Ok(json) = serde_json::to_string(record) {
+            self.write_line(&json);
+        }
+    }
+
+    /// Writes a line, without waiting for the disk: [`Self::flush`] does.
+    pub(crate) fn write_line(&mut self, json: &str) {
+        let line = [json.as_bytes(), b"\n"].concat();
         if self.written > 0 && self.written + line.len() as u64 > self.max_file_bytes {
             self.flush();
             if let Err(error) = self.open_next() {
@@ -604,7 +631,7 @@ impl Rotation {
         }
     }
 
-    fn flush(&mut self) {
+    pub(crate) fn flush(&mut self) {
         if let Some(file) = &mut self.current
             && let Err(error) = file.flush()
         {
@@ -626,7 +653,7 @@ impl Rotation {
         let mut index = self.index;
         let file = loop {
             index = index.checked_add(1).ok_or_else(|| std::io::Error::other("no file number is left"))?;
-            let path = self.directory.join(format!("{}{index}.jsonl", self.prefix));
+            let path = self.directory.join(format!("{}{}{index}.jsonl", self.family, self.start));
             match File::create_new(path) {
                 Ok(file) => break file,
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -643,9 +670,8 @@ impl Rotation {
     /// The highest number among the files of the directory that have this start time, 0 without any: the
     /// next file comes after all of them, even when the first ones are deleted already.
     fn last_index(&self) -> u64 {
-        let start = self.prefix.strip_prefix(self.family.as_str()).and_then(|start| start.strip_suffix('-'));
         let files = self.files();
-        files.iter().filter(|file| Some(file.0.as_str()) == start).map(|file| file.1).max().unwrap_or(0)
+        files.iter().filter(|file| file.0 == self.start).map(|file| file.1).max().unwrap_or(0)
     }
 
     /// The files of the family in the directory, oldest first: by start time, then by number.
@@ -656,7 +682,10 @@ impl Rotation {
             .filter_map(|entry| {
                 let name = entry.file_name().into_string().ok()?;
                 let stem = name.strip_prefix(self.family.as_str())?.strip_suffix(".jsonl")?;
-                let (start, number) = stem.rsplit_once('-')?;
+                // What follows the family is a start time and a number, or a number alone: nothing else
+                // is of the family, though its name may start the same.
+                let start = if self.start.is_empty() { 0 } else { stem.rfind('-')? + 1 };
+                let (start, number) = stem.split_at(start);
                 Some((start.to_owned(), number.parse().ok()?, entry.path()))
             })
             .collect();
@@ -664,9 +693,10 @@ impl Rotation {
         files
     }
 
-    fn prune(&self) {
+    fn prune(&mut self) {
         let files = self.files();
         let excess = files.len().saturating_sub(self.files_to_keep);
+        self.full |= excess > 0;
         for (_, _, path) in files.into_iter().take(excess) {
             let _ = fs::remove_file(path);
         }

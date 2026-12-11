@@ -439,7 +439,7 @@ fn trace_rule_commands_call_their_operation() {
     for case in [
         list_case(&["trace-rules", "list"], "/v1/trace-rules?limit=1000", &format!("[{rule}]")),
         case(&["trace-rules", "add"], "POST", "/v1/trace-rules", rule).with_body(json!({
-            "config": {"enabled": true, "services": [], "callbacks": true, "destination": "both"},
+            "config": {"enabled": true, "services": [], "callbacks": true, "destination": "stream"},
         })),
         case(
             &[

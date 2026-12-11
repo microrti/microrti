@@ -1,26 +1,28 @@
 //! The trace of a federate (`GET`/`PUT …/trace`, `…/trace/stream`) and the traffic of a federation
 //! execution (`…/traffic/stream`), docs/ADMIN-API.md 3.4 and 3.5.
 //!
-//! The service captures under the engine lock ([`super::taps`]); a thread of the server renders each traced
+//! The service captures under the engine lock ([`super::taps`]); one thread of the server renders each traced
 //! call or callback with the FOM, keeps the last ones for `since`, offers them to the streams and writes them
-//! to the files of the federate. The traffic is rendered by each stream.
+//! to the files of the federate, or to those of the rule it is traced by. However many federates come and
+//! go, it is one thread, at most [`OPEN_FILES`] open files, and for each rule the files its configuration
+//! keeps. The traffic is rendered by each stream.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use axum::body::Bytes;
 use axum::extract::{Extension, RawQuery, State};
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use microrti_admin_proto::v1;
 use microrti_engine::handles::FederateHandle;
 use microrti_engine::meta::ServiceGroup;
-use serde::Serialize;
 use serde_json::json;
 use tokio::sync::broadcast;
 use tracing::warn;
@@ -29,20 +31,30 @@ use super::access::Caller;
 use super::actions::another_federate;
 use super::api::{self, ApiError, Params, envelope};
 use super::engine::{Args, federate_not_found, federation_not_found, read};
-use super::events::FileSink;
+use super::events::{EventDraft, EventKind, EventLog, Rotation};
 use super::stream::{self, Format, Limits, StreamRecord, Subscription};
 use super::taps::{Configured, TraceCapture, TraceFilter, Traced};
 use super::{ActionSubject, AdminState, render};
 use crate::service::{EngineService, SessionBook};
 
-/// Trace records kept for `since`.
+/// Trace records kept for `since`, and their octets.
 const KEPT: usize = 1024;
+const KEPT_OCTETS: usize = 64 * 1024 * 1024;
 
 /// Trace records a stream may fall behind before it loses some.
 const LIVE: usize = 1024;
 
 /// How often the trace thread looks for the federates that left, when nothing is traced.
 const CLOSING: Duration = Duration::from_millis(500);
+
+/// Captures the trace thread writes at most before it closes the files of the federates that left.
+const BATCH: usize = 256;
+
+/// How often the log may say that trace records were lost.
+const LOSSES: Duration = Duration::from_secs(10);
+
+/// Trace files written at the same time.
+const OPEN_FILES: usize = 64;
 
 /// A rendered record of a trace.
 #[derive(Debug)]
@@ -51,13 +63,7 @@ pub(crate) struct TraceRecord {
     /// The membership of the federate.
     join: u64,
     direction: &'static str,
-    json: v1::TraceRecord,
-}
-
-impl Serialize for TraceRecord {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.json.serialize(serializer)
-    }
+    json: String,
 }
 
 impl StreamRecord for TraceRecord {
@@ -224,26 +230,70 @@ impl TraceConfig {
 /// when a federation restore gives the federate another handle.
 type Join = u64;
 
+/// The last records, for `since`.
+#[derive(Default)]
+struct Kept {
+    records: VecDeque<Arc<TraceRecord>>,
+    octets: usize,
+    /// The number of the last one.
+    last: u64,
+}
+
+impl Kept {
+    fn push(&mut self, record: Arc<TraceRecord>) {
+        self.octets += record.json.len();
+        self.records.push_back(record);
+        while self.records.len() > KEPT || (self.octets > KEPT_OCTETS && self.records.len() > 1) {
+            let Some(oldest) = self.records.pop_front() else { return };
+            self.octets -= oldest.json.len();
+        }
+    }
+}
+
+/// What trace files are for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum FilesOf {
+    /// A federate that was asked for, by its membership.
+    Federate(Join),
+    /// A trace rule: every federate it traces writes to the same files, so that it has no more of them than
+    /// its configuration keeps, whatever the number of federates.
+    Rule(u32),
+}
+
+/// Trace files being written.
+struct Writing {
+    /// `None`: they cannot be, which has been said.
+    files: Option<Rotation>,
+    /// The event that says that the oldest ones go has been recorded.
+    full: bool,
+}
+
 /// The traces of one server.
 pub(crate) struct Traces {
-    files: Mutex<BTreeMap<Join, FileSink<TraceRecord>>>,
-    kept: Mutex<(VecDeque<Arc<TraceRecord>>, u64)>,
+    files: Mutex<BTreeMap<FilesOf, Writing>>,
+    kept: Mutex<Kept>,
     live: broadcast::Sender<Arc<TraceRecord>>,
     /// The `trace_directory` of the settings, the only one traces are written in.
     default_directory: PathBuf,
     started: SystemTime,
+    events: Arc<EventLog>,
 }
 
 impl Traces {
-    pub(crate) fn new(default_directory: PathBuf, started: SystemTime) -> Traces {
+    pub(crate) fn new(default_directory: PathBuf, started: SystemTime, events: Arc<EventLog>) -> Traces {
         let (live, _) = broadcast::channel(LIVE);
         Traces {
             files: Mutex::new(BTreeMap::new()),
-            kept: Mutex::new((VecDeque::new(), 1)),
+            kept: Mutex::default(),
             live,
             default_directory,
             started,
+            events,
         }
+    }
+
+    fn files(&self) -> MutexGuard<'_, BTreeMap<FilesOf, Writing>> {
+        self.files.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The only directory traces are written in.
@@ -251,95 +301,130 @@ impl Traces {
         &self.default_directory
     }
 
-    /// Starts the files of the trace of a federate, in `directory`. Their name has the handle of the
-    /// federate at this time.
+    /// Starts files in `directory`, whose names begin with `name` and the start time of the server: those
+    /// of another federate, of another rule or of a former start of the server are not theirs.
+    fn start(
+        &self,
+        config: &TraceConfig,
+        directory: &Path,
+        name: &str,
+        join: &str,
+    ) -> Result<Rotation, String> {
+        let family = format!("trace-{name}-{}-{join}", api::compact_utc(self.started));
+        let files = config.file.as_ref();
+        let keep = files.and_then(|files| files.files_to_keep).unwrap_or(10);
+        let megabytes = files.and_then(|files| files.max_file_size_mb).unwrap_or(100);
+        Rotation::start(directory, &family, None, megabytes.saturating_mul(1024 * 1024), keep)
+    }
+
+    /// Starts the files of the trace of a federate, in `directory`, in place of those it has. Their names
+    /// have the handle of the federate at this time.
     fn open(
         &self,
+        join: Join,
         config: &TraceConfig,
         directory: &Path,
         federation: &str,
         federate: u32,
-    ) -> Result<FileSink<TraceRecord>, String> {
-        let family = format!("trace-{}-{federate}-", file_name_part(federation));
-        let files = config.file.as_ref();
-        let keep = files.and_then(|files| files.files_to_keep).unwrap_or(10);
-        let megabytes = files.and_then(|files| files.max_file_size_mb).unwrap_or(100);
-        FileSink::start_family(directory, &family, self.started, megabytes.saturating_mul(1024 * 1024), keep)
+    ) -> Result<(), ApiError> {
+        let of = FilesOf::Federate(join);
+        let full = |files: &BTreeMap<FilesOf, Writing>| !files.contains_key(&of) && is_full(files);
+        let too_many = || {
+            let message = format!("the server writes {OPEN_FILES} traces to files already");
+            ApiError::new(StatusCode::CONFLICT, "conflict", message)
+                .with_hint("stop another one, remove a trace rule, or have this one only streamed")
+        };
+        if full(&self.files()) {
+            return Err(too_many());
+        }
+        let name = format!("{}-{federate}", file_name_part(federation));
+        let files = self
+            .start(config, directory, &name, &format!("{join}-"))
+            .map_err(|error| ApiError::invalid_parameter("file.directory", error))?;
+        let mut all = self.files();
+        if full(&all) {
+            return Err(too_many());
+        }
+        all.insert(of, Writing { files: Some(files), full: false });
+        Ok(())
     }
 
-    /// Starts the files that a rule asked for, for a federate that has joined.
-    fn open_for_rule(
-        &self,
-        taps: &super::Taps,
-        join: Join,
-        federation: &str,
-        federate: u32,
-        config: &TraceConfig,
-    ) {
+    /// Starts the files of a rule, at the first thing there is to write in them.
+    fn open_for_rule(&self, rule: u32, config: &TraceConfig, others: &BTreeMap<FilesOf, Writing>) -> Writing {
+        let mut writing = Writing { files: None, full: false };
+        if is_full(others) {
+            self.limit_reached(rule, "open_files", "the server writes as many traces as it does at once");
+            return writing;
+        }
         let asked = config.file.as_ref().and_then(|file| file.directory.as_deref());
         // Checked again: the rule may be old, and what is in the directory another.
         let opened = inside(&self.default_directory, asked.unwrap_or(&self.default_directory))
             .ok_or_else(|| "not in the trace directory of the server any more".to_owned())
-            .and_then(|directory| self.open(config, &directory, federation, federate));
-        let mut files = self.files.lock().unwrap_or_else(PoisonError::into_inner);
-        // What was asked for this federate alone meanwhile wins.
-        let wanted =
-            taps.configs().get_mut(&join).is_some_and(|configured| std::mem::take(&mut configured.unopened));
+            .and_then(|directory| self.start(config, &directory, &format!("rule-{rule}"), ""));
         match opened {
-            Ok(sink) if wanted => {
-                files.insert(join, sink);
-            }
-            Ok(sink) => sink.close(),
-            Err(error) => {
-                warn!(federation, federate, %error, "the files of the trace cannot be written");
-            }
+            Ok(files) => writing.files = Some(files),
+            Err(error) => warn!(rule, %error, "what the trace rule traces cannot be written"),
+        }
+        writing
+    }
+
+    fn limit_reached(&self, rule: u32, limit: &str, message: &str) {
+        let draft = EventDraft::new(EventKind::TraceLimitReached, format!("trace rule {rule}: {message}"))
+            .detail("rule", rule)
+            .detail("limit", limit);
+        self.events.record(draft);
+    }
+
+    /// Writes a record of the trace of a federate.
+    fn write(&self, of: FilesOf, record: &TraceRecord, taps: &super::Taps) {
+        let mut all = self.files();
+        if !all.contains_key(&of) {
+            // The files of a federate that are not here are closed.
+            let FilesOf::Rule(rule) = of else { return };
+            let config = taps.configs().get(&record.join).map(|configured| configured.config.clone());
+            let Some(config) = config else { return };
+            let writing = self.open_for_rule(rule, &config, &all);
+            all.insert(of, writing);
+        }
+        let Some(Writing { files: Some(files), full }) = all.get_mut(&of) else { return };
+        files.write_line(&record.json);
+        if let FilesOf::Rule(rule) = of
+            && files.is_full()
+            && !std::mem::replace(full, true)
+        {
+            self.limit_reached(rule, "kept_files", "it has all the files it keeps, its oldest ones go");
         }
     }
 
     /// Renders and hands out one capture.
     fn publish(&self, capture: &TraceCapture, taps: &super::Taps, service: &EngineService) {
-        let (join, federation, federate) = match capture {
-            TraceCapture::Call { join, federation, federate, .. }
-            | TraceCapture::Callback { join, federation, federate, .. } => (*join, federation, *federate),
+        let (join, federation) = match capture {
+            TraceCapture::Call { join, federation, .. } | TraceCapture::Callback { join, federation, .. } => {
+                (*join, federation)
+            }
         };
         let configured = {
             let configs = taps.configs();
-            configs.get(&join).map(|configured| {
-                // The whole of it only when it is needed.
-                let unopened = configured.unopened.then(|| configured.config.clone());
-                (configured.config.destination, unopened)
-            })
+            configs.get(&join).map(|configured| (configured.config.destination, configured.files))
         };
-        let Some((destination, unopened)) = configured else { return };
-        if let Some(config) = unopened {
-            self.open_for_rule(taps, join, federation, federate, &config);
-        }
+        let Some((destination, files)) = configured else { return };
         let (attributes, parameters) = render::handles_of(capture);
         let digest = taps.digests.get(service, federation, &attributes, &parameters);
         let record = {
             let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
-            let seq = kept.1;
-            kept.1 += 1;
+            kept.last += 1;
+            let seq = kept.last;
             let direction = if matches!(capture, TraceCapture::Call { .. }) { "call" } else { "callback" };
-            let record = Arc::new(TraceRecord {
-                seq,
-                join,
-                direction,
-                json: render::trace(seq, capture, digest.as_deref()),
-            });
-            if kept.0.len() == KEPT {
-                kept.0.pop_front();
-            }
-            kept.0.push_back(Arc::clone(&record));
+            let json = serde_json::to_string(&render::trace(seq, capture, digest.as_deref()));
+            let record = Arc::new(TraceRecord { seq, join, direction, json: json.unwrap_or_default() });
+            kept.push(Arc::clone(&record));
             if destination != Destination::File {
                 let _ = self.live.send(Arc::clone(&record));
             }
             record
         };
-        if destination != Destination::Stream
-            && let Some(sink) = self.files.lock().unwrap_or_else(PoisonError::into_inner).get(&join)
-        {
-            sink.write(record);
+        if let Some(files) = files {
+            self.write(files, &record, taps);
         }
     }
 
@@ -347,27 +432,46 @@ impl Traces {
         let kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
         let live = self.live.subscribe();
         let Some(since) = since else { return Subscription::new(VecDeque::new(), 0, live) };
-        let backlog: VecDeque<_> = kept.0.iter().filter(|record| record.seq > since).cloned().collect();
-        let first = backlog.front().map_or(kept.1, |record| record.seq);
+        let backlog: VecDeque<_> = kept.records.iter().filter(|record| record.seq > since).cloned().collect();
+        let first = backlog.front().map_or(kept.last + 1, |record| record.seq);
         Subscription::new(backlog, first.saturating_sub(since.saturating_add(1)), live)
     }
 
     /// Forgets the trace of a federate that left, its files written and closed.
     fn end(&self, taps: &super::Taps, join: Join) {
         taps.configs().remove(&join);
-        let sink = self.files.lock().unwrap_or_else(PoisonError::into_inner).remove(&join);
-        if let Some(sink) = sink {
-            sink.close();
+        self.files().remove(&FilesOf::Federate(join));
+    }
+
+    /// Closes the files of the rules that were removed, once none of the federates they traced is left.
+    fn close_rules(&self, taps: &super::Taps) {
+        let mut files = self.files();
+        if !files.keys().any(|of| matches!(of, FilesOf::Rule(rule) if !taps.rules.has(*rule))) {
+            return;
         }
+        let used: BTreeSet<FilesOf> =
+            taps.configs().values().filter_map(|configured| configured.files).collect();
+        files.retain(|of, _| match of {
+            FilesOf::Federate(_) => true,
+            FilesOf::Rule(rule) => taps.rules.has(*rule) || used.contains(of),
+        });
+    }
+
+    /// Hands what has been written to the system.
+    fn flush(&self) {
+        self.files().values_mut().filter_map(|writing| writing.files.as_mut()).for_each(Rotation::flush);
     }
 
     /// Writes what the trace files have waiting and closes them.
     pub(crate) fn close(&self) {
-        let files = std::mem::take(&mut *self.files.lock().unwrap_or_else(PoisonError::into_inner));
-        for sink in files.into_values() {
-            sink.close();
-        }
+        self.flush();
+        self.files().clear();
     }
+}
+
+/// Whether there are as many trace files open as there may be.
+fn is_full(files: &BTreeMap<FilesOf, Writing>) -> bool {
+    files.values().filter(|writing| writing.files.is_some()).count() >= OPEN_FILES
 }
 
 /// Where the traces a caller wants in `asked` really go, when it is `root` (the `trace_directory` of the
@@ -416,17 +520,27 @@ pub(crate) fn start_writer(
     std::thread::Builder::new()
         .name("microrti-trace".to_owned())
         .spawn(move || {
+            let handle = |capture: TraceCapture| {
+                traces.publish(&capture, &taps, &service);
+                taps.captured(&capture);
+            };
+            let (mut lost, mut told) = (0, Instant::now());
             loop {
-                // Asked for first: what those federates did is among the captures that wait by then.
+                // Asked for first: what those federates did is among the captures that wait by then, as
+                // many as the queue holds at most.
                 let ended = taps.take_ended();
-                if !ended.is_empty() {
-                    for capture in captures.try_iter().take(super::taps::TRACE_QUEUE) {
-                        traces.publish(&capture, &taps, &service);
-                    }
-                    ended.into_iter().for_each(|join| traces.end(&taps, join));
+                let batch = if ended.is_empty() { BATCH } else { super::taps::TRACE_QUEUE };
+                captures.try_iter().take(batch).for_each(handle);
+                ended.into_iter().for_each(|join| traces.end(&taps, join));
+                traces.close_rules(&taps);
+                traces.flush();
+                let dropped = taps.trace_dropped.load(Ordering::Relaxed);
+                if dropped > lost && told.elapsed() >= LOSSES {
+                    warn!(lost = dropped - lost, "trace records were lost: there were too many to write");
+                    (lost, told) = (dropped, Instant::now());
                 }
                 match captures.recv_timeout(CLOSING) {
-                    Ok(capture) => traces.publish(&capture, &taps, &service),
+                    Ok(capture) => handle(capture),
                     Err(RecvTimeoutError::Timeout) => {}
                     Err(RecvTimeoutError::Disconnected) => return,
                 }
@@ -528,26 +642,17 @@ pub(crate) async fn put_trace(
     {
         return Err(another_federate(handle, meant));
     }
-    let sink = if config.enabled && config.destination != Destination::Stream {
-        let (traces, config, federation) = (Arc::clone(&state.traces), config.clone(), federation.clone());
-        let opened =
-            tokio::task::spawn_blocking(move || traces.open(&config, &directory, &federation, handle))
-                .await
-                .map_err(|_| ApiError::internal("the trace files could not be opened"))?;
-        Some(opened.map_err(|error| ApiError::invalid_parameter("file.directory", error))?)
-    } else {
-        None
-    };
-    let replaced = {
-        let mut files = state.traces.files.lock().unwrap_or_else(PoisonError::into_inner);
-        match sink {
-            Some(sink) => files.insert(book.join, sink),
-            None => files.remove(&book.join),
-        }
-    };
     let (taps, conn, join) = (Arc::clone(&state.taps), book.conn, book.join);
+    let files =
+        (config.enabled && config.destination != Destination::Stream).then_some(FilesOf::Federate(join));
+    if files.is_some() {
+        let (traces, config, federation) = (Arc::clone(&state.traces), config.clone(), federation.clone());
+        tokio::task::spawn_blocking(move || traces.open(join, &config, &directory, &federation, handle))
+            .await
+            .map_err(|_| ApiError::internal("the trace files could not be opened"))??;
+    }
     let traced = Traced { join, federation: federation.clone(), federate: handle, filter };
-    let configured = Configured { config: config.clone(), unopened: false };
+    let configured = Configured { config: config.clone(), files };
     let (applied, _) = read(&state, move |_, books| {
         // Under the engine lock: the federate does not leave meanwhile, nor does another one join on its
         // connection.
@@ -560,12 +665,9 @@ pub(crate) async fn put_trace(
         joined
     })
     .await?;
-    let gone = (!applied)
-        .then(|| state.traces.files.lock().unwrap_or_else(PoisonError::into_inner).remove(&join))
-        .flatten();
-    let closed: Vec<_> = replaced.into_iter().chain(gone).collect();
-    if !closed.is_empty() {
-        let close = move || closed.into_iter().for_each(FileSink::close);
+    if !applied || files.is_none() {
+        let traces = Arc::clone(&state.traces);
+        let close = move || drop(traces.files().remove(&FilesOf::Federate(join)));
         let _ = tokio::task::spawn_blocking(close).await;
     }
     if !applied {
@@ -590,9 +692,7 @@ pub(crate) async fn trace_stream(
     let since = stream::since(&params, &headers)?;
     let (_, _, book) = connection_of(&state, &args).await?;
     let subscription = state.traces.subscribe(since);
-    let select = move |record: &TraceRecord| {
-        (record.join == book.join).then(|| serde_json::to_string(&record.json).ok()).flatten()
-    };
+    let select = move |record: &TraceRecord| (record.join == book.join).then(|| record.json.clone());
     Ok(stream::respond(subscription, select, Format::of(&headers), limits, state.stream_end(caller)))
 }
 
@@ -697,6 +797,88 @@ mod tests {
         }
     }
 
+    /// The traces of a server that keeps `capacity` events.
+    fn traces_in(directory: &Directory, capacity: usize) -> Traces {
+        Traces::new(directory.0.clone(), SystemTime::now(), Arc::new(EventLog::new(capacity, None)))
+    }
+
+    #[test]
+    fn the_trace_files_open_at_once_are_bounded() {
+        let directory = Directory::new();
+        let traces = traces_in(&directory, 10);
+        let config = TraceConfig { enabled: true, destination: Destination::File, ..TraceConfig::default() };
+        let open = |join: Join| traces.open(join, &config, &directory.0, "Lunch", 1);
+        let of_rule = |rule: u32| traces.open_for_rule(rule, &config, &traces.files()).files.is_some();
+        for join in 1..=OPEN_FILES as Join {
+            assert!(of_rule(1));
+            open(join).unwrap();
+        }
+        let refused = open(1000).unwrap_err();
+        assert_eq!((refused.status.as_u16(), refused.code), (409, "conflict"));
+        assert!(!of_rule(1), "a rule neither, which is told once");
+        let told = traces.events.kept();
+        assert_eq!(told.len(), 1);
+        let message = told[0].message();
+        let details = serde_json::to_value(message.details.unwrap()).unwrap();
+        assert_eq!(
+            details,
+            serde_json::json!({ "trace_limit_reached": { "rule": 1, "limit": "open_files" } })
+        );
+        // One that has files may have others, and one that stops makes room.
+        open(1).unwrap();
+        traces.files().remove(&FilesOf::Federate(1));
+        open(1000).unwrap();
+        traces.close();
+        assert!(traces.files().is_empty());
+    }
+
+    #[test]
+    fn files_go_for_those_of_their_own_family_only() {
+        let directory = Directory::new();
+        let traces = traces_in(&directory, 10);
+        let config = TraceConfig {
+            enabled: true,
+            destination: Destination::File,
+            file: Some(TraceFiles { directory: None, files_to_keep: Some(1), max_file_size_mb: None }),
+            ..TraceConfig::default()
+        };
+        // Two federations whose names differ in what a file name does not show, and a rule.
+        let names = || {
+            let entries = std::fs::read_dir(&directory.0).unwrap();
+            let mut names: Vec<String> =
+                entries.map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect();
+            names.sort();
+            names
+        };
+        traces.open(7, &config, &directory.0, "A B", 3).unwrap();
+        traces.open(8, &config, &directory.0, "A_B", 3).unwrap();
+        traces.open(1, &config, &directory.0, "rule", 3).unwrap();
+        traces.start(&config, &directory.0, "rule-3", "").unwrap();
+        let start = api::compact_utc(traces.started);
+        let first = |name: &str| format!("trace-{name}-1.jsonl");
+        assert_eq!(
+            names(),
+            [
+                first(&format!("A_B-3-{start}-7")),
+                first(&format!("A_B-3-{start}-8")),
+                first(&format!("rule-3-{start}-1")),
+                first(&format!("rule-3-{start}")),
+            ]
+        );
+        // The trace of one starts again: its first file goes, and no other.
+        traces.open(7, &config, &directory.0, "A B", 3).unwrap();
+        traces.start(&config, &directory.0, "rule-3", "").unwrap();
+        assert_eq!(
+            names(),
+            [
+                format!("trace-A_B-3-{start}-7-2.jsonl"),
+                first(&format!("A_B-3-{start}-8")),
+                first(&format!("rule-3-{start}-1")),
+                format!("trace-rule-3-{start}-2.jsonl"),
+            ]
+        );
+    }
+
     /// Nobody else writes in the file of a federate that left: it is written to the end and closed, while
     /// the traces of the others go on.
     #[test]
@@ -707,7 +889,7 @@ mod tests {
         let directory = Directory::new();
         let (sender, captures) = std::sync::mpsc::sync_channel(super::super::taps::TRACE_QUEUE);
         let taps = Arc::new(super::super::Taps::new(0, Some(sender.clone())));
-        let traces = Arc::new(Traces::new(directory.0.clone(), SystemTime::now()));
+        let traces = Arc::new(traces_in(&directory, 10));
         let service = EngineService::start(
             microrti_engine::Rti::new(microrti_engine::RtiConfig::default()),
             microrti_fom::FomUrlReader::default(),
@@ -721,10 +903,9 @@ mod tests {
             let join = conn * 10;
             let config =
                 TraceConfig { enabled: true, destination: Destination::File, ..TraceConfig::default() };
-            taps.configs().insert(join, Configured { config, unopened: false });
-            let family = format!("trace-Lunch-{conn}-");
-            let sink = FileSink::start_family(&directory.0, &family, SystemTime::now(), 1 << 20, 10).unwrap();
-            traces.files.lock().unwrap().insert(join, sink);
+            traces.open(join, &config, &directory.0, "Lunch", conn as u32).unwrap();
+            let files = Some(FilesOf::Federate(join));
+            taps.configs().insert(join, Configured { config, files });
             let filter = TraceFilter { callbacks: true, ..TraceFilter::default() };
             let federation = "Lunch".to_owned();
             taps.set_trace(conn, Some(Traced { join, federation, federate: conn as u32, filter }));
@@ -751,7 +932,7 @@ mod tests {
         let writer =
             start_writer(Arc::clone(&traces), Arc::clone(&taps), Arc::clone(&service), captures).unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(20);
-        while traces.files.lock().unwrap().contains_key(&10) {
+        while traces.files().contains_key(&FilesOf::Federate(10)) {
             assert!(std::time::Instant::now() < deadline, "its file stays open");
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -764,7 +945,7 @@ mod tests {
         assert_eq!(lines(1), CAPTURES, "written to the end");
         assert!(!taps.configs().contains_key(&10));
         // The other goes on.
-        assert!(traces.files.lock().unwrap().contains_key(&20));
+        assert!(traces.files().contains_key(&FilesOf::Federate(20)));
         capture(2);
         drop(sender);
         taps.close_trace();

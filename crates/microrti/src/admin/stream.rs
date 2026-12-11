@@ -29,8 +29,8 @@ pub(crate) const KEEP_ALIVE: Duration = Duration::from_secs(15);
 /// Longest `max_seconds` accepted: a day.
 const MAX_SECONDS: f64 = 86_400.0;
 
-/// A record of a stream: it has a number and a kind, and serializes with both.
-pub(crate) trait StreamRecord: Serialize + Send + Sync + 'static {
+/// A record of a stream: it has a number and a kind.
+pub(crate) trait StreamRecord: Send + Sync + 'static {
     fn seq(&self) -> u64;
     fn kind(&self) -> &str;
 }
@@ -177,8 +177,8 @@ pub(crate) fn respond<T: StreamRecord>(
     response
 }
 
-/// The selection of the records that are their own JSON form: those `filter` keeps.
-pub(crate) fn serialized<T: StreamRecord>(
+/// The selection of the records that serialize as they are: those `filter` keeps.
+pub(crate) fn serialized<T: StreamRecord + Serialize>(
     filter: impl Fn(&T) -> bool + Send + Sync + 'static,
 ) -> impl Fn(&T) -> Option<String> + Send + Sync + 'static {
     move |record| filter(record).then(|| serde_json::to_string(record).unwrap_or_else(|_| "{}".to_owned()))
