@@ -4173,12 +4173,12 @@ function serverLog(one, query) {
                   ),
                 ),
                 h(
-                  "td",
+                  "td.name",
                   { "data-l": "Federation" },
                   event.federation ? link(to("federations", event.federation), event.federation) : dash(),
                 ),
                 h(
-                  "td",
+                  "td.name",
                   { "data-l": "Federate" },
                   event.federate && event.federation && event.federate.handle !== undefined
                     ? federateLink(event.federation, event.federate)

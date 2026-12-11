@@ -546,6 +546,9 @@ td.nowrap,
 td.num {
   overflow-wrap: normal;
 }
+td.name {
+  min-width: 11ch;
+}
 tr.group th {
   padding-top: 16px;
   color: var(--ink);
@@ -589,7 +592,7 @@ tr.gone td {
   width: 124px;
 }
 .lanes .c-state {
-  width: 166px;
+  width: 180px;
 }
 .lanes .c-num {
   width: 64px;
