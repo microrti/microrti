@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, SystemTime};
 
 use axum::body::Bytes;
+use microrti_engine::handles::ObjectInstanceHandle;
 use microrti_engine::meta::ServiceGroup;
 use microrti_engine::{ConnId, Rti};
 use microrti_proto::call_request::CallRequest as Request;
@@ -87,7 +88,10 @@ pub(crate) struct TrafficRecord {
     pub(crate) time: SystemTime,
     pub(crate) federation: String,
     pub(crate) federate: u32,
+    pub(crate) federate_name: Option<String>,
     pub(crate) object: Option<u64>,
+    /// The name of that object instance.
+    pub(crate) object_name: Option<String>,
     /// The handle of the class (object or interaction).
     pub(crate) class: Option<u32>,
     pub(crate) name: Option<String>,
@@ -200,6 +204,9 @@ pub(crate) struct Interest {
     traffic: bool,
     last_values: bool,
     object_class: Option<u32>,
+    /// For the traffic: the names of the federate, and of the object instance the call is about.
+    federate_name: Option<String>,
+    object_name: Option<String>,
     request: CallRequest,
     started: std::time::Instant,
 }
@@ -371,18 +378,19 @@ impl Taps {
         if !(trace.is_some() || traffic || last_values) {
             return None;
         }
+        let joined = if traffic || traced.is_none() { rti.federate_of(conn) } else { None };
+        let federate_name = joined.as_ref().filter(|_| traffic).map(|joined| joined.name.clone());
         let (federation, federate) = match traced {
             Some(traced) => (traced.federation, traced.federate),
-            None => {
-                let joined = rti.federate_of(conn)?;
-                (joined.federation, joined.handle.0)
-            }
+            None => joined.map(|joined| (joined.federation, joined.handle.0))?,
         };
-        let object_class = object_of(alternative)
-            .and_then(|object| {
-                rti.object_class_of(&federation, microrti_engine::handles::ObjectInstanceHandle(object))
-            })
-            .map(|(class, _)| class.0);
+        let object = object_of(alternative).map(ObjectInstanceHandle);
+        let object_class =
+            object.and_then(|object| rti.object_class_of(&federation, object)).map(|(class, _)| class.0);
+        // Now: a deletion leaves none.
+        let object_name = object
+            .filter(|_| traffic)
+            .and_then(|object| rti.object_name_of(&federation, object).map(str::to_owned));
         Some(Interest {
             federation,
             federate,
@@ -390,6 +398,8 @@ impl Taps {
             traffic,
             last_values,
             object_class,
+            federate_name,
+            object_name,
             request: request.clone(),
             started: std::time::Instant::now(),
         })
@@ -400,15 +410,33 @@ impl Taps {
     }
 
     /// After the call, still under the engine lock: the trace, the traffic, the last values.
-    pub(crate) fn after_call(&self, interest: Interest, response: &CallResponse, service: String) {
-        let Interest { federation, federate, trace, traffic, last_values, object_class, request, started } =
-            interest;
+    pub(crate) fn after_call(
+        &self,
+        rti: &Rti,
+        mut interest: Interest,
+        response: &CallResponse,
+        service: String,
+    ) {
+        let names = (interest.federate_name.take(), interest.object_name.take());
+        let Interest {
+            federation,
+            federate,
+            trace,
+            traffic,
+            last_values,
+            object_class,
+            request,
+            started,
+            ..
+        } = interest;
         let accepted = !matches!(response.call_response, Some(Response::ExceptionData(_)) | None);
         let now = SystemTime::now();
         if accepted && (traffic || last_values) {
             self.traffic_and_values(
+                rti,
                 &federation,
                 federate,
+                names,
                 object_class,
                 &request,
                 response,
@@ -435,8 +463,10 @@ impl Taps {
     #[allow(clippy::too_many_arguments)]
     fn traffic_and_values(
         &self,
+        rti: &Rti,
         federation: &str,
         federate: u32,
+        (federate_name, object_name): (Option<String>, Option<String>),
         object_class: Option<u32>,
         request: &CallRequest,
         response: &CallResponse,
@@ -451,7 +481,9 @@ impl Taps {
             time,
             federation: federation.to_owned(),
             federate,
+            federate_name,
             object: object_of(alternative),
+            object_name,
             class: object_class,
             name: None,
             timestamp: None,
@@ -573,6 +605,11 @@ impl Taps {
             }
         }
         if traffic {
+            if record.kind == "register" {
+                let object = record.object.map(ObjectInstanceHandle);
+                let name = object.and_then(|object| rti.object_name_of(federation, object));
+                record.object_name = name.map(str::to_owned);
+            }
             record.seq = self.traffic_seq.fetch_add(1, Ordering::Relaxed);
             let _ = self.traffic.send(Arc::new(record));
         }
@@ -587,9 +624,7 @@ impl Taps {
                 continue;
             }
             let object_class = callback_object(alternative)
-                .and_then(|object| {
-                    rti.object_class_of(&federation, microrti_engine::handles::ObjectInstanceHandle(object))
-                })
+                .and_then(|object| rti.object_class_of(&federation, ObjectInstanceHandle(object)))
                 .map(|(class, _)| class.0);
             self.push_trace(TraceCapture::Callback {
                 join,

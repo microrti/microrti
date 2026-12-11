@@ -1695,7 +1695,7 @@ impl EngineService {
                 Some(contents) => rti.call_with_fom_urls(conn, request, contents),
             };
             if let (Some(taps), Some(interest)) = (&self.taps, interest) {
-                taps.after_call(interest, &response, api_service_name(method));
+                taps.after_call(&rti, interest, &response, api_service_name(method));
             }
             // The full message of an exception about a module read by URL, which the federate got
             // without a quote of the module: for the log only.

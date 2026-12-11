@@ -225,8 +225,14 @@ fn the_traffic_of_a_federation_is_streamed_decoded() {
     let soda = lunch.waiter.rti.register_object_instance(&lunch.soda_class).unwrap();
     let values = AttributeHandleValueMap::from([(lunch.flavor.clone(), Bytes::from_static(&[0, 0, 0, 102]))]);
     lunch.waiter.rti.update_attribute_values(&soda, &values, b"t").unwrap();
+    let name = lunch.waiter.rti.get_object_instance_name(&soda).unwrap();
     lunch.waiter.rti.delete_object_instance(&soda, b"gone").unwrap();
     let (all, updates, employees) = reading.join().unwrap();
+    for record in &all {
+        // The name the RTI gave the instance, and the one of the federate.
+        assert_eq!(record["object_name"], name, "{record}");
+        assert_eq!(record["federate_name"], "Waiter", "{record}");
+    }
     let kinds: Vec<&str> = all.iter().map(|record| record["kind"].as_str().unwrap()).collect();
     assert_eq!(kinds, ["register", "update", "delete"]);
     let register = &all[0];
@@ -520,6 +526,9 @@ fn directed_interactions_are_streamed_and_traced_decoded() {
         traffic[0]
     );
     assert_eq!(traffic[0]["tag"], "676f");
+    let name = operator.rti.get_object_instance_name(&instance).unwrap();
+    assert_eq!(traffic[0]["object_name"], name);
+    assert_eq!(traffic[0]["federate_name"], "Operator");
     assert_eq!(traffic[0]["parameters"]["Speed"]["decoded"], serde_json::json!({"int32": 7}));
 
     for (record, service, direction) in [

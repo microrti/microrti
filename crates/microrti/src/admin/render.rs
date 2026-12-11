@@ -175,6 +175,8 @@ pub(crate) fn traffic(record: &TrafficRecord, digest: Option<&Digest>) -> v1::Tr
         tag: record.tag.as_ref().map(|tag| hex(tag)),
         values,
         parameters,
+        object_name: record.object_name.clone(),
+        federate_name: record.federate_name.clone(),
     }
 }
 

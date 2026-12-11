@@ -153,4 +153,8 @@ message TrafficRecord {
   map<string, Value> values = 11;
   // Interactions and directed interactions, by parameter name.
   map<string, Value> parameters = 12;
+  // The name of the object instance, for the kinds that have an `object`.
+  optional string object_name = 13;
+  // The name of the federate.
+  optional string federate_name = 14;
 }

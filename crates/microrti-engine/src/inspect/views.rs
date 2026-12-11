@@ -837,6 +837,11 @@ impl Rti {
         Some((class, state.fdd().object_class_name(class.into())?.to_owned()))
     }
 
+    /// The name of an object instance.
+    pub fn object_name_of(&self, federation: &str, object: ObjectInstanceHandle) -> Option<&str> {
+        Some(self.federation(federation)?.objects.get(object)?.name())
+    }
+
     /// The fully qualified name of an object class of the FDD.
     pub fn object_class_name(&self, federation: &str, class: ObjectClassHandle) -> Option<&str> {
         self.federation(federation)?.fdd().object_class_name(class.into())
