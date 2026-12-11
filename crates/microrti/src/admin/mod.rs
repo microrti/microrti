@@ -267,12 +267,13 @@ impl ActionSubject {
 /// What [`prepare`] made ready before the Federate Protocol listeners are bound: the administration
 /// listener is bound first so that an address in use stops the start before anything serves.
 pub(crate) struct Prepared {
+    /// The token generated for want of one in the settings; when the start fails its file goes, before the
+    /// address it is named after is free again.
+    token_file: Option<TokenFile>,
     listener: std::net::TcpListener,
     listen: AdminListen,
     tls: Option<tokio_rustls::TlsAcceptor>,
     access: Access,
-    /// The token generated for want of one in the settings; the file goes when the start fails.
-    token_file: Option<TokenFile>,
     events: Arc<EventLog>,
     taps: Arc<Taps>,
     captures: std::sync::mpsc::Receiver<taps::TraceCapture>,
