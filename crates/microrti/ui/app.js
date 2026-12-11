@@ -51,8 +51,8 @@ const OPERATIONS = {
   streamTrace: ["GET", "/v1/federations/{federation}/federates/{federate}/trace/stream"],
   resignFederate: ["POST", "/v1/federations/{federation}/federates/{federate}/resign"],
   listTraceRules: ["GET", "/v1/trace-rules"],
-  createTraceRule: ["POST", "/v1/trace-rules"],
-  deleteTraceRule: ["DELETE", "/v1/trace-rules/{rule}"],
+  addTraceRule: ["POST", "/v1/trace-rules"],
+  removeTraceRule: ["DELETE", "/v1/trace-rules/{rule}"],
   getOpenApi: ["GET", "/v1/openapi.json"],
 };
 
@@ -325,9 +325,11 @@ async function run(entry, id, args, query, resume) {
   const stop = new AbortController();
   Object.assign(entry, { open: true, stop, opened: now });
   let fresh = !resume;
+  const begun = entry.last !== null;
   const take = (record) => {
     if (record.kind === "dropped") {
-      entry.dropped += BigInt(record.count);
+      // What was lost before the page first asked is not missed.
+      if (begun || entry.last !== null) entry.dropped += BigInt(record.count);
       return;
     }
     if (fresh) entry.records = [];
@@ -336,7 +338,8 @@ async function run(entry, id, args, query, resume) {
     entry.records.unshift(record);
     if (entry.records.length > entry.most) entry.records.length = entry.most;
   };
-  const since = resume && entry.last !== null ? { since: entry.last } : {};
+  // A trace starts with what the server still keeps of it, the other streams from now.
+  const since = !resume ? {} : begun ? { since: entry.last } : id === "streamTrace" ? { since: 0 } : {};
   try {
     await listen(id, args, { query: { ...query, ...since }, signal: stop.signal, take });
     if (fresh) entry.records = [];
@@ -369,6 +372,7 @@ function shut(why) {
 }
 
 const BUDGET = 10; // requests a second, at most
+const sent = []; // when the last ones were
 let reading = false;
 let again = false;
 let dozed = 0;
@@ -413,14 +417,17 @@ async function useTicket() {
 }
 
 async function readAll() {
-  for (let left = BUDGET, first = true; left > 0; first = false) {
+  for (let first = true; ; first = false) {
+    while (sent.length && sent[0] < performance.now() - 1000) sent.shift();
+    const left = BUDGET - sent.length;
+    if (left <= 0) return;
     const due = [...wanted]
       .map(([where, want]) => ({ where, ...want, had: cache.get(where) }))
       .filter(({ every, had }) => !had || (first && performance.now() - had.at >= (had.error ? Math.max(every, 5) : every) * 1000 - 150))
       .sort((a, b) => (a.had?.at ?? 0) - (b.had?.at ?? 0))
       .slice(0, left);
     if (!due.length) return;
-    left -= due.length;
+    sent.push(...due.map(() => performance.now()));
     const answers = await Promise.allSettled(due.map(({ id, args, query }) => read(id, args, { query })));
     for (const [index, answer] of answers.entries()) {
       if (answer.status === "fulfilled") learn(due[index], answer.value);
@@ -1001,10 +1008,13 @@ const recent = (m) => m.entry?.samples.filter((sample) => sample.at >= now - SPA
 const constrained = (rows) => rows.filter((row) => row.constrained && row.logical_time);
 const lowest = (rows) => least(constrained(rows).map((row) => value(row.logical_time)));
 
+const along = (at) => (((at - (now - SPAN * 1000)) / (SPAN * 1000)) * 1000).toFixed(1);
+const upTo = (time, low, range) => (97 - (Number(time - low) / range) * 94).toFixed(1);
+
 /** The path of the time that `pick` takes in each sample, on a scale of 1000 by 100. */
 function curve(samples, pick, low, range) {
-  const x = (at) => (((at - (now - SPAN * 1000)) / (SPAN * 1000)) * 1000).toFixed(1);
-  const y = (time) => (97 - (Number(time - low) / range) * 94).toFixed(1);
+  const x = along;
+  const y = (time) => upTo(time, low, range);
   return samples
     .map((sample) => ({ at: sample.at, time: pick(sample.rows) }))
     .filter(({ time }) => time !== undefined)
@@ -1013,8 +1023,12 @@ function curve(samples, pick, low, range) {
 }
 
 /** The end of the curve, where time stands still. */
-const plateau = (m) =>
-  (m.held ? g("path.held", { "data-key": "held", d: `M${Math.max(0, 1000 - (m.still / SPAN) * 1000).toFixed(1)} 3H1000` }) : null);
+function plateau(m, samples, low, range) {
+  const time = m.held ? lowest(samples.at(-1).rows) : undefined;
+  if (time === undefined) return null;
+  const from = Math.max(samples[0].at, now - m.still * 1000);
+  return g("path.held", { "data-key": "held", d: `M${along(from)} ${upTo(time, low, range)}H1000` });
+}
 
 const plot = (label, ...paths) =>
   g("svg", { viewBox: "0 0 1000 100", preserveAspectRatio: "none", role: "img", "aria-label": label }, ...paths);
@@ -1025,8 +1039,9 @@ function spark(m) {
   const times = samples.map((sample) => lowest(sample.rows)).filter((time) => time !== undefined);
   if (!times.length || !m.timed.length) return h("span.quiet", "Not time-managed");
   const [low, high] = [least(times), greatest(times)];
+  const range = Number(high - low) || 1;
   return h("div.spark", h("span", textOf(times.at(-1))), plot(`From ${textOf(low)} to ${textOf(high)} over the last two minutes`,
-    g("path.main", { d: curve(samples, lowest, low, Number(high - low) || 1) }), plateau(m)));
+    g("path.main", { d: curve(samples, lowest, low, range) }), plateau(m, samples, low, range)));
 }
 
 function progress(m) {
@@ -1041,7 +1056,7 @@ function progress(m) {
     plot(`Logical time over the last two minutes, from ${textOf(low)} to ${textOf(high)}`,
       g("line.grid", { x1: 500, x2: 500, y1: 0, y2: 100 }),
       handles.map((handle) => g("path", { "data-key": `p${handle}`, d: curve(samples, of(handle), low, range) })),
-      g("path.main", { "data-key": "low", d: curve(samples, lowest, low, range) }), plateau(m)),
+      g("path.main", { "data-key": "low", d: curve(samples, lowest, low, range) }), plateau(m, samples, low, range)),
     h("span.y.hi", textOf(high)), h("span.y.lo", textOf(low)),
     h("div.ends", h("span", "2 min ago"), h("span", "1 min"), h("span", "now")));
 }
@@ -1387,7 +1402,7 @@ function objects(name, handle, query) {
       h("input", { type: "search", id: "search", "aria-label": "Find an object instance by its name, its class or its handle", placeholder: "Name, class or handle", "data-ui": "search", value: ui.search }),
       chooser("class", "Class", filter.class, [["", "all"], ...classes(fom?.object_classes).map((node) => [node.qualified_name, short(node.qualified_name)])]),
       chooser("registered_by", "Registered by", by, [["", "federates"], ...federates.map((one) => [one.handle, one.name]), ["rti", "the RTI (MOM)"]]),
-      h("span.quiet", `${plain(found.total ?? found.items.length)} in all${found.more ? `, the first ${plain(found.items.length)} read` : ""}`)),
+      h("span.quiet", objectCount(found, kept))),
     h(handle ? "div.split.one" : "div.split",
       h("div.all", groups.size ? h("table", h("tbody", [...groups].sort(([a], [b]) => a.localeCompare(b)).map(([one, members]) => [
         h("tr.group", { "data-key": `c${one}` }, h("th", { colspan: 2, scope: "rowgroup" }, wrap(short(one)), h("span.who", members.length))),
@@ -1397,6 +1412,12 @@ function objects(name, handle, query) {
       ]))) : h("p.empty", "No object instance matches."), moreButton(found)),
       chosen ? object(name, chosen) : null),
   ]);
+}
+
+function objectCount({ items, total, more }, kept) {
+  if (more) return `${plain(total)} in all, the first ${plain(items.length)} read`;
+  const hidden = items.length - kept.length;
+  return `${plain(kept.length)} shown${hidden ? `, ${plain(hidden)} more with the RTI's own or out of the search` : ""}`;
 }
 
 function registrant({ registered_by: by }) {
@@ -1443,11 +1464,12 @@ const KINDS = { update: "Update", interaction: "Interaction", directed_interacti
 
 /** Messages per second, by class, over the last ten seconds or as long as the records go back. */
 function rates({ records, opened, most, open }, called) {
-  const end = open ? now : Date.parse(records[0]?.time ?? 0);
+  // A full list, or one that ended, goes from its oldest record to its newest; another, up to now.
+  const whole = records.length === most || !open;
+  const end = whole ? Date.parse(records[0]?.time ?? 0) : now;
   const kept = records.filter((record) => end - Date.parse(record.time) < 10000);
-  const oldest = kept.length ? Date.parse(kept.at(-1).time) : end;
-  const full = kept.length === most || !open;
-  const seconds = Math.max(0.5, Math.min(10, (end - (full ? oldest : Math.max(opened, end - 10000))) / 1000));
+  const start = whole && kept.length ? Date.parse(kept.at(-1).time) : Math.max(opened, end - 10000);
+  const seconds = Math.max(whole ? 0.05 : 0.5, Math.min(10, (end - start) / 1000));
   const tally = new Map();
   for (const record of kept) {
     if (!record.class) continue;
@@ -1567,6 +1589,7 @@ function fom(name) {
       h("details", { open: node.name !== "HLAmanager" }, h("summary", label), table, kids.length ? h("ul", kids) : null));
   };
   const roots = (node) => h("div.tree", h("ul", node.children.map(branch)));
+  const types = tree.data_types.filter((one) => !one.name.startsWith("HLA"));
   const broughtBy = (one) => {
     const id = one.brought_by?.federate;
     return [id === undefined ? "–" : federates.find((row) => row.handle === id)?.name ?? `federate ${id}`,
@@ -1585,8 +1608,8 @@ function fom(name) {
           h("td", { "data-l": "Brought by" }, broughtBy(one)), h("td.num", { "data-l": "Octets" }, plain(one.bytes))))))),
     h("div.two",
       h("section", header(h("h2", "Data types of the modules")),
-        h("table", h("tbody", tree.data_types.filter((one) => !one.name.startsWith("HLA")).map((one) =>
-          h("tr", h("td", one.name), h("td.quiet", one.kind.replace(/([a-z])([A-Z])/g, "$1 $2").toLowerCase())))))),
+        types.length ? h("table", h("tbody", types.map((one) =>
+          h("tr", h("td", one.name), h("td.quiet", one.kind.replace(/([a-z])([A-Z])/g, "$1 $2").toLowerCase()))))) : h("p.empty", "None of their own.")),
       h("section", header(h("h2", "Dimensions")),
         h("table", h("tbody", tree.dimensions.map((one) => h("tr", h("td", one.name), h("td.num.quiet", { title: "handle" }, one.handle),
           h("td.num.quiet", one.upper_bound ? `0 to ${plain(one.upper_bound)}` : "–")))))),
@@ -1925,11 +1948,11 @@ function traceConfig(form) {
   return { enabled: true, services: [...data.getAll("group").map((id) => `group:${id}`), ...names], callbacks: data.has("callbacks"), destination, ...(destination === "stream" ? {} : { file }) };
 }
 
-function federateTrace({ name, handle, who, m, row, query }) {
+function federateTrace({ name, handle, who, m, detail, row, query }) {
   const config = use("getTrace", who, {}, 3);
   if (!config) return missing("getTrace", who);
   const place = `trace ${name} ${handle}`;
-  const rules = (use("listTraceRules", {}, ALL, 10)?.items ?? []).filter((rule) => matchesRule(rule, name, row.name, m.info?.federates.find((one) => one.handle === handle)?.type));
+  const rules = (use("listTraceRules", {}, ALL, 10)?.items ?? []).filter((rule) => matchesRule(rule, name, row.name, detail.type));
   const form = h("form.trace", { "data-do": "trace", "data-place": place, "data-federation": name, "data-federate": handle, "data-name": row.name, autocomplete: "off" },
     traceFields(config),
     h("p.buttons", h("button", { name: "what", value: "start", disabled: !admin() }, config.enabled ? "Change the trace" : "Start the trace"),
@@ -2224,8 +2247,8 @@ const RESIGN = {
 };
 
 /** The resign action to choose: none is chosen in advance. */
-function resignChoice(directive) {
-  return h("fieldset", h("legend", "What becomes of what it owns (4.12)"), Object.entries(RESIGN).map(([id, [label, says]]) =>
+function resignChoice(directive, whose = "it owns") {
+  return h("fieldset", h("legend", `What becomes of what ${whose} (4.12)`), Object.entries(RESIGN).map(([id, [label, says]]) =>
     h("label.choice", h("input", { type: "radio", name: "resign_action", value: id, checked: asked.values.resign_action === id }),
       h("span", h("b", label), h("small", says, id === directive ? ". This is what the RTI does when it loses a federate" : "")))));
 }
@@ -2253,7 +2276,7 @@ const QUESTIONS = {
       if (!info?.federates.length) return h("p", "The federation execution ends (4.6). No federate is joined.");
       return [
         h("p", `${count(info.federates.length, "federate")} ${info.federates.length === 1 ? "is" : "are"} joined: `, list(info.federates.map((one) => h("b", one.name))), ". The RTI resigns each of them, then the federation execution ends (4.6)."),
-        resignChoice(info.automatic_resign_action), typeName(federation)];
+        resignChoice(info.automatic_resign_action, info.federates.length === 1 ? "it owns" : "they own"), typeName(federation)];
     },
     ready: ({ federation }) => {
       const info = use("getFederation", { federation }, {}, 2);
@@ -2567,7 +2590,7 @@ async function askAlerts() {
 /** Tells, once, what went wrong while the page was not looked at. */
 function alarm() {
   if (!alerting() || !document.hidden) return;
-  const troubles = events({ limit: 200 }, (event) => /^(federate_lost|save_failed|restore_failed)$/.test(event.kind) && sinceThen(event.time) < 60)
+  const troubles = events({ limit: 200 }, (event) => /^(federate_lost|save_failed|restore_failed)$/.test(event.kind) && event.time > ui.seenAt)
     .map((event) => [`event ${event.seq}`, event.federation ?? "MicroRTI", upper(event.message)]);
   for (const { federation: { name } } of use("getOverview", {}, {}, 5)?.federations ?? []) {
     const m = model(name);
@@ -2620,6 +2643,7 @@ document.addEventListener("change", ({ target }) => {
 });
 
 document.addEventListener("click", (event) => {
+  if (!event.target.closest(".me")) document.querySelector(".me")?.removeAttribute("open");
   const button = event.target.closest("[data-do], [data-ask]");
   if (!button || button.nodeName === "FORM") return;
   const { do: what, ask: kind, federation: name, federate: handle, place } = button.dataset;
@@ -2645,7 +2669,7 @@ document.addEventListener("click", (event) => {
       act(place, () => read("setTrace", { federation: name, federate: handle }, { body: { enabled: false } }), () => "The trace has stopped.");
       break;
     case "rule-off":
-      act(place, () => read("deleteTraceRule", { rule: button.dataset.rule }), () => "The rule is removed. The federates it traces already are still traced.");
+      act(place, () => read("removeTraceRule", { rule: button.dataset.rule }), () => "The rule is removed. The federates it traces already are still traced.");
       break;
     case "theme": {
       const { documentElement: page } = document;
@@ -2682,7 +2706,7 @@ document.addEventListener("submit", (event) => {
     case "trace": {
       const config = traceConfig(form);
       if (event.submitter?.value === "rule") {
-        act(place, () => read("createTraceRule", {}, { body: { federation: name, federate_name: federateName, config } }), () => `${federateName} will be traced each time it joins.`);
+        act(place, () => read("addTraceRule", {}, { body: { federation: name, federate_name: federateName, config } }), () => `${federateName} will be traced each time it joins.`);
       } else {
         act(place, () => read("setTrace", { federation: name, federate: handle }, { body: config }), () => "The trace is on.");
       }
@@ -2690,7 +2714,7 @@ document.addEventListener("submit", (event) => {
     }
     case "rule": {
       const given = Object.fromEntries(["federation", "federate_name", "federate_type"].map((id) => [id, data.get(id)]).filter(([, value]) => value));
-      act(place, () => read("createTraceRule", {}, { body: { ...given, config: traceConfig(form) } }), () => "The rule is armed.");
+      act(place, () => read("addTraceRule", {}, { body: { ...given, config: traceConfig(form) } }), () => "The rule is armed.");
       break;
     }
     default:
