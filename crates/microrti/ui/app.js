@@ -4942,16 +4942,16 @@ function ask(kind, seen) {
   // What the box is about, read again now: what the screen showed may be a second old.
   QUESTIONS[kind]
     .seen(it.args)
-    .then((more) => Object.assign(it.args, more))
+    .then((more) => {
+      Object.assign(it.args, more);
+      it.sure = performance.now();
+    })
     .catch((error) => {
       if (error.status === 401) return shut("ended");
       if (error.status === 404) it.gone = ["It is not there any more.", GONE];
-      else it.error = error;
+      else it.error = error; // not known: it cannot be confirmed
     })
-    .finally(() => {
-      it.sure = performance.now();
-      renderQuestion();
-    });
+    .finally(renderQuestion);
   box().replaceChildren(); // nothing is left of the question before
   renderQuestion(); // the form,
   renderQuestion(); // then whether it can be sent as it is
@@ -5072,7 +5072,7 @@ const lines = (records) =>
   records.map((record) => `${source.get(record) ?? JSON.stringify(record)}\n`).join("");
 
 function save(what, button) {
-  if (!["dump", "openapi", "modules"].includes(what) && twice(`save ${what}`)) return;
+  if (!["dump", "openapi", "modules"].includes(what) && twice(`save ${what} ${location.hash}`)) return;
   const { parts, query } = route();
   const [, federationName, , handle] = parts;
   const stamp = new Date(now).toISOString().replace(/[:.]/g, "-");
@@ -5684,6 +5684,7 @@ document.addEventListener("submit", (event) => {
           ui.diagnosis = (await read("diagnoseJoin", { federation: federationName })).data.report;
         },
         () => null,
+        `diagnose ${federationName}`,
       );
       break;
     }
