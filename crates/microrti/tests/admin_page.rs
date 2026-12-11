@@ -3,6 +3,7 @@
 
 mod common;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier, mpsc};
 
 use common::WAIT;
@@ -263,6 +264,36 @@ fn a_page_that_signs_out_ends_its_token() {
     // A token of the settings is not one of the page.
     assert_eq!(sign_out(&api).data(), json!({ "ended": false }));
     assert_eq!(api.get("/v1/caller").status, 200);
+    rti.shutdown();
+}
+
+/// Whoever took a ticket first would keep the browser it was for from presenting it.
+#[test]
+fn no_flood_of_requests_keeps_the_page_from_signing_in() {
+    let (rti, api) = admin::start(|_| {});
+    let ticket = ticket(&api);
+    let (over, limited) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+    let floods: Vec<_> = (0..3)
+        .map(|_| {
+            let (client, over, limited) = (api.without_token(), Arc::clone(&over), Arc::clone(&limited));
+            std::thread::spawn(move || {
+                while !over.load(Ordering::Relaxed) {
+                    if client.get("/v1/server").status == 429 {
+                        limited.store(true, Ordering::Relaxed);
+                    }
+                }
+            })
+        })
+        .collect();
+    common::wait_until("the flood is over the limit", || limited.load(Ordering::Relaxed));
+    let page = api.without_token();
+    let statuses: Vec<u16> =
+        (0..5).flat_map(|_| FILES.iter().map(|(path, ..)| page.get(path).status)).collect();
+    let signed_in = exchange(&page, &ticket);
+    over.store(true, Ordering::Relaxed);
+    floods.into_iter().for_each(|flood| flood.join().unwrap());
+    assert_eq!(statuses, [200; 20]);
+    assert_eq!(signed_in.status, 200, "{}", signed_in.text);
     rti.shutdown();
 }
 

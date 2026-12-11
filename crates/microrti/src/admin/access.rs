@@ -105,11 +105,10 @@ impl Access {
         })
     }
 
-    /// Counts a request of `address` against the rate limit.
-    pub(crate) fn admit(&self, address: IpAddr, headers: &HeaderMap, now: Instant) -> Result<(), ApiError> {
-        let source = (address, headers.contains_key(header::AUTHORIZATION));
+    /// Counts a request of `address` against the rate limit of its kind.
+    pub(crate) fn admit(&self, address: IpAddr, kind: Kind, now: Instant) -> Result<(), ApiError> {
         let mut limiter = self.limiter.lock().unwrap_or_else(PoisonError::into_inner);
-        if limiter.take(source, now) { Ok(()) } else { Err(ApiError::rate_limited(RATE_LIMIT)) }
+        if limiter.take((address, kind), now) { Ok(()) } else { Err(ApiError::rate_limited(RATE_LIMIT)) }
     }
 
     /// Checks the host a request asks for ([`asked_host`]) on a listener that only this host reaches. A web
@@ -231,18 +230,48 @@ pub(crate) fn require(role: Role, needed: Role) -> Result<(), ApiError> {
     }
 }
 
-/// Two token buckets per client address, of [`RATE_LIMIT`] requests at once, refilled at [`RATE_LIMIT`]
-/// per second: one for the requests that present a token, one for the others. Any web page open in a
-/// browser of this host can send requests of the second kind as fast as it likes, from the address of
-/// whoever runs `microrti-cli`, but none of the first: a browser asks the server before it sends an
-/// `Authorization` header to another origin. A token is guessed at no more than the limit either way.
+/// The requests that are counted together against the rate limit. One of a kind uses up nothing of the
+/// others.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Kind {
+    /// For the administration page: its files, and the exchange of a ticket. So whoever was the first to
+    /// present the ticket of another cannot keep that other from presenting it too, which withdraws what
+    /// the first one got, by sending requests of another kind.
+    Page,
+    /// With a token.
+    Token,
+    /// The rest.
+    Other,
+}
+
+impl Kind {
+    /// The kind of a request, which is for the administration page or not.
+    pub(crate) fn of(for_page: bool, headers: &HeaderMap) -> Kind {
+        // What a web page of another site has a browser of this host send, as that browser says.
+        let elsewhere = headers
+            .get("sec-fetch-site")
+            .is_some_and(|site| !["none", "same-origin"].iter().any(|own| site == own));
+        if for_page && !elsewhere {
+            Kind::Page
+        } else if headers.contains_key(header::AUTHORIZATION) {
+            Kind::Token
+        } else {
+            Kind::Other
+        }
+    }
+}
+
+/// A token bucket per client address and [`Kind`], of [`RATE_LIMIT`] requests at once, refilled at
+/// [`RATE_LIMIT`] per second. Any web page open in a browser of this host can send requests of the last
+/// kind as fast as it likes, from the address of whoever runs `microrti-cli`, but none with a token: a
+/// browser asks the server before it sends an `Authorization` header to another origin. A token is guessed
+/// at no more than the limit either way.
 #[derive(Default)]
 struct RateLimiter {
     buckets: BTreeMap<Source, Bucket>,
 }
 
-/// A client address, and whether its request presents a token.
-type Source = (IpAddr, bool);
+type Source = (IpAddr, Kind);
 
 struct Bucket {
     tokens: f64,
@@ -453,26 +482,45 @@ mod tests {
     fn the_rate_limit_is_per_address_and_refills() {
         let access = access(None, None, &[]);
         let start = Instant::now();
-        let one: IpAddr = [192, 0, 2, 1].into();
         let other: IpAddr = [192, 0, 2, 2].into();
-        // With a token and without: a bucket each.
-        let (with, without) = (headers(&[(header::AUTHORIZATION, "Bearer some-token")]), headers(&[]));
-        for (spent, full) in [(&without, &with), (&with, &without)] {
-            let one: IpAddr = if spent.is_empty() { one } else { [192, 0, 2, 3].into() };
+        // A bucket for each kind.
+        let kinds = [Kind::Page, Kind::Token, Kind::Other];
+        for spent in kinds {
+            let one: IpAddr = [192, 0, 3, spent as u8].into();
             for _ in 0..RATE_LIMIT {
                 assert!(access.admit(one, spent, start).is_ok());
             }
             let limited = access.admit(one, spent, start).unwrap_err();
             assert_eq!((limited.status.as_u16(), limited.code), (429, "rate_limited"));
-            assert!(access.admit(one, full, start).is_ok(), "the other kind has its own bucket");
+            for full in kinds.into_iter().filter(|kind| *kind != spent) {
+                assert!(access.admit(one, full, start).is_ok(), "the other kinds have their own buckets");
+            }
             assert!(access.admit(other, spent, start).is_ok(), "another address has its own bucket");
             let later = start + Duration::from_millis(100);
             assert!(access.admit(one, spent, later).is_ok(), "refilled at 50 per second");
         }
+        let with = headers(&[(header::AUTHORIZATION, "Bearer some-token")]);
+        for (for_page, headers, kind) in [
+            (true, headers(&[]), Kind::Page),
+            (true, with.clone(), Kind::Page),
+            (false, with, Kind::Token),
+            (false, headers(&[]), Kind::Other),
+        ] {
+            assert_eq!(Kind::of(for_page, &headers), kind);
+            // What another site has the browser ask for does not count as of the page.
+            let site = |site: &'static str| {
+                let mut headers = headers.clone();
+                headers.insert("sec-fetch-site", HeaderValue::from_static(site));
+                Kind::of(for_page, &headers)
+            };
+            assert_eq!((site("none"), site("same-origin")), (kind, kind));
+            let other = Kind::of(false, &headers);
+            assert_eq!((site("cross-site"), site("same-site")), (other, other));
+        }
         // Many addresses: the full buckets are forgotten, the others kept.
         let mut limiter = RateLimiter::default();
         for index in 0..TRACKED_BUCKETS as u32 + 1 {
-            let source = (IpAddr::from(index.to_be_bytes()), true);
+            let source = (IpAddr::from(index.to_be_bytes()), Kind::Token);
             assert!(limiter.take(source, start + Duration::from_secs(1)));
         }
         assert_eq!(limiter.buckets.len(), TRACKED_BUCKETS, "bounded");

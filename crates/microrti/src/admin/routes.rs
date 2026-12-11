@@ -16,7 +16,7 @@ use axum::routing::{MethodFilter, MethodRouter, on};
 use microrti_admin_proto::v1;
 use serde_json::json;
 
-use super::access::{Caller, Role, asked_host, require};
+use super::access::{Caller, Kind, Role, asked_host, require};
 use super::api::{self, ApiError, Page, Params, cursor_after, envelope, enveloped, parse_cursor, plain_json};
 use super::events::{EventDraft, EventFilter, EventKind, Level};
 use super::refusals::{Refusal, TICKET_REUSED};
@@ -387,7 +387,8 @@ async fn guard(
     mut request: Request,
     next: Next,
 ) -> Response {
-    if let Err(error) = state.access.admit(peer.ip(), request.headers(), Instant::now()) {
+    let kind = Kind::of(is_for_page(request.method(), request.uri().path()), request.headers());
+    if let Err(error) = state.access.admit(peer.ip(), kind, Instant::now()) {
         return error.into_response();
     }
     let asked = asked_host(request.uri(), request.headers());
@@ -429,6 +430,14 @@ async fn guard(
         headers.insert(header::VARY, HeaderValue::from_static("Origin"));
     }
     response
+}
+
+/// Whether a request is what the administration page is made of, or signs in to it.
+fn is_for_page(method: &Method, path: &str) -> bool {
+    page::is_part(path)
+        || ROUTES
+            .iter()
+            .any(|route| route.op == Op::PageToken && route.method == *method && route.path == path)
 }
 
 /// Whether a request needs no token: it is for the path of an operation of [`ROUTES`] without role, and
