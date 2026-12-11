@@ -100,7 +100,10 @@ fn a_federation_execution_is_destroyed_by_the_administrator() {
     assert_eq!((refused.status, refused.error()), (409, "federates_currently_joined".to_owned()));
     let message = refused.json()["error"]["message"].as_str().unwrap().to_owned();
     assert!(message.contains("Waiter") && message.contains("Cook"), "{message}");
-    assert!(refused.json()["error"]["hint"].as_str().unwrap().contains("force"));
+    let error = refused.json()["error"].clone();
+    assert!(error["hint"].as_str().unwrap().contains("force=true"), "{error}");
+    assert!(!error["hint"].as_str().unwrap().contains("microrti-cli"), "{error}");
+    assert_eq!(error["command"], "microrti-cli federation destroy F --yes --force --resign-action A");
     for (query, code) in [
         ("force=true", "invalid_parameter"),
         ("resign_action=delete_objects", "invalid_parameter"),

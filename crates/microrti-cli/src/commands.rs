@@ -67,6 +67,9 @@ pub fn report(failure: &Failure, json: bool) -> ExitCode {
         if let Some(hint) = &failure.hint {
             print_error(format!("hint: {hint}"));
         }
+        if let Some(command) = failure.command() {
+            print_error(format!("command: {command}"));
+        }
     }
     failure.exit.into()
 }
@@ -397,6 +400,7 @@ const EXCEPTIONS: &[Column] = &[
     column("EXCEPTION", &["exception"]),
     column("MESSAGE", &["message"]),
     column("HINT", &["hint"]),
+    column("COMMAND", &["command"]),
 ];
 
 fn federation_path(federation: &str) -> String {
@@ -533,8 +537,8 @@ fn event_wanted(arguments: &EventsArgs, federate: Option<u64>, event: &Node) -> 
         || differs(arguments.session.as_deref(), "session"))
 }
 
-/// An event on one line: sequence number, time, level, kind, message, then the host it comes from and the
-/// hint, when there are some.
+/// An event on one line: sequence number, time, level, kind, message, then the host it comes from, the hint
+/// and the command that helps, when there are some.
 fn event_line(event: &Node) -> String {
     let mut line = format!(
         "{} {} {:<5} {} {}",
@@ -544,7 +548,7 @@ fn event_line(event: &Node) -> String {
         text::cell(event.field("kind")),
         text::cell(event.field("message")),
     );
-    for key in ["host", "hint"] {
+    for key in ["host", "hint", "command"] {
         if let Some(value) = event.field(key).as_str() {
             line.push_str(&format!(" ({key}: {value})"));
         }

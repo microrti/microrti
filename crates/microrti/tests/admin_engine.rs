@@ -287,6 +287,11 @@ fn performance_and_exceptions_of_a_federate() {
         (Some("UpdateAttributeValues"), Some("AttributeNotOwned"))
     );
     assert!(last["hint"].as_str().unwrap().contains("owns"));
+    assert_eq!(last["command"], "microrti-cli federation object F O");
+    let event = admin::wait_for_event(&api, "kind=service_exception", |event| {
+        event["details"]["service_exception"]["exception"] == "AttributeNotOwned"
+    });
+    assert_eq!((&event["hint"], &event["command"]), (&last["hint"], &last["command"]));
     assert!(last["time"].as_str().unwrap().ends_with('Z') && !last["message"].as_str().unwrap().is_empty());
     let performance = api.get(&format!("/v1/federations/Lunch/federates/{cook}/performance")).data();
     assert_eq!(performance["totals"]["exceptions"], "3");

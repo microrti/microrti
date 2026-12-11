@@ -49,6 +49,17 @@ fn api_errors_choose_the_exit_status_and_are_printed_with_their_hint() {
             "{code}"
         );
     }
+    // The command that helps is said too, after the hint.
+    let helped = json!({"error": {"code": "federates_currently_joined", "message": "two are joined",
+        "hint": "resign them", "command": "microrti-cli federation destroy F --force"}});
+    server.on("GET", "/v1/federations/Helped", common::json(409, &helped.to_string()));
+    let output = run(&options.args(&["federation", "show", "Helped"])).exit(6);
+    assert_eq!(
+        output.stderr,
+        "microrti-cli: two are joined\nhint: resign them\ncommand: microrti-cli federation destroy F --force\n"
+    );
+    let output = run(&options.args(&["--json", "federation", "show", "Helped"])).exit(6);
+    assert_eq!(output.json_error(), helped);
     // MICRORTI_CLI_FORMAT=json is --json.
     let output =
         run_with(&options.args(&["federation", "show", "Restaurant"]), &[("MICRORTI_CLI_FORMAT", "json")]);

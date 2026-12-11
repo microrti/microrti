@@ -73,15 +73,22 @@ pub(crate) struct ApiError {
     pub(crate) code: &'static str,
     pub(crate) message: String,
     pub(crate) hint: Option<String>,
+    /// The command of `microrti-cli` that does what the hint says.
+    pub(crate) command: Option<&'static str>,
 }
 
 impl ApiError {
     pub(crate) fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> ApiError {
-        ApiError { status, code, message: message.into(), hint: None }
+        ApiError { status, code, message: message.into(), hint: None, command: None }
     }
 
     pub(crate) fn with_hint(mut self, hint: impl Into<String>) -> ApiError {
         self.hint = Some(hint.into());
+        self
+    }
+
+    pub(crate) fn with_command(mut self, command: &'static str) -> ApiError {
+        self.command = Some(command);
         self
     }
 
@@ -157,14 +164,15 @@ impl ApiError {
         .with_hint("GET /v1/openapi.json lists the operations of every path")
     }
 
-    /// The body: the message `ErrorBody`, `{"error": {"code", "message", "hint"}}`; the hint is absent
-    /// when there is none.
+    /// The body: the message `ErrorBody`, `{"error": {"code", "message", "hint", "command"}}`; the last two
+    /// are absent when there are none.
     pub(crate) fn message(&self) -> v1::ErrorBody {
         v1::ErrorBody {
             error: Some(v1::Error {
                 code: v1::error::Code::from_str_name(self.code).unwrap_or(v1::error::Code::Internal) as i32,
                 message: self.message.clone(),
                 hint: self.hint.clone(),
+                command: self.command.map(str::to_owned),
             }),
         }
     }

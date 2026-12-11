@@ -68,7 +68,10 @@ message Event {
   EventFederate federate = 9;
   // The member named by `kind` holds the details.
   EventDetails details = 10;
+  // What to do about it, when the server knows.
   optional string hint = 11;
+  // The command of `microrti-cli` that helps, with capitals in the place of its arguments.
+  optional string command = 12;
 }
 
 message EventFederate {

@@ -43,11 +43,12 @@ fn admin_error(error: &AdminError) -> ApiError {
     };
     let error = ApiError::new(status, code, message);
     match code {
-        "federates_currently_joined" => error.with_hint(
-            "resign them first, or destroy with force=true&resign_action=<action> (microrti-cli federation destroy F \
-             --force --resign-action A)",
-        ),
-        "conflict" => error.with_hint("choose a resign action that settles what the federate owns or acquires"),
+        "federates_currently_joined" => error
+            .with_hint("resign them first, or destroy with force=true&resign_action=<action>")
+            .with_command("microrti-cli federation destroy F --yes --force --resign-action A"),
+        "conflict" => {
+            error.with_hint("choose a resign action that settles what the federate owns or acquires")
+        }
         _ => error,
     }
 }

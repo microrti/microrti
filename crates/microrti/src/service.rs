@@ -39,7 +39,7 @@ use microrti_proto::{CallRequest, CallResponse, CallbackRequest, CallbackRespons
 use serde_json::Value;
 use tracing::{debug, info, warn};
 
-use crate::admin::{EventDraft, EventKind, EventLog, FederateRef, Taps, exception_hint};
+use crate::admin::{EventDraft, EventKind, EventLog, FederateRef, Hint, Taps, exception_hint};
 use crate::outbox::Outbox;
 use crate::session_ids::{PublicSession, SessionIds};
 
@@ -587,7 +587,7 @@ pub(crate) fn api_service_name(method: &str) -> String {
 
 trait DraftExt {
     fn member(self, member: &Membership) -> Self;
-    fn hinted(self, hint: Option<&str>) -> Self;
+    fn hinted(self, hint: Option<Hint>) -> Self;
 }
 
 impl DraftExt for EventDraft {
@@ -597,8 +597,9 @@ impl DraftExt for EventDraft {
         self
     }
 
-    fn hinted(mut self, hint: Option<&str>) -> Self {
-        self.hint = hint.map(str::to_owned);
+    fn hinted(mut self, hint: Option<Hint>) -> Self {
+        self.hint = hint.map(|hint| hint.text.to_owned());
+        self.command = hint.and_then(|hint| hint.command).map(str::to_owned);
         self
     }
 }

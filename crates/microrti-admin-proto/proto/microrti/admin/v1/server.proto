@@ -57,6 +57,8 @@ message Error {
   string message = 2;
   // What to do about it, when the server knows.
   optional string hint = 3;
+  // The command of `microrti-cli` that does it, with capitals in the place of its arguments.
+  optional string command = 4;
 }
 
 // `GET /v1/caller`: what the token of the request may do.

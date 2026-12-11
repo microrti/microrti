@@ -543,6 +543,7 @@ async fn page_token(
     let Some(token) = token else {
         let mut error = ApiError::unauthenticated("the ticket is not valid: it is good once, for a minute");
         error.hint = Some("ask for another ticket".to_owned());
+        error.command = Some("microrti-cli page");
         state.refusals.note(peer.ip(), Refusal::of(&error, "POST", "/v1/page/token"));
         return Err(error);
     };

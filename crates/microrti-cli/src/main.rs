@@ -41,10 +41,10 @@ joins a federation and cannot slow one down: what it reads is a snapshot taken b
 
 The API in a few words: everything is under /v1 of --rti (GET /healthz needs no token). A JSON
 answer is {\"as_of\": ..., \"revision\": ..., \"data\": ...}; a list is {\"items\", \"next_cursor\", \"total\"};
-an error is {\"error\": {\"code\", \"message\", \"hint\"}}. Federations are named, every other object is
-addressed by its numeric handle. Attribute and parameter values are {\"raw\", \"decoded\", \"error\"}:
-the text output shows them decoded by their FOM data type. `microrti-cli describe` prints the
-OpenAPI document of the server.
+an error is {\"error\": {\"code\", \"message\", \"hint\", \"command\"}}. Federations are named, every
+other object is addressed by its numeric handle. Attribute and parameter values are
+{\"raw\", \"decoded\", \"error\"}: the text output shows them decoded by their FOM data type.
+`microrti-cli describe` prints the OpenAPI document of the server.
 
 OUTPUT. Text by default: aligned tables for lists, `key: value` blocks for records. With --json (or
 MICRORTI_CLI_FORMAT=json) the standard output is the `data` of the API unchanged, on one line; a
@@ -56,10 +56,10 @@ Names and messages come from federates and servers. In text, the characters that
 out, as in \\u001b, so that none of them acts on the terminal. JSON itself writes out those below
 U+0020 only: with --json, the others go out as they came.
 
-ERRORS. On the standard error: `microrti-cli: <message>`, then `hint: <hint>` when there is one.
-With --json, the error object of the API, {\"error\": {...}}, on one line instead; failures found by
-the tool use the same shape with the codes usage, unreachable, invalid_response, io, unauthorized
-and fedpro_error.
+ERRORS. On the standard error: `microrti-cli: <message>`, then `hint: <hint>` and `command:
+<command>` when there are some. With --json, the error object of the API, {\"error\": {...}}, on one
+line instead; failures found by the tool use the same shape with the codes usage, unreachable,
+invalid_response, io, unauthorized and fedpro_error.
 
 EXIT STATUS.
   0  success

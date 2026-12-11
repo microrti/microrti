@@ -63,7 +63,7 @@ use tokio::sync::watch;
 use tracing::{info, warn};
 
 pub(crate) use events::{EventDraft, EventKind, EventLog, FederateRef};
-pub(crate) use hints::for_exception as exception_hint;
+pub(crate) use hints::{Hint, for_exception as exception_hint};
 pub(crate) use taps::Taps;
 
 use crate::service::{EngineService, StatusSnapshot};

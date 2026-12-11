@@ -27,7 +27,7 @@ pub(crate) fn document() -> Value {
                 field names of the schema, integers of 64 bits as strings of decimal digits, every field \
                 without presence written, a field with presence absent when it has no value. Every JSON \
                 response but /healthz, this document, the errors and the streams is an envelope {as_of, \
-                revision, data} (the …Response messages). Errors are {error: {code, message, hint}} \
+                revision, data} (the …Response messages). Errors are {error: {code, message, hint, command}} \
                 (ErrorBody).",
             "license": { "name": "Apache-2.0", "identifier": "Apache-2.0" },
             "x-server-version": env!("CARGO_PKG_VERSION"),

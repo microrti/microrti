@@ -201,6 +201,8 @@ pub(crate) struct EventDraft {
     pub(crate) federate: Option<FederateRef>,
     pub(crate) details: Map<String, Value>,
     pub(crate) hint: Option<String>,
+    /// The command of `microrti-cli` that helps.
+    pub(crate) command: Option<String>,
 }
 
 impl EventDraft {
@@ -214,6 +216,7 @@ impl EventDraft {
             federate: None,
             details: Map::new(),
             hint: None,
+            command: None,
         }
     }
 
@@ -258,6 +261,7 @@ impl EventRecord {
                 .map(|federate| v1::EventFederate { handle: federate.handle, name: federate.name.clone() }),
             details: Some(self.details.clone()),
             hint: draft.hint.clone(),
+            command: draft.command.clone(),
         }
     }
 }
@@ -713,7 +717,7 @@ mod tests {
         for field in ["time", "message", "federation", "details"] {
             assert!(json.get(field).is_some(), "{field} in {json}");
         }
-        for field in ["host", "session", "federate", "hint"] {
+        for field in ["host", "session", "federate", "hint", "command"] {
             assert!(json.get(field).is_none(), "no {field} in {json}");
         }
         assert!(json["details"]["federate_joined"].is_object(), "the details of the kind: {json}");

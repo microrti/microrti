@@ -745,6 +745,8 @@ message RaisedException {
   string exception = 3;
   string message = 4;
   optional string hint = 5;
+  // The command of `microrti-cli` that helps, with capitals in the place of its arguments.
+  optional string command = 6;
 }
 
 // `GET /v1/server/authorization`.

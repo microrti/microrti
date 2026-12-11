@@ -30,6 +30,8 @@ hyper.workspace = true
 hyper-util.workspace = true
 # The `log` records of rustls go to the log of the binary at `debug` (`src/main.rs`).
 log.workspace = true
+# The names of the exceptions of the standard, for the hints of the administration API.
+microrti-core.workspace = true
 # The values of the traces, the traffic and the last values, decoded with the FOM of their federation.
 microrti-encoding = { workspace = true, features = ["fom"] }
 microrti-engine.workspace = true
@@ -63,7 +65,6 @@ rustix.workspace = true
 crc32fast.workspace = true
 # The end-to-end tests run real federates, over the network and embedded.
 microrti-client = { workspace = true, features = ["embedded"] }
-microrti-core.workspace = true
 # The HTTP client of the tests of the administration API (already the HTTP client of microrti-fom).
 ureq.workspace = true
 

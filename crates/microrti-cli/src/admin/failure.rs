@@ -175,6 +175,11 @@ impl Failure {
         }
     }
 
+    /// The command of this tool that does what the hint says, when the API names one.
+    pub fn command(&self) -> Option<&str> {
+        self.api_error.as_ref()?.field("command").as_str()
+    }
+
     /// The error object printed with `--json`: the one of the API unchanged, or one in the same shape.
     pub fn to_json(&self) -> Node {
         let error = self.api_error.clone().unwrap_or_else(|| {

@@ -838,12 +838,16 @@ pub(crate) async fn exceptions(
     let (_, records, _, stamp) = federate_books(&state, &args).await?;
     let items = records
         .iter()
-        .map(|record| v1::RaisedException {
-            time: rfc3339(record.time),
-            service: record.service.clone(),
-            exception: record.exception.clone(),
-            message: record.message.clone(),
-            hint: super::exception_hint(&record.exception).map(str::to_owned),
+        .map(|record| {
+            let hint = super::exception_hint(&record.exception);
+            v1::RaisedException {
+                time: rfc3339(record.time),
+                service: record.service.clone(),
+                exception: record.exception.clone(),
+                message: record.message.clone(),
+                hint: hint.map(|hint| hint.text.to_owned()),
+                command: hint.and_then(|hint| hint.command).map(str::to_owned),
+            }
         })
         .collect::<Vec<_>>();
     all(stamp, &params, items)
