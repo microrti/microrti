@@ -73,3 +73,68 @@ fn answer(file: &'static File) -> Response {
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(file.media_type));
     response
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::super::routes::ROUTES;
+
+    const SCRIPT: &str = include_str!("../../ui/app.js");
+
+    /// The operations the page must not know: the probe of the health of the server, which it has no
+    /// use for.
+    const LEFT_OUT: [&str; 1] = ["health"];
+
+    /// `getEvent: ["GET", "/v1/events/{seq}"],`, as (id, method, path).
+    fn operation(line: &str) -> Option<(&str, &str, &str)> {
+        let (id, call) = line.split_once(": [\"")?;
+        let (method, path) = call.strip_suffix("\"],")?.split_once("\", \"")?;
+        Some((id, method, path))
+    }
+
+    /// The page offers the whole API, and calls nothing else: what `OPERATIONS` of its script has, an
+    /// operation per line, is what [`ROUTES`] has.
+    #[test]
+    #[ignore = "waits for the real page: the script here declares no operation yet"]
+    fn the_page_covers_every_operation_of_the_api() {
+        let table = |line: &&str| *line != "};";
+        let lines: Vec<&str> = SCRIPT.lines().map(str::trim_end).collect();
+        let start = lines.iter().position(|line| *line == "const OPERATIONS = {").expect("the table") + 1;
+        let declared: Vec<&str> = lines[start..].iter().copied().take_while(table).collect();
+        let page: BTreeSet<_> = declared
+            .iter()
+            .map(|line| line.trim_start())
+            .filter(|line| !line.is_empty() && !line.starts_with("//"))
+            .map(|line| operation(line).unwrap_or_else(|| panic!("not an operation: {line}")))
+            .collect();
+        let api: BTreeSet<_> = ROUTES
+            .iter()
+            .filter(|route| !LEFT_OUT.contains(&route.id))
+            .map(|route| (route.id, route.method.as_str(), route.path))
+            .collect();
+        let missing: Vec<_> = api.difference(&page).collect();
+        let unknown: Vec<_> = page.difference(&api).collect();
+        assert!(
+            missing.is_empty() && unknown.is_empty(),
+            "OPERATIONS of ui/app.js\nlacks {missing:#?}\nhas, unknown to the API, {unknown:#?}"
+        );
+        // No call goes around the table.
+        for (number, line) in lines.iter().enumerate() {
+            let within = (start..start + declared.len()).contains(&number);
+            let around = ["\"/v1/", "'/v1/", "`/v1/"].iter().any(|path| line.contains(path));
+            assert!(within || !around, "ui/app.js calls the API around OPERATIONS: {line}");
+        }
+    }
+
+    #[test]
+    fn a_line_of_the_table_is_an_operation() {
+        assert_eq!(
+            operation("getEvent: [\"GET\", \"/v1/events/{seq}\"],"),
+            Some(("getEvent", "GET", "/v1/events/{seq}"))
+        );
+        for line in ["getEvent: [\"GET\", \"/v1/events/{seq}\"]", "getEvent: GET /v1/events", "", "};"] {
+            assert_eq!(operation(line), None, "{line}");
+        }
+    }
+}
