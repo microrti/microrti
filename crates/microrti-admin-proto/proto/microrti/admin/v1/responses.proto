@@ -36,6 +36,14 @@ message PageTokenResponse {
   PageToken data = 3;
 }
 
+message PageTokenEndedResponse {
+  // RFC 3339: the moment of the snapshot.
+  string as_of = 1;
+  // Grows with every engine call, tick and session end.
+  uint64 revision = 2;
+  PageTokenEnded data = 3;
+}
+
 message OverviewResponse {
   // RFC 3339: the moment of the snapshot.
   string as_of = 1;

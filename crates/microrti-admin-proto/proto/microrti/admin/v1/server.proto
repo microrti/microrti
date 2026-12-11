@@ -134,6 +134,12 @@ message ServerCounts {
   uint32 federations = 4;
 }
 
+// `DELETE /v1/page/token`: the answer.
+message PageTokenEnded {
+  // False when the token of the request is none of the page: it is as good as before.
+  bool ended = 1;
+}
+
 // `GET /v1/overview`: the server and its federation executions, in one answer.
 message Overview {
   ServerCounts counts = 1;

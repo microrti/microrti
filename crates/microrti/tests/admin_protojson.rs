@@ -254,6 +254,8 @@ fn every_json_answer_is_the_canonical_protojson_of_its_message() {
     let body = serde_json::json!({ "ticket": ticket.data.unwrap().ticket }).to_string();
     let token: v1::PageTokenResponse = answer(&api, "POST", "/v1/page/token", Some(&body), 200);
     assert_eq!(token.data.unwrap().role(), v1::caller::Role::Admin);
+    let ended: v1::PageTokenEndedResponse = answer(&api, "DELETE", "/v1/page/token", None, 200);
+    assert!(!ended.data.unwrap().ended, "not a token of the page");
     let _: v1::SettingsResponse = get(&api, "/v1/server/settings");
     let _: v1::EnvironmentResponse = get(&api, "/v1/server/environment");
     let _: v1::AuthorizationResponse = get(&api, "/v1/server/authorization");

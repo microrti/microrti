@@ -238,6 +238,35 @@ fn a_ticket_presented_again_withdraws_the_access_it_gave() {
 }
 
 #[test]
+fn a_page_that_signs_out_ends_its_token() {
+    let (rti, api) = admin::start(|_| {});
+    let sign_out = |page: &Api| page.send("DELETE", "/v1/page/token", &[], None);
+    let first = ticket(&api);
+    let page = sign_in(&api, &first);
+    let other = sign_in(&api, &ticket(&api));
+    let stream = reading(&page, "/v1/events/stream?level=error");
+    let of_other = reading(&other, "/v1/events/stream?kind=session_opened&max_records=1");
+    assert_eq!(sign_out(&api.without_token()).error(), "unauthenticated");
+    assert_eq!(page.get("/v1/caller").status, 200);
+
+    assert_eq!(sign_out(&page).data(), json!({ "ended": true }));
+    for refused in [page.get("/v1/caller"), sign_out(&page), page.send("POST", "/v1/page/ticket", &[], None)]
+    {
+        assert_eq!((refused.status, refused.error()), (401, "unauthenticated".to_owned()));
+    }
+    stream.recv_timeout(WAIT).expect("the stream ends");
+    // Nobody else is signed out.
+    assert_eq!(other.get("/v1/caller").status, 200);
+    let federate = common::Federate::connect(&rti.address(microrti::TransportKind::Tcp));
+    assert_eq!(of_other.recv_timeout(WAIT).expect("its record").len(), 1);
+    federate.disconnect();
+    // A token of the settings is not one of the page.
+    assert_eq!(sign_out(&api).data(), json!({ "ended": false }));
+    assert_eq!(api.get("/v1/caller").status, 200);
+    rti.shutdown();
+}
+
+#[test]
 fn a_page_of_another_origin_neither_asks_for_a_ticket_nor_exchanges_one() {
     let (rti, api) = admin::start(|_| {});
     let ticket = ticket(&api);

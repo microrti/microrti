@@ -169,7 +169,7 @@ impl AdminState {
         let end = stream::End::with(self.shutdown.clone());
         let Some(page) = caller.page else { return end };
         let sign_in = Arc::clone(&self.access.sign_in);
-        end.or_when(async move { sign_in.withdrawn(page.family).await })
+        end.or_when(async move { sign_in.ended(page).await })
     }
 
     /// The numbers of the server, with the revision they belong to.

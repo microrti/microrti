@@ -54,6 +54,7 @@ pub(crate) enum Op {
     Overview,
     PageTicket,
     PageToken,
+    EndPageToken,
     Federations,
     Federation,
     Fom,
@@ -247,6 +248,7 @@ pub(crate) const ROUTES: &[Route] = &[
     route!(GET "/v1/overview", R, Op::Overview, "getOverview", "server", "The federation executions with the time, the load and what holds back each federate, in one answer.", &[], None, Answer::Data("Overview")),
     route!(POST "/v1/page/ticket", R, Op::PageTicket, "createPageTicket", "page", "A ticket to sign in to the administration page with the role of the caller: good once, for a minute.", &[], None, Answer::Data("PageTicket")),
     route!(POST "/v1/page/token", None, Op::PageToken, "createPageToken", "page", "Exchange a ticket for a token of the administration page.", &[], Some("PageTokenRequest"), Answer::Data("PageToken")),
+    route!(DELETE "/v1/page/token", R, Op::EndPageToken, "endPageToken", "page", "Sign out: end the token of the administration page that the request presents.", &[], None, Answer::Data("PageTokenEnded")),
     route!(GET "/v1/server", R, Op::Server, "getServer", "server", "The server: name, version, listeners, counts and totals.", &[], None, Answer::Data("Server")),
     route!(GET "/v1/server/settings", R, Op::Settings, "getSettings", "server", "Every effective setting with its source; secrets redacted.", &[], None, Answer::Data("Settings")),
     route!(GET "/v1/server/environment", R, Op::Environment, "getEnvironment", "server", "Host, process and build; never the environment variables.", &[], None, Answer::Data("Environment")),
@@ -340,6 +342,7 @@ fn method_router(route: &Route, filter: MethodFilter) -> MethodRouter<Arc<AdminS
         Op::Overview => on(filter, overview::overview),
         Op::PageTicket => on(filter, page_ticket),
         Op::PageToken => on(filter, page_token),
+        Op::EndPageToken => on(filter, end_page_token),
         Op::Federations => on(filter, engine::federations),
         Op::Federation => on(filter, engine::federation),
         Op::Fom => on(filter, engine::fom),
@@ -405,7 +408,7 @@ async fn guard(
     {
         return preflight(origin.clone());
     }
-    let mut response = if is_open(request.uri().path()) {
+    let mut response = if is_open(request.method(), request.uri().path()) {
         next.run(request).await
     } else {
         match state.access.authenticate(request.headers(), peer.ip(), Instant::now()) {
@@ -428,10 +431,14 @@ async fn guard(
     response
 }
 
-/// Whether a path needs no token: an operation of [`ROUTES`] without role, or a file of the page (which is
-/// not found, for anybody, when the settings do without the page).
-fn is_open(path: &str) -> bool {
-    page::is_part(path) || ROUTES.iter().any(|route| route.role.is_none() && route.path == path)
+/// Whether a request needs no token: it is for the path of an operation of [`ROUTES`] without role, and
+/// not for another operation there; or for a file of the page (which is not found, for anybody, when the
+/// settings do without the page).
+fn is_open(method: &Method, path: &str) -> bool {
+    let mut here = ROUTES.iter().filter(|route| route.path == path);
+    let operation = here.clone().find(|route| route.method == *method);
+    page::is_part(path)
+        || operation.map_or_else(|| here.any(|route| route.role.is_none()), |route| route.role.is_none())
 }
 
 /// An error the framework answered by itself, in plain text (a body above [`MAX_BODY`], a path that is
@@ -579,6 +586,18 @@ async fn page_token(
     let error = ApiError::unauthenticated(message).with_hint(hint).with_command("microrti-cli page");
     state.refusals.note(peer.ip(), Refusal::of(reason.unwrap_or(error.code), "POST", "/v1/page/token"));
     Err(error)
+}
+
+async fn end_page_token(
+    State(state): State<Arc<AdminState>>,
+    Extension(caller): Extension<Caller>,
+    RawQuery(query): RawQuery,
+) -> Result<Response, ApiError> {
+    Params::parse(query.as_deref())?.allow(&[])?;
+    if let Some(page) = caller.page {
+        state.access.sign_in.end(page);
+    }
+    Ok(envelope(state.stamp(), v1::PageTokenEnded { ended: caller.page.is_some() }))
 }
 
 async fn server(
