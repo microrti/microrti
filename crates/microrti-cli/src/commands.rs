@@ -315,6 +315,7 @@ const EVENTS: &[Column] = &[
     column("TIME", &["time"]),
     column("LEVEL", &["level"]),
     column("KIND", &["kind"]),
+    column("HOST", &["host"]),
     column("FEDERATION", &["federation"]),
     column("FEDERATE", &["federate"]),
     column("MESSAGE", &["message"]),
@@ -532,7 +533,8 @@ fn event_wanted(arguments: &EventsArgs, federate: Option<u64>, event: &Node) -> 
         || differs(arguments.session.as_deref(), "session"))
 }
 
-/// An event on one line: sequence number, time, level, kind, message and hint.
+/// An event on one line: sequence number, time, level, kind, message, then the host it comes from and the
+/// hint, when there are some.
 fn event_line(event: &Node) -> String {
     let mut line = format!(
         "{} {} {:<5} {} {}",
@@ -542,8 +544,10 @@ fn event_line(event: &Node) -> String {
         text::cell(event.field("kind")),
         text::cell(event.field("message")),
     );
-    if let Some(hint) = event.field("hint").as_str() {
-        line.push_str(&format!(" (hint: {hint})"));
+    for key in ["host", "hint"] {
+        if let Some(value) = event.field(key).as_str() {
+            line.push_str(&format!(" ({key}: {value})"));
+        }
     }
     line
 }

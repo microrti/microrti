@@ -140,6 +140,26 @@ fn server_sent_events_are_read_too() {
 }
 
 #[test]
+fn events_follow_shows_the_host_an_event_is_about() {
+    let server = ApiServer::start();
+    let options = Options::new(&server);
+    let refused = r#"{"seq":17,"kind":"access_refused","time":"T1","level":"warn","message":"refused","host":"192.0.2.7","hint":"see the tokens"}"#;
+    let action =
+        r#"{"seq":18,"kind":"admin_action","time":"T2","level":"info","message":"log filter","host":"::1"}"#;
+    let started = r#"{"seq":19,"kind":"server_started","time":"T3","level":"info","message":"started"}"#;
+    server.on("GET", "/v1/events/stream", ndjson(&[refused, action, started]));
+    let output = run(&options.args(&["events", "--follow"])).success();
+    assert_eq!(
+        output.lines(),
+        [
+            "17 T1 warn  access_refused refused (host: 192.0.2.7) (hint: see the tokens)",
+            "18 T2 info  admin_action log filter (host: ::1)",
+            "19 T3 info  server_started started",
+        ]
+    );
+}
+
+#[test]
 fn events_follow_passes_the_filters_and_applies_them() {
     let server = ApiServer::start();
     let options = Options::new(&server);
