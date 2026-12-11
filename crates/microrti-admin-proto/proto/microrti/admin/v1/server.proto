@@ -351,6 +351,9 @@ message Destroyed {
 // `POST /v1/federations/{f}/federates/{h}/resign`: the body.
 message ResignRequest {
   ResignAction resign_action = 1;
+  // The federate that is meant, by its name: when another one has this handle by now, nothing is done
+  // (`409 conflict`).
+  optional string federate_name = 2;
 }
 
 // `POST /v1/federations/{f}/federates/{h}/resign`: the answer.

@@ -171,3 +171,71 @@ fn a_federation_execution_is_destroyed_by_the_administrator() {
     lunch.waiter.disconnect();
     rti.shutdown();
 }
+
+/// What a page shows may be gone by the time somebody presses its button, and its name or its handle be the
+/// one of another: an action that says what it is for does nothing to that other one.
+#[test]
+fn an_action_is_for_what_its_caller_saw() {
+    let (rti, api) = admin::start(|_| {});
+    let lunch = Lunch::start(&rti);
+    let (waiter, cook) = (handle_of(&api, "Waiter"), handle_of(&api, "Cook"));
+    let created_at = || {
+        let federation = api.get("/v1/federations/Lunch").data();
+        federation["created_at"].as_str().unwrap().replace(':', "%3A")
+    };
+    let seen = created_at();
+    let resign = |handle: u64, name: &str| {
+        let body = serde_json::json!({ "resign_action": "delete_objects", "federate_name": name });
+        let path = format!("/v1/federations/Lunch/federates/{handle}/resign");
+        api.send("POST", &path, &[], Some(&body.to_string()))
+    };
+    let trace = |handle: u64, name: &str| {
+        let body = serde_json::json!({ "enabled": true, "federate_name": name });
+        let path = format!("/v1/federations/Lunch/federates/{handle}/trace");
+        api.send("PUT", &path, &[], Some(&body.to_string()))
+    };
+    let destroy = |created_at: &str| {
+        let query = format!("force=true&resign_action=delete_objects&created_at={created_at}");
+        api.send("DELETE", &format!("/v1/federations/Lunch?{query}"), &[], None)
+    };
+    let conflict = |reply: admin::Reply| {
+        assert_eq!((reply.status, reply.error()), (409, "conflict".to_owned()), "{}", reply.text);
+        assert!(reply.text.contains("nothing is done"), "{}", reply.text);
+    };
+    // Those that are not there are not found, whatever the name.
+    assert_eq!(resign(99, "Waiter").error(), "federate_not_found");
+    assert_eq!(trace(99, "Waiter").error(), "federate_not_found");
+    let nowhere = api.send("DELETE", &format!("/v1/federations/Nope?created_at={seen}"), &[], None);
+    assert_eq!(nowhere.error(), "federation_not_found");
+    assert_eq!(trace(waiter, "Waiter").data()["enabled"], true);
+
+    // The same federation execution again, its federates in another order.
+    assert_eq!(destroy(&seen).data()["destroyed"], true);
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let fom = microrti_client::FomModule::file(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../fom/RestaurantFOMmodule-2025.xml"
+    ));
+    lunch.waiter.rti.create_federation_execution("Lunch", &fom).unwrap();
+    lunch.cook.rti.join_federation_execution_with_name("Cook", "Cook", "Lunch").unwrap();
+    lunch.waiter.rti.join_federation_execution_with_name("Waiter", "Waiter", "Lunch").unwrap();
+    assert_eq!((handle_of(&api, "Cook"), handle_of(&api, "Waiter")), (waiter, cook));
+    let now = created_at();
+    assert_ne!(now, seen);
+
+    conflict(resign(waiter, "Waiter"));
+    conflict(trace(waiter, "Waiter"));
+    conflict(destroy(&seen));
+    let traced = api.get(&format!("/v1/federations/Lunch/federates/{waiter}/trace")).data();
+    assert_eq!(traced["enabled"], false);
+    assert_eq!(api.get("/v1/federations/Lunch/federates").data()["total"], 2, "nobody was resigned");
+    let rule = r#"{"config": {"federate_name": "Cook"}}"#;
+    assert_eq!(api.send("POST", "/v1/trace-rules", &[], Some(rule)).error(), "invalid_parameter");
+
+    assert_eq!(trace(waiter, "Cook").data()["enabled"], true);
+    assert_eq!(resign(waiter, "Cook").data()["resigned"], true);
+    assert_eq!(destroy(&now).data()["destroyed"], true);
+    lunch.cook.disconnect();
+    lunch.waiter.disconnect();
+    rti.shutdown();
+}

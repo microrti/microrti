@@ -175,6 +175,12 @@ pub(crate) async fn add(
             "a rule traces: leave it out, or give true",
         ));
     }
+    if config.federate_name.is_some() {
+        return Err(ApiError::invalid_parameter(
+            "config.federate_name",
+            "a rule has a federate_name of its own",
+        ));
+    }
     config.enabled = Some(true);
     let checked = trace::check(&state, config).await?;
     let rule = state.taps.rules.add(which, checked.config, checked.filter).ok_or_else(|| {

@@ -18,6 +18,7 @@ use axum::extract::{Extension, RawQuery, State};
 use axum::http::HeaderMap;
 use axum::response::Response;
 use microrti_admin_proto::v1;
+use microrti_engine::handles::FederateHandle;
 use microrti_engine::meta::ServiceGroup;
 use serde::Serialize;
 use serde_json::json;
@@ -25,6 +26,7 @@ use tokio::sync::broadcast;
 use tracing::warn;
 
 use super::access::Caller;
+use super::actions::another_federate;
 use super::api::{self, ApiError, Params, envelope};
 use super::engine::{Args, federate_not_found, federation_not_found, read};
 use super::events::FileSink;
@@ -517,8 +519,15 @@ pub(crate) async fn put_trace(
     if body.iter().all(u8::is_ascii_whitespace) {
         return Err(ApiError::bad_request("the body is empty: give a trace configuration"));
     }
-    let Checked { config, filter, directory } = check(&state, api::read_body(&body)?).await?;
+    let request: v1::TraceConfigRequest = api::read_body(&body)?;
+    let meant = request.federate_name.clone();
+    let Checked { config, filter, directory } = check(&state, request).await?;
     let (federation, handle, book) = connection_of(&state, &args).await?;
+    if let (Some(meant), Some((_, _, name))) = (&meant, &book.federate)
+        && meant != name
+    {
+        return Err(another_federate(handle, meant));
+    }
     let sink = if config.enabled && config.destination != Destination::Stream {
         let (traces, config, federation) = (Arc::clone(&state.traces), config.clone(), federation.clone());
         let opened =
@@ -529,19 +538,39 @@ pub(crate) async fn put_trace(
     } else {
         None
     };
-    state.taps.configs().insert(book.join, Configured { config: config.clone(), unopened: false });
-    let old = {
+    let replaced = {
         let mut files = state.traces.files.lock().unwrap_or_else(PoisonError::into_inner);
         match sink {
             Some(sink) => files.insert(book.join, sink),
             None => files.remove(&book.join),
         }
     };
-    if let Some(old) = old {
-        let _ = tokio::task::spawn_blocking(move || old.close()).await;
+    let (taps, conn, join) = (Arc::clone(&state.taps), book.conn, book.join);
+    let traced = Traced { join, federation: federation.clone(), federate: handle, filter };
+    let configured = Configured { config: config.clone(), unopened: false };
+    let (applied, _) = read(&state, move |_, books| {
+        // Under the engine lock: the federate does not leave meanwhile, nor does another one join on its
+        // connection.
+        let joined = books.of_conn(conn).is_some_and(|now| now.join == join);
+        if joined {
+            let traced = configured.config.enabled.then_some(traced);
+            taps.configs().insert(join, configured);
+            taps.set_trace(conn, traced);
+        }
+        joined
+    })
+    .await?;
+    let gone = (!applied)
+        .then(|| state.traces.files.lock().unwrap_or_else(PoisonError::into_inner).remove(&join))
+        .flatten();
+    let closed: Vec<_> = replaced.into_iter().chain(gone).collect();
+    if !closed.is_empty() {
+        let close = move || closed.into_iter().for_each(FileSink::close);
+        let _ = tokio::task::spawn_blocking(close).await;
     }
-    let traced = Traced { join: book.join, federation: federation.clone(), federate: handle, filter };
-    state.taps.set_trace(book.conn, config.enabled.then_some(traced));
+    if !applied {
+        return Err(federate_not_found(&federation, FederateHandle(handle)));
+    }
     let target = format!("{federation}/{handle}");
     let subject = ActionSubject::session(&book);
     state.record_action("set_trace", &target, caller, subject, Some(json!({ "enabled": config.enabled })));

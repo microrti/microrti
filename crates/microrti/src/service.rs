@@ -26,7 +26,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
-use microrti_engine::{ConnId, Rti, meta};
+use microrti_engine::{AdminError, ConnId, Rti, meta};
 use microrti_fedpro::{
     CallOutcome, CallbackSender, CloseReason, PendingResponse, RtiService, ServerHandle, SessionId,
 };
@@ -1238,6 +1238,21 @@ pub(crate) struct EngineService {
 /// A failure, for the throttling of `service_exception` events: the session, the service, the exception.
 type FailureKey = (PublicSession, &'static str, String);
 
+/// Why an action of the administrator is not done.
+#[derive(Debug)]
+pub(crate) enum ActionError {
+    /// What it is about has been replaced since the administrator saw it.
+    Another,
+    /// The engine refuses.
+    Refused(AdminError),
+}
+
+impl From<AdminError> for ActionError {
+    fn from(error: AdminError) -> ActionError {
+        ActionError::Refused(error)
+    }
+}
+
 /// One `service_exception` event per session, service and exception in this time; the others are counted.
 const EXCEPTION_EVENT_INTERVAL: Duration = Duration::from_secs(10);
 
@@ -1320,54 +1335,66 @@ impl EngineService {
     }
 
     /// Resign Federation Execution (4.12) on behalf of a federate, for the administrator; the callbacks
-    /// it produces leave as after a call, and the event says `by_admin`.
+    /// it produces leave as after a call, and the event says `by_admin`. Nothing is done when the federate
+    /// with this handle is not the one that is `meant`, by its name.
     pub(crate) fn admin_resign(
         &self,
         federation: &str,
         federate: u32,
+        meant: Option<&str>,
         action: microrti_engine::admin::ResignAction,
-    ) -> Result<(), microrti_engine::AdminError> {
+    ) -> Result<(), ActionError> {
         let name = microrti_engine::admin::resign_action_name(action);
-        self.administer(federation, Some(federate), name, |rti| {
+        let is_meant = |books: &Books<'_>| {
+            let Some(meant) = meant else { return true };
+            // Without any such federate, the engine says so.
+            let joined = books.of_federate(federation, federate).and_then(|book| book.federate);
+            joined.is_none_or(|(_, _, name)| name == meant)
+        };
+        self.administer(federation, Some(federate), name, is_meant, |rti| {
             rti.admin_resign(federation, microrti_engine::handles::FederateHandle(federate), action)
-        })
+        })?;
+        Ok(())
     }
 
     /// Destroy Federation Execution (4.6) for the administrator, with `force` resigning every joined
-    /// federate first; the handles of the federates resigned.
+    /// federate first; the handles of the federates resigned. Nothing is done when the federation execution
+    /// of this name is not the one that is `meant`, by when it was created.
     pub(crate) fn admin_destroy(
         &self,
         federation: &str,
+        meant: impl Fn(SystemTime) -> bool,
         force: Option<microrti_engine::admin::ResignAction>,
-    ) -> Result<Vec<u32>, microrti_engine::AdminError> {
+    ) -> Result<Vec<u32>, ActionError> {
         let name = force.map_or("no_action", microrti_engine::admin::resign_action_name);
-        let resigned = self.administer(federation, None, name, |rti| rti.admin_destroy(federation, force))?;
-        {
-            let mut registry = self.lock_registry();
-            registry.federations.remove(federation);
-            registry.federation_books.remove(federation);
-        }
-        if let Some(taps) = &self.taps {
-            taps.federation_gone(federation);
-        }
+        let is_meant =
+            |books: &Books<'_>| books.federation(federation).is_none_or(|book| meant(book.created_at));
+        let resigned =
+            self.administer(federation, None, name, is_meant, |rti| rti.admin_destroy(federation, force))?;
         info!(%federation, "federation execution destroyed by the administrator");
         Ok(resigned.into_iter().map(|handle| handle.0).collect())
     }
 
     /// Runs an action of the administrator on the engine, the federates it may resign marked (those of
-    /// `federation`, or the one with handle `federate`), then delivers and books what it produced.
+    /// `federation`, or the one with handle `federate`), then delivers and books what it produced. Between
+    /// `is_meant`, which says whether what the administrator saw is still there, and the action, nothing
+    /// else happens.
     fn administer<T>(
         &self,
         federation: &str,
         federate: Option<u32>,
         action: &'static str,
-        run: impl FnOnce(&mut Rti) -> T,
-    ) -> T {
+        is_meant: impl FnOnce(&Books<'_>) -> bool,
+        run: impl FnOnce(&mut Rti) -> Result<T, AdminError>,
+    ) -> Result<T, ActionError> {
         let mut events = Vec::new();
         let outcome = {
             let mut rti = self.lock_rti();
             let marked: Vec<ConnId> = {
                 let mut registry = self.lock_registry();
+                if !is_meant(&Books { registry: &registry }) {
+                    return Err(ActionError::Another);
+                }
                 let conns: Vec<ConnId> = registry
                     .sessions
                     .values()
@@ -1392,10 +1419,18 @@ impl EngineService {
             for conn in marked {
                 registry.admin_resigns.remove(&conn);
             }
+            // Before anybody creates another one of this name.
+            if outcome.is_ok() && rti.federation_fdd(federation).is_none() {
+                registry.federations.remove(federation);
+                registry.federation_books.remove(federation);
+                if let Some(taps) = &self.taps {
+                    taps.federation_gone(federation);
+                }
+            }
             outcome
         };
         self.finish(events);
-        outcome
+        Ok(outcome?)
     }
 
     /// The id the server shows for a session.

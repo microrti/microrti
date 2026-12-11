@@ -19,6 +19,7 @@ use super::api::{self, ApiError, Params, envelope};
 use super::engine::{Args, read};
 use super::events::{EventDraft, EventKind};
 use super::{ActionSubject, AdminState};
+use crate::service::ActionError;
 
 const RESIGN_ACTIONS: &str = "unconditionally_divest_attributes, delete_objects, cancel_pending_ownership_acquisitions, \
                               delete_objects_then_divest, cancel_then_delete_then_divest, no_action";
@@ -32,7 +33,22 @@ fn resign_action(name: &str) -> Result<ResignAction, ApiError> {
     })
 }
 
-/// The error of an action, by the code the engine gives it.
+/// The error of an action, by the code the engine gives it; `another` when what it is about is not what
+/// the caller meant.
+fn action_error(error: &ActionError, another: impl FnOnce() -> ApiError) -> ApiError {
+    match error {
+        ActionError::Another => another(),
+        ActionError::Refused(error) => admin_error(error),
+    }
+}
+
+/// Another federate has the handle of the one that is meant.
+pub(crate) fn another_federate(federate: u32, meant: &str) -> ApiError {
+    let message = format!("federate {federate} is not `{}` any more: nothing is done", api::printable(meant));
+    ApiError::new(StatusCode::CONFLICT, "conflict", message)
+        .with_hint("the federate that is meant has left, and another one has its handle: look again")
+}
+
 fn admin_error(error: &AdminError) -> ApiError {
     let message = error.to_string();
     let code = error.code();
@@ -91,11 +107,14 @@ pub(crate) async fn resign(
     let subject =
         book.as_ref().map_or_else(|| ActionSubject::federation(&federation), ActionSubject::session);
     let service = Arc::clone(&state.service);
-    let target = federation.clone();
-    tokio::task::spawn_blocking(move || service.admin_resign(&target, federate, action))
+    let (target, meant) = (federation.clone(), request.federate_name.clone());
+    tokio::task::spawn_blocking(move || service.admin_resign(&target, federate, meant.as_deref(), action))
         .await
         .map_err(|_| ApiError::internal("the federate could not be resigned"))?
-        .map_err(|error| admin_error(&error))?;
+        .map_err(|error| {
+            let meant = request.federate_name.unwrap_or_default();
+            action_error(&error, || another_federate(federate, &meant))
+        })?;
     let extra = json!({ "resign_action": name });
     state.record_action("resign", &format!("{federation}/{federate}"), caller, subject, Some(extra));
     Ok(envelope(state.stamp(), v1::Resigned { resigned: true }))
@@ -108,7 +127,7 @@ pub(crate) async fn destroy(
     RawQuery(query): RawQuery,
 ) -> Result<Response, ApiError> {
     let params = Params::parse(query.as_deref())?;
-    params.allow(&["force", "resign_action"])?;
+    params.allow(&["force", "resign_action", "created_at"])?;
     let force = match params.get("force")? {
         None | Some("false") => false,
         Some("true") => true,
@@ -133,10 +152,22 @@ pub(crate) async fn destroy(
     let federation = args.federation();
     let service = Arc::clone(&state.service);
     let target = federation.clone();
-    let resigned = tokio::task::spawn_blocking(move || service.admin_destroy(&target, action))
+    // As `GET /v1/federations/{federation}` gives it.
+    let meant = params.get("created_at")?.map(str::to_owned);
+    let is_meant = move |created_at| meant.as_ref().is_none_or(|meant| *meant == api::rfc3339(created_at));
+    let resigned = tokio::task::spawn_blocking(move || service.admin_destroy(&target, is_meant, action))
         .await
         .map_err(|_| ApiError::internal("the federation execution could not be destroyed"))?
-        .map_err(|error| admin_error(&error))?;
+        .map_err(|error| {
+            action_error(&error, || {
+                let message = format!(
+                    "`{}` is not the federation execution that is meant: nothing is done",
+                    api::printable(&federation)
+                );
+                ApiError::new(StatusCode::CONFLICT, "conflict", message)
+                    .with_hint("it was destroyed, and created again: look again")
+            })
+        })?;
     let mut destroyed = EventDraft::new(
         EventKind::FederationDestroyed,
         format!("federation execution {federation} destroyed by the administrator"),

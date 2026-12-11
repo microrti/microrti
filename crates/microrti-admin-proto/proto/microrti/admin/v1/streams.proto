@@ -47,6 +47,9 @@ message TraceConfigRequest {
   optional bool callbacks = 3;
   optional TraceDestination destination = 4;
   TraceFileRequest file = 5;
+  // `PUT …/federates/{h}/trace` only: the federate that is meant, by its name. When another one has this
+  // handle by now, nothing is done (`409 conflict`).
+  optional string federate_name = 6;
 }
 
 message TraceFileRequest {
