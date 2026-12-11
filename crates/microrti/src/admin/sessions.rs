@@ -355,6 +355,10 @@ fn draft(service: &EngineService, event: &SessionEvent) -> Option<EventDraft> {
         _ => return None,
     };
     draft.details.insert("transport".to_owned(), Value::from(event.transport.scheme()));
+    if let Some((federation, federate)) = event.session.and_then(|session| service.federate_on(session)) {
+        draft.federation = Some(federation);
+        draft.federate = Some(federate);
+    }
     draft.session = session;
     draft.host = event.peer.map(|peer| peer.ip().to_string());
     Some(draft)

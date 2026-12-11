@@ -10,7 +10,7 @@ use std::net::{SocketAddr, TcpStream};
 use common::admin::{self, Lunch, raw_session, wait_for_event};
 use common::{TcpProxy, TempFile};
 use microrti::TransportKind;
-use microrti_client::{Callback, ResignAction};
+use microrti_client::{Callback, FomModule, ResignAction};
 
 #[test]
 fn the_protocol_session_identifier_is_never_shown() {
@@ -113,7 +113,8 @@ fn sessions_are_listed_shown_and_closed() {
         .wait_for("the connection lost", |callback| matches!(callback, Callback::ConnectionLost { .. }));
     let lost = admin::wait_for_event(&api, &format!("kind=federate_lost&session={id}"), |_| true);
     assert_eq!(lost["federate"]["name"], "Waiter");
-    admin::wait_for_event(&api, &format!("kind=session_lost&session={id}"), |_| true);
+    let gone = admin::wait_for_event(&api, &format!("kind=session_lost&session={id}"), |_| true);
+    assert_eq!((&gone["federation"], &gone["federate"]), (&lost["federation"], &lost["federate"]));
     let action = admin::wait_for_event(&api, &format!("kind=admin_action&session={id}"), |event| {
         event["details"]["admin_action"]["action"] == "close_session"
     });
@@ -206,8 +207,28 @@ fn the_events_of_the_session_layer_reach_the_event_log() {
     assert!(inactive["details"]["session_inactive"]["silent_seconds"].is_number());
     let cause = inactive["details"]["session_inactive"]["cause"].as_str().unwrap();
     assert!(cause.contains("connection closed"), "{inactive}");
-    admin::wait_for_event(&api, &format!("kind=session_resumed&session={id}"), |_| true);
+    let resumed = admin::wait_for_event(&api, &format!("kind=session_resumed&session={id}"), |_| true);
+    for event in [&inactive, &resumed] {
+        assert_eq!((event.get("federation"), event.get("federate")), (None, None), "no federate is joined");
+    }
     session.terminate().unwrap();
+
+    // The session of a joined federate: the events name it.
+    let fom = FomModule::file(concat!(env!("CARGO_MANIFEST_DIR"), "/../../fom/RestaurantFOMmodule-2025.xml"));
+    let waiter = common::Federate::connect(&proxy.address());
+    waiter.rti.create_federation_execution("Lunch", &fom).unwrap();
+    waiter.rti.join_federation_execution_with_name("Waiter", "Waiter", "Lunch").unwrap();
+    let joined = admin::wait_for_event(&api, "kind=federate_joined", |_| true);
+    let id = joined["session"].as_str().unwrap().to_owned();
+    proxy.kill_connections();
+    for kind in ["session_inactive", "session_resumed"] {
+        let event = admin::wait_for_event(&api, &format!("kind={kind}&session={id}"), |_| true);
+        assert_eq!(event["federation"], "Lunch", "{event}");
+        assert_eq!(event["federate"], joined["federate"], "{event}");
+    }
+    waiter.rti.resign_federation_execution(ResignAction::NoAction).unwrap();
+    waiter.rti.destroy_federation_execution("Lunch").unwrap();
+    waiter.disconnect();
     rti.shutdown();
 }
 

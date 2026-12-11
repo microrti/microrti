@@ -135,6 +135,7 @@ Kinds of events, with their level:
   federation_created, federation_destroyed              info
   federate_joined, federate_resigned                    info
   federate_lost                                         warn
+  sync_point_registered, sync_point_synchronized        info
   fom_url_read                                          info
   fom_url_failed                                        warn
   save_requested, save_completed                        info

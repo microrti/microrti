@@ -9,10 +9,10 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use common::admin::{self, Api, read_records, wait_for_event};
+use common::admin::{self, Api, Lunch, read_records, wait_for_event};
 use common::{Federate, TempFile, WAIT};
 use microrti::{LogControl, TransportKind};
-use microrti_client::{ExceptionKind, FomModule, ResignAction};
+use microrti_client::{Callback, ExceptionKind, FomModule, LogicalTime, ResignAction};
 use serde_json::Value;
 
 fn restaurant() -> FomModule {
@@ -168,6 +168,71 @@ impl LogControl for AnyFilter {
         *self.0.lock().unwrap() = filter.to_owned();
         Ok(())
     }
+}
+
+/// The registration of a synchronization point (4.14) and the moment every federate has reached it (4.18)
+/// are one event each, whatever the number of federates that are told.
+#[test]
+fn synchronization_points_are_in_the_event_log() {
+    let (rti, api) = admin::start(|_| {});
+    let lunch = Lunch::start(&rti);
+    let events = |kind: &str| -> Vec<Value> {
+        let page = api.get(&format!("/v1/events?kind={kind}")).data();
+        page["items"].as_array().unwrap().iter().rev().cloned().collect()
+    };
+    let nth = |kind: &str, count: usize| -> Value {
+        wait_for_event(&api, &format!("kind={kind}"), |_| events(kind).len() >= count);
+        let found = events(kind);
+        assert_eq!(found.len(), count, "{found:?}");
+        found[count - 1].clone()
+    };
+    let achieve = |label: &str, cook: bool| {
+        lunch.waiter.rti.synchronization_point_achieved(label, true).unwrap();
+        lunch.cook.rti.synchronization_point_achieved(label, cook).unwrap();
+    };
+    let registered = nth("sync_point_registered", 1);
+    assert_eq!(registered["details"], serde_json::json!({ "sync_point_registered": { "label": "Ready" } }));
+    assert_eq!(
+        (&registered["federation"], &registered["federate"]["name"]),
+        (&"Lunch".into(), &"Waiter".into())
+    );
+    assert_eq!(events("sync_point_synchronized").len(), 0);
+    achieve("Ready", false);
+    let synchronized = nth("sync_point_synchronized", 1);
+    let cook = api.get("/v1/federations/Lunch/federates").data()["items"][1].clone();
+    assert_eq!(cook["name"], "Cook");
+    assert_eq!(
+        synchronized["details"]["sync_point_synchronized"],
+        serde_json::json!({ "label": "Ready", "unsuccessful": [cook["handle"]] })
+    );
+    assert_eq!((synchronized["federation"].as_str(), synchronized.get("federate")), (Some("Lunch"), None));
+
+    // A save takes the points that are pending, and a restore brings them back.
+    lunch.waiter.rti.register_federation_synchronization_point("Again", b"").unwrap();
+    nth("sync_point_registered", 2);
+    lunch.cook.rti.time_advance_request(LogicalTime::Integer64(100)).unwrap();
+    lunch.waiter.rti.request_federation_save("S").unwrap();
+    for federate in [&lunch.waiter, &lunch.cook] {
+        federate.wait_for("the instruction", |c| matches!(c, Callback::InitiateFederateSave { .. }));
+        federate.rti.federate_save_begun().unwrap();
+        federate.rti.federate_save_complete().unwrap();
+    }
+    lunch.waiter.wait_for("the save", |c| matches!(c, Callback::FederationSaved));
+    achieve("Again", true);
+    assert_eq!(
+        nth("sync_point_synchronized", 2)["details"]["sync_point_synchronized"],
+        serde_json::json!({ "label": "Again", "unsuccessful": [] })
+    );
+    lunch.waiter.rti.request_federation_restore("S").unwrap();
+    for federate in [&lunch.waiter, &lunch.cook] {
+        federate.wait_for("the instruction", |c| matches!(c, Callback::InitiateFederateRestore { .. }));
+        federate.rti.federate_restore_complete().unwrap();
+    }
+    lunch.waiter.wait_for("the restore", |c| matches!(c, Callback::FederationRestored));
+    achieve("Again", true);
+    nth("sync_point_synchronized", 3);
+    assert_eq!(events("sync_point_registered").len(), 2);
+    rti.shutdown();
 }
 
 #[test]

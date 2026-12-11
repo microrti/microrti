@@ -81,11 +81,13 @@ pub(crate) enum EventKind {
     LogFilterChanged,
     AdminAction,
     AccessRefused,
+    SyncPointRegistered,
+    SyncPointSynchronized,
 }
 
 impl EventKind {
     /// Every kind, for the filters and the documentation.
-    pub(crate) const ALL: [EventKind; 29] = [
+    pub(crate) const ALL: [EventKind; 31] = [
         EventKind::ServerStarted,
         EventKind::ServerStopping,
         EventKind::SessionOpened,
@@ -115,6 +117,8 @@ impl EventKind {
         EventKind::LogFilterChanged,
         EventKind::AdminAction,
         EventKind::AccessRefused,
+        EventKind::SyncPointRegistered,
+        EventKind::SyncPointSynchronized,
     ];
 
     pub(crate) const fn as_str(self) -> &'static str {
@@ -148,6 +152,8 @@ impl EventKind {
             EventKind::LogFilterChanged => "log_filter_changed",
             EventKind::AdminAction => "admin_action",
             EventKind::AccessRefused => "access_refused",
+            EventKind::SyncPointRegistered => "sync_point_registered",
+            EventKind::SyncPointSynchronized => "sync_point_synchronized",
         }
     }
 
@@ -307,6 +313,8 @@ pub(crate) fn typed_details(kind: EventKind, details: &Map<String, Value>) -> v1
         EventKind::LogFilterChanged => D::LogFilterChanged(read(kind, details)),
         EventKind::AdminAction => D::AdminAction(read(kind, details)),
         EventKind::AccessRefused => D::AccessRefused(read(kind, details)),
+        EventKind::SyncPointRegistered => D::SyncPointRegistered(read(kind, details)),
+        EventKind::SyncPointSynchronized => D::SyncPointSynchronized(read(kind, details)),
     };
     v1::EventDetails { details: Some(details) }
 }

@@ -50,6 +50,8 @@ message Event {
     origin_refused = 28;
     // A request the administration API refused for want of a right.
     access_refused = 29;
+    sync_point_registered = 30;
+    sync_point_synchronized = 31;
   }
   // From 1, without gaps, for the life of the server.
   uint64 seq = 1;
@@ -105,6 +107,8 @@ message EventDetails {
     AdminAction admin_action = 27;
     OriginRefused origin_refused = 28;
     AccessRefused access_refused = 29;
+    SyncPointRegistered sync_point_registered = 30;
+    SyncPointSynchronized sync_point_synchronized = 31;
   }
 }
 
@@ -229,6 +233,18 @@ message FomUrlFailed {
 message SaveOrRestore {
   string label = 1;
   optional string reason = 2;
+}
+
+// A federate registered a synchronization point (4.14).
+message SyncPointRegistered {
+  string label = 1;
+}
+
+// Every federate a synchronization point is for has reached it (4.18).
+message SyncPointSynchronized {
+  string label = 1;
+  // The federates that reached it without success.
+  repeated uint32 unsuccessful = 2;
 }
 
 message ServiceException {

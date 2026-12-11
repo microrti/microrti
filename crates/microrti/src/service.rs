@@ -268,6 +268,8 @@ enum Event {
     SessionClosed {
         reason: String,
         lost: bool,
+        /// The federate that was joined on it.
+        member: Option<Membership>,
     },
     /// Connect refused by the authorization service (4.1.7).
     ConnectRefused {
@@ -301,6 +303,16 @@ enum Event {
     RestoreRequested {
         member: Membership,
         label: String,
+    },
+    SyncPointRegistered {
+        member: Membership,
+        label: String,
+    },
+    /// Every federate has reached a synchronization point.
+    Synchronized {
+        federation: String,
+        label: String,
+        unsuccessful: Vec<u32>,
     },
     /// How a federation save or a federation restore ended, for the federation execution as a whole.
     Ended {
@@ -378,6 +390,8 @@ impl Event {
             | Event::FomUrlRead { .. }
             | Event::FomUrlFailed { .. }
             | Event::SaveRequested { .. }
+            | Event::SyncPointRegistered { .. }
+            | Event::Synchronized { .. }
             | Event::RestoreRequested { .. } => {}
         }
     }
@@ -391,13 +405,18 @@ impl Event {
                     .detail("transport", *transport)
                     .detail("peer", origin.peer.map(|peer| peer.to_string()))
             }
-            Event::SessionClosed { reason, lost: false } => {
-                EventDraft::new(EventKind::SessionClosed, format!("session {session} closed: {reason}"))
-                    .detail("reason", reason.clone())
-            }
-            Event::SessionClosed { reason, lost: true } => {
-                EventDraft::new(EventKind::SessionLost, format!("session {session} lost: {reason}"))
-                    .detail("cause", reason.clone())
+            Event::SessionClosed { reason, lost, member } => {
+                let mut draft = if *lost {
+                    EventDraft::new(EventKind::SessionLost, format!("session {session} lost: {reason}"))
+                        .detail("cause", reason.clone())
+                } else {
+                    EventDraft::new(EventKind::SessionClosed, format!("session {session} closed: {reason}"))
+                        .detail("reason", reason.clone())
+                };
+                if let Some(member) = member {
+                    draft = draft.member(member);
+                }
+                draft
             }
             Event::ConnectRefused { exception, details } => EventDraft::new(
                 EventKind::ConnectRefused,
@@ -512,6 +531,26 @@ impl Event {
             )
             .detail("label", label.clone())
             .member(member),
+            Event::SyncPointRegistered { member, label } => EventDraft::new(
+                EventKind::SyncPointRegistered,
+                format!(
+                    "federate {} registered the synchronization point {label} of {}",
+                    member.federate, member.federation
+                ),
+            )
+            .detail("label", label.clone())
+            .member(member),
+            Event::Synchronized { federation, label, unsuccessful } => {
+                let mut draft = EventDraft::new(
+                    EventKind::SyncPointSynchronized,
+                    format!("federation execution {federation} synchronized at {label}"),
+                )
+                .detail("label", label.clone())
+                .detail("unsuccessful", unsuccessful.clone());
+                // As for the end of a save: it is about no federate in particular.
+                draft.federation = Some(federation.clone());
+                return Some(draft);
+            }
             Event::Ended { federation, operation, label, failure } => {
                 let (kind, outcome) = match (operation, failure) {
                     (Operation::Save, None) => (EventKind::SaveCompleted, "completed".to_owned()),
@@ -671,6 +710,8 @@ pub(crate) struct FederationBook {
     pub(crate) saving: Option<UnderWay>,
     /// The federation restore under way.
     pub(crate) restoring: Option<UnderWay>,
+    /// The labels of the synchronization points that are registered and not synchronized yet.
+    sync_points: BTreeSet<String>,
 }
 
 /// A federation save or restore under way.
@@ -875,6 +916,7 @@ impl Registry {
                     lost: VecDeque::new(),
                     saving: None,
                     restoring: None,
+                    sync_points: BTreeSet::new(),
                 };
                 self.federation_books.insert(creation.federation.clone(), book);
                 note(Event::FederationCreated(creation));
@@ -1023,6 +1065,35 @@ impl Registry {
                     }
                     if std::mem::take(&mut entry.connected) {
                         events.push((origin, Event::ConnectionLost));
+                    }
+                }
+                Some(Callback::SynchronizationPointRegistrationSucceeded(registered)) => {
+                    let label = registered.synchronization_point_label.clone();
+                    if let Some(member) = entry.membership.clone()
+                        && let Some(book) = self.federation_books.get_mut(&member.federation)
+                    {
+                        book.sync_points.insert(label.clone());
+                        events.push((origin, Event::SyncPointRegistered { member, label }));
+                    }
+                }
+                Some(Callback::FederationSynchronized(synchronized)) => {
+                    // Every member is told (4.18): the first one told is the one that counts.
+                    let label = &synchronized.synchronization_point_label;
+                    if let Some(member) = &entry.membership
+                        && let Some(book) = self.federation_books.get_mut(&member.federation)
+                        && book.sync_points.remove(label)
+                    {
+                        let failed = synchronized.failed_to_sync_set.as_ref();
+                        let event = Event::Synchronized {
+                            federation: member.federation.clone(),
+                            label: label.clone(),
+                            unsuccessful: failed
+                                .into_iter()
+                                .flat_map(|set| &set.federate_handle)
+                                .filter_map(|handle| federate_handle(Some(handle)))
+                                .collect(),
+                        };
+                        events.push((origin, event));
                     }
                 }
                 other => {
@@ -1291,6 +1362,14 @@ impl EngineService {
         self.ids.public(session)
     }
 
+    /// The federate joined on a session, with its federation execution.
+    pub(crate) fn federate_on(&self, session: SessionId) -> Option<(String, FederateRef)> {
+        let registry = self.lock_registry();
+        let member = registry.sessions.get(&session)?.membership.as_ref()?;
+        let federate = FederateRef { handle: member.handle, name: member.federate.clone() };
+        Some((member.federation.clone(), federate))
+    }
+
     /// The status and the revision it belongs to, read together.
     pub(crate) fn stamped_snapshot(&self) -> (StatusSnapshot, u64) {
         let registry = self.lock_registry();
@@ -1338,11 +1417,15 @@ impl EngineService {
             }
         }
         registry.note_abandoned(rti, events);
-        if let Some(taps) = &self.taps {
-            for (_, event) in events.iter() {
-                // The federation execution is back where it was at the save (4.1.2).
-                if let Event::RestoreRequested { member, .. } = event {
+        for (_, event) in events.iter() {
+            // The federation execution is back where it was at the save (4.1.2).
+            if let Event::RestoreRequested { member, .. } = event {
+                if let Some(taps) = &self.taps {
                     taps.forget_values(&member.federation);
+                }
+                if let Some(book) = registry.federation_books.get_mut(&member.federation) {
+                    let points = rti.inspect_sync_points(&member.federation).unwrap_or_default();
+                    book.sync_points = points.into_iter().map(|point| point.label).collect();
                 }
             }
         }
@@ -1849,14 +1932,15 @@ impl RtiService for EngineService {
                 rti.connection_lost(entry.conn, &cause.to_string());
             }
             rti.close_connection(entry.conn);
-            if let Some(member) = entry.membership {
+            let member = entry.membership;
+            if let Some(member) = member.clone() {
                 registry.record_lost(&member, origin.peer, Some(reason.to_string()));
                 events.push((origin, Event::FederateLost { member, cause: Some(reason.to_string()) }));
             }
             // What the departure produced for the other federates.
             self.collect(&mut rti, &mut registry, &mut events);
             let lost = !matches!(reason, CloseReason::Terminated);
-            events.push((origin, Event::SessionClosed { reason: reason.to_string(), lost }));
+            events.push((origin, Event::SessionClosed { reason: reason.to_string(), lost, member }));
         }
         match &reason {
             CloseReason::Terminated => info!(session = %public, "session closed by the federate"),
