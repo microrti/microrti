@@ -5,6 +5,10 @@
 //! screen is worth nothing: it is good once, for a minute. The token of the caller, which is good for as
 //! long as the server runs or more, never leaves `microrti-cli`.
 //!
+//! While the browser starts, the other users of the host can read the ticket on its command line, and be
+//! the first to present it. So a ticket presented again, as an authorization code of OAuth (RFC 6749,
+//! 4.1.2), withdraws the token it gave, whoever has it, and everything that came of that token.
+//!
 //! Neither is kept as text, only its HMAC-SHA-256 under a key drawn at start: looking a presented one up
 //! by its HMAC tells nothing of those that are kept, whatever the time it takes.
 
@@ -12,6 +16,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use ring::hmac;
+use tokio::sync::watch;
 
 use super::access::Role;
 use crate::settings::AdminToken;
@@ -27,91 +32,228 @@ pub(crate) const TOKEN_LIFE: Duration = Duration::from_secs(12 * 60 * 60);
 const TICKETS: usize = 8;
 const TOKENS: usize = 32;
 
-/// A ticket or a page token that was given.
-struct Given {
+/// The page tokens that come of one ticket: the one it gave, those of the tickets that were asked for with
+/// that one, and so on. They are withdrawn together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Family(u64);
+
+/// What a page token gives besides its role.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SignedIn {
+    /// When it ends.
+    pub(crate) until: Instant,
+    pub(crate) family: Family,
+}
+
+/// A ticket that waits to be exchanged.
+struct Ticket {
     tag: hmac::Tag,
     role: Role,
     until: Instant,
-    /// For a ticket: the end of the token it was asked with, when that is a page token. What comes of the
-    /// ticket ends then too, so that a page token cannot be made to last.
-    token_until: Option<Instant>,
+    /// The page token it was asked for with, if it was one. What comes of the ticket ends with that token,
+    /// so that a page token cannot be made to last.
+    of: Option<SignedIn>,
+}
+
+/// A page token.
+struct Token {
+    tag: hmac::Tag,
+    role: Role,
+    until: Instant,
+    family: Family,
+    /// The ticket it was given for, and the one that the family comes from: whichever is presented again,
+    /// the family is withdrawn. The second one is here for every member to know it: whoever took it cannot
+    /// have it forgotten by asking for more tokens than are kept.
+    tickets: [hmac::Tag; 2],
+    /// The end of the time its ticket was good for.
+    ticket_until: Instant,
+    /// Not good any more: its ticket was presented again.
+    withdrawn: bool,
+}
+
+impl Token {
+    fn is_good(&self, now: Instant) -> bool {
+        !self.withdrawn && now < self.until
+    }
+}
+
+/// What has a role and a time.
+trait Kept {
+    fn role(&self) -> Role;
+    /// Whether the server still has a use for it.
+    fn serves(&self, now: Instant) -> bool;
+}
+
+impl Kept for Ticket {
+    fn role(&self) -> Role {
+        self.role
+    }
+
+    fn serves(&self, now: Instant) -> bool {
+        now < self.until
+    }
+}
+
+impl Kept for Token {
+    fn role(&self) -> Role {
+        self.role
+    }
+
+    /// As long as it is good, and for the time of its ticket, to tell that the ticket has been used.
+    fn serves(&self, now: Instant) -> bool {
+        self.is_good(now) || now < self.ticket_until
+    }
 }
 
 #[derive(Default)]
-struct Kept {
-    tickets: Vec<Given>,
-    tokens: Vec<Given>,
+struct Book {
+    tickets: Vec<Ticket>,
+    tokens: Vec<Token>,
+    /// The number of the last family.
+    last_family: u64,
+}
+
+impl Book {
+    /// A member of `family` that is good; `None` when the family was withdrawn, or has none any more.
+    fn good_member(&self, family: Family, now: Instant) -> Option<&Token> {
+        self.tokens.iter().find(|token| token.family == family && token.is_good(now))
+    }
+
+    /// Takes back every token of `family`, and the tickets that would give others.
+    fn withdraw(&mut self, family: Family) {
+        self.tickets.retain(|ticket| ticket.of.is_none_or(|of| of.family != family));
+        for token in self.tokens.iter_mut().filter(|token| token.family == family) {
+            token.withdrawn = true;
+        }
+    }
 }
 
 /// What is given once: the text, which the server does not keep, and how long it is good for.
+#[derive(Debug)]
 pub(crate) struct Secret {
     pub(crate) text: String,
     pub(crate) role: Role,
     pub(crate) life: Duration,
 }
 
+/// What a ticket is worth.
+#[derive(Debug)]
+pub(crate) enum Exchange {
+    /// A page token.
+    Token(Secret),
+    /// Nothing: it was never given, or its time has passed.
+    Unknown,
+    /// It was exchanged before. What it gave is withdrawn.
+    Reused,
+}
+
 pub(crate) struct SignIn {
     key: hmac::Key,
-    kept: Mutex<Kept>,
+    book: Mutex<Book>,
+    /// Changes each time a family is withdrawn.
+    withdrawals: watch::Sender<u64>,
 }
 
 impl SignIn {
     /// `key` is the one of the tokens of the settings.
     pub(crate) fn new(key: hmac::Key) -> SignIn {
-        SignIn { key, kept: Mutex::new(Kept::default()) }
+        SignIn { key, book: Mutex::default(), withdrawals: watch::Sender::new(0) }
     }
 
-    /// A ticket for a caller of this role, whose own token ends at `token_until` if it is a page token.
+    /// A ticket for a caller of this role, signed in with a page token or not; `None` when that token has
+    /// just been withdrawn.
     pub(crate) fn ticket(
         &self,
         role: Role,
-        token_until: Option<Instant>,
+        of: Option<SignedIn>,
         now: Instant,
-    ) -> Result<Secret, String> {
+    ) -> Result<Option<Secret>, String> {
         let text = random()?;
-        let given = Given { tag: self.tag(&text), role, until: now + TICKET_LIFE, token_until };
-        let mut kept = self.kept();
-        keep(&mut kept.tickets, given, TICKETS, now);
-        Ok(Secret { text, role, life: TICKET_LIFE })
+        let ticket = Ticket { tag: self.tag(&text), role, until: now + TICKET_LIFE, of };
+        let mut book = self.book();
+        if of.is_some_and(|of| book.good_member(of.family, now).is_none()) {
+            return Ok(None);
+        }
+        keep(&mut book.tickets, ticket, TICKETS, now);
+        Ok(Some(Secret { text, role, life: TICKET_LIFE }))
     }
 
-    /// The page token for a ticket, which is good no more; `None` for one that is not good, or not any more.
-    pub(crate) fn exchange(&self, ticket: &str, now: Instant) -> Result<Option<Secret>, String> {
+    /// The page token for a ticket, which is good no more. One that was exchanged before withdraws what it
+    /// gave.
+    pub(crate) fn exchange(&self, ticket: &str, now: Instant) -> Result<Exchange, String> {
         let text = random()?;
         let tag = self.tag(ticket);
-        let mut kept = self.kept();
-        // Taken out before anything else is done with it: of two that present it at once, one finds it.
-        let Some(index) = kept.tickets.iter().position(|given| same(&given.tag, &tag)) else {
-            return Ok(None);
+        let mut book = self.book();
+        // Under one lock: of two that present it at once, one finds it, and the other finds it used.
+        let Some(index) = book.tickets.iter().position(|ticket| same(&ticket.tag, &tag)) else {
+            let used =
+                |token: &&Token| token.serves(now) && token.tickets.iter().any(|ticket| same(ticket, &tag));
+            let Some(family) = book.tokens.iter().find(used).map(|token| token.family) else {
+                return Ok(Exchange::Unknown);
+            };
+            book.withdraw(family);
+            drop(book);
+            self.withdrawals.send_modify(|count| *count = count.wrapping_add(1));
+            return Ok(Exchange::Reused);
         };
-        let ticket = kept.tickets.swap_remove(index);
+        let ticket = book.tickets.remove(index);
         if ticket.until <= now {
-            return Ok(None);
+            return Ok(Exchange::Unknown);
         }
-        let until = (now + TOKEN_LIFE).min(ticket.token_until.unwrap_or(now + TOKEN_LIFE));
+        let longest = now + TOKEN_LIFE;
+        let (family, first, until) = match ticket.of {
+            None => {
+                book.last_family += 1;
+                (Family(book.last_family), ticket.tag, longest)
+            }
+            Some(of) => {
+                // Its family has a member that is good, or the ticket is worth nothing either.
+                let Some(member) = book.good_member(of.family, now) else { return Ok(Exchange::Unknown) };
+                (of.family, member.tickets[1], longest.min(of.until))
+            }
+        };
         let life = until.saturating_duration_since(now);
         if life.is_zero() {
-            return Ok(None);
+            return Ok(Exchange::Unknown);
         }
-        let given = Given { tag: self.tag(&text), role: ticket.role, until, token_until: None };
-        keep(&mut kept.tokens, given, TOKENS, now);
-        Ok(Some(Secret { text, role: ticket.role, life }))
+        let token = Token {
+            tag: self.tag(&text),
+            role: ticket.role,
+            until,
+            family,
+            tickets: [ticket.tag, first],
+            ticket_until: ticket.until,
+            withdrawn: false,
+        };
+        keep(&mut book.tokens, token, TOKENS, now);
+        Ok(Exchange::Token(Secret { text, role: ticket.role, life }))
     }
 
-    /// The role of a page token, and when it ends.
-    pub(crate) fn role_of(&self, token: &str, now: Instant) -> Option<(Role, Instant)> {
+    /// The role of a page token, and what else it gives.
+    pub(crate) fn role_of(&self, token: &str, now: Instant) -> Option<(Role, SignedIn)> {
         let tag = self.tag(token);
-        let kept = self.kept();
-        let given = kept.tokens.iter().find(|given| given.until > now && same(&given.tag, &tag))?;
-        Some((given.role, given.until))
+        let book = self.book();
+        let token = book.tokens.iter().find(|token| token.is_good(now) && same(&token.tag, &tag))?;
+        Some((token.role, SignedIn { until: token.until, family: token.family }))
+    }
+
+    /// Waits until `family` is withdrawn.
+    pub(crate) async fn withdrawn(&self, family: Family) {
+        // From before the first look: none is missed.
+        let mut withdrawals = self.withdrawals.subscribe();
+        while self.book().good_member(family, Instant::now()).is_some() {
+            if withdrawals.changed().await.is_err() {
+                return;
+            }
+        }
     }
 
     fn tag(&self, text: &str) -> hmac::Tag {
         hmac::sign(&self.key, text.as_bytes())
     }
 
-    fn kept(&self) -> MutexGuard<'_, Kept> {
-        self.kept.lock().unwrap_or_else(PoisonError::into_inner)
+    fn book(&self) -> MutexGuard<'_, Book> {
+        self.book.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -124,17 +266,17 @@ fn same(one: &hmac::Tag, other: &hmac::Tag) -> bool {
     one.as_ref() == other.as_ref()
 }
 
-/// Adds `given`, without those whose time has passed, nor more than `most` of its role.
-fn keep(all: &mut Vec<Given>, given: Given, most: usize, now: Instant) {
-    all.retain(|other| other.until > now);
-    let of_role = all.iter().filter(|other| other.role == given.role).count();
+/// Adds `one`, without those that serve no more, nor more than `most` of its role.
+fn keep<T: Kept>(all: &mut Vec<T>, one: T, most: usize, now: Instant) {
+    all.retain(|other| other.serves(now));
+    let of_role = all.iter().filter(|other| other.role() == one.role()).count();
     if of_role >= most
-        && let Some(oldest) = all.iter().position(|other| other.role == given.role)
+        && let Some(oldest) = all.iter().position(|other| other.role() == one.role())
     {
         // In the order they were given.
         all.remove(oldest);
     }
-    all.push(given);
+    all.push(one);
 }
 
 #[cfg(test)]
@@ -149,31 +291,151 @@ mod tests {
         SignIn::new(hmac::Key::generate(hmac::HMAC_SHA256, &SystemRandom::new()).unwrap())
     }
 
+    /// A ticket, asked for with a page token or not.
+    fn ticket(sign_in: &SignIn, role: Role, of: Option<SignedIn>, now: Instant) -> String {
+        sign_in.ticket(role, of, now).unwrap().expect("a ticket").text
+    }
+
+    /// The token of a ticket.
+    fn token(exchange: Result<Exchange, String>) -> Secret {
+        match exchange.unwrap() {
+            Exchange::Token(token) => token,
+            other => panic!("no token: {other:?}"),
+        }
+    }
+
+    /// A page token, with what it gives.
+    fn signed_in(sign_in: &SignIn, ticket: &str, now: Instant) -> (String, SignedIn) {
+        let token = token(sign_in.exchange(ticket, now)).text;
+        let (_, page) = sign_in.role_of(&token, now).expect("a good token");
+        (token, page)
+    }
+
+    fn is_unknown(exchange: Result<Exchange, String>) -> bool {
+        matches!(exchange, Ok(Exchange::Unknown))
+    }
+
+    fn is_reused(exchange: Result<Exchange, String>) -> bool {
+        matches!(exchange, Ok(Exchange::Reused))
+    }
+
     #[test]
     fn a_ticket_is_good_once() {
         let (sign_in, now) = (sign_in(), Instant::now());
         for role in [Role::Reader, Role::Admin] {
-            let ticket = sign_in.ticket(role, None, now).unwrap();
+            let ticket = sign_in.ticket(role, None, now).unwrap().expect("a ticket");
             assert_eq!((ticket.text.len(), ticket.role, ticket.life), (64, role, TICKET_LIFE));
             // Neither is the other.
             assert_eq!(sign_in.role_of(&ticket.text, now), None);
-            let token = sign_in.exchange(&ticket.text, now).unwrap().expect("a token");
+            let token = token(sign_in.exchange(&ticket.text, now));
             assert_eq!((token.text.len(), token.role, token.life), (64, role, TOKEN_LIFE));
             assert_ne!(token.text, ticket.text);
-            assert!(sign_in.exchange(&ticket.text, now).unwrap().is_none(), "used");
-            assert!(sign_in.exchange(&token.text, now).unwrap().is_none(), "not a ticket");
-            assert_eq!(sign_in.role_of(&token.text, now), Some((role, now + TOKEN_LIFE)));
+            assert!(is_unknown(sign_in.exchange(&token.text, now)), "not a ticket");
+            let (given, page) = sign_in.role_of(&token.text, now).expect("a good token");
+            assert_eq!((given, page.until), (role, now + TOKEN_LIFE));
+            assert!(is_reused(sign_in.exchange(&ticket.text, now)), "used");
         }
-        assert!(sign_in.exchange("", now).unwrap().is_none());
+        assert!(is_unknown(sign_in.exchange("", now)));
         assert_eq!(sign_in.role_of("", now), None);
     }
 
     #[test]
-    fn of_those_who_present_a_ticket_at_once_one_gets_a_token() {
+    fn a_ticket_presented_again_withdraws_what_came_of_it() {
+        let (sign_in, now) = (sign_in(), Instant::now());
+        let good = |token: &str, at: Instant| sign_in.role_of(token, at).is_some();
+        // Within the minute of the ticket, just after it, and when the token is about to end.
+        for at in [now, now + TICKET_LIFE, now + TOKEN_LIFE - Duration::from_millis(1)] {
+            let stolen = ticket(&sign_in, Role::Admin, None, now);
+            let other = ticket(&sign_in, Role::Admin, None, now);
+            let (token, page) = signed_in(&sign_in, &stolen, now);
+            let (other_token, _) = signed_in(&sign_in, &other, now);
+            // What the token was used for: another token, and a ticket for the next one.
+            let (second, second_page) =
+                signed_in(&sign_in, &ticket(&sign_in, Role::Admin, Some(page), now), now);
+            assert_eq!(page.family, second_page.family);
+            let waiting = ticket(&sign_in, Role::Admin, Some(second_page), at);
+            assert!(good(&token, at) && good(&second, at));
+
+            assert!(is_reused(sign_in.exchange(&stolen, at)));
+            assert!(!good(&token, at) && !good(&second, at), "{:?}", at - now);
+            assert!(is_unknown(sign_in.exchange(&waiting, at)));
+            for page in [page, second_page] {
+                assert!(sign_in.ticket(Role::Admin, Some(page), at).unwrap().is_none(), "no way back");
+            }
+            assert!(good(&other_token, at), "the one of another ticket");
+            // A third time: it is said again for the minute of the ticket, then forgotten.
+            assert!(is_reused(sign_in.exchange(&stolen, now)));
+            assert!(good(&other_token, at));
+            if at > now {
+                assert!(is_unknown(sign_in.exchange(&stolen, at)));
+            }
+        }
+    }
+
+    #[test]
+    fn any_ticket_of_a_family_withdraws_it() {
+        let (sign_in, now) = (sign_in(), Instant::now());
+        let (first, page) = signed_in(&sign_in, &ticket(&sign_in, Role::Reader, None, now), now);
+        let next = ticket(&sign_in, Role::Reader, Some(page), now);
+        let (second, _) = signed_in(&sign_in, &next, now);
+        assert!(is_reused(sign_in.exchange(&next, now)));
+        assert_eq!((sign_in.role_of(&first, now), sign_in.role_of(&second, now)), (None, None));
+    }
+
+    #[test]
+    fn only_a_ticket_that_was_exchanged_withdraws_anything() {
+        let (sign_in, now) = (sign_in(), Instant::now());
+        let (token, page) = signed_in(&sign_in, &ticket(&sign_in, Role::Admin, None, now), now);
+        let of_page = ticket(&sign_in, Role::Admin, Some(page), now);
+        let late = ticket(&sign_in, Role::Admin, None, now);
+        let then = now + TICKET_LIFE;
+        // Never given, or presented for the first time when it is too late, and again.
+        for presented in ["", &"0".repeat(64), &token, &late, &late, &of_page, &of_page] {
+            assert!(is_unknown(sign_in.exchange(presented, then)), "{presented}");
+            assert_eq!(sign_in.role_of(&token, then), Some((Role::Admin, page)));
+        }
+    }
+
+    #[test]
+    fn whoever_took_a_ticket_cannot_have_it_forgotten() {
+        let (sign_in, now) = (sign_in(), Instant::now());
+        let stolen = ticket(&sign_in, Role::Admin, None, now);
+        let (token, page) = signed_in(&sign_in, &stolen, now);
+        // As many tokens as it takes for the first one to make room.
+        let others: Vec<String> = (0..2 * TOKENS)
+            .map(|_| signed_in(&sign_in, &ticket(&sign_in, Role::Admin, Some(page), now), now).0)
+            .collect();
+        assert_eq!(sign_in.role_of(&token, now), None);
+        assert!(sign_in.role_of(others.last().unwrap(), now).is_some());
+        assert!(is_reused(sign_in.exchange(&stolen, now)));
+        assert!(others.iter().all(|token| sign_in.role_of(token, now).is_none()));
+    }
+
+    #[tokio::test]
+    async fn the_withdrawal_of_a_family_is_told() {
+        let (sign_in, now) = (sign_in(), Instant::now());
+        let (stolen, other) =
+            (ticket(&sign_in, Role::Admin, None, now), ticket(&sign_in, Role::Admin, None, now));
+        let (_, page) = signed_in(&sign_in, &stolen, now);
+        let (_, other_page) = signed_in(&sign_in, &other, now);
+        let mut told = Box::pin(sign_in.withdrawn(page.family));
+        let mut not_told = Box::pin(sign_in.withdrawn(other_page.family));
+        let moment = Duration::from_millis(20);
+        assert!(tokio::time::timeout(moment, &mut told).await.is_err());
+        assert!(tokio::time::timeout(moment, &mut not_told).await.is_err());
+        assert!(is_reused(sign_in.exchange(&stolen, now)));
+        tokio::time::timeout(Duration::from_secs(10), told).await.expect("told");
+        assert!(tokio::time::timeout(moment, not_told).await.is_err());
+        // And one that asks too late is told at once.
+        tokio::time::timeout(Duration::from_secs(10), sign_in.withdrawn(page.family)).await.expect("told");
+    }
+
+    #[test]
+    fn of_those_who_present_a_ticket_at_once_none_is_left_with_a_token() {
         const CALLERS: usize = 8;
         let sign_in = Arc::new(sign_in());
         for _ in 0..200 {
-            let ticket = sign_in.ticket(Role::Admin, None, Instant::now()).unwrap().text;
+            let ticket = ticket(&sign_in, Role::Admin, None, Instant::now());
             let barrier = Arc::new(Barrier::new(CALLERS));
             let callers: Vec<_> = (0..CALLERS)
                 .map(|_| {
@@ -181,12 +443,17 @@ mod tests {
                         (Arc::clone(&sign_in), Arc::clone(&barrier), ticket.clone());
                     std::thread::spawn(move || {
                         barrier.wait();
-                        sign_in.exchange(&ticket, Instant::now()).unwrap().is_some()
+                        match sign_in.exchange(&ticket, Instant::now()).unwrap() {
+                            Exchange::Token(token) => Some(token.text),
+                            Exchange::Reused => None,
+                            Exchange::Unknown => panic!("it was given"),
+                        }
                     })
                 })
                 .collect();
-            let got = callers.into_iter().map(|caller| caller.join().unwrap()).filter(|got| *got).count();
-            assert_eq!(got, 1);
+            let got: Vec<String> = callers.into_iter().filter_map(|caller| caller.join().unwrap()).collect();
+            assert_eq!(got.len(), 1);
+            assert_eq!(sign_in.role_of(&got[0], Instant::now()), None);
         }
     }
 
@@ -195,14 +462,14 @@ mod tests {
         let (sign_in, now) = (sign_in(), Instant::now());
         let late = |life: Duration| now + life;
         let early = |life: Duration| now + life - Duration::from_millis(1);
-        let ticket = sign_in.ticket(Role::Reader, None, now).unwrap().text;
-        assert!(sign_in.exchange(&ticket, late(TICKET_LIFE)).unwrap().is_none());
-        assert!(sign_in.exchange(&ticket, now).unwrap().is_none(), "it was given up");
-        let ticket = sign_in.ticket(Role::Reader, None, now).unwrap().text;
-        assert!(sign_in.exchange(&ticket, early(TICKET_LIFE)).unwrap().is_some());
+        let first = ticket(&sign_in, Role::Reader, None, now);
+        assert!(is_unknown(sign_in.exchange(&first, late(TICKET_LIFE))));
+        assert!(is_unknown(sign_in.exchange(&first, now)), "it was given up");
+        let second = ticket(&sign_in, Role::Reader, None, now);
+        token(sign_in.exchange(&second, early(TICKET_LIFE)));
 
-        let ticket = sign_in.ticket(Role::Reader, None, now).unwrap().text;
-        let token = sign_in.exchange(&ticket, now).unwrap().unwrap().text;
+        let third = ticket(&sign_in, Role::Reader, None, now);
+        let token = token(sign_in.exchange(&third, now)).text;
         assert!(sign_in.role_of(&token, early(TOKEN_LIFE)).is_some());
         assert!(sign_in.role_of(&token, late(TOKEN_LIFE)).is_none());
     }
@@ -211,44 +478,48 @@ mod tests {
     fn a_page_token_cannot_be_made_to_last() {
         let (sign_in, now) = (sign_in(), Instant::now());
         let end = now + TOKEN_LIFE;
+        let (_, page) = signed_in(&sign_in, &ticket(&sign_in, Role::Admin, None, now), now);
+        assert_eq!(page.until, end);
         // A ticket asked for with a page token, an hour before that one ends.
         let later = end - Duration::from_secs(3600);
-        let ticket = sign_in.ticket(Role::Admin, Some(end), later).unwrap().text;
-        let token = sign_in.exchange(&ticket, later).unwrap().unwrap();
+        let next = ticket(&sign_in, Role::Admin, Some(page), later);
+        let token = token(sign_in.exchange(&next, later));
         assert_eq!(token.life, Duration::from_secs(3600));
-        assert_eq!(sign_in.role_of(&token.text, later), Some((Role::Admin, end)));
+        assert_eq!(sign_in.role_of(&token.text, later), Some((Role::Admin, page)));
         assert_eq!(sign_in.role_of(&token.text, end), None);
         // And one exchanged after it ended.
         let last = end - Duration::from_secs(1);
-        let ticket = sign_in.ticket(Role::Admin, Some(end), last).unwrap().text;
-        assert!(sign_in.exchange(&ticket, end).unwrap().is_none());
+        let next = ticket(&sign_in, Role::Admin, Some(page), last);
+        assert!(is_unknown(sign_in.exchange(&next, end)));
+        assert!(sign_in.ticket(Role::Admin, Some(page), end).unwrap().is_none());
     }
 
     #[test]
     fn they_are_bounded_and_a_reader_does_not_sign_an_administrator_out() {
         let (sign_in, now) = (sign_in(), Instant::now());
-        let token = |role: Role| {
-            let ticket = sign_in.ticket(role, None, now).unwrap().text;
-            sign_in.exchange(&ticket, now).unwrap().unwrap().text
-        };
-        let administrator = token(Role::Admin);
-        let ticket = sign_in.ticket(Role::Admin, None, now).unwrap().text;
-        let readers: Vec<String> = (0..10 * TOKENS).map(|_| token(Role::Reader)).collect();
+        let page_token = |role: Role| signed_in(&sign_in, &ticket(&sign_in, role, None, now), now).0;
+        let administrator = page_token(Role::Admin);
+        let of_administrator = ticket(&sign_in, Role::Admin, None, now);
+        let readers: Vec<String> = (0..10 * TOKENS).map(|_| page_token(Role::Reader)).collect();
         let waiting: Vec<String> =
-            (0..10 * TICKETS).map(|_| sign_in.ticket(Role::Reader, None, now).unwrap().text).collect();
+            (0..10 * TICKETS).map(|_| ticket(&sign_in, Role::Reader, None, now)).collect();
         {
-            let kept = sign_in.kept();
-            assert_eq!((kept.tickets.len(), kept.tokens.len()), (TICKETS + 1, TOKENS + 1));
+            let book = sign_in.book();
+            assert_eq!((book.tickets.len(), book.tokens.len()), (TICKETS + 1, TOKENS + 1));
         }
         assert!(sign_in.role_of(&administrator, now).is_some());
-        assert!(sign_in.exchange(&ticket, now).unwrap().is_some());
+        token(sign_in.exchange(&of_administrator, now));
         // The last ones are those that are kept.
         assert!(sign_in.role_of(&readers[0], now).is_none());
         assert!(sign_in.role_of(readers.last().unwrap(), now).is_some());
-        assert!(sign_in.exchange(&waiting[0], now).unwrap().is_none());
-        assert!(sign_in.exchange(waiting.last().unwrap(), now).unwrap().is_some());
-        // Those whose time has passed make room.
-        sign_in.ticket(Role::Reader, None, now + TICKET_LIFE).unwrap();
-        assert_eq!(sign_in.kept().tickets.len(), 1);
+        assert!(is_unknown(sign_in.exchange(&waiting[0], now)));
+        token(sign_in.exchange(waiting.last().unwrap(), now));
+        // Those whose time has passed make room, used tickets too.
+        ticket(&sign_in, Role::Reader, None, now + TICKET_LIFE);
+        assert_eq!(sign_in.book().tickets.len(), 1);
+        let much_later = now + TOKEN_LIFE;
+        signed_in(&sign_in, &ticket(&sign_in, Role::Reader, None, much_later), much_later);
+        let book = sign_in.book();
+        assert_eq!((book.tickets.len(), book.tokens.len()), (0, 1));
     }
 }

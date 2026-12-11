@@ -164,6 +164,14 @@ impl AdminState {
         Stamp { as_of: SystemTime::now(), revision: self.service.revision() }
     }
 
+    /// What ends a stream of `caller` before its time.
+    pub(crate) fn stream_end(&self, caller: Caller) -> stream::End {
+        let end = stream::End::with(self.shutdown.clone());
+        let Some(page) = caller.page else { return end };
+        let sign_in = Arc::clone(&self.access.sign_in);
+        end.or_when(async move { sign_in.withdrawn(page.family).await })
+    }
+
     /// The numbers of the server, with the revision they belong to.
     pub(crate) fn status(&self) -> (StatusSnapshot, Stamp) {
         let (status, revision) = self.service.stamped_snapshot();

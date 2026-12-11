@@ -550,6 +550,7 @@ pub(crate) async fn put_trace(
 
 pub(crate) async fn trace_stream(
     State(state): State<Arc<AdminState>>,
+    Extension(caller): Extension<Caller>,
     args: Args,
     headers: HeaderMap,
     RawQuery(query): RawQuery,
@@ -563,7 +564,7 @@ pub(crate) async fn trace_stream(
     let select = move |record: &TraceRecord| {
         (record.join == book.join).then(|| serde_json::to_string(&record.json).ok()).flatten()
     };
-    Ok(stream::respond(subscription, select, Format::of(&headers), limits, state.shutdown.clone()))
+    Ok(stream::respond(subscription, select, Format::of(&headers), limits, state.stream_end(caller)))
 }
 
 /// Whether a class name matches a filter: the class or one of its subclasses, with or without the root.
@@ -579,6 +580,7 @@ fn class_matches(name: &str, filters: &[String]) -> bool {
 
 pub(crate) async fn traffic_stream(
     State(state): State<Arc<AdminState>>,
+    Extension(caller): Extension<Caller>,
     args: Args,
     headers: HeaderMap,
     RawQuery(query): RawQuery,
@@ -621,7 +623,7 @@ pub(crate) async fn traffic_stream(
             .then(|| serde_json::to_string(&message).ok())
             .flatten()
     };
-    Ok(stream::respond(subscription, select, Format::of(&headers), limits, state.shutdown.clone()))
+    Ok(stream::respond(subscription, select, Format::of(&headers), limits, state.stream_end(caller)))
 }
 
 #[cfg(test)]

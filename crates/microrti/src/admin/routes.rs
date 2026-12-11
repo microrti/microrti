@@ -19,7 +19,8 @@ use serde_json::json;
 use super::access::{Caller, Role, asked_host, require};
 use super::api::{self, ApiError, Page, Params, cursor_after, envelope, enveloped, parse_cursor, plain_json};
 use super::events::{EventDraft, EventFilter, EventKind, Level};
-use super::refusals::Refusal;
+use super::refusals::{Refusal, TICKET_REUSED};
+use super::sign_in::Exchange;
 use super::stream::{self, Format, Limits};
 use super::{
     ActionSubject, AdminState, actions, diagnosis, engine, environment, openapi, overview, page, sessions,
@@ -530,8 +531,12 @@ async fn page_ticket(
     if !state.settings.admin.page {
         return Err(no_page());
     }
-    let ticket =
-        state.access.sign_in.ticket(caller.role, caller.until, Instant::now()).map_err(ApiError::internal)?;
+    let ticket = state
+        .access
+        .sign_in
+        .ticket(caller.role, caller.page, Instant::now())
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| ApiError::unauthenticated("the token is not valid any more"))?;
     let expires_at = api::rfc3339(SystemTime::now() + ticket.life);
     Ok(envelope(state.stamp(), v1::PageTicket { ticket: ticket.text, expires_at }))
 }
@@ -548,17 +553,27 @@ async fn page_token(
     }
     let request: v1::PageTokenRequest =
         json_body(&body)?.ok_or_else(|| ApiError::bad_request("the body must be {\"ticket\": \"...\"}"))?;
-    let token = state.access.sign_in.exchange(&request.ticket, Instant::now()).map_err(ApiError::internal)?;
-    let Some(token) = token else {
-        let mut error = ApiError::unauthenticated("the ticket is not valid: it is good once, for a minute");
-        error.hint = Some("ask for another ticket".to_owned());
-        error.command = Some("microrti-cli page");
-        state.refusals.note(peer.ip(), Refusal::of(&error, "POST", "/v1/page/token"));
-        return Err(error);
+    let exchange =
+        state.access.sign_in.exchange(&request.ticket, Instant::now()).map_err(ApiError::internal)?;
+    let (message, hint, reason) = match exchange {
+        Exchange::Token(token) => {
+            let expires_at = api::rfc3339(SystemTime::now() + token.life);
+            let data = v1::PageToken { token: token.text, role: role_message(token.role), expires_at };
+            return Ok(envelope(state.stamp(), data));
+        }
+        Exchange::Unknown => {
+            ("the ticket is not valid: it is good once, for a minute", "ask for another ticket", None)
+        }
+        Exchange::Reused => (
+            "the ticket has been used already: the access it gave is withdrawn",
+            "sign in again; if you opened the page only once, someone else on this host may have taken the \
+             ticket first",
+            Some(TICKET_REUSED),
+        ),
     };
-    let expires_at = api::rfc3339(SystemTime::now() + token.life);
-    let data = v1::PageToken { token: token.text, role: role_message(token.role), expires_at };
-    Ok(envelope(state.stamp(), data))
+    let error = ApiError::unauthenticated(message).with_hint(hint).with_command("microrti-cli page");
+    state.refusals.note(peer.ip(), Refusal::of(reason.unwrap_or(error.code), "POST", "/v1/page/token"));
+    Err(error)
 }
 
 async fn server(
@@ -797,6 +812,7 @@ async fn event(
 
 async fn event_stream(
     State(state): State<Arc<AdminState>>,
+    Extension(caller): Extension<Caller>,
     headers: HeaderMap,
     RawQuery(query): RawQuery,
 ) -> Result<Response, ApiError> {
@@ -815,7 +831,7 @@ async fn event_stream(
         stream::serialized(move |record| filter.matches(record)),
         Format::of(&headers),
         limits,
-        state.shutdown.clone(),
+        state.stream_end(caller),
     ))
 }
 

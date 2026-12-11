@@ -180,6 +180,8 @@ message AccessRefused {
     origin_not_allowed = 3;
     // 403: a listener on a loopback address asked for another host.
     host_not_allowed = 4;
+    // 401: a ticket of the administration page presented again. The access it gave is withdrawn.
+    ticket_reused = 5;
   }
   Reason reason = 1;
   // Of the last request refused, its path without the query; like the two next, at most 128 characters.

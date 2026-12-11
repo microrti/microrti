@@ -484,7 +484,8 @@ listeners and serves on its own threads; `RunningServer` gives `local_addrs()`, 
   `microrti-cli`), written once the port is bound and before anything serves, removed at the stop. The four
   files of the administration page (`ui/`, part of the binary, `admin/page.rs`) need no token and hold no data; the
   page signs in with a ticket good once, for a minute, that `microrti-cli page` asks for and the page exchanges
-  for a token of its own (`admin/sign_in.rs`, which keeps the HMAC of both, in memory). A test holds the list
+  for a token of its own (`admin/sign_in.rs`, which keeps the HMAC of both, in memory); presented again, the
+  ticket withdraws that token, what came of it and their streams. A test holds the list
   of the operations that the page calls against the table of operations. The
   requests refused are events, grouped by address and reason (`admin/refusals.rs`), with a bounded share of
   the ring of the event log. JSON

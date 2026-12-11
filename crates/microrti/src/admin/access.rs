@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv6Addr};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use axum::http::{HeaderMap, HeaderValue, Uri, header};
@@ -15,7 +15,7 @@ use ring::hmac;
 use ring::rand::SystemRandom;
 
 use super::api::ApiError;
-use super::sign_in::SignIn;
+use super::sign_in::{SignIn, SignedIn};
 use crate::settings::AdminSettings;
 
 /// Requests per second accepted from one client address, of each kind ([`RateLimiter`]); the bucket holds
@@ -49,8 +49,8 @@ pub(crate) struct Caller {
     pub(crate) role: Role,
     /// The address the request comes from.
     pub(crate) address: IpAddr,
-    /// When its token ends, for a page token.
-    pub(crate) until: Option<Instant>,
+    /// What its token is besides, for a page token.
+    pub(crate) page: Option<SignedIn>,
 }
 
 /// The checks every request goes through.
@@ -65,7 +65,7 @@ pub(crate) struct Access {
     /// address. `None` on another address: any name.
     hosts: Option<BTreeSet<String>>,
     /// The tickets and the tokens of the page.
-    pub(crate) sign_in: SignIn,
+    pub(crate) sign_in: Arc<SignIn>,
     limiter: Mutex<RateLimiter>,
 }
 
@@ -96,7 +96,7 @@ impl Access {
         Ok(Access {
             reader: tag(&settings.reader_token),
             admin: tag(&settings.admin_token),
-            sign_in: SignIn::new(key.clone()),
+            sign_in: Arc::new(SignIn::new(key.clone())),
             key,
             origins: settings.allowed_origins.iter().cloned().collect(),
             scheme: settings.listen.map_or("http", |listen| listen.scheme()),
@@ -167,16 +167,16 @@ impl Access {
         };
         // Both are verified, so that the time taken does not tell which one matched.
         let (admin, reader) = (matches(&self.admin), matches(&self.reader));
-        let (role, until) = if admin {
+        let (role, page) = if admin {
             (Role::Admin, None)
         } else if reader {
             (Role::Reader, None)
-        } else if let Some((role, until)) = self.sign_in.role_of(presented, now) {
-            (role, Some(until))
+        } else if let Some((role, page)) = self.sign_in.role_of(presented, now) {
+            (role, Some(page))
         } else {
             return Err(ApiError::unauthenticated("the token is not valid"));
         };
-        Ok(Caller { role, address, until })
+        Ok(Caller { role, address, page })
     }
 }
 
@@ -284,6 +284,7 @@ fn refill(bucket: &mut Bucket, now: Instant, capacity: f64) -> f64 {
 mod tests {
     use std::time::Duration;
 
+    use super::super::sign_in::{Exchange, Secret};
     use super::*;
     use crate::settings::{AdminListen, AdminToken};
 
@@ -322,9 +323,12 @@ mod tests {
         assert_eq!(role(&access, &headers(&[(header::AUTHORIZATION, "bearer run-me")])), Ok(Role::Admin));
         // The token of a page, which a ticket gives.
         let now = Instant::now();
-        let ticket = access.sign_in.ticket(Role::Reader, None, now).unwrap().text;
+        let ticket = access.sign_in.ticket(Role::Reader, None, now).unwrap().expect("a ticket").text;
         assert!(role(&access, &bearer(&ticket)).is_err(), "a ticket is not a token");
-        let token = access.sign_in.exchange(&ticket, now).unwrap().unwrap().text;
+        let Exchange::Token(Secret { text: token, .. }) = access.sign_in.exchange(&ticket, now).unwrap()
+        else {
+            panic!("no token");
+        };
         assert_eq!(role(&access, &bearer(&token)), Ok(Role::Reader));
         for refused in [
             bearer("read-me2"),

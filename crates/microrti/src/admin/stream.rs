@@ -15,6 +15,8 @@ use std::time::Duration;
 use axum::body::{Body, Bytes};
 use axum::http::{HeaderMap, HeaderValue, header};
 use axum::response::Response;
+use futures_util::FutureExt;
+use futures_util::future::BoxFuture;
 use serde::Serialize;
 use tokio::sync::{broadcast, watch};
 
@@ -136,17 +138,36 @@ pub(crate) fn since(params: &Params, headers: &HeaderMap) -> Result<Option<u64>,
     }
 }
 
+/// What ends a stream, besides its limits and the departure of its reader.
+pub(crate) struct End {
+    /// The server stops: turns true, or goes away.
+    shutdown: watch::Receiver<bool>,
+    /// The reader has no right to it any more.
+    other: BoxFuture<'static, ()>,
+}
+
+impl End {
+    /// The end of the server.
+    pub(crate) fn with(shutdown: watch::Receiver<bool>) -> End {
+        End { shutdown, other: std::future::pending().boxed() }
+    }
+
+    /// Also the end of `other`, at once: what the stream still had to send is not sent.
+    pub(crate) fn or_when(self, other: impl Future<Output = ()> + Send + 'static) -> End {
+        End { other: other.boxed(), ..self }
+    }
+}
+
 /// The response of a stream: the records of `subscription` that `select` keeps, as it renders them, in
-/// `format`, until a limit, the end of the server (`shutdown` turns true or goes away) or the departure of
-/// the reader.
+/// `format`, until a limit, its `end` or the departure of the reader.
 pub(crate) fn respond<T: StreamRecord>(
     subscription: Subscription<T>,
     select: impl Fn(&T) -> Option<String> + Send + Sync + 'static,
     format: Format,
     limits: Limits,
-    shutdown: watch::Receiver<bool>,
+    end: End,
 ) -> Response {
-    let stream = frames(subscription, select, format, limits, shutdown, KEEP_ALIVE);
+    let stream = frames(subscription, select, format, limits, end, KEEP_ALIVE);
     let mut response = Response::new(Body::from_stream(stream));
     let headers = response.headers_mut();
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(format.content_type()));
@@ -169,7 +190,7 @@ struct State<T, F> {
     format: Format,
     deadline: Option<tokio::time::Instant>,
     remaining: Option<u64>,
-    shutdown: watch::Receiver<bool>,
+    end: End,
     keep_alive: Duration,
     finished: bool,
 }
@@ -180,7 +201,7 @@ fn frames<T: StreamRecord>(
     select: impl Fn(&T) -> Option<String> + Send + Sync + 'static,
     format: Format,
     limits: Limits,
-    shutdown: watch::Receiver<bool>,
+    end: End,
     keep_alive: Duration,
 ) -> impl futures_util::Stream<Item = Result<Bytes, Infallible>> + Send + 'static {
     let state = State {
@@ -189,7 +210,7 @@ fn frames<T: StreamRecord>(
         format,
         deadline: limits.max_seconds.map(|limit| tokio::time::Instant::now() + limit),
         remaining: limits.max_records,
-        shutdown,
+        end,
         keep_alive,
         finished: false,
     };
@@ -201,7 +222,8 @@ fn frames<T: StreamRecord>(
 
 async fn next_frame<T: StreamRecord, F: Fn(&T) -> Option<String>>(state: &mut State<T, F>) -> Option<String> {
     loop {
-        if state.finished {
+        if state.finished || (&mut state.end.other).now_or_never().is_some() {
+            state.finished = true;
             return None;
         }
         if state.subscription.missed > 0 {
@@ -214,18 +236,19 @@ async fn next_frame<T: StreamRecord, F: Fn(&T) -> Option<String>>(state: &mut St
             }
             continue;
         }
-        if *state.shutdown.borrow() {
+        if *state.end.shutdown.borrow() {
             state.finished = true;
             return None;
         }
         let keep_alive = state.format == Format::Sse;
         let deadline = state.deadline;
         let woke = {
-            let State { subscription, shutdown, keep_alive: period, .. } = &mut *state;
+            let State { subscription, end, keep_alive: period, .. } = &mut *state;
             tokio::select! {
                 biased;
                 // The server is stopping, or is gone.
-                _ = shutdown.changed() => Woke::End,
+                _ = end.shutdown.changed() => Woke::End,
+                () = &mut end.other => Woke::End,
                 () = sleep_until(deadline) => Woke::End,
                 received = subscription.live.recv() => match received {
                     Ok(record) => Woke::Record(record),
@@ -322,8 +345,8 @@ mod tests {
         limits: Limits,
         shutdown: watch::Receiver<bool>,
     ) -> String {
-        let stream =
-            frames(subscription, serialized(filter), format, limits, shutdown, Duration::from_millis(20));
+        let end = End::with(shutdown);
+        let stream = frames(subscription, serialized(filter), format, limits, end, Duration::from_millis(20));
         let chunks: Vec<Result<Bytes, Infallible>> = stream.collect().await;
         chunks.into_iter().map(|chunk| String::from_utf8(chunk.unwrap().to_vec()).unwrap()).collect()
     }
@@ -391,6 +414,24 @@ mod tests {
         ));
         stop.send_replace(true);
         assert_eq!(reading.await.unwrap(), "", "the stream ends with the server");
+    }
+
+    #[tokio::test]
+    async fn a_stream_ends_at_once_when_its_reader_has_no_right_to_it_any_more() {
+        let (sender, receiver) = broadcast::channel(8);
+        let (_stop, shutdown) = watch::channel(false);
+        let (withdraw, withdrawn) = tokio::sync::oneshot::channel::<()>();
+        let end = End::with(shutdown).or_when(async { _ = withdrawn.await });
+        let backlog: VecDeque<_> = [record(1), record(2), record(3)].into_iter().collect();
+        let subscription = Subscription::new(backlog, 0, receiver);
+        let stream =
+            frames(subscription, serialized(|_| true), Format::Ndjson, Limits::default(), end, KEEP_ALIVE);
+        let mut stream = std::pin::pin!(stream);
+        assert!(stream.next().await.is_some());
+        // What it had still to send is not sent.
+        sender.send(record(4)).unwrap();
+        withdraw.send(()).unwrap();
+        assert!(stream.next().await.is_none());
     }
 
     #[test]

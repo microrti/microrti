@@ -229,7 +229,7 @@ The listener serves a page for a browser at its root, `http://127.0.0.1:15170/`,
 { "ticket": "64 hexadecimal digits", "expires_at": "..." }
 ```
 
-- A ticket is good once, for 60 seconds. Of two requests that present it at once, one gets a token.
+- A ticket is good once, for 60 seconds.
 
 **`POST /v1/page/token`**, without a token — body `PageTokenRequest`, `{"ticket": "..."}`; answer `PageToken`
 
@@ -240,15 +240,22 @@ The listener serves a page for a browser at its root, `http://127.0.0.1:15170/`,
 - The page token goes in `Authorization: Bearer` as the others do. It is good for 12 hours, or until the
   server stops. One that comes from a ticket that was asked for with a page token ends with that one: a page
   token cannot be made to last.
-- A ticket that is unknown, used or too old is `401 unauthenticated`, and an `access_refused` event.
+- A ticket that is unknown or too old is `401 unauthenticated`, and an `access_refused` event.
+- **A ticket presented again withdraws what it gave**, as an authorization code of OAuth does (RFC 6749,
+  4.1.2). While the browser starts, the ticket may be on its command line, which the other users of the host
+  can read: one of them may be the first to present it. So, within the 60 seconds of the ticket and for as
+  long as the token it gave is good, presenting it again ends that token at once, and with it the tokens and
+  tickets that came of it and the streams that any of them reads. The answer is `401 unauthenticated`, whose
+  message says so, and the event an `access_refused` whose `reason` is `ticket_reused`. Of two requests that
+  present a ticket at once, one gets a token, and the other ends it. Whoever was signed in runs
+  `microrti-cli page` again.
 - The server keeps the HMAC-SHA-256 of tickets and page tokens, in memory, never their text; at most 8 tickets
   and 32 page tokens of each role, the oldest of the same role going first.
 - The page of another origin can neither ask for a ticket nor exchange one, unless the origin is in
   `allowed_origins` (2.2).
 - With `page = false`, both answer `404 not_found`.
-- While the browser starts, the ticket may be on its command line, which the other users of the host can
-  read. On a host that others use too, `microrti-cli page --print` writes the address, to be pasted in the
-  browser.
+- `microrti-cli page --print` writes the address, to be pasted in the browser: the ticket is then on no command
+  line.
 
 ## 3. Resources
 
@@ -420,7 +427,7 @@ Kinds, with the fields of their details:
 | `diagnostic_report` | info | `{report}` (the report of `diagnose-join`) |
 | `log_filter_changed` | info | `{filter}` |
 | `admin_action` | info | `{action, target, role}` and, by action, `grace_seconds`, `enabled`, `resign_action`, `force`, `resigned`: every successful admin action. The actions are `set_log_filter`, `shutdown`, `close_session`, `set_trace`, `resign`, `destroy_federation`, `add_trace_rule` and `remove_trace_rule`; `host` is the address it comes from; `federation`, `federate` and `session` name what it acted on, absent for the server itself |
-| `access_refused` | warn | `{reason, method, path, count}`, with `origin` or `asked_host` when it is the cause: requests this API refused. `reason` is `unauthenticated`, `forbidden`, `origin_not_allowed` or `host_not_allowed` |
+| `access_refused` | warn | `{reason, method, path, count}`, with `origin` or `asked_host` when it is the cause: requests this API refused. `reason` is `unauthenticated`, `forbidden`, `origin_not_allowed`, `host_not_allowed` or `ticket_reused` (2.4) |
 
 - `save_requested` and `restore_requested` name the federate that asked; the events of the end, the
   federation execution alone, once, when the RTI tells its federates (4.23, 4.32).
@@ -433,7 +440,7 @@ Kinds, with the fields of their details:
   - `count` says how many requests it stands for; the rest describes the last of them. `path` is without the
     query; the texts the caller gave are cut at 128 characters, and the token it presented is never shown.
   - `host` is the address of the client. The server follows 16 pairs of address and reason at once; the
-    refusals of the others share one event per reason, without `host`. So there are never more than 20 of
+    refusals of the others share one event per reason, without `host`. So there are never more than 21 of
     these events a minute, in memory, in the streams and in the event files.
   - These events take a tenth of `event_log_capacity` at most, so that they never drive the others out: the
     oldest of them goes first. The numbers of the events kept may then have gaps.

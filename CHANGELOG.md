@@ -52,7 +52,7 @@ for what counts as a breaking change.
 
 - The event `access_refused`: the requests the administration API refuses (no valid token, too low a role, an
   origin or a host that is not allowed), with the address of the client, at once then grouped every minute.
-  There are at most 20 of them a minute, and they take a tenth of the events kept in memory at most.
+  There are at most 21 of them a minute, and they take a tenth of the events kept in memory at most.
 - Every `admin_action` event carries in `host` the address it comes from.
 - **The administration page**: the administration API serves a page for a browser at the root of its
   listener, `http://127.0.0.1:15170/`; `page = false` in `[admin]` does without it
@@ -60,8 +60,10 @@ for what counts as a breaking change.
   nothing from anywhere else, and its files need no token. `microrti-cli page` opens it, signed in;
   `--print` writes its address. The page signs in with a ticket, good once and for a minute
   (`POST /v1/page/ticket`), that it exchanges for a token of its own, with the role of whoever asked for the
-  ticket, for 12 hours at most (`POST /v1/page/token`): no other token is in an address. `GET /v1/caller`
-  tells the role of a token.
+  ticket, for 12 hours at most (`POST /v1/page/token`): no other token is in an address. A ticket presented
+  again, by another user of the host who read it on the command line of the browser or by the browser that
+  comes after, withdraws the token it gave, closes its streams and is an `access_refused` event of the reason
+  `ticket_reused`. `GET /v1/caller` tells the role of a token.
 - `GET /v1/overview`: the server and its federation executions in one answer, with the logical time, the load
   and what holds back each federate, the synchronization points not reached, and the save or the restore in
   progress.

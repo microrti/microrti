@@ -3,10 +3,13 @@
 
 mod common;
 
-use std::sync::{Arc, Barrier};
+use std::sync::{Arc, Barrier, mpsc};
 
-use common::admin::{self, Api, Reply};
+use common::WAIT;
+use common::admin::{self, Api, Lunch, Reply, read_records};
 use microrti::AdminToken;
+use microrti_client::{AttributeHandleValueMap, Bytes};
+use serde_json::{Value, json};
 
 const FILES: [(&str, &str, &str); 4] = [
     ("/", "text/html; charset=utf-8", include_str!("../ui/index.html")),
@@ -68,7 +71,7 @@ fn ticket(api: &Api) -> String {
 }
 
 fn exchange(page: &Api, ticket: &str) -> Reply {
-    let body = serde_json::json!({ "ticket": ticket }).to_string();
+    let body = json!({ "ticket": ticket }).to_string();
     page.send("POST", "/v1/page/token", &[], Some(&body))
 }
 
@@ -87,7 +90,7 @@ fn a_ticket_signs_the_page_in_with_the_role_of_who_asked_for_it() {
     let refused = admin::wait_for_event(&administrator, "kind=access_refused", |_| true);
     assert_eq!(
         refused["details"]["access_refused"],
-        serde_json::json!({
+        json!({
             "reason": "unauthenticated", "method": "POST", "path": "/v1/page/token", "count": "1"
         })
     );
@@ -100,7 +103,7 @@ fn a_ticket_signs_the_page_in_with_the_role_of_who_asked_for_it() {
     let mut secrets = vec!["reader-token-1".to_owned(), "admin-token-2".to_owned()];
     for (token, role) in [("reader-token-1", "reader"), ("admin-token-2", "admin")] {
         let caller = api.token(token);
-        assert_eq!(caller.get("/v1/caller").data(), serde_json::json!({ "role": role }));
+        assert_eq!(caller.get("/v1/caller").data(), json!({ "role": role }));
         let ticket = ticket(&caller);
         assert_eq!(api.token(&ticket).get("/v1/caller").status, 401, "a ticket is not a token");
         let signed_in = exchange(&api, &ticket);
@@ -136,7 +139,7 @@ fn a_ticket_signs_the_page_in_with_the_role_of_who_asked_for_it() {
 }
 
 #[test]
-fn a_ticket_presented_several_times_at_once_signs_in_one_page() {
+fn a_ticket_presented_several_times_at_once_signs_nobody_in() {
     const PAGES: usize = 6;
     let (rti, api) = admin::start(|_| {});
     let ticket = ticket(&api);
@@ -146,13 +149,91 @@ fn a_ticket_presented_several_times_at_once_signs_in_one_page() {
             let (page, ticket, barrier) = (api.without_token(), ticket.clone(), Arc::clone(&barrier));
             std::thread::spawn(move || {
                 barrier.wait();
-                exchange(&page, &ticket).status
+                exchange(&page, &ticket)
             })
         })
         .collect();
-    let mut statuses: Vec<u16> = pages.into_iter().map(|page| page.join().unwrap()).collect();
-    statuses.sort_unstable();
+    let mut answers: Vec<Reply> = pages.into_iter().map(|page| page.join().unwrap()).collect();
+    answers.sort_unstable_by_key(|answer| answer.status);
+    let statuses: Vec<u16> = answers.iter().map(|answer| answer.status).collect();
     assert_eq!(statuses, [&[200][..], &[401; PAGES - 1]].concat());
+    // One had a token, and has no use for it any more.
+    let page = api.token(answers[0].data()["token"].as_str().unwrap());
+    assert_eq!(page.get("/v1/caller").error(), "unauthenticated");
+    rti.shutdown();
+}
+
+/// A page signed in with a ticket.
+fn sign_in(api: &Api, ticket: &str) -> Api {
+    api.token(exchange(&api.without_token(), ticket).data()["token"].as_str().unwrap())
+}
+
+/// Reads a stream in the background: its records once it ends.
+fn reading(page: &Api, path: &str) -> mpsc::Receiver<Vec<Value>> {
+    // Subscribed once its headers are received.
+    let (status, _, mut stream) = page.stream(path, &[]);
+    assert_eq!(status, 200, "{path}");
+    let (ended, end) = mpsc::channel();
+    std::thread::spawn(move || ended.send(read_records(&mut stream, true)));
+    end
+}
+
+#[test]
+fn a_ticket_presented_again_withdraws_the_access_it_gave() {
+    let (rti, api) = admin::start(|_| {});
+    let lunch = Lunch::start(&rti);
+    let waiter = api.get("/v1/federations/Lunch/federates").data()["items"][0]["handle"].clone();
+    let streams = [
+        "/v1/events/stream?level=error".to_owned(),
+        format!("/v1/federations/Lunch/federates/{waiter}/trace/stream"),
+        "/v1/federations/Lunch/traffic/stream".to_owned(),
+    ];
+    // Another user of the host was the first to present the ticket, then made the most of it.
+    let stolen = ticket(&api);
+    let thief = sign_in(&api, &stolen);
+    let accomplice = sign_in(&api, &ticket(&thief));
+    let other = sign_in(&api, &ticket(&api));
+    let mut of_thieves: Vec<_> = streams.iter().map(|path| reading(&thief, path)).collect();
+    of_thieves.push(reading(&accomplice, &streams[0]));
+    let of_other = reading(&other, "/v1/federations/Lunch/traffic/stream?max_records=1");
+    // A ticket that was never given changes nothing.
+    for unknown in ["", &"0".repeat(64)] {
+        let refused = exchange(&api.without_token(), unknown).json();
+        assert_eq!(refused["error"]["code"], "unauthenticated");
+        assert!(refused["error"]["message"].as_str().unwrap().contains("not valid"), "{refused}");
+    }
+    assert_eq!(thief.get("/v1/caller").data()["role"], "admin");
+    assert!(of_thieves.iter().all(|stream| stream.try_recv() == Err(mpsc::TryRecvError::Empty)));
+
+    // Then comes the browser that the ticket was for.
+    let refused = exchange(&api.without_token(), &stolen);
+    assert_eq!(refused.status, 401, "{}", refused.text);
+    let error = refused.json()["error"].clone();
+    assert_eq!((&error["code"], &error["command"]), (&json!("unauthenticated"), &json!("microrti-cli page")));
+    assert_eq!(error["message"], "the ticket has been used already: the access it gave is withdrawn");
+    for page in [&thief, &accomplice] {
+        assert_eq!(page.get("/v1/caller").error(), "unauthenticated");
+    }
+    for stream in of_thieves {
+        stream.recv_timeout(WAIT).expect("the stream ends");
+    }
+    let event = admin::wait_for_event(&api, "kind=access_refused", |event| {
+        event["details"]["access_refused"]["reason"] == "ticket_reused"
+    });
+    assert_eq!((&event["level"], &event["host"]), (&json!("warn"), &json!("127.0.0.1")));
+    assert_eq!(
+        event["details"]["access_refused"],
+        json!({ "reason": "ticket_reused", "method": "POST", "path": "/v1/page/token", "count": "1" })
+    );
+    let message = event["message"].as_str().unwrap();
+    assert!(message.contains("the access it gave is withdrawn"), "{message}");
+
+    // The page of another ticket is signed in as before, and its stream goes on.
+    assert_eq!(other.get("/v1/caller").data()["role"], "admin");
+    let values = AttributeHandleValueMap::from([(lunch.flavor.clone(), Bytes::from_static(&[0, 0, 0, 102]))]);
+    lunch.waiter.rti.update_attribute_values(&lunch.soda, &values, b"refill").unwrap();
+    assert_eq!(of_other.recv_timeout(WAIT).expect("its record").len(), 1);
+    lunch.end();
     rti.shutdown();
 }
 
@@ -160,7 +241,7 @@ fn a_ticket_presented_several_times_at_once_signs_in_one_page() {
 fn a_page_of_another_origin_neither_asks_for_a_ticket_nor_exchanges_one() {
     let (rti, api) = admin::start(|_| {});
     let ticket = ticket(&api);
-    let body = serde_json::json!({ "ticket": ticket }).to_string();
+    let body = json!({ "ticket": ticket }).to_string();
     let own = rti.server().admin_endpoint().unwrap();
     for origin in ["https://evil.example", "null", "http://localhost:1"] {
         let headers = [("origin", origin), ("content-type", "text/plain")];
@@ -197,6 +278,6 @@ fn a_server_may_do_without_the_page() {
     assert_eq!(api.get("/v1/server").status, 200);
     let settings = api.get("/v1/server/settings").data()["settings"].clone();
     let row = settings.as_array().unwrap().iter().find(|row| row["key"] == "admin.page").unwrap().clone();
-    assert_eq!(row["value"], serde_json::json!({ "flag": false }));
+    assert_eq!(row["value"], json!({ "flag": false }));
     rti.shutdown();
 }

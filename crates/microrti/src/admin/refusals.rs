@@ -1,10 +1,11 @@
 //! The requests the API refuses, in the event log (`access_refused`, docs/ADMIN-API.md, 3.2): no valid
-//! token, too low a role, the origin of a browser page or a host that is not allowed.
+//! token, too low a role, the origin of a browser page or a host that is not allowed, a ticket of the
+//! administration page that has been used.
 //!
 //! The first refusal is an event at once; then the refusals of the same address for the same reason are
 //! one event every [`INTERVAL`] at most, which counts them. Addresses beyond [`TRACKED`] share one entry
 //! per reason. Neither the memory nor the events a flood of requests costs thus depend on the number of
-//! its requests or of its addresses: at most one event per entry and [`INTERVAL`], twenty in all, which
+//! its requests or of its addresses: at most one event per entry and [`INTERVAL`], twenty-one in all, which
 //! is some 15 MB a day in the event files, so that the other events stay in them. The event log
 //! also keeps a share of its own in memory for these events ([`EventLog`]). What the caller presented as
 //! a token is never recorded.
@@ -27,7 +28,11 @@ const INTERVAL: Duration = Duration::from_secs(60);
 /// How often the refusals counted are looked at, for the events that are due.
 const SWEEP: Duration = Duration::from_secs(1);
 
-/// Addresses and reasons followed on their own. With an entry for the other addresses for each of the four
+/// A ticket of the administration page presented again: a reason that is no error code, since the caller gets
+/// the same as for any ticket that is not valid.
+pub(crate) const TICKET_REUSED: &str = "ticket_reused";
+
+/// Addresses and reasons followed on their own. With an entry for the other addresses for each of the five
 /// reasons, this bounds the events of one [`INTERVAL`].
 const TRACKED: usize = 16;
 
@@ -37,7 +42,7 @@ const MAX_TEXT: usize = 128;
 /// A refused request.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Refusal {
-    /// The code of the error, which is also the name of the reason in the schema.
+    /// The name of the reason in the schema: [`TICKET_REUSED`], or the code of the error.
     reason: &'static str,
     method: String,
     path: String,
@@ -60,10 +65,10 @@ impl Refusal {
         }
     }
 
-    /// What to record of a request that its operation refused with `error`.
-    pub(crate) fn of(error: &ApiError, method: &str, path: &str) -> Refusal {
+    /// What to record of a request that its operation refused.
+    pub(crate) fn of(reason: &'static str, method: &str, path: &str) -> Refusal {
         let (method, path) = (clipped(method), clipped(path));
-        Refusal { reason: error.code, method, path, origin: None, asked_host: None }
+        Refusal { reason, method, path, origin: None, asked_host: None }
     }
 }
 
@@ -145,6 +150,14 @@ impl Due {
     fn draft(self) -> EventDraft {
         let Refusal { reason, method, path, origin, asked_host } = self.refusal;
         let message = match self.count {
+            1 if reason == TICKET_REUSED => {
+                "a ticket of the administration page was presented again: the access it gave is withdrawn"
+                    .into()
+            }
+            count if reason == TICKET_REUSED => format!(
+                "tickets of the administration page were presented again {count} times: the access they gave \
+                 is withdrawn"
+            ),
             1 => format!("request refused ({reason}): {method} {path}"),
             count => format!("{count} requests refused ({reason}), the last one {method} {path}"),
         };
@@ -224,10 +237,11 @@ mod tests {
     use super::*;
 
     /// The reasons of the schema.
-    const REASONS: [&str; 4] = ["unauthenticated", "forbidden", "origin_not_allowed", "host_not_allowed"];
+    const REASONS: [&str; 5] =
+        ["unauthenticated", "forbidden", "origin_not_allowed", "host_not_allowed", TICKET_REUSED];
 
     /// The most events there can be in one interval, as the documentation says.
-    const MAX_EVENTS: usize = 20;
+    const MAX_EVENTS: usize = 21;
 
     fn refusal(reason: &'static str, path: &str) -> Refusal {
         Refusal { reason, method: "GET".to_owned(), path: path.to_owned(), origin: None, asked_host: None }
