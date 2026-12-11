@@ -6,7 +6,8 @@
 //! connections to that address and port only: see [`Token::address`].
 
 use std::fmt;
-use std::io;
+use std::fs::File;
+use std::io::{self, Read};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
@@ -75,8 +76,9 @@ impl Token {
         };
         let mut looked = Vec::new();
         for address in addresses {
-            let file = directory.join(token_file::file_name(address));
-            match read(&file) {
+            let name = token_file::file_name(address);
+            let file = directory.join(&name);
+            match read(directory, &name) {
                 Ok(secret) => return Token::Local { secret, file, address },
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
                     looked.push(file.display().to_string());
@@ -85,7 +87,8 @@ impl Token {
             }
         }
         Token::None(format!(
-            "no server on this host has left one for this user in {} (is it run by another user?)",
+            "no server has left one for this user in {}, so that server has a token in its settings or is run \
+             by another user",
             looked.join(" or ")
         ))
     }
@@ -125,9 +128,7 @@ impl Token {
     }
 }
 
-/// The loopback addresses that `url` names, the preferred one first; none when it names anything else. The
-/// URL is read by the parser of the HTTP client, so that both see the same host, and only whole IP
-/// addresses and the name `localhost` count: a host that looks like one of them is another host.
+/// The loopback addresses that `url` names, the preferred one first; none when it names anything else.
 fn loopback_addresses(url: &str) -> Vec<SocketAddr> {
     let Ok(uri) = url.parse::<Uri>() else { return Vec::new() };
     let Some(authority) = uri.authority() else { return Vec::new() };
@@ -141,24 +142,33 @@ fn loopback_addresses(url: &str) -> Vec<SocketAddr> {
         _ => return Vec::new(),
     };
     let port = authority.port_u16().unwrap_or(default_port);
-    let host = authority.host();
-    let ips: Vec<IpAddr> = if host.eq_ignore_ascii_case("localhost") {
-        vec![Ipv4Addr::LOCALHOST.into(), Ipv6Addr::LOCALHOST.into()]
-    } else {
-        let bare = host.strip_prefix('[').and_then(|host| host.strip_suffix(']')).unwrap_or(host);
-        bare.parse().ok().filter(IpAddr::is_loopback).into_iter().collect()
-    };
-    ips.into_iter().map(|ip| SocketAddr::new(ip, port)).collect()
+    loopback_ips(&uri).into_iter().map(|ip| SocketAddr::new(ip, port)).collect()
 }
 
-/// The token in `file`: visible ASCII characters, which an HTTP header can carry.
-fn read(file: &Path) -> io::Result<String> {
-    let unusable = |reason: &str| io::Error::new(io::ErrorKind::InvalidData, reason);
-    if !std::fs::metadata(file)?.is_file() {
-        // Reading a pipe would wait for its writer.
-        return Err(unusable("not a regular file"));
+/// Whether the host of `url` is this one: a loopback address or `localhost`.
+pub(super) fn is_loopback(url: &str) -> bool {
+    url.parse().is_ok_and(|uri| !loopback_ips(&uri).is_empty())
+}
+
+/// The loopback addresses that the host of `uri` stands for. The URL was read by the parser of the HTTP
+/// client, so that both see the same host, and only whole IP addresses and the name `localhost` count: a
+/// host that looks like one of them is another host.
+fn loopback_ips(uri: &Uri) -> Vec<IpAddr> {
+    let host = uri.host().unwrap_or_default();
+    if host.eq_ignore_ascii_case("localhost") {
+        return vec![Ipv4Addr::LOCALHOST.into(), Ipv6Addr::LOCALHOST.into()];
     }
-    let text = std::fs::read_to_string(file)?;
+    let bare = host.strip_prefix('[').and_then(|host| host.strip_suffix(']')).unwrap_or(host);
+    bare.parse().ok().filter(IpAddr::is_loopback).into_iter().collect()
+}
+
+/// More than any token.
+const LONGEST_TOKEN: u64 = 4096;
+
+/// The token in the file `name` of `directory`: visible ASCII characters, which an HTTP header can carry.
+fn read(directory: &Path, name: &str) -> io::Result<String> {
+    let mut text = String::new();
+    open(directory, name)?.take(LONGEST_TOKEN).read_to_string(&mut text)?;
     let secret = text.trim();
     if secret.is_empty() || !secret.bytes().all(|octet| octet.is_ascii_graphic()) {
         return Err(unusable("it holds no token"));
@@ -166,9 +176,95 @@ fn read(file: &Path) -> io::Result<String> {
     Ok(secret.to_owned())
 }
 
+fn unusable(reason: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, reason)
+}
+
+/// Opens the file if it is of the making of this user, as the one of a server is.
+///
+/// What is in it goes to whoever listens on the address it is named after. In a directory where somebody
+/// else writes, it could be a link to any secret of this user, or the token of another server under a new
+/// name. The checks are made on what was opened: a path may lead elsewhere by the time it is opened again.
+#[cfg(unix)]
+fn open(directory: &Path, name: &str) -> io::Result<File> {
+    use std::os::unix::fs::MetadataExt;
+
+    use rustix::fs::{Mode, OFlags};
+    use rustix::io::Errno;
+
+    let user = rustix::process::geteuid().as_raw();
+    let flags = OFlags::RDONLY | OFlags::CLOEXEC;
+    let directory = File::from(rustix::fs::open(directory, flags | OFlags::DIRECTORY, Mode::empty())?);
+    let metadata = directory.metadata()?;
+    if let Some(reason) = directory_objection(metadata.uid(), metadata.mode(), user) {
+        return Err(unusable(reason));
+    }
+    // Without NONBLOCK, opening a pipe would wait for its writer.
+    let flags = flags | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+    let file = match rustix::fs::openat(&directory, name, flags, Mode::empty()) {
+        Ok(file) => File::from(file),
+        // What the systems answer to NOFOLLOW.
+        Err(Errno::LOOP | Errno::MLINK) => return Err(unusable("a symbolic link")),
+        Err(error) => return Err(error.into()),
+    };
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(unusable("not a regular file"));
+    }
+    match file_objection(metadata.uid(), metadata.mode(), user) {
+        Some(reason) => Err(unusable(reason)),
+        None => Ok(file),
+    }
+}
+
+/// Why a directory of `owner` with `mode` is not one where only `user` writes.
+#[cfg(unix)]
+fn directory_objection(owner: u32, mode: u32, user: u32) -> Option<&'static str> {
+    if owner != user {
+        Some("its directory belongs to another user")
+    } else if mode & 0o022 != 0 {
+        Some("other users may write in its directory")
+    } else {
+        None
+    }
+}
+
+/// Why a file of `owner` with `mode` is not one that `user` alone reads and writes.
+#[cfg(unix)]
+fn file_objection(owner: u32, mode: u32, user: u32) -> Option<&'static str> {
+    if owner != user {
+        Some("it belongs to another user")
+    } else if mode & 0o077 != 0 {
+        Some("other users have access to it")
+    } else {
+        None
+    }
+}
+
+/// Opens the file; the directory of a user is closed to the others, on Windows.
+#[cfg(not(unix))]
+fn open(directory: &Path, name: &str) -> io::Result<File> {
+    let path = directory.join(name);
+    if !std::fs::symlink_metadata(&path)?.is_file() {
+        return Err(unusable("not a regular file"));
+    }
+    File::open(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Sets the access rights of a file, where there are some to set.
+    fn mode(path: &Path, mode: u32) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        #[cfg(not(unix))]
+        let _ = (path, mode);
+    }
 
     /// A directory of token files, removed on drop.
     struct Directory(PathBuf);
@@ -177,13 +273,20 @@ mod tests {
         fn new(name: &str) -> Directory {
             let path = std::env::temp_dir().join(format!("microrti-cli-{}-{name}", std::process::id()));
             std::fs::create_dir_all(&path).unwrap();
+            mode(&path, 0o700);
             Directory(path)
+        }
+
+        /// The file of the server at `address`.
+        fn file(&self, address: &str) -> PathBuf {
+            self.0.join(token_file::file_name(address.parse().unwrap()))
         }
 
         /// Leaves the token `secret` for the server at `address`.
         fn leave(&self, address: &str, secret: &str) -> PathBuf {
-            let file = self.0.join(token_file::file_name(address.parse().unwrap()));
+            let file = self.file(address);
             std::fs::write(&file, secret).unwrap();
+            mode(&file, 0o600);
             file
         }
 
@@ -295,7 +398,7 @@ mod tests {
         let v6 = found("v6", &file, "[::1]:15170");
         assert_eq!(directory.find("http://[::1]:15170"), v6);
         assert_eq!(directory.find("http://localhost:15170"), v4);
-        std::fs::remove_file(directory.0.join("admin-127.0.0.1-15170.token")).unwrap();
+        std::fs::remove_file(directory.file("127.0.0.1:15170")).unwrap();
         assert_eq!(directory.find("http://localhost:15170"), v6);
         assert_eq!(directory.find("http://127.0.0.1:15170").secret(), None);
     }
@@ -304,11 +407,13 @@ mod tests {
     fn without_a_usable_file_the_hint_says_where_it_was_looked_for() {
         let directory = Directory::new("hints");
         let give = "give a token with --token-file FILE or the environment variable MICRORTI_TOKEN";
-        let path = |name: &str| directory.0.join(name).display().to_string();
-        let (v4, v6) = (path("admin-127.0.0.1-15170.token"), path("admin-__1-15170.token"));
+        let path = |address: &str| directory.file(address).display().to_string();
+        let (v4, v6) = (path("127.0.0.1:15170"), path("[::1]:15170"));
 
         let hint = directory.find("http://localhost:15170").hint();
-        assert!(hint.starts_with(give) && hint.contains(&format!("{v4} or {v6} (")), "{hint}");
+        assert!(hint.starts_with(give) && hint.contains(&format!(" in {v4} or {v6}, so ")), "{hint}");
+        // A server leaves none when it has a token of its own, the usual case, or leaves it to its user.
+        assert!(hint.ends_with("has a token in its settings or is run by another user"), "{hint}");
         let hint = directory.find("http://rti.example:15170").hint();
         assert!(hint.starts_with(give) && hint.contains("only on its own host"), "{hint}");
         let hint = Token::local_in(None, "http://127.0.0.1:15170").hint();
@@ -334,5 +439,76 @@ mod tests {
         assert!(token.hint().ends_with("comes from MICRORTI_TOKEN"), "{}", token.hint());
         assert!(!format!("{token:?}").contains("s3cr3t"), "{token:?}");
         assert_eq!(Token::None(String::new()).hint(), give);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_another_user_may_have_made_is_not_read() {
+        use std::os::unix::fs::symlink;
+
+        const URL: &str = "http://127.0.0.1:15170";
+        let directory = Directory::new("not-ours");
+        let file = directory.leave("127.0.0.1:15170", "s3cr3t");
+        let found = || directory.find(URL).secret().map(str::to_owned);
+        #[track_caller]
+        fn refused(token: Token, reason: &str) {
+            assert_eq!(token.secret(), None, "{reason}");
+            assert!(token.hint().contains(reason), "{reason}: {}", token.hint());
+        }
+        // Rights for anybody else, whatever they are.
+        for open in [0o601, 0o602, 0o604, 0o610, 0o620, 0o640, 0o644, 0o666, 0o777] {
+            mode(&file, open);
+            refused(directory.find(URL), "(other users have access to it)");
+        }
+        for closed in [0o400, 0o600, 0o700] {
+            mode(&file, closed);
+            assert_eq!(found().as_deref(), Some("s3cr3t"), "{closed:o}");
+        }
+        // A directory where somebody else writes; one that the others only read does no harm.
+        for open in [0o720, 0o702, 0o777, 0o1777] {
+            mode(&directory.0, open);
+            refused(directory.find(URL), "(other users may write in its directory)");
+        }
+        for closed in [0o700, 0o755, 0o500] {
+            mode(&directory.0, closed);
+            assert_eq!(found().as_deref(), Some("s3cr3t"), "{closed:o}");
+        }
+        mode(&directory.0, 0o700);
+        // A link, to a secret of this user with the right rights.
+        let secret = directory.0.join("secret");
+        std::fs::rename(&file, &secret).unwrap();
+        symlink(&secret, &file).unwrap();
+        refused(directory.find(URL), "(a symbolic link)");
+        std::fs::remove_file(&file).unwrap();
+        // A pipe, whose opening would wait for a writer.
+        assert!(std::process::Command::new("mkfifo").arg(&file).status().unwrap().success());
+        mode(&file, 0o600);
+        refused(directory.find(URL), "(not a regular file)");
+        std::fs::remove_file(&file).unwrap();
+        // The user may call the directory itself by another name.
+        std::fs::rename(&secret, &file).unwrap();
+        let link = Directory(directory.0.join("link"));
+        symlink(&directory.0, &link.0).unwrap();
+        assert_eq!(link.find(URL).secret(), Some("s3cr3t"));
+        std::fs::remove_file(&link.0).unwrap();
+        // More than a token is none.
+        directory.leave("127.0.0.1:15170", &format!("{:>5000}", "s3cr3t"));
+        refused(directory.find(URL), "(it holds no token)");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_file_and_its_directory_belong_to_the_user() {
+        let (user, other) = (501, 0);
+        assert_eq!(file_objection(user, 0o100_600, user), None);
+        assert_eq!(file_objection(other, 0o100_600, user), Some("it belongs to another user"));
+        assert_eq!(directory_objection(user, 0o040_700, user), None);
+        let objection = Some("its directory belongs to another user");
+        assert_eq!(directory_objection(other, 0o040_700, user), objection);
+        // For real, unless the tests run as the administrator, whose directory this is.
+        if rustix::process::geteuid().as_raw() != other {
+            let token = Token::local_in(Some(Path::new("/")), "http://127.0.0.1:15170");
+            assert!(token.hint().contains("(its directory belongs to another user)"), "{}", token.hint());
+        }
     }
 }

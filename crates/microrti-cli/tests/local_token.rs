@@ -8,7 +8,8 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 
 use common::{
-    ApiServer, TempFile, TestCertificate, TokenDirectory, command, error, ndjson, ok, run, run_command,
+    ApiServer, TempFile, TestCertificate, TokenDirectory, command, error, ndjson, ok, private, run,
+    run_command,
 };
 
 /// The token in the files: whatever receives it was sent the token of a local server.
@@ -76,8 +77,10 @@ fn it_is_found_where_the_system_keeps_the_files_of_the_user() {
         ("HOME", home.path.join(".microrti").join("tokens"))
     };
     std::fs::create_dir_all(&directory).unwrap();
-    let name = home.file(server.address());
-    std::fs::write(directory.join(name.file_name().unwrap()), LOCAL).unwrap();
+    home.leave(server.address(), LOCAL);
+    let file = home.file(server.address());
+    private(&directory, 0o700);
+    std::fs::rename(&file, directory.join(file.file_name().unwrap())).unwrap();
     let mut tool = command(&["--rti", &server.url(), "server", "info"]);
     tool.env_remove("MICRORTI_TOKEN_DIRECTORY").env(variable, &home.path);
     run_command(tool).success();
@@ -278,15 +281,43 @@ fn it_is_not_sent_to_a_host_that_is_not_the_loopback_interface() {
 }
 
 #[test]
-fn it_does_not_go_through_a_proxy() {
+fn nothing_for_this_host_goes_through_a_proxy() {
     let (server, tokens) = server();
+    let no_tokens = TokenDirectory::new();
+    let port = server.address().port();
     let proxy = Proxy::start();
-    for url in [server.url(), format!("http://localhost:{}", server.address().port())] {
-        let (run, sent) = proxy.run(&url, &tokens, None);
-        run.success();
-        assert_eq!(sent, "", "{url}");
-        assert_eq!(authorization(&server), bearer(LOCAL), "{url}");
+    for url in [
+        server.url(),
+        format!("http://localhost:{port}"),
+        format!("HTTP://LocalHost:{port}/"),
+        format!("http://user@127.0.0.1:{port}"),
+    ] {
+        // Whatever the token comes from, and without one.
+        for (tokens, given, sent) in [
+            (&tokens, None, bearer(LOCAL)),
+            (&tokens, Some("given"), bearer("given")),
+            (&no_tokens, Some("given"), bearer("given")),
+            (&no_tokens, None, None),
+        ] {
+            if url.contains('@') && given.is_none() {
+                continue; // no token of its own is looked for there
+            }
+            let (run, seen) = proxy.run(&url, tokens, given);
+            run.success();
+            assert_eq!(seen, "", "{url}");
+            assert_eq!(authorization(&server), sent, "{url}");
+        }
     }
+    // The other loopback address.
+    if let Ok(v6) = ApiServer::start_at("[::1]:0").map(answering) {
+        let (run, seen) = proxy.run(&v6.url(), &no_tokens, Some("given"));
+        run.success();
+        assert_eq!((seen.as_str(), authorization(&v6)), ("", bearer("given")));
+    }
+    // The witness: another host is reached through the proxy.
+    let (run, seen) = proxy.run(&format!("http://rti.example:{port}"), &no_tokens, Some("given"));
+    run.success();
+    assert!(seen.starts_with(&format!("CONNECT rti.example:{port} ")), "{seen}");
 }
 
 #[test]
@@ -342,17 +373,44 @@ fn without_a_usable_file_the_request_goes_without_a_token() {
     run(&info).success();
     assert_eq!(authorization(&server), None);
     for unusable in ["", "\n", "two words", "line\r\nX-Other: line", "\u{e9}"] {
-        std::fs::write(&file, unusable).unwrap();
+        tokens.leave_octets(server.address(), unusable.as_bytes());
         tokens.run(&info).success();
         assert_eq!(authorization(&server), None, "{unusable:?}");
     }
-    std::fs::write(&file, b"\xff\xfe").unwrap();
+    tokens.leave_octets(server.address(), b"\xff\xfe");
     tokens.run(&info).success();
     assert_eq!(authorization(&server), None);
     std::fs::remove_file(&file).unwrap();
     std::fs::create_dir(&file).unwrap();
     tokens.run(&info).success();
     assert_eq!(authorization(&server), None);
+}
+
+/// Somebody else who writes in the directory of the tokens puts a link there, to a secret of the user, under
+/// the name of the server he runs.
+#[cfg(unix)]
+#[test]
+fn a_secret_that_another_user_points_at_is_not_sent() {
+    let server = answering(ApiServer::start());
+    let tokens = TokenDirectory::new();
+    let secret = TempFile::new("id_secret", "the-secret-of-the-user\n");
+    private(&secret.path, 0o600);
+    std::os::unix::fs::symlink(&secret.path, tokens.file(server.address())).unwrap();
+    let info = ["--rti", &server.url(), "server", "info"];
+    for rights in [0o777, 0o700] {
+        private(&tokens.path, rights);
+        tokens.run(&info).success();
+        assert_eq!(authorization(&server), None, "{rights:o}");
+    }
+    // Nor a file of the user with that name that the others can read.
+    std::fs::remove_file(tokens.file(server.address())).unwrap();
+    tokens.leave(server.address(), "public");
+    private(&tokens.file(server.address()), 0o644);
+    tokens.run(&info).success();
+    assert_eq!(authorization(&server), None);
+    private(&tokens.file(server.address()), 0o600);
+    tokens.run(&info).success();
+    assert_eq!(authorization(&server), bearer("public"));
 }
 
 #[test]
@@ -378,9 +436,10 @@ fn a_refusal_says_where_the_token_was_looked_for() {
         assert!(!run.stderr.contains("t0ken"), "{run:#?}");
     }
     // None anywhere: the file that was looked for.
-    check(tokens.run(&info), give, &format!("no server on this host has left one for this user in {file}"));
+    check(tokens.run(&info), give, &format!("no server has left one for this user in {file}, so"));
     let localhost = format!("http://localhost:{}", server.address().port());
-    let both = format!("{file} or {}", tokens.path.join("admin-__1-").display());
+    let v6 = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, server.address().port()));
+    let both = format!("{file} or {}", tokens.file(v6).display());
     check(tokens.run(&["--rti", &localhost, "server", "info"]), give, &both);
     // One that the server does not accept.
     tokens.leave(server.address(), "old-t0ken");

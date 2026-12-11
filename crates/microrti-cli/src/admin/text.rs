@@ -1,10 +1,13 @@
 //! The text output: aligned tables for lists, `key: value` blocks for records, and attribute or
 //! parameter values decoded.
 
+use std::borrow::Cow;
+
 use microrti_admin_proto::v1;
 use microrti_encoding::fom::Value;
 
 use super::json::Node;
+use crate::output::printable;
 
 /// A column of a table: its header and the path of keys to the value in each item.
 #[derive(Clone, Copy, Debug)]
@@ -116,8 +119,10 @@ pub fn table(columns: &[Column], items: &[Node]) -> Vec<String> {
     align(&rows)
 }
 
-/// Rows of cells, aligned.
+/// Rows of cells, aligned as they are printed.
 pub fn align(rows: &[Vec<String>]) -> Vec<String> {
+    let rows: Vec<Vec<Cow<'_, str>>> =
+        rows.iter().map(|row| row.iter().map(|text| printable(text)).collect()).collect();
     let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
     let widths: Vec<usize> = (0..columns)
         .map(|index| {

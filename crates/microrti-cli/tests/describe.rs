@@ -214,6 +214,7 @@ fn the_help_describes_the_api_the_exit_statuses_security_and_examples() {
         "%LOCALAPPDATA%\\microrti\\tokens",
         "MICRORTI_TOKEN_DIRECTORY",
         "host_not_allowed",
+        "HTTP_PROXY",
         "without --yes",
         "never prompts",
         "UPDATES.",

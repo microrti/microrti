@@ -37,6 +37,10 @@ serde.workspace = true
 update-informer.workspace = true
 ureq.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+# Whose file the token of a local server is, checked on the file that was opened.
+rustix = { workspace = true, features = ["fs"] }
+
 [dev-dependencies]
 # The tests start a real RTI server (ping --fedpro).
 microrti.workspace = true

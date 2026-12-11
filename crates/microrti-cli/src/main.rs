@@ -1,5 +1,7 @@
 //! `microrti-cli`: the administration and supervision tool of the MicroRTI server, a client of its
 //! administration API.
+// `microrti_cli::output` is the one place that writes there.
+#![warn(clippy::print_stdout, clippy::print_stderr)]
 
 mod commands;
 mod describe;
@@ -11,7 +13,7 @@ use clap::error::ErrorKind;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use microrti_cli::admin::client::DEFAULT_URL;
 use microrti_cli::admin::{Exit, Failure};
-use microrti_cli::session::print_error;
+use microrti_cli::output::{print_error_lines, printable};
 use microrti_cli::update::UpdateCheck;
 
 const ABOUT: &str = "Administration and supervision of a MicroRTI server, through its administration API";
@@ -49,6 +51,11 @@ MICRORTI_CLI_FORMAT=json) the standard output is the `data` of the API unchanged
 stream or a repeated poll prints one JSON object per line. Commands that list follow every page,
 except `events` and `federation objects`, which show one page (--limit, --cursor).
 
+Names and messages come from federates and servers. In text, the characters that a terminal obeys
+(the control characters, and those of Unicode that change the direction of writing) are written
+out, as in \\u001b, so that none of them acts on the terminal. JSON itself writes out those below
+U+0020 only: with --json, the others go out as they came.
+
 ERRORS. On the standard error: `microrti-cli: <message>`, then `hint: <hint>` when there is one.
 With --json, the error object of the API, {\"error\": {...}}, on one line instead; failures found by
 the tool use the same shape with the codes usage, unreachable, invalid_response, io, unauthorized
@@ -75,13 +82,18 @@ itself), else from the server: one whose settings give no token generates one an
 file of its user, where the tool finds it when --rti is a loopback address or localhost. So the
 user who runs a server needs no option on its host. The files are in ~/.microrti/tokens
 (%LOCALAPPDATA%\\microrti\\tokens on Windows), or in the directory that the environment variable
-MICRORTI_TOKEN_DIRECTORY names.
+MICRORTI_TOKEN_DIRECTORY names; a file that another user reads or could have put there is ignored.
 
 A token is never put on the command line, never printed, and sent only to --rti (the client follows
 no redirection); the one a server on this host generated goes to the address of that server and
-nowhere else. Use https:// for a server that is not on this host. Actions refuse to run without --yes:
-`server shutdown`, `sessions close`, `federation destroy`, `federate resign`; the tool never prompts.
-A destroyed federation, a resigned federate or a closed session cannot be brought back.
+nowhere else. Another host is reached through the proxy of the environment (ALL_PROXY, HTTPS_PROXY,
+HTTP_PROXY, except for the hosts of NO_PROXY) when there is one; localhost and the loopback
+addresses never are. So use https:// for a server that is not on this host: over http://, the
+network and the proxy read the token.
+
+Actions refuse to run without --yes: `server shutdown`, `sessions close`, `federation destroy`,
+`federate resign`; the tool never prompts. A destroyed federation, a resigned federate or a closed
+session cannot be brought back.
 
 UPDATES. At a terminal, at most once a day, the tool asks GitHub for the latest release of MicroRTI
 and says on the standard error when a newer one exists, with the command that updates it. It never
@@ -731,7 +743,7 @@ fn session_id(text: &str) -> Result<String, String> {
 fn main() -> ExitCode {
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
-        Err(error) => return usage_error(error),
+        Err(error) => return usage_error(printable_error(error)),
     };
     let json = match output_format(cli.global.json) {
         Ok(json) => json,
@@ -740,7 +752,7 @@ fn main() -> ExitCode {
     let update = UpdateCheck::start(json);
     let outcome = commands::run(&cli, json);
     if let Some(notice) = update.finish() {
-        print_error(notice);
+        print_error_lines(notice);
     }
     match outcome {
         Ok(()) => ExitCode::SUCCESS,
@@ -784,4 +796,11 @@ fn usage_error(error: clap::Error) -> ExitCode {
     }
     let _ = error.print();
     Exit::Usage.into()
+}
+
+/// The same error of the parser with the words of the command line as a terminal shows them. The parser
+/// repeats them, and a script may have taken one from the name of a federate.
+fn printable_error(error: clap::Error) -> clap::Error {
+    let words = std::env::args_os().map(|word| printable(&word.to_string_lossy()).into_owned());
+    Cli::try_parse_from(words).err().unwrap_or(error)
 }

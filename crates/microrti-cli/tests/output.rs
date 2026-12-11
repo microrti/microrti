@@ -77,18 +77,21 @@ fn a_page_says_how_to_get_the_next_one() {
         "/v1/events",
         ok(r#"{"items":[{"seq":17,"time":"2026-12-08T10:00:00Z","level":"warn","kind":"federate_lost",
                 "message":"federate Cook lost","host":null,"session":"5f0c2a9b13d4e877","federation":"Restaurant",
-                "federate":{"handle":4,"name":"Cook"},"details":{},"hint":null}],
+                "federate":{"handle":4,"name":"Cook"},"details":{},"hint":null},
+               {"seq":16,"time":"2026-12-08T09:59:00Z","level":"warn","kind":"access_refused",
+                "message":"a request without a token","host":"192.0.2.7"}],
               "next_cursor":"c2","total":40}"#),
     );
     let output = run(&options.args(&["events", "--limit", "1"])).success();
     assert_eq!(
         output.lines(),
         [
-            "SEQ  TIME                  LEVEL  KIND           FEDERATION  FEDERATE  MESSAGE",
-            "17   2026-12-08T10:00:00Z  warn   federate_lost  Restaurant  Cook (4)  federate Cook lost",
+            "SEQ  TIME                  LEVEL  KIND            HOST       FEDERATION  FEDERATE  MESSAGE",
+            "17   2026-12-08T10:00:00Z  warn   federate_lost   -          Restaurant  Cook (4)  federate Cook lost",
+            "16   2026-12-08T09:59:00Z  warn   access_refused  192.0.2.7  -           -         a request without a token",
         ]
     );
-    assert_eq!(output.stderr.trim(), "1 of 40 shown; the next page: --cursor c2");
+    assert_eq!(output.stderr.trim(), "2 of 40 shown; the next page: --cursor c2");
 }
 
 #[test]

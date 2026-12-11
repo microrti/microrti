@@ -2,8 +2,6 @@
 //! its queue of callbacks, creating and destroying a federation execution "if needed", signals, output
 //! and exit codes.
 
-use std::fmt::Display;
-use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -18,6 +16,9 @@ use microrti_client::{
     Callback, CallbackFn, CallbackModel, Connectors, Credentials, ExceptionKind, FomModule, LinkError,
     LinkFactory, RtiAmbassador, RtiConfiguration, RtiLink,
 };
+
+use crate::output::print_error_lines;
+pub use crate::output::{print_error, print_line};
 
 /// The RTI address used when `--rti` is not given: the default TCP port of the Federate Protocol.
 pub const DEFAULT_RTI: &str = "tcp://localhost:15164";
@@ -452,27 +453,13 @@ fn quit(program: &str, why: &str) -> ! {
     std::process::exit(1)
 }
 
-/// Writes one line to the standard output and flushes it. A closed pipe (`tool | head -1`) is an error
-/// the caller ends on, not a panic.
-pub fn print_line(line: impl Display) -> Result<()> {
-    let mut out = std::io::stdout().lock();
-    writeln!(out, "{line}").and_then(|()| out.flush()).context("cannot write to the standard output")
-}
-
-/// Writes one line to the standard error. Unlike `eprintln!` it does not panic when nobody reads the
-/// standard error any more (`tool 2>&1 | head -1`): the line is lost, which is all that can be done.
-pub fn print_error(line: impl Display) {
-    let mut err = std::io::stderr().lock();
-    let _ = writeln!(err, "{line}").and_then(|()| err.flush());
-}
-
 /// Ends a tool: exit status 0, or the error chain on the standard error and exit status 1. (Exit status 2
 /// is a wrong command line, reported by the argument parser.)
 pub fn finish(program: &str, outcome: Result<()>) -> ExitCode {
     match outcome {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            print_error(format!("{program}: {error:#}"));
+            print_error_lines(format!("{program}: {error:#}"));
             ExitCode::FAILURE
         }
     }

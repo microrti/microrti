@@ -65,7 +65,7 @@ pub fn describe(client: Option<&AdminClient>, out: Output) -> Result<(), Failure
         ("openapi".into(), openapi),
         ("openapi_error".into(), openapi_error),
     ]);
-    if out.json { out.line(description.to_json()) } else { out.line(description.to_json_pretty()) }
+    out.document(&description)
 }
 
 /// The schema of the API this tool was built with: the protobuf package and its `.proto` files. Every

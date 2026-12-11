@@ -18,7 +18,7 @@ use ureq::{Agent, Body};
 use super::failure::{Exit, Failure};
 use super::json::Node;
 use super::stream::{Record, Stream, StreamFormat, StreamParser};
-use super::token::Token;
+use super::token::{self, Token};
 
 /// The address of the administration API when neither `--rti` nor `MICRORTI_RTI` gives one: the
 /// default `[admin] listen` of the server.
@@ -185,6 +185,7 @@ impl AdminClient {
         }
         let tls = tls_config(options)?;
         let address = options.token.address();
+        let direct = address.is_some() || token::is_loopback(&base);
         let common = || {
             let builder = Agent::config_builder()
                 .tls_config(tls.clone())
@@ -193,8 +194,9 @@ impl AdminClient {
                 .max_redirects(0)
                 .max_redirects_will_error(false)
                 .user_agent(concat!("microrti-cli/", env!("CARGO_PKG_VERSION")));
-            // A proxy of the environment would be another host.
-            if address.is_some() { builder.proxy(None) } else { builder }
+            // A proxy of the environment is another host: it would read what is sent to this one, the
+            // token first.
+            if direct { builder.proxy(None) } else { builder }
         };
         let agent = connecting_to(address, common().timeout_global(Some(options.timeout)).build());
         // A stream lasts as long as it is read: only the wait for its start is bounded.
