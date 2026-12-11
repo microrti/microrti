@@ -96,7 +96,6 @@ mod tests {
     /// The page offers the whole API, and calls nothing else: what `OPERATIONS` of its script has, an
     /// operation per line, is what [`ROUTES`] has.
     #[test]
-    #[ignore = "waits for the real page: the script here declares no operation yet"]
     fn the_page_covers_every_operation_of_the_api() {
         let table = |line: &&str| *line != "};";
         let lines: Vec<&str> = SCRIPT.lines().map(str::trim_end).collect();
