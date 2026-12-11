@@ -813,6 +813,50 @@ impl<M> TimeManager<M> {
         })
     }
 
+    /// The time-regulating federates with the lowest promise: GALT of every other federate comes from
+    /// them (8.1.6). Not those that only relay the promise of others, while they wait for a next message.
+    /// For the inspection, with [`Self::held_by`].
+    pub(crate) fn galt_setters(&self) -> Vec<FederateHandle> {
+        let Some((lowest, _)) = self.summary.lowest else { return Vec::new() };
+        self.regulating().filter(|(_, fed)| fed.own_ceiling() == lowest).map(|(handle, _)| handle).collect()
+    }
+
+    /// The federates that keep a federate from the advance it has asked for: those its GALT comes from,
+    /// when it is this GALT that holds the grant back (8.1.6, 8.8 to 8.11). In ascending handle order;
+    /// none when the federate waits for nothing, or for something else (a federation save, a time-regulating
+    /// federate where there is none). `setters` is what [`Self::galt_setters`] gives.
+    pub(crate) fn held_by(
+        &self,
+        federate: FederateHandle,
+        setters: &[FederateHandle],
+    ) -> Vec<FederateHandle> {
+        let Some(fed) = self.federates.get(&federate) else { return Vec::new() };
+        let Some(advance) = fed.advance.filter(|_| fed.constrained) else { return Vec::new() };
+        let ceiling = self.ceiling(federate, fed);
+        let allowed = match advance.kind {
+            AdvanceKind::TimeAdvanceRequest => ceiling.allows_strict(advance.time),
+            AdvanceKind::TimeAdvanceRequestAvailable => ceiling.allows_available(advance.time),
+            AdvanceKind::NextMessageRequest => ceiling.allows_strict(next_message_time(fed, advance)),
+            AdvanceKind::NextMessageRequestAvailable => {
+                ceiling.allows_available(next_message_time(fed, advance))
+            }
+            // Granted at GALT when that is as far as it goes (8.12).
+            AdvanceKind::FlushQueueRequest => true,
+        };
+        let (false, Some((lowest, owner))) = (allowed, self.summary.lowest) else { return Vec::new() };
+        if federate != owner {
+            return setters.iter().copied().filter(|setter| *setter != federate).collect();
+        }
+        // Its own promise is the lowest: its GALT is the lowest of the others.
+        let Some(second) = self.summary.second else { return Vec::new() };
+        let others = || self.regulating().filter(|(handle, _)| *handle != federate);
+        others().filter(|(_, fed)| fed.bound(lowest) == second).map(|(handle, _)| handle).collect()
+    }
+
+    fn regulating(&self) -> impl Iterator<Item = (FederateHandle, &Federate<M>)> {
+        self.federates.iter().filter(|(_, fed)| fed.regulating).map(|(handle, fed)| (*handle, fed))
+    }
+
     /// May `federate` use `time` as the timestamp of a scheduled federation save (4.19)? It has to be
     /// regulating with `time` valid for a timestamp-order message, or have a defined GALT below `time`.
     pub(crate) fn check_scheduled_time(&self, federate: FederateHandle, time: LogicalTime) -> RtiResult<()> {

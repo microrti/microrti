@@ -14,6 +14,9 @@ use microrti_engine::inspect::{
     SyncPointStatus, SyncPointView, SyncScope, SyncState, TimeRequestKind, TimeRow, TimeValue,
 };
 
+use super::api::rfc3339;
+use crate::service::{FederationBook, SessionBook, UnderWay};
+
 /// A handle of 32 bits as the schema writes it.
 pub(crate) trait Handle32: Copy {
     fn raw(self) -> u32;
@@ -79,13 +82,20 @@ fn progress(state: ProgressState) -> i32 {
     .into()
 }
 
-pub(crate) fn save_in_progress(save: &SaveInProgress) -> v1::SaveInProgress {
+/// When an operation of a federation execution was requested, as the server booked it.
+fn since(under_way: Option<&UnderWay>, label: &str) -> Option<String> {
+    under_way.filter(|under_way| under_way.label == label).map(|under_way| rfc3339(under_way.since))
+}
+
+pub(crate) fn save_in_progress(save: &SaveInProgress, book: Option<&FederationBook>) -> v1::SaveInProgress {
     v1::SaveInProgress {
         label: save.label.clone(),
         time: save.time.map(time),
         state: progress(save.state),
         instructed: count(save.instructed),
         failure: save.failure.as_deref().map(|name| by_name(name, v1::SaveFailureReason::from_str_name)),
+        since: since(book.and_then(|book| book.saving.as_ref()), &save.label),
+        unfinished: handles(&save.unfinished),
     }
 }
 
@@ -93,9 +103,9 @@ fn save_record(record: &SaveRecordView) -> v1::SaveRecord {
     v1::SaveRecord { label: record.label.clone(), time: record.time.map(time) }
 }
 
-pub(crate) fn save(save: &SaveView) -> v1::Save {
+pub(crate) fn save(save: &SaveView, book: Option<&FederationBook>) -> v1::Save {
     v1::Save {
-        in_progress: save.in_progress.as_ref().map(save_in_progress),
+        in_progress: save.in_progress.as_ref().map(|save| save_in_progress(save, book)),
         last: save.last.as_ref().map(save_record),
         next: save.next.as_ref().map(save_record),
     }
@@ -103,6 +113,7 @@ pub(crate) fn save(save: &SaveView) -> v1::Save {
 
 pub(crate) fn restore_in_progress(
     restore: &microrti_engine::inspect::RestoreInProgress,
+    book: Option<&FederationBook>,
 ) -> v1::RestoreInProgress {
     v1::RestoreInProgress {
         label: restore.label.clone(),
@@ -111,11 +122,15 @@ pub(crate) fn restore_in_progress(
             .failure
             .as_deref()
             .map(|name| by_name(name, v1::RestoreFailureReason::from_str_name)),
+        since: since(book.and_then(|book| book.restoring.as_ref()), &restore.label),
+        unfinished: handles(&restore.unfinished),
     }
 }
 
-pub(crate) fn restore(restore: &RestoreView) -> v1::Restore {
-    v1::Restore { in_progress: restore.in_progress.as_ref().map(restore_in_progress) }
+pub(crate) fn restore(restore: &RestoreView, book: Option<&FederationBook>) -> v1::Restore {
+    v1::Restore {
+        in_progress: restore.in_progress.as_ref().map(|restore| restore_in_progress(restore, book)),
+    }
 }
 
 pub(crate) fn module(module: &ModuleView) -> v1::Module {
@@ -137,8 +152,8 @@ fn brought_by(brought_by: &BroughtBy) -> v1::BroughtBy {
     v1::BroughtBy { service: service.into(), federate: brought_by.federate.map(Handle32::raw) }
 }
 
-/// A time row; `grants` is what the server counted for the federate, when it knows its session.
-pub(crate) fn time_row(row: &TimeRow, grants: Option<u64>) -> v1::TimeRow {
+/// A time row, with what the server books of the federate when it knows its session.
+pub(crate) fn time_row(row: &TimeRow, book: Option<&SessionBook>) -> v1::TimeRow {
     let state = match row.state {
         AdvanceState::Granted => v1::time_row::State::Granted,
         AdvanceState::Advancing => v1::time_row::State::Advancing,
@@ -171,7 +186,9 @@ pub(crate) fn time_row(row: &TimeRow, grants: Option<u64>) -> v1::TimeRow {
             receive_order: count(row.queues.receive_order),
             timestamp_order: count(row.queues.timestamp_order),
         }),
-        grants,
+        grants: book.map(|book| book.grants),
+        held_by: handles(&row.held_by),
+        state_since: book.and_then(|book| book.state_since).map(rfc3339),
     }
 }
 

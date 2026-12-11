@@ -17,7 +17,9 @@ use axum::response::Response;
 use microrti_admin_proto::v1;
 use microrti_engine::Rti;
 use microrti_engine::handles::{FederateHandle, ObjectClassHandle, ObjectInstanceHandle};
-use microrti_engine::inspect::{DeclarationScope, FederateIdentity, FederateView, ObjectSummary, Registrant};
+use microrti_engine::inspect::{
+    DeclarationScope, FederateIdentity, FederateView, FederationSummary, ObjectSummary, Registrant,
+};
 use microrti_fom::Fdd;
 use serde::Serialize;
 
@@ -178,15 +180,22 @@ pub(crate) async fn federations(
     );
     let items = page
         .into_iter()
-        .map(|(summary, book)| v1::FederationSummary {
-            name: summary.name,
-            time_representation: summary.time_representation,
-            federates: count(summary.federates),
-            created_at: time(book.as_ref().map(|book| book.created_at)),
-            created_by: created_by(book.as_ref()),
-        })
+        .map(|(summary, book)| federation_summary(&summary, book.as_ref()))
         .collect::<Vec<_>>();
     Ok(list(stamp, items, next, total))
+}
+
+pub(crate) fn federation_summary(
+    summary: &FederationSummary,
+    book: Option<&crate::service::FederationBook>,
+) -> v1::FederationSummary {
+    v1::FederationSummary {
+        name: summary.name.clone(),
+        time_representation: summary.time_representation.clone(),
+        federates: count(summary.federates),
+        created_at: time(book.map(|book| book.created_at)),
+        created_by: created_by(book),
+    }
 }
 
 fn created_by(book: Option<&crate::service::FederationBook>) -> Option<v1::Creator> {
@@ -248,8 +257,8 @@ pub(crate) fn federation_message(
         switches: Some(convert::federation_switches(&view.switches)),
         automatic_resign_action: convert::resign_action(&view.automatic_resign_action),
         federates,
-        save: Some(convert::save(&view.save)),
-        restore: Some(convert::restore(&view.restore)),
+        save: Some(convert::save(&view.save, book)),
+        restore: Some(convert::restore(&view.restore, book)),
         sync_points: count(view.sync_points),
         objects: count(view.objects),
         regions: count(view.regions),
@@ -471,23 +480,12 @@ pub(crate) async fn time_rows(
     params.allow(&["limit", "cursor"])?;
     let name = args.federation();
     let lookup = name.clone();
-    let (rows, stamp) = read(&state, move |rti, books| {
-        let rows = rti.inspect_time(&lookup)?;
-        Some(
-            rows.into_iter()
-                .map(|row| {
-                    let book = books.of_federate(&lookup, row.handle.0);
-                    (row, book)
-                })
-                .collect::<Vec<_>>(),
-        )
-    })
-    .await?;
-    let rows = rows.ok_or_else(|| federation_not_found(&name))?;
-    let rows: Vec<v1::TimeRow> = rows
-        .iter()
-        .map(|(row, book)| convert::time_row(row, book.as_ref().map(|book| book.grants)))
-        .collect();
+    let (found, stamp) =
+        read(&state, move |rti, books| Some((rti.inspect_time(&lookup)?, books.of_federation(&lookup))))
+            .await?;
+    let (rows, sessions) = found.ok_or_else(|| federation_not_found(&name))?;
+    let rows: Vec<v1::TimeRow> =
+        rows.iter().map(|row| convert::time_row(row, sessions.get(&row.handle.0))).collect();
     all(stamp, &params, rows)
 }
 
@@ -692,7 +690,7 @@ pub(crate) fn federate_detail(
         transport: transport(state, book),
         modules: view.modules.clone(),
         counters: Some(convert::federate_counters(&view.counters)),
-        time: Some(convert::time_row(&view.time, book.map(|book| book.grants))),
+        time: Some(convert::time_row(&view.time, book)),
         switches: Some(convert::federate_switches(&view.switches)),
         federate_state: convert::federate_state(view.federate_state),
         save_state: convert::save_status(&view.save_state),

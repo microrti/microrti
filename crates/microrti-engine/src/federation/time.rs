@@ -257,6 +257,21 @@ impl Federation {
         self.time.manager.status(federate)
     }
 
+    /// The time-regulating federates that GALT comes from, for [`Federation::held_by`].
+    pub(crate) fn galt_setters(&self) -> Vec<FederateHandle> {
+        self.time.manager.galt_setters()
+    }
+
+    /// The federates that keep a federate from the advance it has asked for (8.1.6); `setters` is what
+    /// [`Federation::galt_setters`] gives.
+    pub(crate) fn held_by(
+        &self,
+        federate: FederateHandle,
+        setters: &[FederateHandle],
+    ) -> Vec<FederateHandle> {
+        self.time.manager.held_by(federate, setters)
+    }
+
     /// Last known time position of a time-regulating federate (4.1.6, `HLAreportFederateLost`): its
     /// logical time, because every timestamp-order message it sent stays queued at its receivers.
     /// `None` for a federate that is not time-regulating. Ask before the federate is resigned.

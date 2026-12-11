@@ -87,6 +87,29 @@ impl Performance {
             .collect()
     }
 
+    /// The load of a federate: what its session did over the last 10 seconds, and how it is now.
+    pub(crate) fn load(
+        &self,
+        handle: u32,
+        session: Option<SessionId>,
+        info: Option<&SessionInfo>,
+    ) -> v1::FederateLoad {
+        let measured = session.map(|session| {
+            let sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+            sessions.get(&session).map_or_else(v1::PerformanceWindow::default, |samples| window(samples, 10))
+        });
+        let measured = measured.unwrap_or_default();
+        let queue_mean = session.and_then(|session| self.queue_mean_10s(session));
+        v1::FederateLoad {
+            handle,
+            calls_per_second: measured.calls_per_second,
+            callbacks_per_second: measured.callbacks_per_second,
+            callback_response_ms_avg: measured.callback_response_ms_avg,
+            callbacks_waiting: info.map(|info| info.queue.callbacks_waiting),
+            status: Some(status(info, queue_mean)),
+        }
+    }
+
     /// The mean time in queue over the last 10 seconds, when something was queued.
     pub(crate) fn queue_mean_10s(&self, session: SessionId) -> Option<Duration> {
         let sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);

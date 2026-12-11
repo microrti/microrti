@@ -67,6 +67,8 @@ enum Observed {
         label: String,
         error: Option<String>,
     },
+    /// A request to advance the logical time (8.8 to 8.12).
+    Advance,
     Other,
 }
 
@@ -220,6 +222,11 @@ fn observe(request: &Request) -> Observed {
         Request::RequestFederationRestoreRequest(r) => {
             Observed::Restore { label: r.label.clone(), error: None }
         }
+        Request::TimeAdvanceRequestRequest(_)
+        | Request::TimeAdvanceRequestAvailableRequest(_)
+        | Request::NextMessageRequestRequest(_)
+        | Request::NextMessageRequestAvailableRequest(_)
+        | Request::FlushQueueRequestRequest(_) => Observed::Advance,
         _ => Observed::Other,
     }
 }
@@ -597,6 +604,9 @@ struct SessionEntry {
     joined_at: Option<SystemTime>,
     /// Time Advance Grant callbacks sent to the federate of the membership.
     grants: u64,
+    /// Since when that federate is in the Time Granted or Time Advancing state it is in: its last grant or
+    /// its last request, its join before.
+    state_since: Option<SystemTime>,
     /// The last exceptions raised to the calls of the federate of the membership, oldest first, and how
     /// many in all.
     exceptions: VecDeque<ExceptionRecord>,
@@ -626,6 +636,7 @@ impl SessionEntry {
             join: 0,
             joined_at: None,
             grants: 0,
+            state_since: None,
             exceptions: VecDeque::new(),
             exception_count: 0,
         }
@@ -656,10 +667,24 @@ pub(crate) struct FederationBook {
     pub(crate) created_by: Option<(PublicSession, Option<IpAddr>)>,
     /// The federates lost, oldest first, at most [`LOST_FEDERATES`].
     pub(crate) lost: VecDeque<LostFederate>,
-    /// The label of the federation save under way, from its request to its end.
-    saving: Option<String>,
-    /// The label of the federation restore under way.
-    restoring: Option<String>,
+    /// The federation save under way, from its request to its end.
+    pub(crate) saving: Option<UnderWay>,
+    /// The federation restore under way.
+    pub(crate) restoring: Option<UnderWay>,
+}
+
+/// A federation save or restore under way.
+#[derive(Clone, Debug)]
+pub(crate) struct UnderWay {
+    pub(crate) label: String,
+    /// When it was requested.
+    pub(crate) since: SystemTime,
+}
+
+impl UnderWay {
+    fn now(label: &str) -> UnderWay {
+        UnderWay { label: label.to_owned(), since: SystemTime::now() }
+    }
 }
 
 impl FederationBook {
@@ -670,7 +695,7 @@ impl FederationBook {
             Operation::Save => &mut self.saving,
             Operation::Restore => &mut self.restoring,
         };
-        let label = under_way.take()?;
+        let label = under_way.take()?.label;
         Some(Event::Ended { federation: federation.to_owned(), operation, label, failure })
     }
 }
@@ -701,6 +726,8 @@ pub(crate) struct SessionBook {
     pub(crate) join: u64,
     pub(crate) joined_at: Option<SystemTime>,
     pub(crate) grants: u64,
+    /// Since when the federate is in the time advance state it is in.
+    pub(crate) state_since: Option<SystemTime>,
 }
 
 /// A read-only view of the books of the server, taken under its lock ([`EngineService::read`]).
@@ -727,6 +754,7 @@ impl Books<'_> {
             join: entry.join,
             joined_at: entry.joined_at,
             grants: entry.grants,
+            state_since: entry.state_since,
         }
     }
 
@@ -768,6 +796,23 @@ impl Books<'_> {
             .iter()
             .filter_map(|(session, book)| Some((self.registry.sessions.get(session)?.public, book.clone())))
             .collect()
+    }
+
+    /// The sessions of the federates joined to a federation execution, by the handles of these.
+    pub(crate) fn of_federation(&self, federation: &str) -> BTreeMap<u32, SessionBook> {
+        self.registry
+            .sessions
+            .iter()
+            .filter_map(|(session, entry)| {
+                let member = entry.membership.as_ref().filter(|member| member.federation == federation)?;
+                Some((member.handle?, self.book(*session, entry)))
+            })
+            .collect()
+    }
+
+    /// The numbers of the server.
+    pub(crate) fn status(&self) -> StatusSnapshot {
+        status_of(self.registry)
     }
 
     /// The session of a joined federate.
@@ -844,6 +889,7 @@ impl Registry {
             | Observed::Join { .. }
             | Observed::Resign(_)
             | Observed::Save(_)
+            | Observed::Advance
             | Observed::Restore { .. } => {
                 let Some(entry) = self.sessions.get_mut(&session) else { return };
                 match observed {
@@ -866,6 +912,7 @@ impl Registry {
                         self.joins += 1;
                         entry.join = self.joins;
                         entry.joined_at = Some(SystemTime::now());
+                        entry.state_since = entry.joined_at;
                         entry.grants = 0;
                         entry.exceptions.clear();
                         entry.exception_count = 0;
@@ -879,7 +926,7 @@ impl Registry {
                     Observed::Save(label) => {
                         if let Some(member) = entry.membership.clone() {
                             if let Some(book) = self.federation_books.get_mut(&member.federation) {
-                                book.saving = Some(label.clone());
+                                book.saving = Some(UnderWay::now(&label));
                             }
                             note(Event::SaveRequested { member, label });
                         }
@@ -894,11 +941,12 @@ impl Registry {
                             if let Some(book) = self.federation_books.get_mut(&member.federation) {
                                 // It takes the place of a save that no federate was instructed to yet.
                                 book.saving = None;
-                                book.restoring = Some(label.clone());
+                                book.restoring = Some(UnderWay::now(&label));
                             }
                             note(Event::RestoreRequested { member, label });
                         }
                     }
+                    Observed::Advance => entry.state_since = Some(SystemTime::now()),
                     Observed::Create(_) | Observed::Destroy(_) | Observed::Other => {}
                 }
             }
@@ -943,7 +991,11 @@ impl Registry {
         let Some(entry) = self.sessions.get_mut(&session) else { return };
         for callback in callbacks {
             match &callback.callback_request {
-                Some(Callback::TimeAdvanceGrant(_)) => entry.grants += 1,
+                Some(Callback::TimeAdvanceGrant(_)) => {
+                    entry.grants += 1;
+                    entry.state_since = Some(SystemTime::now());
+                }
+                Some(Callback::FlushQueueGrant(_)) => entry.state_since = Some(SystemTime::now()),
                 Some(Callback::FederateResigned(_)) => {
                     if let Some(member) = entry.membership.take() {
                         // Resigned by the administrator, with this action, or by the RTI on its own.
@@ -961,6 +1013,7 @@ impl Registry {
                         member.federate.clone_from(&restore.federate_name);
                         member.handle = federate_handle(restore.post_restore_federate_handle.as_ref());
                     }
+                    entry.state_since = Some(SystemTime::now());
                 }
                 Some(Callback::ConnectionLost(lost)) => {
                     if let Some(member) = entry.membership.take() {

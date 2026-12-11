@@ -18,12 +18,12 @@ use serde_json::json;
 
 use super::access::{Caller, Role, asked_host, require};
 use super::api::{self, ApiError, Page, Params, cursor_after, envelope, enveloped, parse_cursor, plain_json};
-use super::convert::count;
 use super::events::{EventDraft, EventFilter, EventKind, Level};
 use super::refusals::Refusal;
 use super::stream::{self, Format, Limits};
 use super::{
-    ActionSubject, AdminState, actions, diagnosis, engine, environment, openapi, page, sessions, trace,
+    ActionSubject, AdminState, actions, diagnosis, engine, environment, openapi, overview, page, sessions,
+    trace,
 };
 use crate::session_ids::PublicSession;
 
@@ -50,6 +50,7 @@ pub(crate) enum Op {
     EventStream,
     OpenApi,
     Caller,
+    Overview,
     PageTicket,
     PageToken,
     Federations,
@@ -234,6 +235,7 @@ const A: Option<Role> = Some(Role::Admin);
 pub(crate) const ROUTES: &[Route] = &[
     route!(GET "/healthz", None, Op::Health, "health", "server", "Health probe; no token needed.", &[], None, Answer::Plain("Health")),
     route!(GET "/v1/caller", R, Op::Caller, "getCaller", "server", "What the token of the request may do.", &[], None, Answer::Data("Caller")),
+    route!(GET "/v1/overview", R, Op::Overview, "getOverview", "server", "The federation executions with the time, the load and what holds back each federate, in one answer.", &[], None, Answer::Data("Overview")),
     route!(POST "/v1/page/ticket", R, Op::PageTicket, "createPageTicket", "page", "A ticket to sign in to the administration page with the role of the caller: good once, for a minute.", &[], None, Answer::Data("PageTicket")),
     route!(POST "/v1/page/token", None, Op::PageToken, "createPageToken", "page", "Exchange a ticket for a token of the administration page.", &[], Some("PageTokenRequest"), Answer::Data("PageToken")),
     route!(GET "/v1/server", R, Op::Server, "getServer", "server", "The server: name, version, listeners, counts and totals.", &[], None, Answer::Data("Server")),
@@ -323,6 +325,7 @@ fn method_router(route: &Route, filter: MethodFilter) -> MethodRouter<Arc<AdminS
         Op::EventStream => on(filter, event_stream),
         Op::OpenApi => on(filter, openapi),
         Op::Caller => on(filter, caller),
+        Op::Overview => on(filter, overview::overview),
         Op::PageTicket => on(filter, page_ticket),
         Op::PageToken => on(filter, page_token),
         Op::Federations => on(filter, engine::federations),
@@ -566,12 +569,7 @@ async fn server(
             enabled: settings.engine.authorization.enabled,
             authorizer: settings.engine.authorization.authorizer.clone(),
         }),
-        counts: Some(v1::ServerCounts {
-            sessions: count(status.sessions),
-            connected: count(status.connected),
-            federates: count(status.federates),
-            federations: count(status.federations.len()),
-        }),
+        counts: Some(overview::counts(&status)),
         totals: Some(v1::ServerTotals {
             sessions_opened: status.sessions_opened,
             sessions_lost: status.sessions_lost,

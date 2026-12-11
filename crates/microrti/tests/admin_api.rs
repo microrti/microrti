@@ -234,8 +234,9 @@ fn a_shutdown_is_asked_of_the_host() {
 }
 
 /// Every operation of the contract (docs/ADMIN-API.md, written independently of the code).
-const CONTRACT: [(&str, &str); 42] = [
+const CONTRACT: [(&str, &str); 43] = [
     ("get", "/healthz"),
+    ("get", "/v1/overview"),
     ("get", "/v1/caller"),
     ("post", "/v1/page/ticket"),
     ("post", "/v1/page/token"),

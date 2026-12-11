@@ -290,6 +290,10 @@ pub struct SaveInProgress {
     pub state: ProgressState,
     /// Number of federates instructed to save that were not told how the save ended.
     pub instructed: usize,
+    /// The federates the save waits for, in ascending handle order: those that have not reported the end
+    /// of their save (4.22), among the instructed ones once the save is failing, among all the joined ones
+    /// before.
+    pub unfinished: Vec<FederateHandle>,
     /// Why the save cannot succeed any more, as the `SaveFailureReason` of Federation Not Saved (4.23) in
     /// snake case (`federate_resigned_during_save`...); `None` while it can.
     pub failure: Option<String>,
@@ -318,6 +322,8 @@ pub struct RestoreInProgress {
     pub label: String,
     /// In progress or failing.
     pub state: ProgressState,
+    /// The federates that have not reported the end of their restore (4.31), in ascending handle order.
+    pub unfinished: Vec<FederateHandle>,
     /// Why the restore cannot succeed any more, as the `RestoreFailureReason` of Federation Not
     /// Restored (4.32) in snake case; `None` while it can.
     pub failure: Option<String>,
@@ -365,6 +371,10 @@ pub struct TimeRow {
     pub state: AdvanceState,
     /// The pending request in the Time Advancing state.
     pub request: Option<TimeRequest>,
+    /// The federates that keep this one from the advance it has asked for: the time-regulating federates
+    /// its GALT comes from, while this GALT holds the grant back (8.1.6). In ascending handle order; empty
+    /// when the federate waits for nothing, or for something else, such as a federation save.
+    pub held_by: Vec<FederateHandle>,
     /// Asynchronous delivery enabled (8.14).
     pub asynchronous_delivery: bool,
     /// Lengths of the message queues (`HLAROlength`, `HLATSOlength`).

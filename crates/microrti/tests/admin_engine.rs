@@ -300,3 +300,114 @@ fn performance_and_exceptions_of_a_federate() {
     lunch.end();
     rti.shutdown();
 }
+
+/// One answer tells what an operator looks at first, and it is what the resources it gathers tell.
+#[test]
+fn the_overview_shows_who_waits_for_whom_and_since_when() {
+    use microrti_client::{Callback, LogicalTime};
+
+    let (rti, api) = admin::start(|_| {});
+    let nothing = serde_json::json!({
+        "counts": { "sessions": 0, "connected": 0, "federates": 0, "federations": 0 }, "federations": []
+    });
+    assert_eq!(api.get("/v1/overview").data(), nothing);
+
+    let lunch = Lunch::start(&rti);
+    let (waiter, cook) = (handle_of(&api, "Waiter"), handle_of(&api, "Cook"));
+    let overview = || api.get("/v1/overview").data();
+    let first = overview();
+    assert_eq!(
+        first["counts"],
+        serde_json::json!({ "sessions": 2, "connected": 2, "federates": 2, "federations": 1 })
+    );
+    let shown = first["federations"][0].clone();
+    assert_eq!(shown["federation"], api.get("/v1/federations").data()["items"][0]);
+    assert_eq!(shown["time"], api.get("/v1/federations/Lunch/time").data()["items"]);
+    assert_eq!(shown["sync_points"], api.get("/v1/federations/Lunch/sync-points").data()["items"]);
+    assert_eq!(shown["sync_points"][0]["pending"], serde_json::json!([waiter, cook]));
+    assert_eq!((shown.get("save"), shown.get("restore"), &shown["lost_federates"]), (None, None, &0.into()));
+    for (index, handle) in [waiter, cook].into_iter().enumerate() {
+        let load = &shown["load"][index];
+        assert_eq!(load["handle"], handle);
+        assert!(load["calls_per_second"].is_number() && load["callbacks_per_second"].is_number(), "{load}");
+        assert_eq!(load["callbacks_waiting"], "0");
+        assert_eq!(load["status"], serde_json::json!({ "connection": "ok", "performance": "ok" }));
+    }
+
+    // The waiter, at 5 with a lookahead of 1, keeps the cook from 100 (8.1.6).
+    let row = |overview: &serde_json::Value, handle: u64| {
+        let rows = overview["federations"][0]["time"].as_array().unwrap();
+        rows.iter().find(|row| row["handle"] == handle).unwrap().clone()
+    };
+    let before = row(&first, cook);
+    assert_eq!((&before["state"], &before["held_by"]), (&"granted".into(), &serde_json::json!([])));
+    lunch.cook.rti.time_advance_request(LogicalTime::Integer64(100)).unwrap();
+    let held = row(&overview(), cook);
+    assert_eq!((&held["state"], &held["held_by"]), (&"advancing".into(), &serde_json::json!([waiter])));
+    // RFC 3339 in UTC with the same number of digits: the order of the texts is that of the times.
+    let since = |row: &serde_json::Value| row["state_since"].as_str().unwrap().to_owned();
+    assert!(since(&held) > since(&before), "{held} {before}");
+    assert_eq!(since(&row(&overview(), cook)), since(&held), "it has not changed since");
+    let detail = api.get(&format!("/v1/federations/Lunch/federates/{cook}")).data();
+    assert_eq!(detail["time"], held);
+
+    // A federation save waits for those that have not reported its end (4.22).
+    lunch.waiter.rti.request_federation_save("Soup").unwrap();
+    for federate in [&lunch.waiter, &lunch.cook] {
+        federate.wait_for("the instruction to save", |callback| {
+            matches!(callback, Callback::InitiateFederateSave { .. })
+        });
+    }
+    let save = overview()["federations"][0]["save"].clone();
+    assert_eq!((&save["label"], &save["state"]), (&"Soup".into(), &"in_progress".into()));
+    assert_eq!(save["unfinished"], serde_json::json!([waiter, cook]));
+    assert!(save["since"].as_str().unwrap() > since(&held).as_str(), "{save}");
+    assert_eq!(api.get("/v1/federations/Lunch").data()["save"]["in_progress"], save);
+    lunch.cook.rti.federate_save_begun().unwrap();
+    lunch.cook.rti.federate_save_complete().unwrap();
+    let save = overview()["federations"][0]["save"].clone();
+    assert_eq!(save["unfinished"], serde_json::json!([waiter]));
+    lunch.waiter.rti.federate_save_begun().unwrap();
+    lunch.waiter.rti.federate_save_complete().unwrap();
+    assert_eq!(overview()["federations"][0].get("save"), None);
+
+    // So does a restore (4.31), after which the cook waits as it did at the save, since now.
+    lunch.waiter.rti.request_federation_restore("Soup").unwrap();
+    for federate in [&lunch.waiter, &lunch.cook] {
+        federate.wait_for("the instruction to restore", |callback| {
+            matches!(callback, Callback::InitiateFederateRestore { .. })
+        });
+    }
+    let restore = overview()["federations"][0]["restore"].clone();
+    assert_eq!(restore["unfinished"], serde_json::json!([waiter, cook]));
+    assert!(restore["since"].as_str().is_some(), "{restore}");
+    lunch.waiter.rti.federate_restore_complete().unwrap();
+    assert_eq!(overview()["federations"][0]["restore"]["unfinished"], serde_json::json!([cook]));
+    lunch.cook.rti.federate_restore_complete().unwrap();
+    let restored = overview();
+    assert_eq!(restored["federations"][0].get("restore"), None);
+    let again = row(&restored, cook);
+    assert_eq!(again["held_by"], serde_json::json!([waiter]));
+    assert!(since(&again) > since(&held));
+
+    // The grant ends the wait.
+    lunch.waiter.rti.time_advance_request(LogicalTime::Integer64(200)).unwrap();
+    lunch.cook.wait_for("the grant", |callback| matches!(callback, Callback::TimeAdvanceGrant { .. }));
+    let granted = row(&overview(), cook);
+    assert_eq!((&granted["state"], &granted["held_by"]), (&"granted".into(), &serde_json::json!([])));
+    assert!(since(&granted) > since(&again));
+
+    // A point that every federate has reached is not waited for any more; a federate that is lost counts.
+    for federate in [&lunch.waiter, &lunch.cook] {
+        federate.rti.synchronization_point_achieved("Ready", true).unwrap();
+    }
+    assert_eq!(overview()["federations"][0]["sync_points"], serde_json::json!([]));
+    let session = api.get(&format!("/v1/federations/Lunch/federates/{cook}")).data()["session"].clone();
+    let path = format!("/v1/sessions/{}", session.as_str().unwrap());
+    assert_eq!(api.send("DELETE", &path, &[], None).status, 200);
+    let last = overview();
+    let shown = &last["federations"][0];
+    assert_eq!((&shown["lost_federates"], &shown["federation"]["federates"]), (&1.into(), &1.into()));
+    assert_eq!((shown["time"].as_array().unwrap().len(), shown["load"].as_array().unwrap().len()), (1, 1));
+    rti.shutdown();
+}

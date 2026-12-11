@@ -130,6 +130,28 @@ message ServerCounts {
   uint32 federations = 4;
 }
 
+// `GET /v1/overview`: the server and its federation executions, in one answer.
+message Overview {
+  ServerCounts counts = 1;
+  // In the order of their names.
+  repeated FederationOverview federations = 2;
+}
+
+message FederationOverview {
+  FederationSummary federation = 1;
+  // One row per joined federate, in handle order, as in `GET /v1/federations/{f}/time`.
+  repeated TimeRow time = 2;
+  // The synchronization points that federates have not reached yet.
+  repeated SyncPoint sync_points = 3;
+  // The federation save and the federation restore in progress.
+  SaveInProgress save = 4;
+  RestoreInProgress restore = 5;
+  // The federates lost, as many as `GET /v1/federations/{f}/lost-federates` lists.
+  uint32 lost_federates = 6;
+  // One per joined federate, in handle order.
+  repeated FederateLoad load = 7;
+}
+
 // Since the server started.
 message ServerTotals {
   uint64 sessions_opened = 1;

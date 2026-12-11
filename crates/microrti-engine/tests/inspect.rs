@@ -270,6 +270,101 @@ fn a_next_message_request_shows_its_kind_and_a_grant_ends_it() {
     assert_eq!((rb.state, rb.request, rb.logical_time), (AdvanceState::Granted, None, TimeValue::Integer(4)));
 }
 
+/// 8.1.6: the bound of a time-constrained federate comes from the other time-regulating ones. The row of
+/// one that waits for it names them.
+#[test]
+fn a_federate_that_waits_names_those_its_bound_comes_from() {
+    let (rti, a, b) = restaurant(TimeKind::Integer64);
+    let c = rti.join("F", "C");
+    let d = rti.join("F", "D");
+    let regulate = |federate: &TestFederate, lookahead: i64| {
+        federate.call_ok(proto::EnableTimeRegulationRequest { lookahead: Some(interval_i64(lookahead)) });
+        let _: proto::TimeRegulationEnabled = federate.expect();
+    };
+    let constrain = |federate: &TestFederate| {
+        federate.call_ok(proto::EnableTimeConstrainedRequest {});
+        let _: proto::TimeConstrainedEnabled = federate.expect();
+    };
+    let advance = |federate: &TestFederate, time: i64| {
+        federate.call_ok(proto::TimeAdvanceRequestRequest { time: Some(time_i64(time)) });
+    };
+    let held = || -> Vec<Vec<FederateHandle>> {
+        let rows = inspect(&rti, |rti| rti.inspect_time("F")).expect("F exists");
+        rows.into_iter().map(|row| row.held_by).collect()
+    };
+    const NONE: [FederateHandle; 0] = [];
+    // A regulates; B and C regulate and are constrained; D is constrained.
+    regulate(&a, 1);
+    for federate in [&b, &c] {
+        regulate(federate, 1);
+        constrain(federate);
+    }
+    constrain(&d);
+    assert_eq!(held(), [NONE, NONE, NONE, NONE], "nobody asks for anything");
+
+    // All can still send at 1: D waits for the three of them, not for itself.
+    advance(&d, 5);
+    assert_eq!(held()[3], [a.handle, b.handle, c.handle]);
+    // B asks to advance to 3, and can send from 4 on: those that are left hold it, and D.
+    advance(&b, 3);
+    assert_eq!(held(), [vec![], vec![a.handle, c.handle], vec![], vec![a.handle, c.handle]]);
+    // C as well: A alone holds everybody.
+    advance(&c, 3);
+    assert_eq!(held(), [vec![], vec![a.handle], vec![a.handle], vec![a.handle]]);
+    // What one federate shows is what the list shows, and what the JSON of a host shows.
+    let row = inspect(&rti, |rti| rti.inspect_federate("F", d.handle)).expect("D is joined").time;
+    assert_eq!(row.held_by, [a.handle]);
+    assert_eq!(to_json(&row)["held_by"], json!([a.handle.value()]));
+
+    // A goes far: B and C are granted 3, and may send from 4 on. D still waits for 5, for both.
+    advance(&a, 100);
+    let _: proto::TimeAdvanceGrant = b.expect();
+    let _: proto::TimeAdvanceGrant = c.expect();
+    assert_eq!(held(), [vec![], vec![], vec![], vec![b.handle, c.handle]]);
+
+    // B waits for the next message, up to 50: what it may send follows what C sends (8.10). It relays the
+    // bound of C to D, but C alone keeps D waiting, and keeps B.
+    b.call_ok(proto::NextMessageRequestRequest { time: Some(time_i64(50)) });
+    assert_eq!(held(), [vec![], vec![c.handle], vec![], vec![c.handle]]);
+    // C goes too: B waits for no message below 50 any more.
+    advance(&c, 60);
+    let _: proto::TimeAdvanceGrant = d.expect();
+    assert_eq!(held()[3], NONE, "granted");
+    assert_eq!(held()[2], [b.handle], "C asked for 60, B may still send at 51");
+
+    // A federate that is not constrained is granted at once, and never waits.
+    assert_eq!(held()[0], NONE);
+}
+
+/// What holds a federate back may be no federate: no other one regulates and the Non-Regulated Grant
+/// switch is off (8.1.6), or a federation save (4.19).
+#[test]
+fn a_federate_that_waits_for_no_federate_names_none() {
+    let (rti, a, b) = restaurant(TimeKind::Integer64);
+    b.call_ok(proto::EnableTimeConstrainedRequest {});
+    let _: proto::TimeConstrainedEnabled = b.expect();
+    let row = |federate: &TestFederate| {
+        inspect(&rti, |rti| rti.inspect_federate("F", federate.handle)).expect("joined").time
+    };
+    let switches = inspect(&rti, |rti| rti.inspect_federation("F")).expect("F exists").switches;
+    assert!(!switches.non_regulated_grant, "as the Restaurant FOM has it");
+    b.call_ok(proto::TimeAdvanceRequestRequest { time: Some(time_i64(5)) });
+    assert_eq!((row(&b).state, row(&b).held_by), (AdvanceState::Advancing, vec![]));
+    a.call_ok(proto::EnableTimeRegulationRequest { lookahead: Some(interval_i64(10)) });
+    let _: proto::TimeRegulationEnabled = a.expect();
+    let _: proto::TimeAdvanceGrant = b.expect();
+
+    // A save at 20, before which B, constrained, has to be granted or to ask for more. It asks for 30,
+    // which A lets it reach: it is the save that holds it.
+    let label = "at-twenty".to_owned();
+    a.call_ok(proto::RequestFederationSaveWithTimeRequest { label, time: Some(time_i64(20)) });
+    b.call_ok(proto::TimeAdvanceRequestRequest { time: Some(time_i64(30)) });
+    assert_eq!(row(&b).held_by, [a.handle], "A may still send at 10");
+    a.call_ok(proto::TimeAdvanceRequestRequest { time: Some(time_i64(50)) });
+    let _: proto::InitiateFederateSaveWithTime = b.expect();
+    assert_eq!(row(&b).held_by, vec![]);
+}
+
 #[test]
 fn a_bound_at_the_final_time_is_no_bound() {
     let (rti, _a, b) = restaurant(TimeKind::Integer64);
@@ -324,6 +419,7 @@ fn a_save_with_timestamp_that_waits_for_its_federates_is_requested() {
         time: Some(TimeValue::Integer(10)),
         state: ProgressState::Requested,
         instructed: 0,
+        unfinished: vec![a.handle, b.handle],
         failure: None,
     };
     assert_eq!(save.in_progress, Some(requested));
@@ -371,8 +467,10 @@ fn save_and_restore_states_follow_the_services() {
     );
     a.call_ok(proto::FederateSaveBegunRequest {});
     assert_eq!(state(&rti, &a).1, "federate_saving");
+    assert_eq!(in_progress.unfinished, [a.handle, b.handle]);
     a.call_ok(proto::FederateSaveCompleteRequest {});
     assert_eq!(state(&rti, &a).1, "federate_waiting_for_federation_to_save");
+    assert_eq!(view(&rti).save.in_progress.expect("B saves").unfinished, [b.handle]);
     b.call_ok(proto::FederateSaveBegunRequest {});
     b.call_ok(proto::FederateSaveCompleteRequest {});
     let _: proto::FederationSaved = a.expect();
@@ -395,6 +493,7 @@ fn save_and_restore_states_follow_the_services() {
     let failing = view(&rti).save.in_progress.expect("A has not reported yet");
     assert_eq!(failing.state, ProgressState::Failing);
     assert_eq!(failing.failure.as_deref(), Some("federate_reported_failure_during_save"));
+    assert_eq!(failing.unfinished, [a.handle]);
     assert_eq!(to_json(&failing)["failure"], "federate_reported_failure_during_save");
     a.call_ok(proto::FederateSaveBegunRequest {});
     a.call_ok(proto::FederateSaveCompleteRequest {});
@@ -410,7 +509,12 @@ fn save_and_restore_states_follow_the_services() {
     let restore = view(&rti).restore.in_progress.expect("a restore is under way");
     assert_eq!(
         restore,
-        RestoreInProgress { label: "snap".into(), state: ProgressState::InProgress, failure: None }
+        RestoreInProgress {
+            label: "snap".into(),
+            state: ProgressState::InProgress,
+            unfinished: vec![a.handle, b.handle],
+            failure: None
+        }
     );
     assert_eq!(
         state(&rti, &b),
@@ -418,6 +522,7 @@ fn save_and_restore_states_follow_the_services() {
     );
     a.call_ok(proto::FederateRestoreCompleteRequest {});
     assert_eq!(state(&rti, &a).2, "federate_waiting_for_federation_to_restore");
+    assert_eq!(view(&rti).restore.in_progress.expect("B restores").unfinished, [b.handle]);
     b.call_ok(proto::FederateRestoreCompleteRequest {});
     let _: proto::FederationRestored = a.expect();
     assert_eq!(view(&rti).restore.in_progress, None);

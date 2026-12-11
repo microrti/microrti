@@ -134,6 +134,11 @@ message SaveInProgress {
   // The federates instructed to save.
   uint32 instructed = 4;
   optional SaveFailureReason failure = 5;
+  // RFC 3339: when the save was requested; absent when the server did not see it.
+  optional string since = 6;
+  // The federates that have not reported the end of their save (4.22): those it waits for. Every joined
+  // federate, while none is instructed yet.
+  repeated uint32 unfinished = 7;
 }
 
 message SaveRecord {
@@ -150,6 +155,10 @@ message RestoreInProgress {
   string label = 1;
   ProgressState state = 2;
   optional RestoreFailureReason failure = 3;
+  // RFC 3339: when the restore was requested; absent when the server did not see it.
+  optional string since = 4;
+  // The federates that have not reported the end of their restore (4.31): those it waits for.
+  repeated uint32 unfinished = 5;
 }
 
 // `GET /v1/federations/{f}/fom`: the merged FDD.
@@ -300,6 +309,13 @@ message TimeRow {
   QueueLengths queues = 14;
   // The grants the server counted; absent when it does not know the session of the federate.
   optional uint64 grants = 15;
+  // The federates that keep this one from the advance it has asked for: the regulating federates its GALT
+  // comes from, while that is what holds it back (8.1.6). Empty when it waits for nothing, or for
+  // something else, such as a federation save.
+  repeated uint32 held_by = 16;
+  // RFC 3339: since when the federate is in this state: its last request or its last grant, its join
+  // before. Absent when the server does not know its session.
+  optional string state_since = 17;
 }
 
 message TimeRequest {
@@ -663,6 +679,19 @@ message Performance {
   PerformanceQueue queue = 2;
   PerformanceTotals totals = 3;
   PerformanceStatus status = 4;
+}
+
+// The load of a federate, in `GET /v1/overview`: the essence of its performance.
+message FederateLoad {
+  uint32 handle = 1;
+  // Over the last 10 seconds, as the two next of `PerformanceWindow`.
+  double calls_per_second = 2;
+  double callbacks_per_second = 3;
+  // Milliseconds; absent without a measure in the 10 seconds.
+  optional double callback_response_ms_avg = 4;
+  // Absent when the session layer no longer knows the session.
+  optional uint64 callbacks_waiting = 5;
+  PerformanceStatus status = 6;
 }
 
 message PerformanceWindow {

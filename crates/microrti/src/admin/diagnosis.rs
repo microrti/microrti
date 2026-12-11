@@ -34,8 +34,9 @@ pub(crate) async fn diagnose_join(
     Params::parse(query.as_deref())?.allow(&[])?;
     let federation = args.federation();
     let lookup = federation.clone();
-    let ((view, authorization, readings), stamp) = read(&state, move |rti, books| {
-        (rti.inspect_federation(&lookup), rti.inspect_authorization(), books.readings())
+    let ((view, book, authorization, readings), stamp) = read(&state, move |rti, books| {
+        let (view, book) = (rti.inspect_federation(&lookup), books.federation(&lookup));
+        (view, book, rti.inspect_authorization(), books.readings())
     })
     .await?;
     let mut findings: Vec<String> = Vec::new();
@@ -111,8 +112,10 @@ pub(crate) async fn diagnose_join(
         federation: federation.clone(),
         federation_exists: exists,
         joined_federates: view.as_ref().map(|view| convert::count(view.federates.len())),
-        save_in_progress: save.as_ref().map(convert::save_in_progress),
-        restore_in_progress: restore.as_ref().map(convert::restore_in_progress),
+        save_in_progress: save.as_ref().map(|save| convert::save_in_progress(save, book.as_ref())),
+        restore_in_progress: restore
+            .as_ref()
+            .map(|restore| convert::restore_in_progress(restore, book.as_ref())),
         authorization: Some(v1::JoinAuthorization {
             enabled: authorization.enabled,
             authorizer: authorization.authorizer.clone(),

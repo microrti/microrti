@@ -247,12 +247,12 @@ pub(crate) async fn dump(
                     .time
                     .iter()
                     .map(|row| {
-                        let grants = members
+                        let book = members
                             .iter()
                             .zip(&federation.federation.federates)
                             .find(|(_, identity)| identity.handle == row.handle)
-                            .and_then(|(book, _)| book.as_ref().map(|book| book.grants));
-                        convert::time_row(row, grants)
+                            .and_then(|(book, _)| book.as_ref());
+                        convert::time_row(row, book)
                     })
                     .collect(),
                 sync_points: federation.sync_points.iter().map(convert::sync_point).collect(),
@@ -278,12 +278,7 @@ pub(crate) async fn dump(
             version: env!("CARGO_PKG_VERSION").to_owned(),
             started_at: rfc3339(state.started_at),
             listeners: state.listeners.iter().map(super::Endpoint::message).collect(),
-            counts: Some(v1::ServerCounts {
-                sessions: convert::count(status.sessions),
-                connected: convert::count(status.connected),
-                federates: convert::count(status.federates),
-                federations: convert::count(status.federations.len()),
-            }),
+            counts: Some(super::overview::counts(&status)),
         }),
         authorization: Some(convert::authorization(&engine.authorization)),
         sessions,

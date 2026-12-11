@@ -16,6 +16,7 @@
 //! | `events` | the event log: ring, live feed, JSON-lines files with rotation |
 //! | `stream` | Server-Sent Events and JSON lines, bounded by time or count, with counted losses |
 //! | `routes` | the table of every operation, the router, the handlers |
+//! | `overview` | the first thing to look at, in one answer |
 //! | `openapi` | the OpenAPI document, built from the same table |
 //! | `page`, `sign_in` | the administration page, and signing in to it |
 //! | `http` | connections over TCP or TLS |
@@ -33,6 +34,7 @@ mod events;
 mod hints;
 mod http;
 mod openapi;
+mod overview;
 mod page;
 mod performance;
 mod refusals;

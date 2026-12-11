@@ -262,6 +262,8 @@ fn every_json_answer_is_the_canonical_protojson_of_its_message() {
     let federations: v1::FederationSummaryPageResponse = get(&api, "/v1/federations");
     assert_eq!(federations.data.unwrap().items.len(), 1);
     let _: v1::FederationResponse = get(&api, "/v1/federations/Lunch");
+    let overview: v1::OverviewResponse = get(&api, "/v1/overview");
+    assert_eq!(overview.data.unwrap().federations[0].load.len(), 2);
     let fom: v1::FomResponse = get(&api, "/v1/federations/Lunch/fom");
     assert!(fom.data.unwrap().object_classes.is_some());
     let not_empty = |count: usize, what: &str| assert!(count > 0, "{what}: an empty list proves little");

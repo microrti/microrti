@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use microrti_fom::{Fdd, OrderType};
-use microrti_proto::RestoreStatus;
+use microrti_proto::{RestoreStatus, SaveStatus};
 
 use super::*;
 use crate::coordination::{FederateState, SyncPointStatus as CoordinationSyncStatus};
@@ -142,6 +142,17 @@ fn save_view(federation: &Federation) -> SaveView {
             (None, _) => ProgressState::InProgress,
         },
         instructed: progress.instructed,
+        unfinished: coordination
+            .save_status()
+            .into_iter()
+            .filter(|(_, status)| match status {
+                SaveStatus::FederateWaitingForFederationToSave => false,
+                // Not instructed yet, which a save that fails does not do any more.
+                SaveStatus::NoSaveInProgress => progress.failure.is_none(),
+                _ => true,
+            })
+            .map(|(handle, _)| handle)
+            .collect(),
         failure: progress.failure.map(|reason| snake(reason.as_str_name())),
     });
     SaveView {
@@ -158,6 +169,18 @@ fn restore_view(federation: &Federation) -> RestoreView {
         RestoreInProgress {
             label: label.to_owned(),
             state: if failure.is_some() { ProgressState::Failing } else { ProgressState::InProgress },
+            unfinished: coordination
+                .restore_status()
+                .into_iter()
+                .filter(|status| {
+                    !matches!(
+                        status.status,
+                        RestoreStatus::FederateWaitingForFederationToRestore
+                            | RestoreStatus::NoRestoreInProgress
+                    )
+                })
+                .filter_map(|status| status.post_restore)
+                .collect(),
             failure: failure.map(|reason| snake(reason.as_str_name())),
         }
     });
@@ -195,7 +218,14 @@ fn federation_view(rti: &Rti, federation: &Federation) -> FederationView {
 // ---------------------------------------------------------------------------------------------------
 // time
 
-fn time_row(federation: &Federation, federate: &Federate) -> TimeRow {
+/// The rows of every joined federate, in handle order.
+fn time_rows(federation: &Federation) -> Vec<TimeRow> {
+    let setters = federation.galt_setters();
+    federation.federates().map(|federate| time_row(federation, federate, &setters)).collect()
+}
+
+/// `galt_setters` is what [`Federation::galt_setters`] gives.
+fn time_row(federation: &Federation, federate: &Federate, galt_setters: &[FederateHandle]) -> TimeRow {
     let handle = federate.handle();
     let initial = TimeValue::from(federation.time_kind().initial());
     let Some(status) = federation.time_status(handle) else {
@@ -213,6 +243,7 @@ fn time_row(federation: &Federation, federate: &Federate) -> TimeRow {
             lits: None,
             state: AdvanceState::Granted,
             request: None,
+            held_by: Vec::new(),
             asynchronous_delivery: false,
             queues: QueueLengths { receive_order: 0, timestamp_order: 0 },
         };
@@ -240,6 +271,7 @@ fn time_row(federation: &Federation, federate: &Federate) -> TimeRow {
         lits: status.lits.and_then(TimeValue::bound),
         state: if request.is_some() { AdvanceState::Advancing } else { AdvanceState::Granted },
         request,
+        held_by: federation.held_by(handle, galt_setters),
         asynchronous_delivery: status.asynchronous_delivery,
         queues: QueueLengths {
             receive_order: status.receive_order_queue,
@@ -382,7 +414,7 @@ fn federate_summary(rti: &Rti, federation: &Federation, federate: &Federate) -> 
 fn federate_view(rti: &Rti, federation: &Federation, federate: &Federate) -> FederateView {
     let handle = federate.handle();
     let coordination = &federation.coordination;
-    let time = time_row(federation, federate);
+    let time = time_row(federation, federate, &federation.galt_setters());
     let switches = &federate.switches;
     let mut seen = BTreeSet::new();
     let modules = federate
@@ -654,7 +686,7 @@ fn known_objects(federation: &Federation, federate: &Federate) -> Vec<KnownObjec
 fn federation_dump(rti: &Rti, federation: &Federation) -> FederationDump {
     FederationDump {
         federation: federation_view(rti, federation),
-        time: federation.federates().map(|federate| time_row(federation, federate)).collect(),
+        time: time_rows(federation),
         sync_points: sync_points(federation),
         objects: federation.objects.iter().map(|object| object_view(federation, object)).collect(),
         federates: federation
@@ -684,6 +716,12 @@ impl Rti {
         Some(federation_view(self, self.federation(federation)?))
     }
 
+    /// The federation save and the federation restore of a federation execution, alone.
+    pub fn inspect_save_and_restore(&self, federation: &str) -> Option<(SaveView, RestoreView)> {
+        let state = self.federation(federation)?;
+        Some((save_view(state), restore_view(state)))
+    }
+
     /// The current FDD of a federation execution (4.1.4): every class, attribute, parameter, dimension,
     /// transportation type, update rate, switch and data type, by handle and by name.
     pub fn federation_fdd(&self, federation: &str) -> Option<&Fdd> {
@@ -703,8 +741,7 @@ impl Rti {
 
     /// One row per joined federate, in handle order: its temporal state (clause 8).
     pub fn inspect_time(&self, federation: &str) -> Option<Vec<TimeRow>> {
-        let state = self.federation(federation)?;
-        Some(state.federates().map(|federate| time_row(state, federate)).collect())
+        Some(time_rows(self.federation(federation)?))
     }
 
     /// The registered synchronization points, in the order of the labels.
