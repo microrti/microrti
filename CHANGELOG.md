@@ -7,6 +7,8 @@ for what counts as a breaking change.
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-11
+
 ### Changed
 
 - **Breaking:** every request to the administration API needs a token, except `GET /healthz`. Until now a
@@ -18,8 +20,9 @@ for what counts as a breaking change.
   service or a container without a home directory for one. A script that called the API without a token
   sends `Authorization: Bearer <token>` with the content of that file, or the server is given a token
   (`--admin-token-file`). Update `microrti-cli` along with the server: the one of 0.6, without
-  `--token-file` or `MICRORTI_TOKEN`, is refused (401, exit status 4). In the library: `AdminToken::generate`, `AdminToken::secret` (now public),
-  `RunningServer::admin_token_file`, `AdminSettings::generates_token`, `TokenOrigin::Generated`.
+  `--token-file` or `MICRORTI_TOKEN`, is refused (401, exit status 4). In the library:
+  `AdminToken::generate`, `AdminToken::secret` (now public), `RunningServer::admin_token_file`,
+  `AdminSettings::generates_token`, `TokenOrigin::Generated`.
 - **Breaking:** an administration API on a loopback address answers only requests that ask for an IP address,
   `localhost` or the host of one of `allowed_origins`, and refuses the others with the new error
   `403 host_not_allowed`: a web page whose name is made to lead to this host (DNS rebinding) does not reach
@@ -56,8 +59,9 @@ for what counts as a breaking change.
 - Every `admin_action` event carries in `host` the address it comes from.
 - **The administration page**: the administration API serves a page for a browser at the root of its
   listener, `http://127.0.0.1:15170/`; `page = false` in `[admin]` does without it
-  ([`docs/ADMIN-API.md`](docs/ADMIN-API.md), 2.4). It shows what the API reads and runs its actions, loads
-  nothing from anywhere else, and its files need no token. `microrti-cli page` opens it, signed in;
+  ([`docs/ADMIN-API.md`](docs/ADMIN-API.md), 2.4). It says who holds a federation back and since when, which
+  federates are slow or lost, what they send, and traces their calls; it runs every action of the API, after
+  a confirmation. It loads nothing from anywhere else, and its files need no token. `microrti-cli page` opens it, signed in;
   `--print` writes its address. The page signs in with a ticket, good once and for a minute
   (`POST /v1/page/ticket`), that it exchanges for a token of its own, with the role of whoever asked for the
   ticket, for 12 hours at most (`POST /v1/page/token`): no other token is in an address. A ticket presented
@@ -72,7 +76,8 @@ for what counts as a breaking change.
   progress, since when, and the federates it waits for (`since`, `unfinished`).
 - Trace rules: federates traced from the moment they join, Join Federation Execution included, by federation
   execution, name or type (`/v1/trace-rules`, `microrti-cli trace-rules list`, `add` and `remove`, which
-  streams by default). A federate that fails as it starts, or is started again, can be traced.
+  streams by default). A federate that fails as it starts, or is started again, can be traced. The federates
+  of a rule share its files (`trace-rule-<id>-<start>-<n>.jsonl`).
 - The events `sync_point_registered` and `sync_point_synchronized` (4.14, 4.18). The events of a session name
   the federation execution and the federate joined on it.
 - `TrafficRecord` has the names of the object instance and of the federate.
@@ -108,19 +113,12 @@ for what counts as a breaking change.
 - Four hints of the administration API were for exceptions that HLA 4 does not have, and never came.
 - Setting the trace of a federate again with the configuration the API returned emptied its trace file. A
   trace file or an event file that exists is never written over any more: the next number is taken.
-- A federate that a trace rule sent to files, and that joined and left in a loop, cost a thread and an open
-  file each time, until the server had no thread left and refused federates. One thread now writes every
-  trace, at most 64 traces go to files at once, and the federates of a rule share its files
-  (`trace-rule-<id>-<start>-<n>.jsonl`), as many and as large as its configuration says. The files of a
-  federate have the number of its membership in their name: the rotation of one trace deleted the files of
-  another whose federation had a name that looked the same in a file name ("A B", "A_B").
+- The trace of each federate written to files cost a thread. One thread now writes every trace, and at most 64
+  traces go to files at once (`409 conflict` beyond). The files of a federate have the number of its
+  membership in their name: the rotation of one trace deleted the files of another whose federation had a
+  name that looked the same in a file name ("A B", "A_B").
 - After a quiet moment the server had no thread left for the calls of the federates, and when the system then
   refused one, the session of the call was lost (a panic of the runtime). One thread now stays for them.
-- The streams of a page token went on after it ended; they end with it, however it ends.
-- The files of the administration page and the exchange of a ticket have a rate limit of their own: whoever
-  took a ticket could keep the browser it was for from presenting it.
-- On macOS, `microrti-cli page` gives the browser a file that only its user reads, which sends it to the
-  address: the ticket was on the command line of the browser, which every user of the host sees there.
 - The texts that federates choose had no limit in what the server keeps: ten thousand events with a name of
   two megabytes filled its memory. The texts of events, of lost federates and of raised exceptions are cut at
   1 KiB, the fields of a line of the log at 1 KiB, the `debug` of a trace record at 4 KiB. The engine still

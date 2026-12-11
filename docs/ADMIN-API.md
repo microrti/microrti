@@ -286,7 +286,7 @@ Role in brackets: `R` reader, `A` admin.
 **`GET /v1/server` [R]** — `Server`
 
 ```json
-{ "name": "microrti", "version": "0.6.0", "commit": "abc1234",
+{ "name": "microrti", "version": "0.7.0", "commit": "abc1234",
   "started_at": "...", "uptime_seconds": 12.5,
   "listeners": [ { "transport": "tcp|tls|ws|wss|admin|admin-tls", "endpoint": "tcp://127.0.0.1:15164" } ],
   "authorization": { "enabled": false, "authorizer": "HLAauthorizer" },

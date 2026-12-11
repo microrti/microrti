@@ -86,9 +86,6 @@ mod tests {
     /// use for.
     const LEFT_OUT: [&str; 1] = ["health"];
 
-    /// Those the page is about to call.
-    const AWAITED: [&str; 1] = ["endPageToken"];
-
     /// `getEvent: ["GET", "/v1/events/{seq}"],`, as (id, method, path).
     fn operation(line: &str) -> Option<(&str, &str, &str)> {
         let (id, call) = line.split_once(": [\"")?;
@@ -115,7 +112,7 @@ mod tests {
             .filter(|route| !LEFT_OUT.contains(&route.id))
             .map(|route| (route.id, route.method.as_str(), route.path))
             .collect();
-        let missing: Vec<_> = api.difference(&page).filter(|(id, ..)| !AWAITED.contains(id)).collect();
+        let missing: Vec<_> = api.difference(&page).collect();
         let unknown: Vec<_> = page.difference(&api).collect();
         assert!(
             missing.is_empty() && unknown.is_empty(),
