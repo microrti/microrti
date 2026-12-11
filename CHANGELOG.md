@@ -28,6 +28,8 @@ for what counts as a breaking change.
   RID are. An address that other hosts reach, without a token, was served open to all; it is now refused.
 - `microrti-cli` finds by itself the token that a server on its host generated, when neither `--token-file`
   nor `MICRORTI_TOKEN` gives one, and sends it to that server only.
+- **Breaking:** in the library of `microrti-cli`, `ClientOptions::token` is a `Token` (given by its user, found
+  on this host, or none) and no longer an `Option<String>`.
 
 ### Added
 
