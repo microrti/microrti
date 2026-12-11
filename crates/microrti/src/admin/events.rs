@@ -492,7 +492,8 @@ impl FileSink<EventRecord> {
 
 impl<T: Serialize + Send + Sync + 'static> FileSink<T> {
     /// Creates the directory when it is missing and starts the writer. A file is closed and the next one
-    /// started beyond `max_file_bytes`; only the `files_to_keep` newest files of the family are kept.
+    /// started beyond `max_file_bytes`; only the `files_to_keep` newest files of the family are kept. A file
+    /// that exists is never written over: the first one takes the next number.
     pub(crate) fn start_family(
         directory: &Path,
         family: &str,
@@ -513,6 +514,7 @@ impl<T: Serialize + Send + Sync + 'static> FileSink<T> {
             written: 0,
             failed: false,
         };
+        writer.index = writer.last_index();
         writer.open_next().map_err(|error| format!("cannot write in {}: {error}", directory.display()))?;
         let (queue, lines) = mpsc::sync_channel::<Arc<T>>(FILE_QUEUE);
         let dropped = Arc::new(AtomicU64::new(0));
@@ -605,19 +607,38 @@ impl Rotation {
         }
     }
 
-    /// Starts the next file and deletes the oldest beyond the number to keep.
+    /// Starts the next file and deletes the oldest beyond the number to keep. The file is always a new one:
+    /// one that exists, from a server or a trace started in the same second, holds lines of its own, and a
+    /// symbolic link leads to a file that is not ours.
     fn open_next(&mut self) -> std::io::Result<()> {
-        self.index += 1;
-        let path = self.directory.join(format!("{}{}.jsonl", self.prefix, self.index));
-        self.current = Some(BufWriter::new(File::create(path)?));
+        let mut index = self.index;
+        let file = loop {
+            index = index.checked_add(1).ok_or_else(|| std::io::Error::other("no file number is left"))?;
+            let path = self.directory.join(format!("{}{index}.jsonl", self.prefix));
+            match File::create_new(path) {
+                Ok(file) => break file,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
+        };
+        self.index = index;
+        self.current = Some(BufWriter::new(file));
         self.written = 0;
         self.prune();
         Ok(())
     }
 
-    /// The event files of the directory, oldest first: by start time, then by number.
-    fn prune(&self) {
-        let Ok(entries) = fs::read_dir(&self.directory) else { return };
+    /// The highest number among the files of the directory that have this start time, 0 without any: the
+    /// next file comes after all of them, even when the first ones are deleted already.
+    fn last_index(&self) -> u64 {
+        let start = self.prefix.strip_prefix(self.family.as_str()).and_then(|start| start.strip_suffix('-'));
+        let files = self.files();
+        files.iter().filter(|file| Some(file.0.as_str()) == start).map(|file| file.1).max().unwrap_or(0)
+    }
+
+    /// The files of the family in the directory, oldest first: by start time, then by number.
+    fn files(&self) -> Vec<(String, u64, PathBuf)> {
+        let Ok(entries) = fs::read_dir(&self.directory) else { return Vec::new() };
         let mut files: Vec<(String, u64, PathBuf)> = entries
             .filter_map(Result::ok)
             .filter_map(|entry| {
@@ -628,6 +649,11 @@ impl Rotation {
             })
             .collect();
         files.sort();
+        files
+    }
+
+    fn prune(&self) {
+        let files = self.files();
         let excess = files.len().saturating_sub(self.files_to_keep);
         for (_, _, path) in files.into_iter().take(excess) {
             let _ = fs::remove_file(path);
@@ -738,6 +764,93 @@ mod tests {
         assert_eq!(kept(EventKind::AccessRefused).len(), 2);
         assert_eq!(kept(EventKind::FederateLost).len(), 18);
         assert_eq!(log.kept().len(), 20);
+    }
+
+    /// A directory of the temporary directory, removed on drop.
+    struct Directory(PathBuf);
+
+    impl Directory {
+        fn new() -> Directory {
+            static COUNTER: AtomicU32 = AtomicU32::new(0);
+            let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!("microrti-files-{}-{unique}", std::process::id()));
+            fs::create_dir_all(&path).unwrap();
+            Directory(path)
+        }
+
+        fn names(&self) -> Vec<String> {
+            let mut names: Vec<String> = fs::read_dir(&self.0)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        }
+    }
+
+    impl Drop for Directory {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// The start of the server in the tests of the files: 2026-12-08, 10:15:30.
+    fn started() -> SystemTime {
+        SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_796_724_930)
+    }
+
+    #[test]
+    fn the_files_of_the_same_start_go_on_and_none_is_written_over() {
+        let directory = Directory::new();
+        let write = |files_to_keep: usize| {
+            let sink = FileSink::start(&directory.0, started(), 1 << 20, files_to_keep).unwrap();
+            let log = EventLog::new(1, Some(sink));
+            log.record(draft(EventKind::AdminAction, Some("Lunch")));
+            log.close_file();
+        };
+        let name = |index: u32| format!("events-20261208T101530Z-{index}.jsonl");
+        // Each time what a server started in the same second does, or a trace that is set again.
+        write(2);
+        write(2);
+        assert_eq!(directory.names(), [name(1), name(2)]);
+        for name in directory.names() {
+            assert_eq!(fs::read_to_string(directory.0.join(&name)).unwrap().lines().count(), 1, "{name}");
+        }
+        // The first files are deleted: their numbers are not taken again, which would make the newest file
+        // the oldest, and the next one deleted.
+        write(2);
+        write(2);
+        assert_eq!(directory.names(), [name(3), name(4)]);
+        // A number nothing follows is an error.
+        fs::write(directory.0.join(format!("events-20261208T101530Z-{}.jsonl", u64::MAX)), "").unwrap();
+        assert!(FileSink::start(&directory.0, started(), 1 << 20, 2).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_in_the_directory_is_not_followed() {
+        use std::os::unix::fs::symlink;
+
+        let (directory, other) = (Directory::new(), Directory::new());
+        let (target, dangling) = (other.0.join("precious"), other.0.join("not-there"));
+        fs::write(&target, "precious").unwrap();
+        // Where the first file would go, and the one it rotates to.
+        symlink(&target, directory.0.join("events-20261208T101530Z-1.jsonl")).unwrap();
+        let sink = FileSink::start(&directory.0, started(), 600, 10).unwrap();
+        symlink(&target, directory.0.join("events-20261208T101530Z-3.jsonl")).unwrap();
+        symlink(&dangling, directory.0.join("events-20261208T101530Z-4.jsonl")).unwrap();
+        let log = EventLog::new(1, Some(sink));
+        for _ in 0..6 {
+            log.record(draft(EventKind::AdminAction, Some("Lunch")));
+        }
+        log.close_file();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "precious");
+        assert!(!dangling.exists());
+        let lines = |index: u32| {
+            let path = directory.0.join(format!("events-20261208T101530Z-{index}.jsonl"));
+            fs::read_to_string(path).unwrap().lines().count()
+        };
+        assert!(lines(2) > 0 && lines(5) > 0, "{:?}", directory.names());
     }
 
     #[test]

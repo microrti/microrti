@@ -164,8 +164,28 @@ fn a_traced_federate_shows_its_calls_and_callbacks_decoded() {
     let body = serde_json::json!({ "enabled": true, "destination": "file", "file": { "directory": inside } });
     let on = api.send("PUT", &path(waiter), &[], Some(&body.to_string())).data();
     assert_eq!(on["file"]["directory"], inside, "as it was asked for");
-    assert_eq!(std::fs::read_dir(&inside).unwrap().count(), 1, "its file is there");
+    let files = || -> Vec<(String, String)> {
+        let mut files: Vec<_> = std::fs::read_dir(&inside)
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .map(|entry| {
+                let name = entry.file_name().into_string().unwrap();
+                (name, std::fs::read_to_string(entry.path()).unwrap())
+            })
+            .collect();
+        files.sort();
+        files
+    };
+    assert_eq!(files().len(), 1, "its file is there");
+    lunch.waiter.rti.update_attribute_values(&lunch.soda, &values, b"once").unwrap();
+    common::wait_until("the trace is in the file", || files()[0].1.contains("UpdateAttributeValues"));
+    // The same configuration again: the trace goes on in another file, and the first one stays.
+    let before = files();
     assert_eq!(api.send("PUT", &path(waiter), &[], Some(&on.to_string())).data(), on);
+    let after = files();
+    assert_eq!(after.len(), 2, "{after:?}");
+    assert_eq!(after[0], before[0], "nothing is lost");
+    assert!(after[0].0.ends_with("-1.jsonl") && after[1].0.ends_with("-2.jsonl"), "{after:?}");
     api.send("PUT", &path(waiter), &[], Some(r#"{"enabled": false}"#)).data();
 
     for (body, code) in [

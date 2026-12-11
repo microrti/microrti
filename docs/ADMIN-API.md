@@ -345,6 +345,7 @@ Kinds, with the fields of their details:
     oldest of them goes first. The numbers of the events kept may then have gaps.
 - When `event_log_directory` is set, every event is also written as one JSON line (the same `Event`) to
   `events-<start time>-<n>.jsonl`, with rotation by `event_log_max_file_size_mb` and `event_log_files_to_keep`.
+  A file that exists is never written over, nor a symbolic link followed: the next number is taken.
 
 ### 3.3 Sessions
 
@@ -686,7 +687,7 @@ The paths below are relative to `/v1/federations/{f}/federates`.
   anything else is `400 invalid_parameter`. `..` is refused, and the symbolic links of the path are resolved
   first. What `GET` returned is always accepted.
 - `file` writes `trace-<federation>-<handle>-<start time>-<n>.jsonl` with rotation; `stream` feeds the
-  stream only; `both` does both.
+  stream only; `both` does both. Every `PUT` that writes to files starts a new one, after those there are.
 
 **`GET …/{h}/trace/stream` [R]** — `TraceRecord`
 
