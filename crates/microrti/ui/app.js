@@ -21,6 +21,7 @@ const OPERATIONS = {
   getCaller: ["GET", "/v1/caller"],
   createPageTicket: ["POST", "/v1/page/ticket"],
   createPageToken: ["POST", "/v1/page/token"],
+  endPageToken: ["DELETE", "/v1/page/token"],
   getOverview: ["GET", "/v1/overview"],
   listEvents: ["GET", "/v1/events"],
   streamEvents: ["GET", "/v1/events/stream"],
@@ -72,46 +73,189 @@ function address(id, args = {}, query = {}) {
   return kept.length ? `${path}?${new URLSearchParams(kept)}` : path;
 }
 
+const refusal = (message, status, code) => Object.assign(new Error(message), { status, code });
+
+// The characters of an address that the server reads, with some to spare.
+const FARTHEST = 60000;
+
+/** Whether a name can be in an address: a browser takes "." and ".." for something else. */
+function addressable(name) {
+  const itself = String(real(name));
+  if (["", ".", ".."].includes(itself) || itself.length > FARTHEST) return false;
+  return encodeURIComponent(itself).length <= FARTHEST - 200;
+}
+
+/** The address of an operation as the server knows it: with the names themselves. */
+function target(id, args = {}, query = {}) {
+  const itself = (given) => Object.fromEntries(Object.entries(given).map(([name, one]) => [name, real(one)]));
+  if (!Object.values(args).every(addressable))
+    throw refusal("no address can carry this name, so that the page cannot ask for it", 400, "no_address");
+  if (Object.values(query).some((one) => String(real(one)).length > FARTHEST))
+    throw refusal("this name is too long for an address", 400, "no_address");
+  return address(id, itself(args), itself(query));
+}
+
 /** Calls an operation. An answer that is not a success becomes an error with `status`, `code`, `hint`. */
-async function call(id, args, { query, body, accept, signal } = {}) {
+async function call(id, args, { query, body, accept, signal, keepalive } = {}) {
+  const where = target(id, args, query);
   const headers = {};
   if (door.token) headers.Authorization = `Bearer ${door.token}`;
   if (accept) headers.Accept = accept;
   if (body !== undefined) headers["Content-Type"] = "application/json";
-  const answer = await fetch(address(id, args, query), {
+  const answer = await fetch(where, {
     method: OPERATIONS[id][0],
     headers,
     body: body === undefined ? undefined : JSON.stringify(body),
     cache: "no-store",
     credentials: "omit",
     redirect: "error",
+    keepalive,
     signal: signal ?? AbortSignal.timeout(15000),
   });
   if (answer.ok) return answer;
-  const said = await answer.json().catch(() => null);
+  const said = tame(await answer.json().catch(() => null));
   const error = new Error(said?.error?.message ?? `the server answered ${answer.status}`);
   throw Object.assign(error, { status: answer.status, code: said?.error?.code, hint: said?.error?.hint });
 }
 
-/** What an operation answers: `{ as_of, revision, data }`, another JSON document, or `{ data }` for XML. */
+/**
+ * What an operation answers: `{ as_of, revision, data }`, another JSON document, or `{ data }` for XML. Its
+ * texts are made readable, unless `exact`; `took` says for how long the page stood still to read it.
+ */
 async function read(id, args, options) {
   const answer = await call(id, args, options);
   const json = (answer.headers.get("content-type") ?? "").includes("json");
-  return json ? answer.json() : { data: await answer.text() };
+  if (options?.exact) return json ? answer.json() : { data: await answer.text() };
+  const words = await allOf(answer);
+  if (!json) return { data: words };
+  const from = performance.now();
+  const said = tame(JSON.parse(words));
+  said.took = performance.now() - from;
+  return said;
 }
 
-/** Gives every record of a stream of JSON lines to `take`. */
+const MOST = 32e6; // characters of one answer, or of one record of a stream
+
+/** The text of an answer, which is not read for ever. */
+async function allOf(answer) {
+  const reader = answer.body.pipeThrough(new TextDecoderStream()).getReader();
+  const pieces = [];
+  for (let size = 0; ;) {
+    const { value: piece, done } = await reader.read();
+    if (done) return pieces.join("");
+    pieces.push(piece);
+    size += piece.length;
+    if (size > MOST) {
+      reader.cancel().catch(() => {});
+      throw refusal("the answer of the server is too long for this page", 200, "too_long");
+    }
+  }
+}
+
+/** Gives every record of a stream of JSON lines to `take`, with the line it came in. */
 async function listen(id, args, { query, signal, take }) {
   const answer = await call(id, args, { query, signal, accept: "application/x-ndjson" });
   const reader = answer.body.pipeThrough(new TextDecoderStream()).getReader();
-  let rest = "";
+  let pieces = []; // of a line that has not ended yet
+  let size = 0;
   for (;;) {
     const { value: piece, done } = await reader.read();
     if (done) return;
-    const lines = (rest + piece).split("\n");
-    rest = lines.pop();
-    for (const line of lines) if (line.trim()) take(JSON.parse(line));
+    let from = 0;
+    for (let end = piece.indexOf("\n"); end >= 0; end = piece.indexOf("\n", from)) {
+      const line = size > MOST ? "" : [...pieces, piece.slice(from, end)].join("");
+      if (line.trim()) take(tame(JSON.parse(line)), line);
+      [pieces, size, from] = [[], 0, end + 1];
+    }
+    size += piece.length - from;
+    if (size > MOST) pieces = [];
+    else pieces.push(piece.slice(from));
   }
+}
+
+/* ---------- What comes from outside ---------- */
+
+// Names, values and messages come from federates, of any length and of any character. They are made
+// readable once, as they are read, so that all the rest works on short texts that hide nothing. What is
+// written out can be read back: `real` gives the name itself, for the requests.
+
+const SHORT = 200; // the characters shown of a name or a value
+const SENTENCES = ["message", "hint", "reason", "cause", "command", "findings", "error", "failure"];
+const PLACES = ["executable", "working_directory", "rid_file", "service_report_file", "additional_settings"];
+const LONGER = new Map([...[...SENTENCES, ...PLACES].map((name) => [name, 1000]), ["debug", 4000]]);
+const EXACT = new Set(["next_cursor", "directory", "log_level", "services"]); // these go back as they came
+const NAMES = new Set(["name", "federation", "federate_name", "federate_type", "qualified_name", "class"]);
+
+// What could make a text pass for another: control, invisible and unassigned characters; the spaces that are
+// not the plain one, and those at either end or in a row; marks with no letter to sit on, or too many of
+// them; and what looks like a character written out.
+const ODD =
+  /[\p{C}\p{Zl}\p{Zp}\p{DI}\u2800]|(?! )\p{Zs}|^ | $|(?<= ) |(?<![\p{L}\p{N}\p{P}\p{S}\p{M}])\p{M}+|(?<=\p{M}{3})\p{M}|\\(?=u\{)/gu;
+const suspect = /[^ -~]|^ | $| {2}|\\u\{/;
+const escaped = (marks) => [...marks].map((mark) => `\\u{${mark.codePointAt(0).toString(16)}}`).join("");
+
+// What can be put together into a character that looks the same: an e and its accent.
+const PIECES = /[\p{M}\u1100-\u11ff]/u;
+const inPieces = (words) =>
+  [...words].map((one) => (PIECES.test(one) || one.normalize() !== one ? escaped(one) : one)).join("");
+
+/** A text with its odd characters written out: two texts that differ look different. */
+function spelled(words) {
+  if (!suspect.test(words)) return words;
+  const shown = words.replace(ODD, escaped);
+  return shown.normalize() === shown ? shown : inPieces(shown);
+}
+
+/** A spelled text as it was. */
+const unspelled = (words) =>
+  words.replace(/\\u\{([0-9a-f]{1,6})\}/g, (written, digits) => {
+    const code = parseInt(digits, 16);
+    return code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff) ? written : String.fromCodePoint(code);
+  });
+
+const longNames = new Map(); // a name cut short, as the page shows it → the name itself
+
+/** The name itself of one that the page shows. */
+const real = (shown) => (typeof shown === "string" ? (longNames.get(shown) ?? unspelled(shown)) : shown);
+
+/** The start of a long text, which says so. */
+function shortened(words, most, name) {
+  // Built again, character by character: a mere slice would keep the whole text in memory.
+  const start = [...words.slice(0, most)].filter((mark) => !/[\ud800-\udfff]/.test(mark) || mark.length > 1);
+  const show = (more) => spelled(`${start.join("")}… (${words.length} characters${more})`);
+  let shown = show("");
+  if (!name) return shown;
+  // Two names that start alike stay two names.
+  for (let n = 2; n < 5 && longNames.has(shown) && longNames.get(shown) !== words; n += 1)
+    shown = show(`, no. ${n}`);
+  if (!longNames.has(shown)) longNames.set(shown, words);
+  if (longNames.size > 30) longNames.delete(longNames.keys().next().value);
+  return shown;
+}
+
+function readable(words, key) {
+  if (EXACT.has(key)) return words;
+  if (key === "raw") return words.length > 64 ? `${words.slice(0, 64)}… (${words.length / 2} octets)` : words;
+  const most = LONGER.get(key) ?? SHORT;
+  if (words.length > most) return shortened(words, most, NAMES.has(key));
+  return key === "debug" ? words : spelled(words);
+}
+
+/** Makes readable every text of what the server says. */
+function tame(said, key = "", depth = 0) {
+  if (typeof said === "string") return readable(said, key);
+  if (said === null || typeof said !== "object") return said;
+  if (depth > 60) return "…";
+  if (Array.isArray(said)) {
+    for (const [index, one] of said.entries()) said[index] = tame(one, key, depth + 1);
+    return said;
+  }
+  for (const [name, one] of Object.entries(said)) {
+    const shown = readable(name, "");
+    if (shown !== name) delete said[name];
+    said[shown] = tame(one, name, depth + 1);
+  }
+  return said;
 }
 
 /* ---------- The door: how this tab gets its token ---------- */
@@ -156,6 +300,18 @@ async function exchange(ticket) {
   keep((await read("createPageToken", {}, { body: { ticket } })).data);
 }
 
+/** Tries again, for a minute at most, while the server says that it has too much to do. */
+async function patiently(run) {
+  for (const start = performance.now(); ;) {
+    try {
+      return await run();
+    } catch (error) {
+      if (error.status !== 429 || performance.now() - start > 60000) throw error;
+    }
+    await new Promise((done) => setTimeout(done, 1000));
+  }
+}
+
 /**
  * Enters with a token that somebody typed. It is exchanged at once for one of the page, which ends with
  * the server or after some hours: the token of the settings does not stay in the browser.
@@ -177,17 +333,24 @@ async function enter(token) {
 
 const SVG = "http://www.w3.org/2000/svg";
 
-// What a name could use to pass for another, or to change the direction of the text around it.
-const TRICKS =
-  /[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff\ufff9-\ufffb\u{e0000}-\u{e007f}]/gu;
-const escaped = (mark) => `\\u{${mark.codePointAt(0).toString(16)}}`;
+// Whatever the way a text came: what is invisible, or changes the direction of what is around it.
+const TRICKS = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{DI}]/gu;
 
-/** A text as it can be shown: its control and direction characters written out. */
-const legible = (words) => String(words).replace(TRICKS, escaped);
+/** A text as it can be shown. */
+const legible = (words) => String(words).slice(0, 20000).replace(TRICKS, escaped);
+
+let lastDocument = { words: null, shown: "" };
 
 /** The same for a document, which keeps its lines. */
-const legibleLines = (words) =>
-  String(words).replace(TRICKS, (mark) => (/[\t\r\n]/.test(mark) ? mark : escaped(mark)));
+function legibleLines(words) {
+  if (lastDocument.words !== words) {
+    const start = words.slice(0, 500000);
+    const shown = start.replace(TRICKS, (mark) => (/[\t\r\n]/.test(mark) ? mark : escaped(mark)));
+    const rest = words.length - start.length;
+    lastDocument = { words, shown: rest ? `${shown}\n… and ${rest} characters more` : shown };
+  }
+  return lastDocument.shown;
+}
 
 function fill(node, kids) {
   for (const kid of kids.flat(Infinity)) {
@@ -275,11 +438,26 @@ const ui = { warnings: false, search: "", paused: null, changed: true, more: new
 const cache = new Map(); // address → { data, error, at }
 const wanted = new Map(); // address → { id, args, query, every }
 const flows = new Map(); // address of a stream → what it gave
+const source = new WeakMap(); // a record of a stream → the line it came in
+const lacks = new Set(); // what this server does not know yet, being older than the page
 const past = new Map(); // federation → how its logical times moved while the page was open
 const notes = new Map(); // the place of an action → what came of it
 let now = Date.now(); // the clock of the server: every age on the page is measured against it
 
 const admin = () => door.role === "admin";
+
+const failures = new Set();
+
+/** What `run` makes; when it fails, what stands in its place: a defect takes nothing else with it. */
+function safely(run, instead = () => null) {
+  try {
+    return run();
+  } catch (error) {
+    if (!failures.has(error.message)) console.error(error);
+    failures.add(error.message);
+    return instead();
+  }
+}
 
 /** The data of an operation, read again every `every` seconds while a screen asks for it. */
 function use(id, args, query, every = 1) {
@@ -289,6 +467,7 @@ function use(id, args, query, every = 1) {
 }
 
 const problem = (id, args, query) => cache.get(address(id, args, query))?.error;
+const known = (id, args, query) => cache.get(address(id, args, query))?.data;
 
 /** The pages of a list that the reader asked for, `size` items each. */
 function pages(id, args, query, every, size = 200) {
@@ -347,7 +526,8 @@ async function run(entry, id, args, query, resume) {
   Object.assign(entry, { open: true, stop, opened: now });
   let fresh = !resume;
   const begun = entry.last !== null;
-  const take = (record) => {
+  const take = (record, line) => {
+    if (line.length < 20000) source.set(record, line);
     if (record.kind === "dropped") {
       // What was lost before the page first asked is not missed.
       if (begun || entry.last !== null) entry.dropped += BigInt(record.count);
@@ -366,6 +546,7 @@ async function run(entry, id, args, query, resume) {
     if (fresh) entry.records = [];
   } catch (error) {
     if (error.status === 401) shut("ended");
+    if (error.status === 400 && query.values === false) lacks.add("values");
   }
   Object.assign(entry, { open: false, retry: stop.signal.aborted ? 0 : performance.now() + 2000 });
 }
@@ -378,7 +559,7 @@ function closeFlows() {
 /** Forgets everything the server said. */
 function forget() {
   closeFlows();
-  for (const store of [flows, cache, wanted, past, notes, ui.more]) store.clear();
+  for (const store of [flows, cache, wanted, past, notes, ui.more, lacks]) store.clear();
   Object.assign(ui, { diagnosis: null, seen: undefined });
   net.leaving = false;
 }
@@ -411,7 +592,7 @@ async function tick() {
   reading = true;
   try {
     if (net.ticket) await useTicket();
-    if (net.state !== "asked" && net.state !== "blocked") await readAll();
+    if (!net.ticket && net.state !== "asked" && net.state !== "blocked") await readAll();
   } finally {
     reading = false;
   }
@@ -422,14 +603,20 @@ async function tick() {
   }
 }
 
-/** Exchanges the ticket the page was opened with, which is kept as long as the server does not answer. */
+/**
+ * Exchanges the ticket the page was opened with. It is kept as long as the server does not answer, or has
+ * too much to do: a ticket is good for a minute.
+ */
 async function useTicket() {
+  net.busy = false;
   try {
     await exchange(net.ticket);
     Object.assign(net, { ticket: null, state: "start" });
   } catch (error) {
     if (error.status === undefined) {
       lose();
+    } else if (error.status === 429 && performance.now() - net.ticketAt < 60000) {
+      Object.assign(net, { busy: true, state: "start" });
     } else {
       net.ticket = null;
       shut("stale", error);
@@ -447,7 +634,9 @@ async function readAll() {
       .filter(
         ({ every, had }) =>
           !had ||
-          (first && performance.now() - had.at >= (had.error ? Math.max(every, 5) : every) * 1000 - 150),
+          (first &&
+            performance.now() - had.at >= (had.error ? Math.max(every, 5) : every) * 1000 - 150 &&
+            performance.now() - had.at >= 20 * (had.took ?? 0)), // what is long to read is read less often
       )
       .sort((a, b) => (a.had?.at ?? 0) - (b.had?.at ?? 0))
       .slice(0, left);
@@ -466,7 +655,7 @@ async function readAll() {
 /** Keeps what the server answered. */
 function learn({ where, id, args }, answer) {
   const data = answer.data ?? answer;
-  cache.set(where, { data, at: performance.now() });
+  cache.set(where, { data, at: performance.now(), took: answer.took });
   if (answer.as_of) now = Date.parse(answer.as_of);
   if (id === "getCaller") door.role = data.role;
   if (id === "getServer") {
@@ -474,9 +663,10 @@ function learn({ where, id, args }, answer) {
     net.started = data.started_at;
     if (other) forget(); // another server took its place: its federations are not those
   }
-  if (id === "getTime") observe(args.federation, data.items, now);
+  if (id === "getTime") safely(() => observe(args.federation, data.items, now));
   if (id === "getOverview") {
-    for (const one of data.federations ?? []) if (one.time) observe(one.federation.name, one.time, now);
+    for (const one of data.federations ?? [])
+      if (one.time) safely(() => observe(one.federation.name, one.time, now));
   }
 }
 
@@ -508,8 +698,11 @@ function excuse({ where }, error) {
 /** Keeps how the logical times move: the API only tells where they are. */
 function observe(federation, rows, at) {
   let entry = past.get(federation);
-  if (!entry)
-    past.set(federation, (entry = { samples: [], moved: at, gaps: [], since: new Map(), last: "" }));
+  const kind = typeof value(rows.find((row) => row.logical_time)?.logical_time);
+  // Another time representation: it is another federation execution, of the same name.
+  if (!entry || (kind !== "undefined" && entry.kind !== "undefined" && entry.kind !== kind))
+    past.set(federation, (entry = { samples: [], moved: at, gaps: [], since: new Map(), last: "", kind }));
+  if (kind !== "undefined") entry.kind = kind;
   const stamp = rows.map((row) => `${row.handle}:${text(row.logical_time)}`).join();
   if (stamp !== entry.last) {
     // How long it usually takes, when it was watched closely enough to tell.
@@ -563,7 +756,14 @@ function decimal(number, point = false) {
 
 /* ---------- Words ---------- */
 
-const to = (...parts) => `#/${parts.map((part) => encodeURIComponent(part)).join("/")}`;
+const to = (...parts) => `#/${parts.map((part) => encodeURIComponent(unspelled(String(part)))).join("/")}`;
+
+/** The same with choices: `to(…)?name=value`. */
+function toChosen(where, choices) {
+  const pairs = choices instanceof URLSearchParams ? [...choices] : Object.entries(choices);
+  return `${where}?${new URLSearchParams(pairs.map(([name, one]) => [name, unspelled(String(one))]))}`;
+}
+
 const link = (where, ...kids) => h("a", { href: where }, ...kids);
 const federateLink = (federation, row) =>
   link(to("federations", federation, "federates", row.handle), row.name || `federate ${row.handle}`);
@@ -643,12 +843,18 @@ function eventMark(event) {
   return icon(grave(event) ? "bad" : "wait", grave(event) ? "bad" : "warn", event.level);
 }
 
+/** The start of a message, where there is little room for it; its own screen has more. */
+const brief = (words) => (words.length > 300 ? `${words.slice(0, SHORT)}…` : words);
+
 function eventWords(event, named = true) {
   const { federation, federate, message, host, level } = event;
-  const known = named && federation && federate?.handle !== undefined && !message.includes(federate.name);
-  if (known) return [federateLink(federation, federate), ": ", message];
+  const told = named && federation && federate?.handle !== undefined && !message.includes(federate.name);
+  if (told) return [federateLink(federation, federate), ": ", brief(message)];
   // What happens before a federate joins has no name: only the machine it comes from.
-  return [upper(message), host && !federate && level !== "info" ? h("span.quiet", ` (from ${host})`) : null];
+  return [
+    upper(brief(message)),
+    host && !federate && level !== "info" ? h("span.quiet", ` (from ${host})`) : null,
+  ];
 }
 
 const eventLine = (event, named) =>
@@ -688,7 +894,7 @@ function rail(title, query, match, named = true) {
             shown.slice(0, 80).map((event) => eventLine(event, named)),
           )
         : h("p.empty", ui.warnings ? "No warning." : "Nothing has happened yet."),
-      h("p.more", link(`#/server/log?${new URLSearchParams(query)}`, "All of them, with filters")),
+      h("p.more", link(toChosen("#/server/log", query), "All of them, with filters")),
     ),
   );
 }
@@ -791,7 +997,8 @@ function pace(m) {
   const [from, until] = [samples[0], samples.at(-1)];
   const [a, b] = [low(from), low(until)];
   if (a === undefined || b === undefined || typeof a !== typeof b) return undefined;
-  return Number(b - a) / ((until.at - from.at) / 1000);
+  const speed = Number(b - a) / ((until.at - from.at) / 1000);
+  return Number.isFinite(speed) ? speed : undefined;
 }
 
 /* ---------- Verdicts: what a screen says first ---------- */
@@ -971,35 +1178,44 @@ function scale(m) {
   if (!core.length) core = m.timed.flatMap((row) => times(row, "logical_time"));
   if (!core.length) return undefined;
   const base = least(core);
-  const away = (time) => Number(time - base);
+  const exact = typeof base === "bigint";
+  const away = (time) => (typeof time === typeof base ? Number(time - base) : Infinity);
   // As wide as the widest of the last twenty seconds: the scale glides, it does not jump.
   const widths = (m.entry?.samples.filter((sample) => sample.at >= now - 20000) ?? []).map((sample) => {
     const then = heart(sample.rows).filter((time) => typeof time === typeof base);
     return then.length ? Number(greatest(then) - least(then)) : 0;
   });
-  let high = Math.max(away(greatest(core)), ...widths);
+  let high = Math.max(...core.map(away).filter(Number.isFinite), ...widths);
   const others = m.timed
     .flatMap((row) => {
       const ahead = row.lookahead && row.logical_time ? [value(row.logical_time) + value(row.lookahead)] : [];
       return [...times(row, "logical_time", "galt", "lits"), ...ahead];
     })
     .map(away)
+    .filter(Number.isFinite)
     .sort((a, b) => a - b);
   const reach = high > 0 ? high * 1.6 : Infinity;
   for (const time of others) if (time <= reach) high = Math.max(high, time);
   if (!(high > 0)) high = 1;
-  const exact = typeof base === "bigint";
+  // Large floating-point numbers are far from one another, and so are the ticks.
+  if (!exact) high = Math.max(high, Math.abs(base) * 2 ** -48, 2 ** -1000);
+  if (!Number.isFinite(high)) return undefined;
   const power = 10 ** Math.floor(Math.log10(high / 4));
   let step = [1, 2, 5, 10].map((k) => k * power).find((size) => high / size <= 5) ?? high;
   if (exact) step = Math.max(1, Math.round(step));
   const wide = exact ? BigInt(step) : step;
   const floor = exact ? base - (((base % wide) + wide) % wide) : Math.floor(base / step + 1e-9) * step;
   const low = away(floor);
-  const steps = Math.max(1, Math.ceil((high - low) / step + 0.15));
+  const steps = Math.max(1, Math.min(8, Math.ceil((high - low) / step + 0.15)));
+  // As many digits as it takes to tell two ticks apart.
+  const digits = exact ? 0 : Math.ceil(Math.log10((Math.abs(base) + high) / step)) + 3;
   const ticks = Array.from({ length: steps + 1 }, (_, k) =>
-    exact ? floor + BigInt(k) * wide : Number((floor + k * step).toPrecision(12)),
+    exact
+      ? floor + BigInt(k) * wide
+      : Number((floor + k * step).toPrecision(Math.max(3, Math.min(17, digits)))),
   );
   const end = low + steps * step;
+  if (!exact && ![low, end, ...ticks].every(Number.isFinite)) return undefined;
   return {
     ticks,
     at: (time) => 2 + ((away(time) - low) / (end - low)) * 95,
@@ -1018,7 +1234,7 @@ function lane(m, row, axis) {
   const asked = row.state === "advancing" ? value(row.request?.time) : undefined;
   const galt = value(row.galt);
   const lits = value(row.lits);
-  const x = (time) => Math.max(0, Math.min(axis.at(time), 99));
+  const x = (time) => Math.max(0, Math.min(axis.at(time), 99)) || 0;
   const upright = (kind, time) => g(kind, { x1: pct(x(time)), x2: pct(x(time)), y1: 0, y2: "100%" });
   const parts = [];
   if (m.front !== undefined)
@@ -1060,6 +1276,10 @@ function lane(m, row, axis) {
   return g("svg", { role: "img", "aria-label": says.join(", "), "data-tip": JSON.stringify(says) }, parts);
 }
 
+/** From one time to another, without the noise of the subtraction. */
+const since = (time, first) =>
+  typeof time === "bigint" ? time - first : Number((time - first).toPrecision(6));
+
 function ruler(m, axis) {
   const parts = [];
   // Long times: the first one in full, the others from it.
@@ -1077,7 +1297,7 @@ function ruler(m, axis) {
       g(
         index % 2 ? "text.odd" : "text",
         { x: pct(x), y: 33, "text-anchor": anchor },
-        long && index ? `+${textOf(tick - first)}` : textOf(tick),
+        long && index ? `+${textOf(since(tick, first))}` : textOf(tick),
       ),
     );
   });
@@ -1095,7 +1315,9 @@ function ruler(m, axis) {
 const lengthy = (m) => m.timed.some((row) => text(row.logical_time).length > 9);
 
 function apart(row, time) {
-  const gap = value(time) - value(row.logical_time);
+  const [until, from] = [value(time), value(row.logical_time)];
+  if (until === undefined || typeof until !== typeof from) return text(time);
+  const gap = until - from;
   return h("span", { title: text(time) }, gap < 0 ? "" : "+", textOf(gap));
 }
 
@@ -1141,7 +1363,7 @@ function laneState(m, row) {
 
 /** The federates and their logical times, on one scale. */
 function lanes(m, rows = m.rows, ghosts = m.gone) {
-  const axis = scale(m);
+  const axis = safely(() => scale(m));
   const long = lengthy(m);
   const types = new Map((m.info?.federates ?? []).map((one) => [one.handle, one.type]));
   const number = (time, from) => (!time ? dash() : long && from ? apart(from, time) : text(time));
@@ -1157,7 +1379,7 @@ function lanes(m, rows = m.rows, ghosts = m.gone) {
       h("td.num", number(row.lookahead)),
       h("td.num", timed ? number(row.galt, row) : dash()),
       h("td.num", timed ? number(row.lits, row) : dash()),
-      h("td.plot", axis && timed ? lane(m, row, axis) : null),
+      h("td.plot", axis && timed ? safely(() => lane(m, row, axis)) : null),
       timed
         ? h(
             "td.nums.quiet",
@@ -1198,12 +1420,12 @@ function lanes(m, rows = m.rows, ghosts = m.gone) {
           h("th.num.c-num.c-wide", term("Lookahead")),
           h("th.num.c-num", term("GALT")),
           h("th.num.c-num", term("LITS")),
-          h("th.plot", axis ? ruler(m, axis) : "Logical time"),
+          h("th.plot", (axis && safely(() => ruler(m, axis))) ?? "Logical time"),
         ),
       ),
       h("tbody", rows.map(federate), ghosts.slice(0, 5).map(ghost)),
     ),
-    axis ? legend(long) : null,
+    axis ? safely(() => legend(long)) : null,
   ];
 }
 
@@ -1300,7 +1522,8 @@ const constrained = (rows) => rows.filter((row) => row.constrained && row.logica
 const lowest = (rows) => least(constrained(rows).map((row) => value(row.logical_time)));
 
 const along = (at) => (((at - (now - SPAN * 1000)) / (SPAN * 1000)) * 1000).toFixed(1);
-const upTo = (time, low, range) => (97 - (Number(time - low) / range) * 94).toFixed(1);
+const upTo = (time, low, range) =>
+  (97 - Math.min(1, Math.max(0, Number(time - low) / range || 0)) * 94).toFixed(1);
 
 /** The path of the time that `pick` takes in each sample, on a scale of 1000 by 100. */
 function curve(samples, pick, low, range) {
@@ -1338,7 +1561,7 @@ function spark(m) {
   const times = samples.map((sample) => lowest(sample.rows)).filter((time) => time !== undefined);
   if (!times.length || !m.timed.length) return h("span.quiet", "Not time-managed");
   const [low, high] = [least(times), greatest(times)];
-  const range = Number(high - low) || 1;
+  const range = Math.min(Number.MAX_VALUE, Number(high - low)) || 1;
   return h(
     "div.spark",
     h("span", textOf(times.at(-1))),
@@ -1355,7 +1578,7 @@ function progress(m) {
   const all = samples.flatMap((sample) => constrained(sample.rows).map((row) => value(row.logical_time)));
   if (!all.length) return h("p.empty", "No federate is time-constrained.");
   const [low, high] = [least(all), greatest(all)];
-  const range = Number(high - low) || 1;
+  const range = Math.min(Number.MAX_VALUE, Number(high - low)) || 1;
   const handles = [
     ...new Set(samples.flatMap((sample) => constrained(sample.rows).map((row) => row.handle))),
   ];
@@ -1414,12 +1637,13 @@ function decoded(one, compact = false) {
       return h(
         "span",
         "(",
-        fields.map((field, index) => [index ? ", " : "", decoded(field.value, true)]),
-        ")",
+        fields.slice(0, 20).map((field, index) => [index ? ", " : "", decoded(field.value, true)]),
+        fields.length > 20 ? ", …)" : ")",
       );
     return h(
       "dl",
-      fields.map((field) => h("div", h("dt", field.name), h("dd", decoded(field.value)))),
+      fields.slice(0, 100).map((field) => h("div", h("dt", field.name), h("dd", decoded(field.value)))),
+      fields.length > 100 ? h("div", h("dt", `and ${fields.length - 100} more`)) : null,
     );
   }
   if (one.variant) {
@@ -1445,7 +1669,7 @@ function decoded(one, compact = false) {
           "thead",
           h(
             "tr",
-            few[0].record.fields.map((field) => h("th", field.name)),
+            few[0].record.fields.slice(0, 20).map((field) => h("th", field.name)),
           ),
         ),
         h(
@@ -1453,7 +1677,7 @@ function decoded(one, compact = false) {
           few.map((item) =>
             h(
               "tr",
-              item.record.fields.map((field) => h("td", decoded(field.value, true))),
+              item.record.fields.slice(0, 20).map((field) => h("td", decoded(field.value, true))),
             ),
           ),
         ),
@@ -1471,10 +1695,9 @@ function decoded(one, compact = false) {
 /** A Value of the API: decoded, or its octets. */
 function shown(held, compact) {
   if (held.decoded) return decoded(held.decoded, compact);
-  const raw = held.raw.length > 64 ? `${held.raw.slice(0, 64)}… (${held.raw.length / 2} octets)` : held.raw;
   return h(
     "span",
-    h("span.mono", raw || "(no octets)"),
+    h("span.mono", held.raw || "(no octets)"),
     held.error ? h("span.tone-wait", ` not decoded: ${held.error}`) : null,
   );
 }
@@ -1482,7 +1705,9 @@ function shown(held, compact) {
 const named = (values) =>
   h(
     "dl",
-    Object.entries(values).map(([name, one]) => h("div", h("dt", name), h("dd", shown(one, true)))),
+    Object.entries(values)
+      .slice(0, 100)
+      .map(([name, one]) => h("div", h("dt", name), h("dd", shown(one, true)))),
   );
 
 /* ---------- Pieces of screens ---------- */
@@ -1621,8 +1846,8 @@ function home(query) {
   const server = use("getServer", {}, {}, 5);
   if (!seen || !server) return [missing("getOverview")];
   const all = seen.federations
-    .map(({ federation: one }) => ({ one, m: model(one.name) }))
-    .map(({ one, m }) => ({ one, m, v: m ? verdict(m) : null }));
+    .map(({ federation: one }) => ({ one, m: safely(() => model(one.name)) }))
+    .map(({ one, m }) => ({ one, m, v: m ? safely(() => verdict(m)) : null }));
   const rank = { bad: 0, wait: 1, idle: 2, ok: 3 };
   const worst = all.filter(({ v }) => v && rank[v.tone] < 2).sort((a, b) => rank[a.v.tone] - rank[b.v.tone]);
   title(`${worst.length ? `▲ ${worst[0].one.name}: ${worst[0].v.brief}` : "Overview"} – ${server.name}`);
@@ -1661,7 +1886,7 @@ function home(query) {
                   { "data-key": one.name },
                   h("td", link(to("federations", one.name), h("span.name", one.name))),
                   h("td.wide", v ? stateOf(v) : null),
-                  h("td.wide.c-plot", m ? spark(m) : null),
+                  h("td.wide.c-plot", m ? safely(() => spark(m)) : null),
                   h("td.num", { "data-l": "Federates" }, one.federates),
                 ),
               ),
@@ -1818,10 +2043,31 @@ function absent(name) {
       title: "There is no such federation execution",
       why: "It was destroyed, or this is not its name.",
     }),
-    h(
-      "p.more",
-      link(`#/diagnose?${new URLSearchParams({ federation: name })}`, "A federate cannot join it?"),
-    ),
+    h("p.more", link(toChosen("#/diagnose", { federation: name }), "A federate cannot join it?")),
+  ];
+}
+
+/** A federation execution whose name no address can carry: the API gives no more than the overview. */
+function unreachable(name) {
+  const seen = use("getOverview", {}, {}, 2);
+  if (!seen) return [missing("getOverview")];
+  const m = model(name);
+  title(`${name} cannot be opened`);
+  return [
+    h("div.head", h("h1", name)),
+    verdictBox({
+      tone: "idle",
+      title: "This page cannot open a federation execution of this name",
+      why: [
+        "The API asks for a federation execution by its name, in an address, and no address can carry this one. ",
+        m
+          ? "Below is what the overview says of it. It can only be destroyed by a federate; its sessions can be ended here."
+          : "Nor is there one of this name.",
+      ],
+    }),
+    m?.timed.length ? h("section", header(h("h2", "Federates and logical time")), lanes(m)) : null,
+    m && !m.timed.length ? h("section", header(h("h2", "Federates")), roster(m)) : null,
+    m && name.length <= SHORT ? h("p.more", link(toChosen("#/", { of: name }), "Its sessions")) : null,
   ];
 }
 
@@ -1862,7 +2108,10 @@ function federation(name) {
           ? h(
               "section",
               header(h("h2", "Progress"), h("p", "lowest logical time in blue, each federate in grey")),
-              progress(m),
+              safely(
+                () => progress(m),
+                () => h("p.empty", "Not drawn."),
+              ),
             )
           : null,
         loadGlance(m),
@@ -1902,7 +2151,7 @@ function trafficGlance(m) {
   const sample = flow(
     "streamTraffic",
     { federation: m.name },
-    { max_seconds: 10, max_records: 300 },
+    { max_seconds: 10, max_records: 300, values: lacks.has("values") ? null : false },
     { most: 300 },
   );
   const rate = rates(sample, new Map(m.rows.map((row) => [row.handle, row.name])));
@@ -1912,7 +2161,9 @@ function trafficGlance(m) {
       h("h2", "Traffic"),
       h("p", rate.total, " messages per second, ", link(to("federations", m.name, "traffic"), "see them")),
     ),
-    rate.ranked.length ? ratesTable(rate, 5) : h("p.empty", "Nothing was sent in the last seconds."),
+    rate.ranked.length
+      ? safely(() => ratesTable(rate, 5))
+      : h("p.empty", "Nothing was sent in the last seconds."),
   );
 }
 
@@ -2027,9 +2278,9 @@ function federationDetails(m) {
       : null,
     h(
       "p.more",
-      link(`#/diagnose?${new URLSearchParams({ federation: m.name })}`, "A federate cannot join?"),
+      link(toChosen("#/diagnose", { federation: m.name }), "A federate cannot join?"),
       " ",
-      link(`#/trace-rules?${new URLSearchParams({ federation: m.name })}`, "Trace federates as they join"),
+      link(toChosen("#/trace-rules", { federation: m.name }), "Trace federates as they join"),
     ),
   ];
 }
@@ -2061,7 +2312,6 @@ function objects(name, handle, query) {
   const groups = new Map();
   for (const one of kept) groups.set(one.class.name, [...(groups.get(one.class.name) ?? []), one]);
   const chosen = handle ?? kept[0]?.handle;
-  const keepQuery = query.size ? `?${query}` : "";
   return within(name, "objects", [
     h(
       "div.filters",
@@ -2115,7 +2365,10 @@ function objects(name, handle, query) {
                         },
                         h(
                           "td",
-                          link(to("federations", name, "objects", object.handle) + keepQuery, object.name),
+                          link(
+                            toChosen(to("federations", name, "objects", object.handle), query),
+                            object.name,
+                          ),
                         ),
                         h("td.quiet", registrant(object)),
                       ),
@@ -2323,7 +2576,12 @@ function traffic(name, query) {
         h("h2", `${rate.total} messages per second`),
         h("p", "sent by the federates, over the last ten seconds"),
       ),
-      rate.ranked.length ? h("div.narrow", ratesTable(rate, 8)) : h("p.empty", "Nothing was sent."),
+      rate.ranked.length
+        ? h(
+            "div.narrow",
+            safely(() => ratesTable(rate, 8)),
+          )
+        : h("p.empty", "Nothing was sent."),
     ),
     h(
       "section",
@@ -2864,7 +3122,7 @@ function remember(name, handle, load) {
 
 /** A curve of the last two minutes, from zero. */
 function trend(label, samples, pick) {
-  const top = Math.max(1, ...samples.map(pick));
+  const top = samples.reduce((most, one) => Math.max(most, pick(one)), 1);
   const last = samples.at(-1);
   const x = (at) => (((at - (now - SPAN * 1000)) / (SPAN * 1000)) * 1000).toFixed(1);
   const d = samples
@@ -2951,9 +3209,9 @@ function federateNow({ name, handle, m, detail, load, raised, row }) {
         header(h("h2", "Load")),
         h(
           "div.trends",
-          trend("Calls per second", samples, (one) => one.calls),
-          trend("Callbacks per second", samples, (one) => one.callbacks),
-          trend("Callbacks waiting", samples, (one) => one.waiting),
+          safely(() => trend("Calls per second", samples, (one) => one.calls)),
+          safely(() => trend("Callbacks per second", samples, (one) => one.callbacks)),
+          safely(() => trend("Callbacks waiting", samples, (one) => one.waiting)),
         ),
         h(
           "table",
@@ -3301,10 +3559,18 @@ function octets(literal) {
   );
 }
 
+const gists = new WeakMap(); // the arguments of a call → what is shown of them
+
 /** The protobuf message of a call, as the server writes it for diagnosis, made shorter: a hint, not a format. */
-function gist(debug, representation) {
-  const inside = /^\w+\(\w+(?: \{ ([\s\S]*) \})?\)$/.exec(debug);
-  if (!inside) return debug;
+function gist(said, representation) {
+  if (!gists.has(said)) gists.set(said, gistOf(said.debug.slice(0, 5000), representation));
+  return gists.get(said);
+}
+
+// The text comes from a federate: every repetition below has an end, so that none is tried over and over.
+function gistOf(debug, representation) {
+  const [opening] = /^\w{1,80}\(\w{1,80}(?: \{ )?/.exec(debug) ?? [];
+  if (!opening) return debug;
   const read = (kind, literal) => {
     const bytes = octets(literal);
     const view = new DataView(Uint8Array.from(bytes).buffer);
@@ -3317,10 +3583,14 @@ function gist(debug, representation) {
     if (kind.endsWith("Handle") && bytes.length === 4) return String(view.getUint32(0));
     return bytes.map((byte) => byte.toString(16).padStart(2, "0")).join("");
   };
-  return (inside[1] ?? "")
-    .replace(/(\w+) \{ data: b"((?:[^"\\]|\\.)*)" \}/g, (_, kind, literal) => read(kind, literal))
-    .replace(/Some\(([^()]*)\)/g, "$1")
-    .replace(/\w+Set \{ \w+: (\[[^\]]*\]) \}/g, "$1");
+  return debug
+    .slice(opening.length)
+    .replace(/ \}\)$|\)$/, "")
+    .replace(/\b(\w{1,60}) \{ data: b"((?:[^"\\]|\\.){0,300})" \}/g, (_, kind, literal) =>
+      read(kind, literal),
+    )
+    .replace(/\bSome\(([^()]{0,500})\)/g, "$1")
+    .replace(/\b\w{1,60}Set \{ \w{1,60}: (\[[^\]]{0,500}\]) \}/g, "$1");
 }
 
 /** What to trace, and where it goes; the same for one federate and for a rule. */
@@ -3460,6 +3730,7 @@ function federateTrace({ name, handle, who, m, detail, row, query }) {
   const form = h(
     "form.trace",
     {
+      "data-key": place,
       "data-do": "trace",
       "data-place": place,
       "data-federation": name,
@@ -3492,7 +3763,7 @@ function federateTrace({ name, handle, who, m, detail, row, query }) {
     ? h(
         "p.quiet",
         `${count(rules.length, "rule")} trace${rules.length === 1 ? "s" : ""} it as it joins: `,
-        link(`#/trace-rules?${new URLSearchParams({ federation: name })}`, "see"),
+        link(toChosen("#/trace-rules", { federation: name }), "see"),
       )
     : null;
   if (!config.enabled) {
@@ -3528,6 +3799,7 @@ function federateTrace({ name, handle, who, m, detail, row, query }) {
           "data-do": "trace-off",
           "data-federation": name,
           "data-federate": handle,
+          "data-name": row.name,
           "data-place": place,
           disabled: !admin(),
         },
@@ -3605,7 +3877,7 @@ function traced(record, m, who, names) {
       ? h("span", wrap(short(said.class)), said.name ? ` ${said.name}` : "")
       : null;
   const values = { ...said.values, ...said.parameters };
-  const words = said.debug ? gist(said.debug, m.info?.time_representation) : "";
+  const words = said.debug ? gist(said, m.info?.time_representation) : "";
   return h(
     "tr",
     { "data-key": `r${record.seq}` },
@@ -3719,7 +3991,7 @@ function traceRules(query) {
       header(h("h2", "Arm another")),
       h(
         "form.trace",
-        { "data-do": "rule", "data-place": place, autocomplete: "off" },
+        { "data-key": `rule ${query}`, "data-do": "rule", "data-place": place, autocomplete: "off" },
         h(
           "fieldset",
           h("legend", "Federates ", h("span.quiet", "(empty: any)")),
@@ -3780,6 +4052,7 @@ function session(id) {
           "data-session": id,
           "data-name": joined?.name,
           "data-federation": joined?.federation,
+          "data-federate": joined?.handle,
         }),
       ),
     ),
@@ -4255,10 +4528,7 @@ function eventAlone(seq) {
       ),
     ),
     joining
-      ? h(
-          "p.more",
-          link(`#/diagnose?${new URLSearchParams({ federation: one.federation })}`, "Why can it not join?"),
-        )
+      ? h("p.more", link(toChosen("#/diagnose", { federation: one.federation }), "Why can it not join?"))
       : null,
   ];
 }
@@ -4393,7 +4663,6 @@ function resignChoice(directive, whose = "it owns") {
           type: "radio",
           name: "resign_action",
           value: id,
-          checked: asked.values.resign_action === id,
         }),
         h(
           "span",
@@ -4413,30 +4682,144 @@ const typeName = (name) =>
     " to confirm ",
     h("input", { name: "typed", spellcheck: "false", autocomplete: "off" }),
   );
-const typed = (name) => asked.values.typed === name || asked.values.typed === legible(name);
+const typed = (name, { typed: words = "" }) => words === name || real(words) === real(name);
 
-// Each: what the box says, when it may be confirmed, what is done and what is said then.
+/* What a question is about may be gone while the box is open, and another thing have its name or handle. */
+
+const GONE = " Nothing was done: look again.";
+
+/** Reads something again, for the box and for the screen behind it. */
+async function look(id, args, query = {}) {
+  const answer = await read(id, args, { query });
+  learn({ where: address(id, args, query), id, args }, answer);
+  return answer.data;
+}
+
+/** What the server said of something since the box looked at it: `{ data }` or `{ error }`, or nothing yet. */
+function heard(seenAt, id, args, query = {}, every = 1) {
+  use(id, args, query, every);
+  const had = cache.get(address(id, args, query));
+  return had && had.at >= seenAt ? had : {};
+}
+
+function federationGone({ federation, created }, seenAt) {
+  const { data: one, error } = heard(seenAt, "getFederation", { federation });
+  if (error?.status === 404) return [federation, " is not there any more.", GONE];
+  if (one && created && one.created_at !== created)
+    return [federation, " was destroyed, and another one of this name created.", GONE];
+  return null;
+}
+
+function federateGone({ federation, federate: handle, name, created, joined }, seenAt) {
+  const lost = federationGone({ federation, created }, seenAt);
+  if (lost) return lost;
+  const { data: one, error } = heard(seenAt, "getFederate", { federation, federate: handle });
+  if (error?.status === 404) return [name, " is not joined any more.", GONE];
+  if (one && one.name !== name)
+    return [name, " has left: the handle ", handle, " is the one of ", one.name, " now.", GONE];
+  if (one && joined && one.joined_at !== joined)
+    return [name, " has left, and another federate of this name joined.", GONE];
+  return null;
+}
+
+function sessionGone({ session: id, federation, federate: handle }, seenAt) {
+  const { data: one, error } = heard(seenAt, "getSession", { id }, {}, 2);
+  if (error?.status === 404) return ["This session is over.", GONE];
+  if (!one || (one.federate?.federation === federation && one.federate?.handle === handle)) return null;
+  return one.federate
+    ? [one.federate.name, " of ", one.federate.federation, " is joined on this session now.", GONE]
+    : ["No federate is joined on this session any more.", GONE];
+}
+
+function serverGone({ started }, seenAt) {
+  const { data: one } = heard(seenAt, "getServer", {}, {}, 2);
+  if (!one || one.started_at === started) return null;
+  return ["The server was started again.", GONE];
+}
+
+const another = (message) => refusal(`${message}: nothing is done`, 409, "conflict");
+
+const sameFederate = async ({ federation, federate: handle, name }) => {
+  const { data } = await read("getFederate", { federation, federate: handle });
+  if (data.name !== name) throw another(`federate ${handle} is not ${name} any more`);
+};
+
+const sameFederation = async ({ federation, created }) => {
+  const { data } = await read("getFederation", { federation });
+  if (created && data.created_at !== created) throw another(`${federation} was created again`);
+};
+
+/**
+ * Does something to what the reader saw, and to nothing that took its place: `options`, for the server,
+ * says which one is meant. A server that does not know how yet is asked first which one is there (`same`),
+ * and gets the `plain` options; so is one that cannot be told, for a name too long.
+ */
+async function surely(id, args, options, plain, same) {
+  if (JSON.stringify(options).length < 20000) {
+    try {
+      return await read(id, args, options);
+    } catch (error) {
+      if (error.status !== 400 || !/unknown (field|parameter)/.test(error.message)) throw error;
+    }
+  }
+  await same();
+  return read(id, args, plain);
+}
+
+const trace = (seen, config) =>
+  surely(
+    "setTrace",
+    { federation: seen.federation, federate: seen.federate },
+    { body: { ...config, federate_name: real(seen.name) } },
+    { body: config },
+    () => sameFederate(seen),
+  );
+
+// Each: what the box says, when it may be confirmed, what is done and what is said then. `args` tells what
+// it is about, as the reader saw it; `values`, what the form holds.
 const QUESTIONS = {
   resign: {
+    seen: async ({ federation, federate: handle, name }) => {
+      const one = await look("getFederate", { federation, federate: handle });
+      if (one.name !== name) throw refusal("another federate has its handle", 404);
+      const info = await look("getFederation", { federation });
+      return { created: info.created_at, joined: one.joined_at };
+    },
+    gone: federateGone,
     title: ({ name, federation }) => ["Resign ", name, " from ", federation, "?"],
     verb: ({ name }) => ["Resign ", name],
-    body: ({ federation }) => [
-      h(
-        "p",
-        "The RTI performs Resign Federation Execution (4.12) in its place, and tells it so. Its session stays open: it may join again.",
-      ),
-      resignChoice(use("getFederation", { federation }, {}, 2)?.automatic_resign_action),
-    ],
-    ready: () => Boolean(asked.values.resign_action),
-    run: ({ federation, federate: handle }) =>
-      read(
+    body: ({ federation, federate: handle }) => {
+      const one = use("getFederate", { federation, federate: handle });
+      return [
+        facts(
+          ["handle", handle],
+          one?.type ? ["type", one.type] : null,
+          one?.joined_at ? ["joined", clock(one.joined_at)] : null,
+          one?.peer || one?.host ? ["from", one.peer ?? one.host] : null,
+        ),
+        h(
+          "p",
+          "The RTI performs Resign Federation Execution (4.12) in its place, and tells it so. Its session stays open: it may join again.",
+        ),
+        resignChoice(use("getFederation", { federation }, {}, 2)?.automatic_resign_action),
+      ];
+    },
+    ready: (args, { resign_action: action }) => Boolean(action),
+    run: (args, { resign_action: action }) =>
+      surely(
         "resignFederate",
-        { federation, federate: handle },
-        { body: { resign_action: asked.values.resign_action } },
+        { federation: args.federation, federate: args.federate },
+        { body: { resign_action: action, federate_name: real(args.name) } },
+        { body: { resign_action: action } },
+        () => sameFederate(args),
       ),
     done: ({ name }) => [name, " has left the federation execution."],
   },
   destroy: {
+    seen: async ({ federation }) => ({
+      created: (await look("getFederation", { federation })).created_at,
+    }),
+    gone: federationGone,
     title: ({ federation }) => ["Destroy ", federation, "?"],
     verb: ({ federation }) => ["Destroy ", federation],
     body: ({ federation }) => {
@@ -4454,37 +4837,43 @@ const QUESTIONS = {
         typeName(federation),
       ];
     },
-    ready: ({ federation }) => {
-      const info = use("getFederation", { federation }, {}, 2);
+    ready: ({ federation }, values) => {
+      const info = known("getFederation", { federation }, {});
       return (
         Boolean(info) &&
-        (!info.federates.length || (Boolean(asked.values.resign_action) && typed(federation)))
+        (!info.federates.length || (Boolean(values.resign_action) && typed(federation, values)))
       );
     },
-    run: ({ federation }) => {
-      const info = use("getFederation", { federation }, {}, 2);
-      return read(
+    run: (args, { resign_action: action }) => {
+      const { federation, created } = args;
+      // What the box asked, and nothing more: it does not force when it said that no federate is joined.
+      const plain = action ? { force: true, resign_action: action } : {};
+      return surely(
         "destroyFederation",
         { federation },
-        { query: info.federates.length ? { force: true, resign_action: asked.values.resign_action } : {} },
+        { query: { ...plain, created_at: created } },
+        { query: plain },
+        () => sameFederation(args),
       );
     },
-    done: ({ federation }, { resigned = [] }) => [
+    done: ({ federation }, values, { resigned = [] }) => [
       federation,
       " is destroyed",
       resigned.length ? `, after ${count(resigned.length, "federate")} resigned.` : ".",
     ],
   },
   closeSession: {
+    seen: async () => ({}),
+    gone: sessionGone,
     title: () => "End this session?",
     verb: () => "End the session",
-    body: ({ name, federation }) =>
+    body: ({ name, federation, federate: handle }) =>
       federation
         ? h(
             "p",
             "The federate ",
             h("b", name),
-            " is lost to ",
+            ` (handle ${handle}) is lost to `,
             h("b", federation),
             ": the RTI resigns it as the Automatic Resign Directive says, and it cannot resume.",
           )
@@ -4494,8 +4883,10 @@ const QUESTIONS = {
     done: () => "The session is over.",
   },
   shutdown: {
+    seen: async () => ({ started: (await look("getServer", {})).started_at }),
+    gone: serverGone,
     title: ({ name }) => ["Stop ", name, "?"],
-    verb: ({ name }) => ["Stop ", name],
+    verb: ({ name }, { grace }) => ["Stop ", name, Number(grace) > 0 ? ` in ${Number(grace)} s` : " now"],
     body: ({ name }) => {
       const seen = use("getOverview", {}, {}, 2);
       const federations = seen?.federations ?? [];
@@ -4515,57 +4906,82 @@ const QUESTIONS = {
         h(
           "label",
           "Wait first, in seconds ",
-          h("input", { name: "grace", type: "number", min: 0, max: 3600, value: 0 }),
+          h("input", { name: "grace", type: "number", min: 0, max: 3600, required: true, value: 0 }),
         ),
         typeName(name),
       ];
     },
-    ready: ({ name }) => typed(name),
-    run: async () => {
-      const answer = await read("shutdown", {}, { body: { grace_seconds: Number(asked.values.grace ?? 0) } });
+    ready: ({ name }, values) => typed(name, values),
+    run: async (args, { grace }) => {
+      const answer = await read("shutdown", {}, { body: { grace_seconds: Number(grace) } });
       net.leaving = true;
       return answer;
     },
-    done: () => {
-      const grace = Number(asked.values.grace ?? 0);
-      return grace ? `The server stops in ${span(grace)}.` : "The server stops.";
-    },
+    done: (args, { grace }) =>
+      Number(grace) ? `The server stops in ${span(Number(grace))}.` : "The server stops.",
   },
 };
 
-let asked = null; // the question on the screen: { kind, args, values, at, busy, error, done }
+// The question on the screen: { kind, args, at, busy, error, done, gone }. Its answers are in the form of
+// the box, and nowhere else: what is read there is what is sent.
+let asked = null;
 
-function ask(kind, args) {
-  asked = { kind, args, values: {}, at: performance.now() };
-  const box = document.getElementById("ask");
-  renderQuestion();
-  box.showModal();
-  box.querySelector("[data-first]")?.focus();
+const box = () => document.getElementById("ask");
+
+function answers() {
+  const form = box().querySelector("form");
+  return form ? Object.fromEntries(new FormData(form)) : {};
+}
+
+const answered = ({ kind, args, sure }) =>
+  sure && QUESTIONS[kind].ready(args, answers()) && Boolean(box().querySelector("form")?.checkValidity());
+
+function ask(kind, seen) {
+  const it = { kind, args: { ...seen }, at: performance.now(), sure: false };
+  asked = it;
+  // What the box is about, read again now: what the screen showed may be a second old.
+  QUESTIONS[kind]
+    .seen(it.args)
+    .then((more) => {
+      Object.assign(it.args, more);
+      it.sure = performance.now();
+    })
+    .catch((error) => {
+      if (error.status === 401) return shut("ended");
+      if (error.status === 404) it.gone = ["It is not there any more.", GONE];
+      else it.error = error; // not known: it cannot be confirmed
+    })
+    .finally(renderQuestion);
+  box().replaceChildren(); // nothing is left of the question before
+  renderQuestion(); // the form,
+  renderQuestion(); // then whether it can be sent as it is
+  if (!box().open) box().showModal();
+  box().querySelector("[data-first]")?.focus();
   tick();
 }
 
 function closeQuestion() {
-  if (!asked) return;
   asked = null;
-  document.getElementById("ask").close();
+  if (box().open) box().close();
+  box().replaceChildren();
 }
 
 function renderQuestion() {
-  const box = document.getElementById("ask");
   if (!asked) return;
-  const { kind, args, busy, error, done } = asked;
-  const question = QUESTIONS[kind];
-  morph(
-    box,
+  const question = QUESTIONS[asked.kind];
+  if (asked.sure && !asked.busy && !asked.done) asked.gone ??= question.gone(asked.args, asked.sure);
+  const { args, busy, error, done, gone } = asked;
+  const over = done ?? gone;
+  const draw = () =>
     h(
       "dialog",
       { id: "ask", "aria-labelledby": "ask-title" },
       h(
         "form",
         { "data-do": "confirm", autocomplete: "off" },
-        h("h2", { id: "ask-title" }, done ? "Done" : question.title(args)),
-        done ? h("p", { role: "status" }, done) : question.body(args),
-        error
+        h("h2", { id: "ask-title" }, done ? "Done" : gone ? "Not any more" : question.title(args)),
+        over ? h("p", { role: "status" }, over) : question.body(args),
+        error && !gone
           ? h(
               "p.note.tone-bad",
               { role: "alert" },
@@ -4575,30 +4991,32 @@ function renderQuestion() {
           : null,
         h(
           "p.buttons",
-          h("button", { type: "button", "data-do": "cancel", "data-first": true }, done ? "Close" : "Cancel"),
-          done
+          h("button", { type: "button", "data-do": "cancel", "data-first": true }, over ? "Close" : "Cancel"),
+          over
             ? null
             : h(
                 "button.grave",
-                { type: "submit", disabled: busy || !question.ready(args) },
-                busy ? "…" : question.verb(args),
+                { type: "submit", disabled: busy || !answered(asked) },
+                busy ? "…" : question.verb(args, answers()),
               ),
         ),
       ),
-    ),
-  );
+    );
+  morph(box(), draw());
 }
 
 async function confirmQuestion() {
   const it = asked;
   // Neither a double click nor a key held down is an answer.
-  if (!it || it.busy || it.done || performance.now() - it.at < 600 || !QUESTIONS[it.kind].ready(it.args))
-    return;
+  if (!it || it.busy || it.done || it.gone || performance.now() - it.at < 600 || !answered(it)) return;
+  const question = QUESTIONS[it.kind];
+  const values = answers();
+  if (twice(`confirm ${JSON.stringify([it.kind, it.args, values])}`)) return;
   Object.assign(it, { busy: true, error: null });
   renderQuestion();
   try {
-    const answer = await QUESTIONS[it.kind].run(it.args);
-    it.done = QUESTIONS[it.kind].done(it.args, answer.data ?? {});
+    const answer = await question.run(it.args, values);
+    it.done = question.done(it.args, values, answer.data ?? {});
   } catch (error) {
     if (error.status === 401) return shut("ended");
     it.error = error;
@@ -4614,16 +5032,31 @@ function afresh() {
   tick();
 }
 
-/** Does something and says at `place` what came of it. */
-async function act(place, run, words) {
+const lately = new Map(); // what was asked lately → when
+
+/** Whether this was asked just before: neither a double click nor a key held down asks twice. */
+function twice(what) {
+  const at = performance.now();
+  const again = at - (lately.get(what) ?? -Infinity) < 1000;
+  if (!again) lately.set(what, at);
+  return again;
+}
+
+const doing = new Set(); // what is being done
+
+/** Does something, called `what`, and says at `place` what came of it. */
+async function act(place, run, words, what = place) {
+  if (doing.has(what) || twice(what)) return;
+  doing.add(what);
   notes.set(place, { busy: true });
   render();
   try {
     notes.set(place, { said: words(await run()) });
   } catch (error) {
-    if (error.status === 401) return shut("ended");
-    notes.set(place, { error });
+    if (error.status === 401) shut("ended");
+    else notes.set(place, { error });
   }
+  doing.delete(what);
   afresh();
 }
 
@@ -4631,13 +5064,15 @@ async function act(place, run, words) {
 
 function give(name, words, type) {
   const url = URL.createObjectURL(new Blob([words], { type }));
-  h("a", { href: url, download: name.replace(/[^\w.-]+/g, "_") }).click();
+  h("a", { href: url, download: name.replace(/[^\w.-]+/g, "_").slice(-150) }).click();
   setTimeout(() => URL.revokeObjectURL(url), 10000);
 }
 
-const lines = (records) => records.map((record) => `${JSON.stringify(record)}\n`).join("");
+const lines = (records) =>
+  records.map((record) => `${source.get(record) ?? JSON.stringify(record)}\n`).join("");
 
 function save(what, button) {
+  if (!["dump", "openapi", "modules"].includes(what) && twice(`save ${what} ${location.hash}`)) return;
   const { parts, query } = route();
   const [, federationName, , handle] = parts;
   const stamp = new Date(now).toISOString().replace(/[:.]/g, "-");
@@ -4650,7 +5085,11 @@ function save(what, button) {
       async () =>
         give(
           `${name}-state-${stamp}.json`,
-          JSON.stringify((await read("getDump", {}, { signal: AbortSignal.timeout(120000) })).data, null, 2),
+          JSON.stringify(
+            (await read("getDump", {}, { exact: true, signal: AbortSignal.timeout(120000) })).data,
+            null,
+            2,
+          ),
           "application/json",
         ),
       () => "The full state is in your downloads.",
@@ -4661,10 +5100,11 @@ function save(what, button) {
       async () =>
         give(
           "microrti-openapi.json",
-          JSON.stringify(await read("getOpenApi", {}), null, 2),
+          JSON.stringify(await read("getOpenApi", {}, { exact: true }), null, 2),
           "application/json",
         ),
       () => "The document is in your downloads.",
+      "openapi",
     );
   if (what === "log")
     give(
@@ -4723,11 +5163,12 @@ const LOGO =
   "M25,25L41,25L41,62L53,74L66,74L81,59L81,25L97,25L97,90L81,90L81,81L72,90L47,90L41,84L41,107L25,107Z";
 
 function route() {
-  const [path, query] = location.hash.replace(/^#\/?/, "").split("?");
+  const [path, query] = location.hash.slice(0, 20000).replace(/^#\/?/, "").split("?");
   try {
+    const choices = [...new URLSearchParams(query ?? "")];
     return {
-      parts: path.split("/").filter(Boolean).map(decodeURIComponent),
-      query: new URLSearchParams(query ?? ""),
+      parts: path.split("/").filter(Boolean).map(decodeURIComponent).map(spelled),
+      query: new URLSearchParams(choices.map(([name, one]) => [name, spelled(one)])),
     };
   } catch {
     return { parts: [], query: new URLSearchParams() };
@@ -4738,7 +5179,7 @@ function route() {
 function choose(name, value) {
   const [path, query] = location.hash.split("?");
   const kept = new URLSearchParams(query ?? "");
-  if (value) kept.set(name, value);
+  if (value) kept.set(name, unspelled(value));
   else kept.delete(name);
   if (name === "federation") kept.delete("federate");
   history.replaceState(null, "", `${path || "#/"}${kept.size ? `?${kept}` : ""}`);
@@ -4753,8 +5194,11 @@ function topBar(parts) {
   use("getCaller", {}, {}, 600);
   const current = parts[0] === "federations" ? parts[1] : null;
   const all = (seen?.federations ?? []).map(({ federation: { name } }) => {
-    const m = model(name);
-    return { name, tone: m ? verdict(m).tone : "ok" };
+    const tone = safely(() => {
+      const m = model(name);
+      return m && verdict(m).tone;
+    });
+    return { name, tone: tone ?? "ok" };
   });
   const troubled = ({ tone }) => tone === "wait" || tone === "bad";
   // With many federations, the bar shows this one and those in trouble; the overview has them all.
@@ -4858,6 +5302,15 @@ function unseen() {
 
 function screen() {
   if (net.state === "asked" || net.state === "blocked") return alone();
+  if (net.ticket && net.busy) {
+    title("Signing in – MicroRTI");
+    return h(
+      "main.alone",
+      { id: "main", tabindex: -1 },
+      h("h1", "Signing in"),
+      h("p", "The server has too much to do at the moment. This page tries again every second."),
+    );
+  }
   if (net.state === "old" && !cache.size) {
     title("No answer – MicroRTI");
     return h(
@@ -4870,7 +5323,10 @@ function screen() {
   }
   const { parts, query } = route();
   const [area, first, kind, second, third] = parts;
-  const here = screens(area, first, kind, second, third, query);
+  const here = safely(
+    () => screens(area, first, kind, second, third, query),
+    () => ({ body: broken(parts) }),
+  );
   const last = net.leaving
     ? "The server has stopped, as you asked."
     : `The server has not answered since ${clock(new Date(net.since).toISOString())}.`;
@@ -4894,6 +5350,11 @@ function screen() {
 
 function screens(area, first, kind, second, third, query) {
   const isHandle = /^\d+$/;
+  if (area === "federations" && first && !reachable(first))
+    return {
+      body: unreachable(first),
+      side: rail("Events of this federation", {}, (one) => one.federation === first),
+    };
   if (area === "federations" && first) {
     if (problem("getFederation", { federation: first }, {})?.status === 404) return { body: absent(first) };
     if (kind === "federates" && isHandle.test(second ?? "")) {
@@ -4930,6 +5391,35 @@ function screens(area, first, kind, second, third, query) {
   return { body: home(query), side: rail("Events", {}, () => true) };
 }
 
+/** Whether the page can ask for a federation execution: not by a name cut short whose rest is not known. */
+const reachable = (name) =>
+  addressable(name) && !(name.length > SHORT && /… \(\d+ characters/.test(name) && !longNames.has(name));
+
+/** In place of a screen that fails: what can still be done from there. */
+function broken([area, name, kind, handle]) {
+  const here = area === "federations" && name;
+  const one =
+    here && kind === "federates" && known("getFederate", { federation: name, federate: Number(handle) });
+  return [
+    here ? safely(() => federationHead(name, kind)) : null,
+    one
+      ? tools(
+          deed("Resign…", {
+            "data-ask": "resign",
+            "data-federation": name,
+            "data-federate": handle,
+            "data-name": one.name,
+          }),
+        )
+      : null,
+    verdictBox({
+      tone: "bad",
+      title: "This page fails to show this",
+      why: "It is a defect of the page: the console of the browser says more. The rest of the page goes on.",
+    }),
+  ];
+}
+
 /** The page without the server: it wants a token, or wants nothing of this page. */
 function alone() {
   title("MicroRTI");
@@ -4952,6 +5442,7 @@ function alone() {
       "You were signed in, and are no more: the server has started again, the time is over, or the link " +
       "that opened this page was used once more.",
     wrong: "The server does not know this token.",
+    busy: "The server has too much to do. Try again in a moment.",
   }[net.why];
   return h(
     "main.alone",
@@ -4997,7 +5488,7 @@ function render() {
   const here = location.hash.split("?")[0];
   if (shownAt !== null && shownAt !== here) scrollTo(0, 0);
   shownAt = here;
-  alarm();
+  safely(alarm);
 }
 
 /* ---------- Notifications, when somebody asks for them ---------- */
@@ -5052,7 +5543,8 @@ function alarm() {
 
 addEventListener("hashchange", () => {
   const ticket = takeTicket();
-  if (ticket) Object.assign(net, { ticket, state: "start" });
+  if (ticket) Object.assign(net, { ticket, ticketAt: performance.now(), state: "start" });
+  closeQuestion();
   Object.assign(ui, { search: "", paused: null, diagnosis: null });
   ui.more.clear();
   notes.clear();
@@ -5077,8 +5569,7 @@ document.addEventListener("input", (event) => {
   if (target.dataset.ui) {
     ui[target.dataset.ui] = target.type === "checkbox" ? target.checked : target.value;
     render();
-  } else if (target.closest("#ask") && asked) {
-    asked.values[target.name] = target.value;
+  } else if (target.closest("#ask")) {
     renderQuestion();
   }
 });
@@ -5112,12 +5603,14 @@ document.addEventListener("click", (event) => {
       save(button.dataset.what, button);
       break;
     case "notify":
-      askAlerts();
+      if (!twice("notify")) askAlerts();
       break;
     case "seen":
       ui.seen = undefined;
       break;
     case "leave":
+      // The server forgets the token as well: the page does not wait for it.
+      call("endPageToken", {}, { keepalive: true }).catch(() => {});
       shut(null);
       render();
       break;
@@ -5132,8 +5625,9 @@ document.addEventListener("click", (event) => {
     case "trace-off":
       act(
         place,
-        () => read("setTrace", { federation: name, federate: handle }, { body: { enabled: false } }),
+        () => trace({ federation: name, federate: handle, name: button.dataset.name }, { enabled: false }),
         () => "The trace has stopped.",
+        `${place} off`,
       );
       break;
     case "rule-off":
@@ -5141,6 +5635,7 @@ document.addEventListener("click", (event) => {
         place,
         () => read("removeTraceRule", { rule: button.dataset.rule }),
         () => "The rule is removed. The federates it traces already are still traced.",
+        `rule ${button.dataset.rule} off`,
       );
       break;
     case "theme": {
@@ -5177,10 +5672,11 @@ document.addEventListener("submit", (event) => {
         "log",
         () => read("setLogFilter", {}, { body: { filter: data.get("filter") } }),
         (answer) => `The filter is ${answer.data.filter}.`,
+        `log ${data.get("filter")}`,
       );
       break;
     case "diagnose": {
-      const federationName = String(data.get("federation"));
+      const federationName = spelled(unspelled(String(data.get("federation"))));
       choose("federation", federationName);
       act(
         "diagnose",
@@ -5188,6 +5684,7 @@ document.addEventListener("submit", (event) => {
           ui.diagnosis = (await read("diagnoseJoin", { federation: federationName })).data.report;
         },
         () => null,
+        `diagnose ${federationName}`,
       );
       break;
     }
@@ -5196,14 +5693,19 @@ document.addEventListener("submit", (event) => {
       if (event.submitter?.value === "rule") {
         act(
           place,
-          () => read("addTraceRule", {}, { body: { federation: name, federate_name: federateName, config } }),
+          () => {
+            const body = { federation: real(name), federate_name: real(federateName), config };
+            return read("addTraceRule", {}, { body });
+          },
           () => `${federateName} will be traced each time it joins.`,
+          `${place} rule ${JSON.stringify(config)}`,
         );
       } else {
         act(
           place,
-          () => read("setTrace", { federation: name, federate: handle }, { body: config }),
+          () => trace({ federation: name, federate: handle, name: federateName }, config),
           () => "The trace is on.",
+          `${place} on ${JSON.stringify(config)}`,
         );
       }
       break;
@@ -5211,13 +5713,15 @@ document.addEventListener("submit", (event) => {
     case "rule": {
       const given = Object.fromEntries(
         ["federation", "federate_name", "federate_type"]
-          .map((id) => [id, data.get(id)])
+          .map((id) => [id, real(String(data.get(id) ?? ""))])
           .filter(([, value]) => value),
       );
+      const body = { ...given, config: traceConfig(form) };
       act(
         place,
-        () => read("addTraceRule", {}, { body: { ...given, config: traceConfig(form) } }),
+        () => read("addTraceRule", {}, { body }),
         () => "The rule is armed.",
+        `rule ${JSON.stringify(body)}`,
       );
       break;
     }
@@ -5226,15 +5730,17 @@ document.addEventListener("submit", (event) => {
 });
 
 async function signIn(token) {
+  if (net.entering) return;
   net.entering = true;
   render();
   try {
-    await enter(token);
+    await patiently(() => enter(token));
     Object.assign(net, { state: "start", why: null });
   } catch (error) {
     forgetToken();
     if (error.status === undefined) lose();
     else if (error.status === 401) net.why = "wrong";
+    else if (error.status === 429) net.why = "busy";
     else Object.assign(net, { state: "blocked", error });
   }
   net.entering = false;
@@ -5246,7 +5752,9 @@ async function signIn(token) {
 document.addEventListener(
   "close",
   (event) => {
-    if (event.target.id === "ask") asked = null;
+    if (event.target.id !== "ask") return;
+    asked = null;
+    event.target.replaceChildren();
   },
   true,
 );
@@ -5297,7 +5805,7 @@ try {
 /* ---------- Start ---------- */
 
 restoreToken();
-net.ticket = takeTicket();
+Object.assign(net, { ticket: takeTicket(), ticketAt: performance.now() });
 if (!net.ticket && !door.token) net.state = "asked";
 render();
 tick();
