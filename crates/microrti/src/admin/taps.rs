@@ -57,6 +57,8 @@ impl TraceFilter {
 #[derive(Debug)]
 pub(crate) enum TraceCapture {
     Call {
+        /// The membership of the federate ([`Traced::join`]).
+        join: u64,
         time: SystemTime,
         federation: String,
         federate: u32,
@@ -68,6 +70,7 @@ pub(crate) enum TraceCapture {
         object_class: Option<u32>,
     },
     Callback {
+        join: u64,
         time: SystemTime,
         federation: String,
         federate: u32,
@@ -162,9 +165,21 @@ impl LastValues {
     }
 }
 
+/// A federate that is traced.
+#[derive(Clone, Debug)]
+pub(crate) struct Traced {
+    /// The number of its membership ([`crate::service::SessionBook::join`]), under which its trace is
+    /// kept.
+    pub(crate) join: u64,
+    pub(crate) federation: String,
+    /// Its handle, which a federation restore may change.
+    pub(crate) federate: u32,
+    pub(crate) filter: TraceFilter,
+}
+
 /// The taps of one server.
 pub(crate) struct Taps {
-    traced: RwLock<BTreeMap<ConnId, (String, u32, TraceFilter)>>,
+    traced: RwLock<BTreeMap<ConnId, Traced>>,
     any_traced: AtomicBool,
     trace: Mutex<Option<SyncSender<TraceCapture>>>,
     /// Captures dropped because the trace thread was behind.
@@ -180,7 +195,8 @@ pub(crate) struct Taps {
 pub(crate) struct Interest {
     federation: String,
     federate: u32,
-    trace: bool,
+    /// The call is traced: the membership of the federate.
+    trace: Option<u64>,
     traffic: bool,
     last_values: bool,
     object_class: Option<u32>,
@@ -273,18 +289,12 @@ impl Taps {
         }
     }
 
-    /// Traces the calls (and callbacks) of a federate on its connection, or stops.
-    pub(crate) fn set_trace(
-        &self,
-        conn: ConnId,
-        federation: &str,
-        federate: u32,
-        filter: Option<TraceFilter>,
-    ) {
+    /// Traces the calls (and callbacks) of the federate of a connection, or stops.
+    pub(crate) fn set_trace(&self, conn: ConnId, federate: Option<Traced>) {
         let mut traced = self.traced.write().unwrap_or_else(PoisonError::into_inner);
-        match filter {
-            Some(filter) => {
-                traced.insert(conn, (federation.to_owned(), federate, filter));
+        match federate {
+            Some(federate) => {
+                traced.insert(conn, federate);
             }
             None => {
                 traced.remove(&conn);
@@ -296,7 +306,7 @@ impl Taps {
     /// Stops the traces of a connection that ended or whose federate left.
     pub(crate) fn forget_connection(&self, conn: ConnId) {
         if self.any_traced.load(Ordering::Acquire) {
-            self.set_trace(conn, "", 0, None);
+            self.set_trace(conn, None);
         }
     }
 
@@ -309,11 +319,23 @@ impl Taps {
         self.trace.lock().unwrap_or_else(PoisonError::into_inner).take();
     }
 
-    fn traced(&self, conn: ConnId) -> Option<(String, u32, TraceFilter)> {
+    /// The traced federate of a connection, with the handle the engine knows it by now.
+    fn traced(&self, rti: &Rti, conn: ConnId) -> Option<Traced> {
         if !self.any_traced.load(Ordering::Acquire) {
             return None;
         }
-        self.traced.read().unwrap_or_else(PoisonError::into_inner).get(&conn).cloned()
+        let mut traced = self.traced.read().unwrap_or_else(PoisonError::into_inner).get(&conn).cloned()?;
+        if let Some(joined) = rti.federate_of(conn)
+            && joined.handle.0 != traced.federate
+        {
+            // A restore changed it. Kept: a federate that just left has only the one that was kept.
+            traced.federate = joined.handle.0;
+            let mut all = self.traced.write().unwrap_or_else(PoisonError::into_inner);
+            if let Some(kept) = all.get_mut(&conn) {
+                kept.federate = joined.handle.0;
+            }
+        }
+        Some(traced)
     }
 
     fn push_trace(&self, capture: TraceCapture) {
@@ -341,15 +363,16 @@ impl Taps {
         let kind = traffic_kind(alternative);
         let traffic = kind.is_some() && self.traffic.receiver_count() > 0;
         let last_values = matches!(kind, Some("update" | "delete")) && self.last_values_on();
-        let traced = self.traced(conn);
+        let traced = self.traced(rti, conn);
         let trace = traced
             .as_ref()
-            .is_some_and(|(_, _, filter)| filter.call(&crate::service::api_service_name(service), group));
-        if !(trace || traffic || last_values) {
+            .filter(|traced| traced.filter.call(&crate::service::api_service_name(service), group))
+            .map(|traced| traced.join);
+        if !(trace.is_some() || traffic || last_values) {
             return None;
         }
         let (federation, federate) = match traced {
-            Some((federation, federate, _)) => (federation, federate),
+            Some(traced) => (traced.federation, traced.federate),
             None => {
                 let joined = rti.federate_of(conn)?;
                 (joined.federation, joined.handle.0)
@@ -394,8 +417,9 @@ impl Taps {
                 last_values,
             );
         }
-        if trace {
+        if let Some(join) = trace {
             self.push_trace(TraceCapture::Call {
+                join,
                 time: now,
                 federation,
                 federate,
@@ -556,7 +580,7 @@ impl Taps {
 
     /// The callbacks handed to a connection, under the engine lock: traced when its federate is.
     pub(crate) fn callbacks(&self, rti: &Rti, conn: ConnId, callbacks: &[CallbackRequest]) {
-        let Some((federation, federate, filter)) = self.traced(conn) else { return };
+        let Some(Traced { join, federation, federate, filter }) = self.traced(rti, conn) else { return };
         for callback in callbacks {
             let Some(alternative) = &callback.callback_request else { continue };
             if !filter.callback(&callback_name(alternative)) {
@@ -568,6 +592,7 @@ impl Taps {
                 })
                 .map(|(class, _)| class.0);
             self.push_trace(TraceCapture::Callback {
+                join,
                 time: SystemTime::now(),
                 federation: federation.clone(),
                 federate,
@@ -590,6 +615,12 @@ impl Taps {
     /// A federation execution is gone: its last values and the digest of its FOM go.
     pub(crate) fn federation_gone(&self, federation: &str) {
         self.digests.forget(federation);
+        self.forget_values(federation);
+    }
+
+    /// The last values of a federation execution go: it is gone, or restored to a state in which they were
+    /// not sent yet, and in which a handle may be the one of another object instance.
+    pub(crate) fn forget_values(&self, federation: &str) {
         let mut cache = self.last_values.lock().unwrap_or_else(PoisonError::into_inner);
         cache.remove_range((federation.to_owned(), 0, 0), (federation.to_owned(), u64::MAX, u32::MAX));
     }

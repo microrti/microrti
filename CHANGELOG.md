@@ -53,6 +53,11 @@ for what counts as a breaking change.
 
 - The events `save_completed`, `save_failed` and `restore_completed` of the administration API were documented
   but never recorded, nor was `restore_failed` for a restore that had begun. The log has a line for each too.
+- After a federation restore that gave federates other handles or names (4.30), the administration API still
+  knew their sessions by the former ones: `/federates` and `/sessions` did not agree, and the trace, the
+  exceptions and the performance of these federates could not be reached. A trace and its streams now go on
+  under the new handle. The last values of the attributes, which a restore undoes, are forgotten: one could
+  be shown for another object instance of the same handle.
 - Setting the trace of a federate again with the configuration the API returned emptied its trace file. A
   trace file or an event file that exists is never written over any more: the next number is taken.
 

@@ -524,7 +524,8 @@ Kinds, with the fields of their details:
 - `ownership` is `owned_by_rti` for the attributes of the MOM instances (11.2); `owner` is then absent.
 - The cache keeps at most `last_values` entries (instance attributes); when it is full, the entry updated
   longest ago goes. The entries of an instance go when Delete Object Instance deletes it, those of a
-  federation execution when it is destroyed. The values are decoded when they are read.
+  federation execution when it is destroyed or restored (the RTI saves no value, and after a restore a
+  handle may be the one of another instance). The values are decoded when they are read.
 
 **`GET /v1/federations/{f}/lost-federates` [R]** — `LostFederatePage`
 
@@ -585,6 +586,11 @@ Kinds, with the fields of their details:
 ### 3.5 Federates
 
 The paths below are relative to `/v1/federations/{f}/federates`.
+
+A federation restore gives each federate the handle and the name of the saved one it takes over (4.30), as
+soon as it begins and whatever its end. The API knows the federate by these from then on, and what it
+keeps of it follows: its trace and the streams of it, its exceptions, its performance. Events, lost
+federates and the names of trace files keep the handle of their time.
 
 **`GET …` [R]** — `FederateSummaryPage`
 

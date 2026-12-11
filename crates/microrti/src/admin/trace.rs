@@ -29,7 +29,7 @@ use super::digest::Digests;
 use super::engine::{Args, federate_not_found, federation_not_found, read};
 use super::events::FileSink;
 use super::stream::{self, Format, Limits, StreamRecord, Subscription};
-use super::taps::{TraceCapture, TraceFilter};
+use super::taps::{TraceCapture, TraceFilter, Traced};
 use super::{ActionSubject, AdminState, render};
 use crate::service::{EngineService, SessionBook};
 
@@ -43,8 +43,8 @@ const LIVE: usize = 1024;
 #[derive(Debug)]
 pub(crate) struct TraceRecord {
     seq: u64,
-    federation: String,
-    federate: u32,
+    /// The membership of the federate.
+    join: u64,
     direction: &'static str,
     json: v1::TraceRecord,
 }
@@ -215,12 +215,14 @@ impl TraceConfig {
     }
 }
 
-type FederateKey = (String, u32);
+/// The number of the membership of a federate ([`SessionBook::join`]). A trace goes on, under this number,
+/// when a federation restore gives the federate another handle.
+type Join = u64;
 
 /// The traces of one server.
 pub(crate) struct Traces {
-    configs: Mutex<BTreeMap<FederateKey, TraceConfig>>,
-    files: Mutex<BTreeMap<FederateKey, FileSink<TraceRecord>>>,
+    configs: Mutex<BTreeMap<Join, TraceConfig>>,
+    files: Mutex<BTreeMap<Join, FileSink<TraceRecord>>>,
     kept: Mutex<(VecDeque<Arc<TraceRecord>>, u64)>,
     live: broadcast::Sender<Arc<TraceRecord>>,
     /// The `trace_directory` of the settings, the only one traces are written in.
@@ -241,25 +243,25 @@ impl Traces {
         }
     }
 
-    fn config(&self, key: &FederateKey) -> TraceConfig {
+    fn config(&self, join: Join) -> TraceConfig {
         let configs = self.configs.lock().unwrap_or_else(PoisonError::into_inner);
-        configs.get(key).cloned().unwrap_or_default().resolved(&self.default_directory)
+        configs.get(&join).cloned().unwrap_or_default().resolved(&self.default_directory)
     }
 
     /// Renders and hands out one capture.
     fn publish(&self, capture: &TraceCapture, digests: &Digests, service: &EngineService) {
-        let (federation, federate) = match capture {
-            TraceCapture::Call { federation, federate, .. }
-            | TraceCapture::Callback { federation, federate, .. } => (federation.clone(), *federate),
+        let (join, federation) = match capture {
+            TraceCapture::Call { join, federation, .. } | TraceCapture::Callback { join, federation, .. } => {
+                (*join, federation)
+            }
         };
-        let key = (federation.clone(), federate);
         let destination = {
             let configs = self.configs.lock().unwrap_or_else(PoisonError::into_inner);
-            configs.get(&key).map(|config| config.destination)
+            configs.get(&join).map(|config| config.destination)
         };
         let Some(destination) = destination else { return };
         let (attributes, parameters) = render::handles_of(capture);
-        let digest = digests.get(service, &federation, &attributes, &parameters);
+        let digest = digests.get(service, federation, &attributes, &parameters);
         let record = {
             let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
             let seq = kept.1;
@@ -267,8 +269,7 @@ impl Traces {
             let direction = if matches!(capture, TraceCapture::Call { .. }) { "call" } else { "callback" };
             let record = Arc::new(TraceRecord {
                 seq,
-                federation,
-                federate,
+                join,
                 direction,
                 json: render::trace(seq, capture, digest.as_deref()),
             });
@@ -282,7 +283,7 @@ impl Traces {
             record
         };
         if destination != Destination::Stream
-            && let Some(sink) = self.files.lock().unwrap_or_else(PoisonError::into_inner).get(&key)
+            && let Some(sink) = self.files.lock().unwrap_or_else(PoisonError::into_inner).get(&join)
         {
             sink.write(record);
         }
@@ -358,8 +359,8 @@ pub(crate) fn start_writer(
         .map_err(|error| format!("cannot start the trace thread: {error}"))
 }
 
-/// Reads which session carries a joined federate.
-async fn connection_of(state: &Arc<AdminState>, args: &Args) -> Result<(FederateKey, SessionBook), ApiError> {
+/// Reads which session carries a joined federate: its federation execution and handle, and its session.
+async fn connection_of(state: &Arc<AdminState>, args: &Args) -> Result<(String, u32, SessionBook), ApiError> {
     let name = args.federation();
     let handle = args.federate()?;
     let lookup = name.clone();
@@ -370,7 +371,7 @@ async fn connection_of(state: &Arc<AdminState>, args: &Args) -> Result<(Federate
     .await?;
     match found {
         (false, ..) => Err(federation_not_found(&name)),
-        (true, true, Some(book)) => Ok(((name, handle.0), book)),
+        (true, true, Some(book)) => Ok((name, handle.0, book)),
         _ => Err(federate_not_found(&name, handle)),
     }
 }
@@ -381,8 +382,8 @@ pub(crate) async fn get_trace(
     RawQuery(query): RawQuery,
 ) -> Result<Response, ApiError> {
     Params::parse(query.as_deref())?.allow(&[])?;
-    let (key, _) = connection_of(&state, &args).await?;
-    Ok(envelope(state.stamp(), state.traces.config(&key).message(&state.traces.default_directory)))
+    let (_, _, book) = connection_of(&state, &args).await?;
+    Ok(envelope(state.stamp(), state.traces.config(book.join).message(&state.traces.default_directory)))
 }
 
 /// A name that fits in a file name.
@@ -433,9 +434,7 @@ pub(crate) async fn put_trace(
     if files.files_to_keep == Some(0) || files.max_file_size_mb == Some(0) {
         return Err(ApiError::invalid_parameter("file", "keep at least one file of at least 1 MiB"));
     }
-    let ((federation, handle), book) = connection_of(&state, &args).await?;
-    let conn = book.conn;
-    let key = (federation.clone(), handle);
+    let (federation, handle, book) = connection_of(&state, &args).await?;
     let sink = if config.enabled && config.destination != Destination::Stream {
         let directory = checked.unwrap_or_else(|| state.traces.default_directory.clone());
         let family = format!("trace-{}-{handle}-", file_name_part(&federation));
@@ -452,24 +451,20 @@ pub(crate) async fn put_trace(
         None
     };
     {
-        state
-            .traces
-            .configs
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(key.clone(), config.clone());
+        state.traces.configs.lock().unwrap_or_else(PoisonError::into_inner).insert(book.join, config.clone());
     }
     let old = {
         let mut files = state.traces.files.lock().unwrap_or_else(PoisonError::into_inner);
         match sink {
-            Some(sink) => files.insert(key.clone(), sink),
-            None => files.remove(&key),
+            Some(sink) => files.insert(book.join, sink),
+            None => files.remove(&book.join),
         }
     };
     if let Some(old) = old {
         let _ = tokio::task::spawn_blocking(move || old.close()).await;
     }
-    state.taps.set_trace(conn, &federation, handle, config.enabled.then_some(filter));
+    let traced = Traced { join: book.join, federation: federation.clone(), federate: handle, filter };
+    state.taps.set_trace(book.conn, config.enabled.then_some(traced));
     let target = format!("{federation}/{handle}");
     let subject = ActionSubject::session(&book);
     state.record_action("set_trace", &target, caller, subject, Some(json!({ "enabled": config.enabled })));
@@ -486,12 +481,10 @@ pub(crate) async fn trace_stream(
     params.allow(&["since", "max_seconds", "max_records"])?;
     let limits = Limits::from_params(&params)?;
     let since = stream::since(&params, &headers)?;
-    let (key, _) = connection_of(&state, &args).await?;
+    let (_, _, book) = connection_of(&state, &args).await?;
     let subscription = state.traces.subscribe(since);
     let select = move |record: &TraceRecord| {
-        (record.federation == key.0 && record.federate == key.1)
-            .then(|| serde_json::to_string(&record.json).ok())
-            .flatten()
+        (record.join == book.join).then(|| serde_json::to_string(&record.json).ok()).flatten()
     };
     Ok(stream::respond(subscription, select, Format::of(&headers), limits, state.shutdown.clone()))
 }

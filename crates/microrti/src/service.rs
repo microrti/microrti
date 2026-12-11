@@ -155,8 +155,11 @@ fn joined_handle(response: &CallResponse) -> Option<u32> {
         Some(Response::JoinFederationExecutionWithNameAndModulesResponse(r)) => r.result.as_ref(),
         _ => None,
     }?;
-    let bytes: [u8; 4] = result.federate_handle.as_ref()?.data.as_ref().try_into().ok()?;
-    Some(u32::from_be_bytes(bytes))
+    federate_handle(result.federate_handle.as_ref())
+}
+
+fn federate_handle(handle: Option<&microrti_proto::FederateHandle>) -> Option<u32> {
+    Some(u32::from_be_bytes(handle?.data.as_ref().try_into().ok()?))
 }
 
 fn observe(request: &Request) -> Observed {
@@ -573,7 +576,7 @@ struct Membership {
     /// The federate name, the one the RTI chose when the federate gave none.
     federate: String,
     federate_type: String,
-    /// The federate handle the join answered.
+    /// The federate handle the join answered, or the one a federation restore gave since (4.30).
     handle: Option<u32>,
     /// How long the Join Federation Execution took, reading of FOM modules named by URL included.
     join_milliseconds: Option<u64>,
@@ -587,6 +590,9 @@ struct SessionEntry {
     /// The Connect service has succeeded and Disconnect has not.
     connected: bool,
     membership: Option<Membership>,
+    /// The number of the membership among all those the server saw begin: what the server keeps about a
+    /// federate beyond these books is kept under it, since the handle changes with a restore.
+    join: u64,
     /// When the federate of the membership joined.
     joined_at: Option<SystemTime>,
     /// Time Advance Grant callbacks sent to the federate of the membership.
@@ -617,6 +623,7 @@ impl SessionEntry {
             callbacks,
             connected: false,
             membership: None,
+            join: 0,
             joined_at: None,
             grants: 0,
             exceptions: VecDeque::new(),
@@ -689,6 +696,9 @@ pub(crate) struct SessionBook {
     pub(crate) connected: bool,
     /// The federation, handle and name of the federate joined on the session.
     pub(crate) federate: Option<(String, Option<u32>, String)>,
+    /// The number of the membership of that federate, which stays the same when a restore gives it another
+    /// handle.
+    pub(crate) join: u64,
     pub(crate) joined_at: Option<SystemTime>,
     pub(crate) grants: u64,
 }
@@ -714,6 +724,7 @@ impl Books<'_> {
                 .membership
                 .as_ref()
                 .map(|member| (member.federation.clone(), member.handle, member.federate.clone())),
+            join: entry.join,
             joined_at: entry.joined_at,
             grants: entry.grants,
         }
@@ -786,6 +797,8 @@ struct Registry {
     sessions_lost: u64,
     calls: u64,
     callbacks: u64,
+    /// The memberships that began ([`SessionEntry::join`]).
+    joins: u64,
 }
 
 impl Registry {
@@ -850,6 +863,8 @@ impl Registry {
                         let member =
                             Membership { federation, federate, federate_type, handle, join_milliseconds };
                         entry.membership = Some(member.clone());
+                        self.joins += 1;
+                        entry.join = self.joins;
                         entry.joined_at = Some(SystemTime::now());
                         entry.grants = 0;
                         entry.exceptions.clear();
@@ -936,6 +951,15 @@ impl Registry {
                         let event =
                             Event::Resigned { member, by_rti: true, by_admin: action.is_some(), action };
                         events.push((origin, event));
+                    }
+                }
+                Some(Callback::InitiateFederateRestore(restore)) => {
+                    // The federate is from now on the saved one it takes over (4.30), whatever the end of
+                    // the restore: the RTI does not go back on it. This is seen with the engine locked,
+                    // in the call that did it.
+                    if let Some(member) = &mut entry.membership {
+                        member.federate.clone_from(&restore.federate_name);
+                        member.handle = federate_handle(restore.post_restore_federate_handle.as_ref());
                     }
                 }
                 Some(Callback::ConnectionLost(lost)) => {
@@ -1261,6 +1285,14 @@ impl EngineService {
             }
         }
         registry.note_abandoned(rti, events);
+        if let Some(taps) = &self.taps {
+            for (_, event) in events.iter() {
+                // The federation execution is back where it was at the save (4.1.2).
+                if let Event::RestoreRequested { member, .. } = event {
+                    taps.forget_values(&member.federation);
+                }
+            }
+        }
     }
 
     /// The address the session was created from.

@@ -17,7 +17,8 @@ use microrti::{
     FileSnapshotStore, RtiServer, ServerError, ServerSettings, SettingsError, SnapshotStore, TransportKind,
 };
 use microrti_client::{
-    AttributeHandleSet, Callback, ExceptionKind, FomModule, ResignAction, SaveFailureReason,
+    AttributeHandleSet, AttributeHandleValueMap, Bytes, Callback, ExceptionKind, FomModule, ResignAction,
+    SaveFailureReason,
 };
 use serde_json::{Value, json};
 
@@ -306,6 +307,204 @@ fn the_end_of_every_save_and_restore_is_an_event() {
     b.rti.destroy_federation_execution("Told").unwrap();
     b.disconnect();
     rti.shutdown();
+}
+
+/// A federation execution `Told`, saved as `S` with the federates A (Cook, handle 1) and B (Guest, 2), which
+/// then left; C (Cook, 3) and D (Guest, 4) are joined in their place.
+fn others_after_a_save(rti: &TestRti) -> [Federate; 2] {
+    let [a, b] = join(rti, "Told", [("A", "Cook"), ("B", "Guest")]);
+    assert_eq!(save(&[&a, &b], "S"), Callback::FederationSaved);
+    for federate in [a, b] {
+        federate.rti.resign_federation_execution(ResignAction::NoAction).unwrap();
+        federate.disconnect();
+    }
+    [("C", "Cook"), ("D", "Guest")].map(|(name, federate_type)| {
+        let federate = Federate::connect(&rti.address(TransportKind::Tcp));
+        federate.rti.join_federation_execution_with_name(name, federate_type, "Told").unwrap();
+        federate
+    })
+}
+
+/// The handle, the name and the session of every federate of `Told`, after checking that the federates,
+/// the sessions and each federate agree on them.
+fn federates_of_told(api: &admin::Api) -> Vec<(u64, String, String)> {
+    let federates = api.get("/v1/federations/Told/federates").data();
+    let sessions = api.get("/v1/sessions?federation=Told").data();
+    assert_eq!(federates["total"], sessions["total"], "{federates} {sessions}");
+    let text = |value: &Value| value.as_str().unwrap_or_else(|| panic!("{federates}")).to_owned();
+    let found: Vec<(u64, String, String)> = federates["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| (item["handle"].as_u64().unwrap(), text(&item["name"]), text(&item["session"])))
+        .collect();
+    for (handle, name, session) in &found {
+        let carried = sessions["items"].as_array().unwrap().iter().find(|item| item["id"] == **session);
+        assert_eq!(
+            carried.expect("the session of the federate")["federate"],
+            json!({ "federation": "Told", "handle": handle, "name": name })
+        );
+        let path = format!("/v1/federations/Told/federates/{handle}");
+        assert_eq!(api.get(&path).data()["session"], **session);
+        for resource in ["trace", "exceptions", "performance"] {
+            let reply = api.get(&format!("{path}/{resource}"));
+            assert_eq!(reply.status, 200, "{path}/{resource}: {}", reply.text);
+        }
+    }
+    found
+}
+
+/// After a restore the federates have the handles and the names of those they take over (4.30): the
+/// administration API knows them by these, and what it keeps of each of them follows.
+#[test]
+fn a_restored_federate_is_known_by_the_handle_and_the_name_it_takes_over() {
+    let base = TempDir::new("handles");
+    let traces = base.path.join("traces");
+    let directory = traces.clone();
+    let (rti, api) = admin::start(move |settings| settings.admin.trace_directory = directory);
+    let [c, d] = others_after_a_save(&rti);
+    let before = federates_of_told(&api);
+    let [(3, _, session_c), (4, _, session_d)] = &before[..] else { panic!("{before:?}") };
+
+    // What the server keeps of C: an exception, a trace to files, a stream of it; and the last value of
+    // an attribute.
+    let trace = |handle: u32| format!("/v1/federations/Told/federates/{handle}/trace");
+    let on = api.send("PUT", &trace(3), &[], Some(r#"{"enabled": true, "destination": "both"}"#)).data();
+    let ndjson = [("accept", "application/x-ndjson")];
+    let query = "/stream?max_seconds=60";
+    let (_, _, mut stream_c) = api.stream(&format!("{}{query}", trace(3)), &ndjson);
+    let soda = c.rti.get_object_class_handle("Food.Drink.Soda").unwrap();
+    let cups = c.rti.get_attribute_handle(&soda, "NumberCups").unwrap();
+    c.rti.publish_object_class_attributes(&soda, &[cups.clone()].into_iter().collect()).unwrap();
+    let values = AttributeHandleValueMap::from([(cups, Bytes::from_static(&[0, 0, 0, 2]))]);
+    let update = || {
+        let instance = c.rti.register_object_instance(&soda).unwrap();
+        c.rti.update_attribute_values(&instance, &values, b"").unwrap();
+    };
+    update();
+    let sodas = || {
+        let query = "class=Food.Drink.Soda";
+        let list = api.get(&format!("/v1/federations/Told/objects?{query}")).data();
+        let objects = list["items"].as_array().unwrap().clone();
+        let detail = |object: &Value| {
+            let handle = object["handle"].as_str().unwrap();
+            api.get(&format!("/v1/federations/Told/objects/{handle}")).data()["attributes"].clone()
+        };
+        objects.iter().map(detail).collect::<Vec<Value>>()
+    };
+    assert!(sodas()[0].to_string().contains(r#""producer":3"#), "{:?}", sodas());
+    c.rti.query_lookahead().unwrap_err();
+
+    // A restore that is refused changes nothing.
+    assert_eq!(restore(&[&c, &d], 0, "never saved"), None);
+    assert_eq!(federates_of_told(&api), before);
+
+    // One that succeeds does.
+    assert_eq!(restore(&[&c, &d], 0, "S"), Some(vec!["A".to_owned(), "B".to_owned()]));
+    let expected = [(1, "A".to_owned(), session_c.clone()), (2, "B".to_owned(), session_d.clone())];
+    assert_eq!(federates_of_told(&api), expected);
+    for path in [trace(3), trace(4), "/v1/federations/Told/federates/3/performance".to_owned()] {
+        assert_eq!(api.get(&path).error(), "federate_not_found", "{path}");
+    }
+    let exceptions = |handle: u32| {
+        let path = format!("/v1/federations/Told/federates/{handle}/exceptions");
+        api.get(&path).data()["total"].as_u64().unwrap()
+    };
+    assert_eq!((exceptions(1), exceptions(2)), (1, 0));
+    // The trace of C is the one of A, and goes on; D has none, and may be given one.
+    assert_eq!(api.get(&trace(1)).data(), on);
+    assert_eq!(api.get(&trace(2)).data()["enabled"], false);
+    assert_eq!(api.send("PUT", &trace(2), &[], Some(r#"{"enabled": true}"#)).status, 200);
+    let (_, _, mut stream_d) = api.stream(&format!("{}{query}&max_records=1", trace(2)), &ndjson);
+    d.rti.get_object_class_handle("Food.Drink").unwrap();
+    let records = admin::read_records(&mut stream_d, false);
+    assert_eq!(
+        (&records[0]["service"], &records[0]["federate"]),
+        (&json!("GetObjectClassHandle"), &json!(2)),
+        "{records:?}"
+    );
+    // The instance registered after the save is gone with its value (4.1.2); the next one has its own.
+    assert_eq!(sodas(), Vec::<Value>::new());
+    c.rti.register_object_instance(&soda).unwrap_err();
+    c.rti
+        .publish_object_class_attributes(
+            &soda,
+            &[c.rti.get_attribute_handle(&soda, "NumberCups").unwrap()].into_iter().collect(),
+        )
+        .unwrap();
+    let instance = c.rti.register_object_instance(&soda).unwrap();
+    assert!(!sodas()[0].to_string().contains("last_value"), "{:?}", sodas());
+    c.rti.update_attribute_values(&instance, &values, b"").unwrap();
+    assert!(sodas()[0].to_string().contains(r#""producer":1"#), "{:?}", sodas());
+
+    // The stream opened before the restore saw both sides of it, and so did the file.
+    let last = |line: &Value| line["service"] == "UpdateAttributeValues" && line["federate"] == 1;
+    let mut streamed: Vec<Value> = Vec::new();
+    let mut read_until = |found: &dyn Fn(&Value) -> bool| {
+        while !streamed.last().is_some_and(found) {
+            let mut line = String::new();
+            assert!(std::io::BufRead::read_line(&mut stream_c, &mut line).unwrap() > 0, "{streamed:?}");
+            streamed.push(serde_json::from_str(&line).unwrap());
+        }
+        streamed.clone()
+    };
+    let streamed = read_until(&last);
+    assert!(streamed.iter().any(|line| line["service"] == "RegisterObjectInstance" && line["federate"] == 3));
+    assert!(streamed.iter().any(|line| line["service"] == "FederationRestored" && line["federate"] == 1));
+    let files = entries(&traces);
+    assert_eq!(files.len(), 1, "{files:?}");
+    wait_until("the trace is in the file", || {
+        let text = fs::read_to_string(traces.join(&files[0])).unwrap();
+        text.lines().map(|line| serde_json::from_str::<Value>(line).unwrap()).any(|line| last(&line))
+    });
+
+    // What happens next happens to A and B.
+    let resign = Some(r#"{"resign_action": "cancel_then_delete_then_divest"}"#);
+    let path = "/v1/federations/Told/federates/1/resign";
+    assert_eq!(api.send("POST", path, &[], resign).status, 200);
+    let streamed = read_until(&|line| line["service"] == "FederateResigned");
+    assert_eq!(streamed.last().unwrap()["federate"], 1);
+    let resigned = admin::wait_for_event(&api, "kind=federate_resigned&federate=1&since=1", |event| {
+        event["session"] == *session_c
+    });
+    assert_eq!(resigned["federate"], json!({ "handle": 1, "name": "A" }));
+    assert_eq!(api.send("DELETE", &format!("/v1/sessions/{session_d}"), &[], None).status, 200);
+    let lost = admin::wait_for_event(&api, "kind=federate_lost", |_| true);
+    assert_eq!(lost["federate"], json!({ "handle": 2, "name": "B" }));
+    let history = api.get("/v1/federations/Told/lost-federates").data();
+    assert_eq!((&history["items"][0]["handle"], &history["items"][0]["name"]), (&json!(2), &json!("B")));
+    c.rti.destroy_federation_execution("Told").unwrap();
+    c.disconnect();
+    rti.shutdown();
+}
+
+/// The RTI does not go back on a restore that is aborted (4.33) or that a federate fails (4.31): the
+/// federates stay the saved ones, and the administration API says so.
+#[test]
+fn a_restore_that_does_not_succeed_changes_the_handles_all_the_same() {
+    for aborted in [true, false] {
+        let (rti, api) = admin::start(|_| {});
+        let [c, d] = others_after_a_save(&rti);
+        let before = federates_of_told(&api);
+        c.rti.request_federation_restore("S").unwrap();
+        for federate in [&c, &d] {
+            federate.wait_for("the instruction to restore", |callback| {
+                matches!(callback, Callback::InitiateFederateRestore { .. })
+            });
+        }
+        // During the restore, then after its end.
+        let expected = [(1, "A".to_owned(), before[0].2.clone()), (2, "B".to_owned(), before[1].2.clone())];
+        assert_eq!(federates_of_told(&api), expected);
+        if aborted {
+            d.rti.abort_federation_restore().unwrap();
+        } else {
+            c.rti.federate_restore_not_complete().unwrap();
+            d.rti.federate_restore_complete().unwrap();
+        }
+        c.wait_for("the failure", |callback| matches!(callback, Callback::FederationNotRestored { .. }));
+        assert_eq!(federates_of_told(&api), expected);
+        leave(rti, "Told", [c, d]);
+    }
 }
 
 #[test]

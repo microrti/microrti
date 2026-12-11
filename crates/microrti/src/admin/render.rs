@@ -363,6 +363,7 @@ pub(crate) fn trace(seq: u64, capture: &TraceCapture, digest: Option<&Digest>) -
             response,
             duration,
             object_class,
+            ..
         } => {
             let arguments =
                 request.call_request.as_ref().map(|request| call_arguments(request, digest, *object_class));
@@ -391,7 +392,7 @@ pub(crate) fn trace(seq: u64, capture: &TraceCapture, digest: Option<&Digest>) -
                 duration_us: Some(u64::try_from(duration.as_micros()).unwrap_or(u64::MAX)),
             }
         }
-        TraceCapture::Callback { time, federation, federate, callback, object_class } => {
+        TraceCapture::Callback { time, federation, federate, callback, object_class, .. } => {
             let (service, arguments) = match &callback.callback_request {
                 Some(alternative) => {
                     (callback_name(alternative), Some(callback_arguments(alternative, digest, *object_class)))
