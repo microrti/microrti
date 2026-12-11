@@ -4,7 +4,7 @@
 
 mod common;
 
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -17,10 +17,22 @@ use microrti_client::ServiceGroup;
 
 const BINARY: &str = env!("CARGO_BIN_EXE_microrti");
 
+/// A child process, killed when the test ends before it does, whatever it was doing.
+struct Running(Child);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        if matches!(self.0.try_wait(), Ok(None)) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
+
 /// A `microrti` process with the API on the loopback interface; its standard error is collected. The
 /// token it generates goes to a temporary directory, and the client sends it.
 struct Process {
-    child: Child,
+    child: Running,
     tcp: String,
     api: Api,
     log: Arc<Mutex<Vec<String>>>,
@@ -50,8 +62,9 @@ impl Process {
         for (name, value) in environment {
             command.env(name, value);
         }
-        let mut child = command.spawn().expect("start microrti");
-        let stderr = child.stderr.take().unwrap();
+        // Guarded from now on: the checks of the start may fail.
+        let mut child = Running(command.spawn().expect("start microrti"));
+        let stderr = child.0.stderr.take().unwrap();
         let log = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&log);
         std::thread::spawn(move || {
@@ -59,7 +72,7 @@ impl Process {
                 sink.lock().unwrap().push(line);
             }
         });
-        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let mut lines = BufReader::new(child.0.stdout.take().unwrap()).lines();
         let mut listening = Vec::new();
         while listening.len() < 2 {
             let line = lines.next().expect("a listening line").unwrap();
@@ -93,26 +106,15 @@ impl Process {
         assert_eq!(reply.status, 202, "{}", reply.text);
         let deadline = Instant::now() + WAIT;
         loop {
-            if let Some(status) = self.child.try_wait().unwrap() {
+            if let Some(status) = self.child.0.try_wait().unwrap() {
                 wait_until("the last lines of the log", || self.log_lines("microrti stopped") == 1);
                 assert_eq!(self.log_lines("the administration API asks the RTI to stop"), 1);
                 return status.success();
             }
             if Instant::now() > deadline {
-                let _ = self.child.kill();
                 panic!("microrti did not stop when asked");
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-    }
-}
-
-/// A test that fails before it stops its process does not leave it running.
-impl Drop for Process {
-    fn drop(&mut self) {
-        if matches!(self.child.try_wait(), Ok(None)) {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
         }
     }
 }
@@ -271,7 +273,7 @@ fn a_server_that_is_given_a_token_generates_none() {
 
 /// Runs the binary until it ends; its exit status, standard output and standard error.
 fn run(arguments: &[&str], tokens: &Path) -> (Option<i32>, String, String) {
-    let mut child = Command::new(BINARY)
+    let child = Command::new(BINARY)
         .args(["-l", "tcp://127.0.0.1:0"])
         .args(arguments)
         .env_remove("MICRORTI_CONFIG")
@@ -282,16 +284,40 @@ fn run(arguments: &[&str], tokens: &Path) -> (Option<i32>, String, String) {
         .stderr(Stdio::piped())
         .spawn()
         .expect("start microrti");
+    let mut child = Running(child);
+    let text = |stream: Option<&mut dyn Read>| {
+        let mut bytes = Vec::new();
+        stream.expect("a pipe").read_to_end(&mut bytes).unwrap();
+        String::from_utf8_lossy(&bytes).into_owned()
+    };
     let deadline = Instant::now() + WAIT;
-    while child.try_wait().unwrap().is_none() {
-        if Instant::now() > deadline {
-            let _ = child.kill();
+    let status = loop {
+        if let Some(status) = child.0.try_wait().unwrap() {
+            break status;
         }
+        assert!(Instant::now() < deadline, "microrti goes on running with {arguments:?}");
         std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    let output = child.wait_with_output().unwrap();
-    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
-    (output.status.code(), text(&output.stdout), text(&output.stderr))
+    };
+    let stdout = text(child.0.stdout.as_mut().map(|stream| stream as &mut dyn Read));
+    let stderr = text(child.0.stderr.as_mut().map(|stream| stream as &mut dyn Read));
+    (status.code(), stdout, stderr)
+}
+
+/// A check that fails while a server starts, in a test, does not leave the server running.
+#[test]
+fn a_server_whose_start_a_test_gives_up_is_stopped() {
+    let elsewhere = TempDirectory::new("elsewhere");
+    let path = elsewhere.0.display().to_string();
+    // The token goes elsewhere than where the start looks for it, once the server listens.
+    let given_up = std::panic::catch_unwind(|| Process::start(&[(token_file::DIRECTORY_VARIABLE, &path)]));
+    assert!(given_up.is_err(), "the file of the token is not there");
+    // Its name has the port: nobody listens on it any more.
+    let file = std::fs::read_dir(&elsewhere.0).unwrap().next().expect("the file of the token").unwrap();
+    let name = file.file_name().into_string().unwrap();
+    let port = name.trim_start_matches("admin-127.0.0.1-").split(['.', '-']).next().unwrap();
+    let address = format!("127.0.0.1:{port}");
+    let reached = std::net::TcpStream::connect(&address);
+    assert!(reached.is_err(), "a server still listens on {address}");
 }
 
 #[test]
