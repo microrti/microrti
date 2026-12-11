@@ -5,8 +5,8 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use common::{Process, RESTAURANT, RtiProcess, TestRti, WAIT, cli, run};
-use microrti::{AdminListen, TransportKind};
+use common::{Process, RESTAURANT, RtiProcess, TempFile, TestRti, WAIT, cli, run};
+use microrti::{AdminListen, AdminToken, TransportKind};
 use microrti_examples::restaurant::{FlavorType, round_state};
 
 /// The number of rounds the demo reports.
@@ -152,8 +152,14 @@ fn a_waiter_and_a_guest_in_two_processes_show_decoded_values() {
 fn a_waiter_resigned_by_the_rti_says_why_and_disconnects() {
     // The RTI tells a federate it resigned on its behalf with Federate Resigned (4.13): here the
     // administrator does it, through the administration API.
-    let rti = TestRti::with(|settings| settings.admin.listen = Some(AdminListen::loopback()));
+    let token = "the-admin-of-the-restaurant";
+    let rti = TestRti::with(|settings| {
+        settings.admin.listen = Some(AdminListen::loopback());
+        settings.admin.admin_token = Some(AdminToken::new(token).expect("a token"));
+    });
     let (tcp, admin) = (rti.address(TransportKind::Tcp), rti.admin_endpoint());
+    let token_file = TempFile::new("admin.token", token);
+    let token_file = token_file.text();
     let told = "restaurant: the RTI resigned this federate from its federation execution (Federate Resigned, \
                 4.13): resigned by the administrator of the RTI";
     for (model, federation) in [("evoked", "Evoked"), ("immediate", "Immediate")] {
@@ -181,6 +187,8 @@ fn a_waiter_resigned_by_the_rti_says_why_and_disconnects() {
         let resign = [
             "--rti",
             &admin,
+            "--token-file",
+            &token_file,
             "federate",
             "resign",
             federation,

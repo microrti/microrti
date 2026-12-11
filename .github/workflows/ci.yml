@@ -68,7 +68,8 @@ jobs:
 
   smoke:
     name: smoke test ${{ matrix.runner }}
-    # The other systems of the binary releases: the server starts and microrti-cli reaches it.
+    # The other systems of the binary releases: the server starts and microrti-cli reaches it, with the
+    # token that the server generates and leaves in a file of its user.
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 40
     strategy:
@@ -99,6 +100,9 @@ jobs:
           "$bin/microrti-cli" --rti "$api" health
           total=$("$bin/microrti-cli" --rti "$api" --json federations list | sed -n 's/.*"total":\([0-9]*\).*/\1/p')
           if [ "$total" != "0" ]; then echo "a fresh RTI listed federation executions: $total"; exit 1; fi
+          code=0
+          MICRORTI_TOKEN=another "$bin/microrti-cli" --rti "$api" federations list || code=$?
+          if [ "$code" != 4 ]; then echo "another token: exit status $code, not 4 (refused)"; exit 1; fi
           "$bin/microrti-cli" --rti "$api" server shutdown --yes
           wait "$server"
 

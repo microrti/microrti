@@ -9,8 +9,8 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use common::{Run, WAIT, command, finish, run};
-use microrti::{AdminListen, RtiServer, RunningServer, ServerSettings, TransportKind};
+use common::{Options, Run, TOKEN, TokenDirectory, WAIT, command, finish, run};
+use microrti::{AdminListen, AdminToken, RtiServer, RunningServer, ServerSettings, TransportKind};
 use microrti_client::{
     AttributeHandle, AttributeHandleSet, AttributeHandleValueMap, Bytes, Callback, CallbackFn, CallbackModel,
     FomModule, LogicalTime, LogicalTimeInterval, ObjectClassHandle, ObjectInstanceHandle, RtiAmbassador,
@@ -47,11 +47,19 @@ impl Federate {
     }
 }
 
+/// A server with its administration API, whose admin token is [`TOKEN`].
+fn start_server() -> RunningServer {
+    let mut settings = ServerSettings::loopback(&[TransportKind::Tcp]);
+    settings.admin.listen = Some(AdminListen::loopback());
+    settings.admin.admin_token = Some(AdminToken::new(TOKEN).unwrap());
+    RtiServer::start(settings).unwrap()
+}
+
 /// A server, and a federation execution `Lunch`: `Waiter` (time-regulating) registered `Soda1` and set its
 /// flavor to Cola; `Cook` (time-constrained) subscribes.
 struct Lunch {
     server: RunningServer,
-    url: String,
+    options: Options,
     waiter: Federate,
     cook: Federate,
     soda: ObjectInstanceHandle,
@@ -61,10 +69,8 @@ struct Lunch {
 
 impl Lunch {
     fn start() -> Lunch {
-        let mut settings = ServerSettings::loopback(&[TransportKind::Tcp]);
-        settings.admin.listen = Some(AdminListen::loopback());
-        let server = RtiServer::start(settings).unwrap();
-        let url = server.admin_endpoint().unwrap();
+        let server = start_server();
+        let options = Options::of(server.admin_endpoint().unwrap());
         let address = server.local_endpoint(TransportKind::Tcp).unwrap();
         let fom =
             FomModule::file(concat!(env!("CARGO_MANIFEST_DIR"), "/../../fom/RestaurantFOMmodule-2025.xml"));
@@ -91,14 +97,12 @@ impl Lunch {
         waiter.rti.register_federation_synchronization_point("Ready", b"go").unwrap();
         waiter.rti.time_advance_request(LogicalTime::Integer64(5)).unwrap();
         waiter.wait_for("the grant", |c| matches!(c, Callback::TimeAdvanceGrant { .. }));
-        Lunch { server, url, waiter, cook, soda, flavor, soda_class }
+        Lunch { server, options, waiter, cook, soda, flavor, soda_class }
     }
 
     /// The tool against this server.
     fn cli(&self, arguments: &[&str]) -> Run {
-        let mut all = vec!["--rti", self.url.as_str()];
-        all.extend_from_slice(arguments);
-        run(&all)
+        run(&self.options.args(arguments))
     }
 
     /// The tool with `--json`: its output parsed.
@@ -111,10 +115,12 @@ impl Lunch {
 
     /// Starts the tool in the background; its output once it ends.
     fn spawn(&self, arguments: &[&str]) -> std::thread::JoinHandle<(Option<i32>, String, String)> {
-        let mut all = vec!["--rti", self.url.as_str()];
-        all.extend_from_slice(arguments);
-        let child =
-            command(&all).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let child = command(&self.options.args(arguments))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
         std::thread::spawn(move || {
             let (status, out, err) = finish(child);
             (status.code(), out, err)
@@ -156,6 +162,28 @@ fn server_commands_against_a_real_server() {
     let described = lunch.json(&["describe"]);
     assert!(described.to_string().contains("/v1/federations/{federation}/traffic/stream"));
     lunch.server.shutdown();
+}
+
+#[test]
+fn the_token_of_a_real_server_is_found_in_its_file() {
+    let server = start_server();
+    let url = server.admin_endpoint().unwrap();
+    let tokens = TokenDirectory::new();
+    let info = ["--rti", url.as_str(), "server", "info"];
+    // Refused without a token, then with another one.
+    let refused = tokens.run(&info).exit(4);
+    assert!(refused.stderr.contains("hint: give a token with --token-file FILE"), "{refused:#?}");
+    assert!(refused.stderr.contains(&tokens.path.display().to_string()), "{refused:#?}");
+    tokens.run_with(&info, &[("MICRORTI_TOKEN", "another")]).exit(4);
+    // Found in the file of the server, for reading and for acting.
+    let address: std::net::SocketAddr = url.strip_prefix("http://").unwrap().parse().unwrap();
+    tokens.leave(address, TOKEN);
+    assert!(tokens.run(&info).success().stdout.contains("microrti"));
+    let localhost = format!("http://localhost:{}", address.port());
+    tokens.run(&["--rti", &localhost, "server", "info"]).success();
+    let close = ["--rti", url.as_str(), "sessions", "close", "5f0c2a9b13d4e877", "--yes"];
+    tokens.run(&close).exit(3); // no such session
+    server.shutdown();
 }
 
 #[test]
