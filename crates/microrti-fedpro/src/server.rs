@@ -87,6 +87,9 @@ const MAX_QUEUED_SERVICE_EVENTS: usize = 256;
 /// How long `serve` waits for the sessions to end after a shutdown request.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
+/// How often a thread is used that must stay: less than the time after which the runtime lets it go.
+const SPARE_THREAD: Duration = Duration::from_secs(4);
+
 /// Number of session events kept for a subscriber that is slow to read them.
 const EVENT_CAPACITY: usize = 1024;
 
@@ -494,12 +497,23 @@ impl Server {
             tokio::spawn(accept_loop(listener, context.clone()));
         }
         drop(context);
+        let spare = tokio::spawn(keep_spare_thread());
         let mut shutdown = shared.shutdown.subscribe();
         shutdown_requested(&mut shutdown).await;
+        spare.abort();
         if tokio::time::timeout(SHUTDOWN_GRACE, all_ended.recv()).await.is_err() {
             warn!("some sessions did not end within {SHUTDOWN_GRACE:?} of the shutdown request");
         }
         Ok(())
+    }
+}
+
+/// Keeps a thread for the calls of the sessions. Without it the runtime has none left after a quiet moment
+/// (it lets an idle one go after ten seconds); if the system then has none to give, `spawn_blocking` panics,
+/// and the session whose call it was for is lost. As long as there is one, the calls wait for it.
+async fn keep_spare_thread() {
+    while tokio::task::spawn_blocking(|| ()).await.is_ok() {
+        tokio::time::sleep(SPARE_THREAD).await;
     }
 }
 

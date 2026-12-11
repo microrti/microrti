@@ -377,3 +377,35 @@ fn a_joined_federate_whose_session_is_purged_is_resigned_by_the_rti() {
     rti.wait_until("every session is gone", |status| status.sessions == 0);
     rti.shutdown();
 }
+
+/// A process that has all the threads the system gives it: the call of a federate waits for one of those
+/// that are there, rather than losing its session.
+#[test]
+#[ignore = "takes every thread the system gives a process, to be run alone"]
+fn a_federate_is_served_when_the_system_has_no_thread_to_give() {
+    let rti = TestRti::start();
+    let federate = Federate::connect(&rti.address(TransportKind::Tcp));
+    // The threads that served it are let go meanwhile.
+    std::thread::sleep(Duration::from_secs(15));
+    let over = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let mut threads = Vec::new();
+    let full = loop {
+        let over = std::sync::Arc::clone(&over);
+        let wait = move || drop(over.1.wait_while(over.0.lock().unwrap(), |over| !*over).unwrap());
+        match std::thread::Builder::new().stack_size(16 * 1024).spawn(wait) {
+            Ok(thread) => threads.push(thread),
+            Err(_) => break true,
+        }
+        if threads.len() == 30_000 {
+            break false;
+        }
+    };
+    let calling = federate.rti.list_federation_executions();
+    *over.0.lock().unwrap() = true;
+    over.1.notify_all();
+    threads.into_iter().for_each(|thread| thread.join().unwrap());
+    assert!(full, "this system has no limit to reach");
+    calling.unwrap();
+    federate.disconnect();
+    rti.shutdown();
+}
