@@ -2,11 +2,11 @@
 //! of the server runs on this host (docs/ADMIN-API.md, 2.2). [`microrti_admin_proto::token_file`] tells
 //! where, for the server and for `microrti-cli`.
 //!
-//! The file holds the token and a line end. Only the user of the server can read it: on Unix its directory
-//! has the mode 0700 and belongs to that user, and the file has the mode 0600 from its creation on; on
-//! Windows both inherit the access rights of the local application data of the user. It is written under
-//! another name, then renamed: nobody reads half a token, and a file left by a server that was killed is
-//! replaced, whatever its rights were.
+//! The file holds the token and a line end. Only the user of the server can read it: on Unix it has the
+//! mode 0600 from its creation on, in a directory that nobody else may write in; on Windows both inherit
+//! the access rights of the local application data of the user. It is written under another name, then
+//! renamed: nobody reads half a token, and a file left by a server that was killed is replaced, whatever
+//! its rights were.
 
 use std::fs;
 use std::io::{self, Write};
@@ -90,7 +90,8 @@ fn put(path: &Path, text: &str) -> io::Result<()> {
     written
 }
 
-/// Creates the directory when it is missing, and makes it the user's alone.
+/// Creates the directory when it is missing, for the user alone. One that exists keeps its rights, which
+/// are not ours to change, and is refused when somebody else could put a file of theirs in it.
 #[cfg(unix)]
 fn private_directory(directory: &Path) -> io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
@@ -104,8 +105,11 @@ fn private_directory(directory: &Path) -> io::Result<()> {
             return Err(io::Error::other("its directory belongs to another user"));
         }
     }
-    if fs::metadata(directory)?.permissions().mode() & 0o077 != 0 {
-        fs::set_permissions(directory, fs::Permissions::from_mode(0o700))?;
+    let mode = fs::metadata(directory)?.permissions().mode() & 0o7777;
+    if mode & 0o022 != 0 {
+        return Err(io::Error::other(format!(
+            "other users can write in its directory (mode {mode:o}): use one that only this user writes in"
+        )));
     }
     Ok(())
 }
@@ -207,16 +211,38 @@ mod tests {
         assert_eq!(mode(&path), 0o600);
         drop(file);
 
-        // A directory open to others, and a file left there that everybody reads: neither stays so.
-        fs::set_permissions(&directory.0, fs::Permissions::from_mode(0o777)).unwrap();
+        // A directory that others may read, and a file left there that everybody reads: the directory
+        // keeps its rights, the file does not.
+        fs::set_permissions(&directory.0, fs::Permissions::from_mode(0o755)).unwrap();
         let path = directory.0.join("admin.token");
         fs::write(&path, "left\n").unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
         let _file = TokenFile::write_to(path.clone(), &token).unwrap();
-        assert_eq!((mode(&directory.0), mode(&path)), (0o700, 0o600));
+        assert_eq!((mode(&directory.0), mode(&path)), (0o755, 0o600));
         let mut names = directory.names();
         names.sort();
         assert_eq!(names, ["admin.token", "tokens"], "nothing else is left");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_others_write_in_is_refused_and_left_as_it_is() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = Directory::new();
+        fs::create_dir_all(&directory.0).unwrap();
+        // `/tmp` for one (1777), when the server runs as root.
+        for mode in [0o1777, 0o777, 0o775, 0o770, 0o720, 0o702] {
+            fs::set_permissions(&directory.0, fs::Permissions::from_mode(mode)).unwrap();
+            let token = AdminToken::generate().unwrap();
+            let refused = TokenFile::write_to(directory.0.join("admin.token"), &token).unwrap_err();
+            assert!(refused.contains("other users can write in its directory"), "{refused}");
+            assert!(refused.contains(&format!("mode {mode:o}")), "{refused}");
+            assert!(refused.contains("MICRORTI_TOKEN_DIRECTORY"), "{refused}");
+            let found = fs::metadata(&directory.0).unwrap().permissions().mode() & 0o7777;
+            assert_eq!(found, mode, "its rights are not changed");
+            assert!(directory.names().is_empty(), "nothing is written");
+        }
     }
 
     /// The mode the file is created with is what counts: checked on the file itself, before the rename.

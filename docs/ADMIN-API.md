@@ -76,8 +76,9 @@ Command-line overrides: `--admin-listen`, `--admin-token-file`, `--admin-reader-
     (`admin-127.0.0.1-15170.token`, `admin-__1-15170.token` for `[::1]:15170`). The directory is
     `.microrti/tokens` in the home directory of its user (`microrti\tokens` in the local application data on
     Windows), or the one that the environment variable `MICRORTI_TOKEN_DIRECTORY` names.
-  - Only that user can read it: the server makes the directory `0700` and the file `0600`, and does not
-    start when the directory belongs to another user.
+  - Only that user can read it: the file has the mode `0600`, and the directory `0700` when the server
+    creates it. The server leaves the rights of a directory that exists as they are, and does not start
+    when that directory belongs to another user or when other users can write in it.
   - The file is there before the server says that it listens, its path is in the log, and it is removed when
     the server stops. `microrti-cli` finds it by itself; any other client reads it. With curl, off the
     command line, which every user of the host sees:
