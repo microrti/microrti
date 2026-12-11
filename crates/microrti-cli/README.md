@@ -41,10 +41,15 @@ command line, 3 not found, 4 refused, 5 server unreachable, 6 conflict. Actions 
 `--yes`.
 
 The server wants a token. On its own host, the user who runs it has nothing to do: a server whose settings
-give no token generates one and leaves it in a file of its user, where the tool finds it when `--rti` is a
-loopback address or `localhost`. That token is sent to the address of that server and nowhere else. For any
-other server, the token comes from `--token-file FILE` or from the environment variable `MICRORTI_TOKEN`,
-which come first when they are given.
+give no token generates one and leaves it in a file that only its user reads, where the tool finds it when
+`--rti` is a loopback address or `localhost`. That token is sent to the address of that server and nowhere
+else. For any other server, the token comes from `--token-file FILE` or from the environment variable
+`MICRORTI_TOKEN`, which come first when they are given. A loopback address is never reached through a proxy;
+another host is, when the environment names one (`ALL_PROXY`, `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`), so use
+`https://` there.
+
+In text, the control characters and the Unicode characters that change the direction of writing, which a
+federate may have put in its name, are written out (`\u001b`) instead of acting on the terminal.
 
 At a terminal, at most once a day, the tool asks GitHub for the latest release of MicroRTI and says on the
 standard error when a newer one exists, with the command that updates it. It never asks with `--json`, in

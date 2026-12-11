@@ -82,14 +82,14 @@ itself), else from the server: one whose settings give no token generates one an
 file of its user, where the tool finds it when --rti is a loopback address or localhost. So the
 user who runs a server needs no option on its host. The files are in ~/.microrti/tokens
 (%LOCALAPPDATA%\\microrti\\tokens on Windows), or in the directory that the environment variable
-MICRORTI_TOKEN_DIRECTORY names.
+MICRORTI_TOKEN_DIRECTORY names; a file that another user reads or could have put there is ignored.
 
 A token is never put on the command line, never printed, and sent only to --rti (the client follows
 no redirection); the one a server on this host generated goes to the address of that server and
 nowhere else. Another host is reached through the proxy of the environment (ALL_PROXY, HTTPS_PROXY,
-HTTP_PROXY, except for the hosts of NO_PROXY) when there is one; a loopback address never is. So
-use https:// for a server that is not on this host: over http://, the network and the proxy read
-the token.
+HTTP_PROXY, except for the hosts of NO_PROXY) when there is one; localhost and the loopback
+addresses never are. So use https:// for a server that is not on this host: over http://, the
+network and the proxy read the token.
 
 Actions refuse to run without --yes: `server shutdown`, `sessions close`, `federation destroy`,
 `federate resign`; the tool never prompts. A destroyed federation, a resigned federate or a closed
