@@ -186,6 +186,23 @@ fn a_traced_federate_shows_its_calls_and_callbacks_decoded() {
     assert_eq!(after.len(), 2, "{after:?}");
     assert_eq!(after[0], before[0], "nothing is lost");
     assert!(after[0].0.ends_with("-1.jsonl") && after[1].0.ends_with("-2.jsonl"), "{after:?}");
+    // A federate that leaves takes its trace with it: the last call is in the file.
+    let called = |name: &str| files().last().unwrap().1.contains(name);
+    let twin = common::Federate::connect(&rti.address(microrti::TransportKind::Tcp));
+    twin.rti.join_federation_execution_with_name("Twin", "Waiter", "Lunch").unwrap();
+    let handle = handle_of(&api, "Twin");
+    let body = serde_json::json!({ "enabled": true, "destination": "file",
+        "file": { "directory": traces.0.join("lunch").join("twin") } });
+    assert_eq!(api.send("PUT", &path(handle), &[], Some(&body.to_string())).status, 200);
+    twin.rti.resign_federation_execution(microrti_client::ResignAction::NoAction).unwrap();
+    twin.disconnect();
+    let written = || -> String {
+        let directory = traces.0.join("lunch").join("twin");
+        let entries = std::fs::read_dir(directory).unwrap();
+        entries.map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap()).collect()
+    };
+    common::wait_until("the last call is in the file", || written().contains("ResignFederationExecution"));
+    assert!(!called("ResignFederationExecution"), "the file of another federate");
     api.send("PUT", &path(waiter), &[], Some(r#"{"enabled": false}"#)).data();
 
     for (body, code) in [

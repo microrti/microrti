@@ -8,10 +8,10 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use axum::body::Bytes;
 use axum::extract::{Extension, RawQuery, State};
@@ -38,6 +38,9 @@ const KEPT: usize = 1024;
 
 /// Trace records a stream may fall behind before it loses some.
 const LIVE: usize = 1024;
+
+/// How often the trace thread looks for the federates that left, when nothing is traced.
+const CLOSING: Duration = Duration::from_millis(500);
 
 /// A rendered record of a trace.
 #[derive(Debug)]
@@ -298,6 +301,15 @@ impl Traces {
         Subscription::new(backlog, first.saturating_sub(since.saturating_add(1)), live)
     }
 
+    /// Forgets the trace of a federate that left, its files written and closed.
+    fn end(&self, join: Join) {
+        self.configs.lock().unwrap_or_else(PoisonError::into_inner).remove(&join);
+        let sink = self.files.lock().unwrap_or_else(PoisonError::into_inner).remove(&join);
+        if let Some(sink) = sink {
+            sink.close();
+        }
+    }
+
     /// Writes what the trace files have waiting and closes them.
     pub(crate) fn close(&self) {
         let files = std::mem::take(&mut *self.files.lock().unwrap_or_else(PoisonError::into_inner));
@@ -342,7 +354,8 @@ fn resolved(path: &Path) -> Option<PathBuf> {
     Some(resolved)
 }
 
-/// The trace thread: renders the captures until the taps close the channel.
+/// The trace thread: renders the captures until the taps close the channel, and closes the files of the
+/// federates that left.
 pub(crate) fn start_writer(
     traces: Arc<Traces>,
     taps: Arc<super::Taps>,
@@ -352,8 +365,20 @@ pub(crate) fn start_writer(
     std::thread::Builder::new()
         .name("microrti-trace".to_owned())
         .spawn(move || {
-            while let Ok(capture) = captures.recv() {
-                traces.publish(&capture, &taps.digests, &service);
+            loop {
+                // Asked for first: what those federates did is among the captures that wait by then.
+                let ended = taps.take_ended();
+                if !ended.is_empty() {
+                    for capture in captures.try_iter().take(super::taps::TRACE_QUEUE) {
+                        traces.publish(&capture, &taps.digests, &service);
+                    }
+                    ended.into_iter().for_each(|join| traces.end(join));
+                }
+                match captures.recv_timeout(CLOSING) {
+                    Ok(capture) => traces.publish(&capture, &taps.digests, &service),
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => return,
+                }
             }
         })
         .map_err(|error| format!("cannot start the trace thread: {error}"))
@@ -583,6 +608,82 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    /// Nobody else writes in the file of a federate that left: it is written to the end and closed, while
+    /// the traces of the others go on.
+    #[test]
+    fn the_files_of_a_federate_that_left_are_closed() {
+        use microrti_proto::callback_request::CallbackRequest as Callback;
+
+        const CAPTURES: usize = 500;
+        let directory = Directory::new();
+        let (sender, captures) = std::sync::mpsc::sync_channel(super::super::taps::TRACE_QUEUE);
+        let taps = Arc::new(super::super::Taps::new(0, Some(sender.clone())));
+        let traces = Arc::new(Traces::new(directory.0.clone(), SystemTime::now()));
+        let service = EngineService::start(
+            microrti_engine::Rti::new(microrti_engine::RtiConfig::default()),
+            microrti_fom::FomUrlReader::default(),
+            None,
+            Arc::new(crate::session_ids::SessionIds::new().unwrap()),
+            None,
+            None,
+        );
+        // Two federates, on the connections 1 and 2.
+        for conn in [1, 2] {
+            let join = conn * 10;
+            let config =
+                TraceConfig { enabled: true, destination: Destination::File, ..TraceConfig::default() };
+            traces.configs.lock().unwrap().insert(join, config);
+            let family = format!("trace-Lunch-{conn}-");
+            let sink = FileSink::start_family(&directory.0, &family, SystemTime::now(), 1 << 20, 10).unwrap();
+            traces.files.lock().unwrap().insert(join, sink);
+            let filter = TraceFilter { callbacks: true, ..TraceFilter::default() };
+            let federation = "Lunch".to_owned();
+            taps.set_trace(conn, Some(Traced { join, federation, federate: conn as u32, filter }));
+        }
+        let capture = |conn: u64| {
+            let callback = Callback::FederationSaved(microrti_proto::FederationSaved::default());
+            sender
+                .try_send(TraceCapture::Callback {
+                    join: conn * 10,
+                    time: SystemTime::now(),
+                    federation: "Lunch".to_owned(),
+                    federate: conn as u32,
+                    callback: microrti_proto::CallbackRequest { callback_request: Some(callback) },
+                    object_class: None,
+                })
+                .unwrap();
+        };
+        for _ in 0..CAPTURES {
+            capture(1);
+            capture(2);
+        }
+        // It leaves while most of what it did is still to be written.
+        taps.forget_connection(1);
+        let writer =
+            start_writer(Arc::clone(&traces), Arc::clone(&taps), Arc::clone(&service), captures).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while traces.files.lock().unwrap().contains_key(&10) {
+            assert!(std::time::Instant::now() < deadline, "its file stays open");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let lines = |conn: u32| {
+            let prefix = format!("trace-Lunch-{conn}-");
+            let entries = std::fs::read_dir(&directory.0).unwrap().map(|entry| entry.unwrap());
+            let mine = entries.filter(|entry| entry.file_name().to_string_lossy().starts_with(&prefix));
+            mine.map(|entry| std::fs::read_to_string(entry.path()).unwrap().lines().count()).sum::<usize>()
+        };
+        assert_eq!(lines(1), CAPTURES, "written to the end");
+        assert!(!traces.configs.lock().unwrap().contains_key(&10));
+        // The other goes on.
+        assert!(traces.files.lock().unwrap().contains_key(&20));
+        capture(2);
+        drop(sender);
+        taps.close_trace();
+        writer.join().unwrap();
+        traces.close();
+        assert_eq!(lines(2), CAPTURES + 1);
     }
 
     #[test]

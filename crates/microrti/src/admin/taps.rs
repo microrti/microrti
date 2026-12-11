@@ -185,6 +185,8 @@ pub(crate) struct Traced {
 pub(crate) struct Taps {
     traced: RwLock<BTreeMap<ConnId, Traced>>,
     any_traced: AtomicBool,
+    /// The memberships that ended while they were traced, for the trace thread to close their files.
+    ended: Mutex<Vec<u64>>,
     trace: Mutex<Option<SyncSender<TraceCapture>>>,
     /// Captures dropped because the trace thread was behind.
     pub(crate) trace_dropped: AtomicU64,
@@ -282,6 +284,7 @@ impl Taps {
         Taps {
             traced: RwLock::new(BTreeMap::new()),
             any_traced: AtomicBool::new(false),
+            ended: Mutex::new(Vec::new()),
             trace: Mutex::new(trace),
             trace_dropped: AtomicU64::new(0),
             traffic,
@@ -310,11 +313,23 @@ impl Taps {
         self.any_traced.store(!traced.is_empty(), Ordering::Release);
     }
 
-    /// Stops the traces of a connection that ended or whose federate left.
+    /// Stops the traces of a connection that ended or whose federate left. All its federate did is
+    /// captured by then.
     pub(crate) fn forget_connection(&self, conn: ConnId) {
-        if self.any_traced.load(Ordering::Acquire) {
-            self.set_trace(conn, None);
+        if !self.any_traced.load(Ordering::Acquire) {
+            return;
         }
+        let traced = self.traced.read().unwrap_or_else(PoisonError::into_inner).get(&conn).cloned();
+        if let Some(traced) = traced {
+            self.set_trace(conn, None);
+            self.ended.lock().unwrap_or_else(PoisonError::into_inner).push(traced.join);
+        }
+    }
+
+    /// The memberships that ended since the last time this was asked, while they were traced. Every capture
+    /// of theirs was queued before.
+    pub(crate) fn take_ended(&self) -> Vec<u64> {
+        std::mem::take(&mut *self.ended.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
     pub(crate) fn subscribe_traffic(&self) -> broadcast::Receiver<Arc<TrafficRecord>> {
