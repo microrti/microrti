@@ -251,6 +251,10 @@ enabled = false
 # event_log_files_to_keep = 10
 # event_log_max_file_size_mb = 100
 #
+# The administration page, for a browser, at the root of the listener: http://127.0.0.1:15170/ for the
+# address above. `microrti-cli page` opens it, signed in.
+# page = true
+#
 # Where the traces of federates written to file go: the API may ask for this directory or for one inside it,
 # no other.
 # trace_directory = "traces"

@@ -81,6 +81,7 @@ pub(crate) fn rows(settings: &ServerSettings, filter: &str, changed: bool) -> Ve
         ("admin.event_log_files_to_keep", Value::from(admin.event_log_files_to_keep)),
         ("admin.event_log_max_file_size_mb", Value::from(admin.event_log_max_file_size_mb)),
         ("admin.trace_directory", path(&admin.trace_directory)),
+        ("admin.page", Value::from(admin.page)),
     ];
     values
         .into_iter()

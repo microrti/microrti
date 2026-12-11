@@ -2146,6 +2146,7 @@ mod tests {
         assert_eq!(settings.admin.event_log_files_to_keep, 10);
         assert_eq!(settings.admin.event_log_max_file_size_mb, 100);
         assert_eq!(settings.admin.trace_directory, PathBuf::from("traces"));
+        assert!(settings.admin.page);
         assert_eq!(ServerSettings::loopback(&[TransportKind::Tcp]).admin.listen, None);
     }
 
@@ -2157,7 +2158,7 @@ mod tests {
             "name = \"Lunch RTI\"\n[admin]\nlisten = \"http://127.0.0.1:0\"\nreader_token_file = {}\n\
              admin_token_file = {}\nallowed_origins = [\"https://console.example:8443\"]\nlast_values = 0\n\
              event_log_capacity = 5\nevent_log_directory = \"/var/log/microrti\"\nevent_log_files_to_keep = 3\n\
-             event_log_max_file_size_mb = 2\ntrace_directory = \"/var/trace\"\n",
+             event_log_max_file_size_mb = 2\ntrace_directory = \"/var/trace\"\npage = false\n",
             quoted(&reader.0.display().to_string()),
             quoted(&admin.0.display().to_string()),
         );
@@ -2178,6 +2179,7 @@ mod tests {
         assert_eq!(admin_settings.event_log_files_to_keep, 3);
         assert_eq!(admin_settings.event_log_max_file_size_mb, 2);
         assert_eq!(admin_settings.trace_directory, PathBuf::from("/var/trace"));
+        assert!(!admin_settings.page);
         // The tokens are never shown, only where they come from.
         let shown = settings.to_string();
         let debug = format!("{settings:?}");

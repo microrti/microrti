@@ -17,6 +17,7 @@
 //! | `stream` | Server-Sent Events and JSON lines, bounded by time or count, with counted losses |
 //! | `routes` | the table of every operation, the router, the handlers |
 //! | `openapi` | the OpenAPI document, built from the same table |
+//! | `page` | the administration page |
 //! | `http` | connections over TCP or TLS |
 //! | `settings_view`, `environment`, `hints` | what some resources show |
 
@@ -32,6 +33,7 @@ mod events;
 mod hints;
 mod http;
 mod openapi;
+mod page;
 mod performance;
 mod refusals;
 mod render;

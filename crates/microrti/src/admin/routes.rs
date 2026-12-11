@@ -22,7 +22,9 @@ use super::convert::count;
 use super::events::{EventDraft, EventFilter, EventKind, Level};
 use super::refusals::Refusal;
 use super::stream::{self, Format, Limits};
-use super::{ActionSubject, AdminState, actions, diagnosis, engine, environment, openapi, sessions, trace};
+use super::{
+    ActionSubject, AdminState, actions, diagnosis, engine, environment, openapi, page, sessions, trace,
+};
 use crate::session_ids::PublicSession;
 
 /// Longest grace period `POST /v1/server/shutdown` accepts.
@@ -268,7 +270,8 @@ pub(crate) const ROUTES: &[Route] = &[
     route!(GET "/v1/openapi.json", R, Op::OpenApi, "getOpenApi", "server", "This document.", &[], None, Answer::Plain("OpenApi")),
 ];
 
-/// The router of the API: every operation of [`ROUTES`] behind the checks of [`guard`] and of its role.
+/// The router of the API: every operation of [`ROUTES`] behind the checks of [`guard`] and of its role,
+/// and the page, when the settings have it.
 pub(crate) fn router(state: Arc<AdminState>) -> Router {
     let mut paths: BTreeMap<&'static str, MethodRouter<Arc<AdminState>>> = BTreeMap::new();
     for route in ROUTES {
@@ -289,6 +292,9 @@ pub(crate) fn router(state: Arc<AdminState>) -> Router {
     let mut router = Router::new();
     for (path, handler) in paths {
         router = router.route(path, handler);
+    }
+    if state.settings.admin.page {
+        router = page::serve(router);
     }
     router
         .fallback(not_found)
@@ -372,7 +378,7 @@ async fn guard(
     {
         return preflight(origin.clone());
     }
-    let mut response = if request.uri().path() == "/healthz" {
+    let mut response = if is_open(request.uri().path()) {
         next.run(request).await
     } else {
         match state.access.authenticate(request.headers()) {
@@ -393,6 +399,12 @@ async fn guard(
         headers.insert(header::VARY, HeaderValue::from_static("Origin"));
     }
     response
+}
+
+/// Whether a path needs no token: an operation of [`ROUTES`] without role, or a file of the page (which is
+/// not found, for anybody, when the settings do without the page).
+fn is_open(path: &str) -> bool {
+    page::is_part(path) || ROUTES.iter().any(|route| route.role.is_none() && route.path == path)
 }
 
 /// An error the framework answered by itself, in plain text (a body above [`MAX_BODY`], a path that is

@@ -41,7 +41,7 @@ pub const MAX_EVENT_LOG_CAPACITY: usize = 1_000_000;
 pub const MAX_LAST_VALUES: usize = 100_000_000;
 
 /// The keys of the `[admin]` table.
-pub(super) const ADMIN_KEYS: [&str; 12] = [
+pub(super) const ADMIN_KEYS: [&str; 13] = [
     "listen",
     "reader_token_file",
     "reader_token_env",
@@ -54,6 +54,7 @@ pub(super) const ADMIN_KEYS: [&str; 12] = [
     "event_log_files_to_keep",
     "event_log_max_file_size_mb",
     "trace_directory",
+    "page",
 ];
 
 /// The keys of the `[admin]` table that take a string.
@@ -296,6 +297,8 @@ pub struct RidAdmin {
     pub event_log_max_file_size_mb: Option<u64>,
     /// Directory of the trace files.
     pub trace_directory: Option<PathBuf>,
+    /// Serve the administration page.
+    pub page: Option<bool>,
 }
 
 impl RidAdmin {
@@ -349,6 +352,7 @@ impl RidAdmin {
         take(&mut self.event_log_files_to_keep, overrides.event_log_files_to_keep);
         take(&mut self.event_log_max_file_size_mb, overrides.event_log_max_file_size_mb);
         take(&mut self.trace_directory, overrides.trace_directory);
+        take(&mut self.page, overrides.page);
     }
 
     /// The keys this table sets, as `admin.<key>`, with `true` for a secret read from the environment.
@@ -367,6 +371,7 @@ impl RidAdmin {
         note("admin.event_log_files_to_keep", self.event_log_files_to_keep.is_some());
         note("admin.event_log_max_file_size_mb", self.event_log_max_file_size_mb.is_some());
         note("admin.trace_directory", self.trace_directory.is_some());
+        note("admin.page", self.page.is_some());
         if self.names_reader_token() {
             keys.push(("admin.reader_token", self.reader_token_env.is_some()));
         }
@@ -418,6 +423,7 @@ impl RidAdmin {
                 .event_log_max_file_size_mb
                 .unwrap_or(DEFAULT_EVENT_LOG_MAX_FILE_SIZE_MB),
             trace_directory: self.trace_directory.unwrap_or_else(|| PathBuf::from(DEFAULT_TRACE_DIRECTORY)),
+            page: self.page.unwrap_or(true),
         })
     }
 }
@@ -453,6 +459,8 @@ pub struct AdminSettings {
     /// Where trace files are written: the API may name this directory or one inside it, no other. Default
     /// `traces` in the working directory.
     pub trace_directory: PathBuf,
+    /// Serve the administration page, at the root of the listener. Default: true.
+    pub page: bool,
 }
 
 impl Default for AdminSettings {
@@ -468,6 +476,7 @@ impl Default for AdminSettings {
             event_log_files_to_keep: DEFAULT_EVENT_LOG_FILES_TO_KEEP,
             event_log_max_file_size_mb: DEFAULT_EVENT_LOG_MAX_FILE_SIZE_MB,
             trace_directory: PathBuf::from(DEFAULT_TRACE_DIRECTORY),
+            page: true,
         }
     }
 }
@@ -614,6 +623,7 @@ impl AdminSettings {
         }
         writeln!(f, "event_log_files_to_keep = {}", self.event_log_files_to_keep)?;
         writeln!(f, "event_log_max_file_size_mb = {}", self.event_log_max_file_size_mb)?;
-        writeln!(f, "trace_directory = {}", quoted(&self.trace_directory.display().to_string()))
+        writeln!(f, "trace_directory = {}", quoted(&self.trace_directory.display().to_string()))?;
+        writeln!(f, "page = {}", self.page)
     }
 }
