@@ -54,6 +54,7 @@ mod server;
 mod service;
 mod session_ids;
 pub mod settings;
+mod text;
 
 pub use admin::LogControl;
 pub use microrti_engine::{AuthorizationConfig, Rti, RtiConfig, SnapshotError, SnapshotStore};

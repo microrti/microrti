@@ -775,7 +775,7 @@ fn event_filter(params: &Params) -> Result<EventFilter, ApiError> {
         since: params.u64("since")?,
         level,
         kinds,
-        federation: params.get("federation")?.map(str::to_owned),
+        federation: params.get("federation")?.map(crate::text::clipped),
         federate,
         session: params.get("session")?.map(session_id).transpose()?,
         host: params.get("host")?.map(str::to_owned),

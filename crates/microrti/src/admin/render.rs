@@ -21,6 +21,7 @@ use microrti_admin_proto::v1;
 use super::api::rfc3339;
 use super::digest::{Digest, hex, undecoded};
 use super::taps::{TraceCapture, TrafficRecord, callback_name};
+use crate::text::written;
 
 fn handle4(data: Option<&Bytes>) -> Option<u32> {
     Some(u32::from_be_bytes(data?.as_ref().try_into().ok()?))
@@ -181,8 +182,11 @@ pub(crate) fn traffic(record: &TrafficRecord, digest: Option<&Digest>, values: b
     }
 }
 
+/// The longest form of a message that has no structured one, and of the message of an exception.
+const LONGEST: usize = 4096;
+
 fn debug(message: &impl std::fmt::Debug) -> v1::TraceArguments {
-    v1::TraceArguments { debug: Some(format!("{message:?}")), ..Default::default() }
+    v1::TraceArguments { debug: Some(written(format_args!("{message:?}"), LONGEST)), ..Default::default() }
 }
 
 fn object(digest: Option<&Digest>, handle: Option<u64>, class: Option<u32>) -> Option<v1::ObjectRef> {
@@ -267,7 +271,7 @@ fn call_result(response: &Response) -> v1::TraceResult {
         Response::RegisterObjectInstanceWithNameResponse(r) => {
             v1::TraceResult { object: handle8(r.result.as_ref().map(|h| &h.data)), debug: None }
         }
-        other => v1::TraceResult { object: None, debug: Some(format!("{other:?}")) },
+        other => v1::TraceResult { object: None, debug: Some(written(format_args!("{other:?}"), LONGEST)) },
     }
 }
 
@@ -375,7 +379,7 @@ pub(crate) fn trace(seq: u64, capture: &TraceCapture, digest: Option<&Digest>) -
                     None,
                     Some(v1::TraceException {
                         kind: exception.exception_name.clone(),
-                        message: exception.details.clone(),
+                        message: written(format_args!("{}", exception.details), LONGEST),
                     }),
                 ),
                 Some(response) => (Some(call_result(response)), None),

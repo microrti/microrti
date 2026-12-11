@@ -338,3 +338,63 @@ fn events_are_written_to_files() {
     assert_eq!(seqs.len(), events.len());
     let _ = std::fs::remove_dir_all(&base.path);
 }
+
+/// The standard sets no limit to the names, labels and tags that federates choose: the texts of the event
+/// log have one, so that the events kept take a bounded memory, and an event is still found by such a name.
+#[test]
+fn the_texts_of_an_event_are_bounded() {
+    const LONGEST: usize = 1024;
+    let (rti, api) = admin::start(|_| {});
+    let long = |name: &str| format!("{name}{}", "é".repeat(50_000));
+    let (federation, federate, label) = (long("Lunch"), long("Waiter"), long("Ready"));
+    let waiter = Federate::connect(&rti.address(microrti::TransportKind::Tcp));
+    let fom = FomModule::file(concat!(env!("CARGO_MANIFEST_DIR"), "/../../fom/RestaurantFOMmodule-2025.xml"));
+    waiter.rti.create_federation_execution(&federation, &fom).unwrap();
+    waiter.rti.join_federation_execution_with_name(&federate, &long("Type"), &federation).unwrap();
+    waiter.rti.register_federation_synchronization_point(&label, b"").unwrap();
+    // An exception that quotes the name.
+    assert!(waiter.rti.create_federation_execution(&federation, &fom).is_err());
+    let many: Vec<FomModule> =
+        (0..100).map(|n| FomModule::url(format!("http://127.0.0.1:1/{n}.xml"))).collect();
+    assert!(waiter.rti.create_federation_execution_with_modules(&long("Dinner"), &many).is_err());
+    waiter.rti.resign_federation_execution(ResignAction::NoAction).unwrap();
+    waiter.rti.destroy_federation_execution(&federation).unwrap();
+    waiter.disconnect();
+    admin::wait_for_event(&api, "kind=session_closed", |_| true);
+
+    fn texts<'a>(value: &'a Value, into: &mut Vec<&'a str>) {
+        match value {
+            Value::String(text) => into.push(text),
+            Value::Array(items) => items.iter().for_each(|item| texts(item, into)),
+            Value::Object(fields) => fields.values().for_each(|field| texts(field, into)),
+            _ => {}
+        }
+    }
+    let events = api.get("/v1/events?limit=1000").data();
+    let mut all = Vec::new();
+    texts(&events, &mut all);
+    assert!(all.iter().all(|text| text.len() <= LONGEST), "a longer text");
+    assert!(all.iter().any(|text| text.starts_with("Lunchéé") && text.ends_with('…')), "{events}");
+    let kinds: Vec<&str> =
+        events["items"].as_array().unwrap().iter().map(|e| e["kind"].as_str().unwrap()).collect();
+    for kind in ["federation_created", "federate_joined", "sync_point_registered", "service_exception"] {
+        assert!(kinds.contains(&kind), "{kind}: {kinds:?}");
+    }
+    // The events of a federation execution are found by a name as long, as by the one they show.
+    let name: String = federation.chars().take(2_000).collect();
+    let found = api.get(&format!("/v1/events?federation={}", utf8_percent(&name))).data();
+    assert!(found["total"].as_u64().unwrap() >= 3, "{}", found["total"]);
+    rti.shutdown();
+}
+
+/// Percent-encodes every octet but the unreserved characters.
+fn utf8_percent(text: &str) -> String {
+    text.bytes()
+        .map(|octet| match octet {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                char::from(octet).to_string()
+            }
+            octet => format!("%{octet:02X}"),
+        })
+        .collect()
+}

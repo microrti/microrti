@@ -12,6 +12,7 @@ use microrti::{
     LogControl, LogLevel, Rid, RidAdmin, RidAuthorization, RidListener, RtiServer, ServerError,
     ServerSettings, SettingSource,
 };
+use tracing::field::{Field, Visit};
 use tracing::level_filters::LevelFilter;
 use tracing::{debug, info, trace, warn};
 use tracing_appender::non_blocking::{ErrorCounter, NonBlockingBuilder, WorkerGuard};
@@ -19,7 +20,7 @@ use tracing_log::{AsLog, LogTracer};
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::field::RecordFields;
 use tracing_subscriber::fmt::FormatFields;
-use tracing_subscriber::fmt::format::{DefaultFields, Writer};
+use tracing_subscriber::fmt::format::{DefaultVisitor, Writer};
 
 const ABOUT: &str = "MicroRTI: an HLA 4 Run-Time Infrastructure (IEEE Std 1516.1-2025)";
 
@@ -335,7 +336,7 @@ impl Log {
         let builder = tracing_subscriber::fmt()
             .with_writer(writer)
             .with_ansi(std::io::stderr().is_terminal())
-            .fmt_fields(PrintableFields(DefaultFields::new()))
+            .fmt_fields(PrintableFields)
             .with_env_filter(filter)
             .with_filter_reloading();
         let handle = builder.reload_handle();
@@ -373,13 +374,56 @@ impl Log {
 /// in the log (their names, those of the federation executions, what they put in a request): a character
 /// that commands a terminal, or that ends the line and starts one that the RTI did not write, is shown as
 /// its escape sequence (`\u{1b}`, `\n`). `tracing-subscriber` does it for the escape character of a message,
-/// not for a field shown with `Display`, nor for the line ends.
-struct PrintableFields(DefaultFields);
+/// not for a field shown with `Display`, nor for the line ends. Nor is there a limit to the length of what
+/// they choose: each field has one.
+struct PrintableFields;
+
+/// The longest text of a field, in octets.
+const LONGEST_FIELD: usize = 1024;
+
+/// Hands the fields of an event on, those that are too long cut.
+struct Bounded<V>(V);
+
+impl<V: Visit> Visit for Bounded<V> {
+    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+        let mut limited = Limited { text: String::new(), cut: false };
+        let _ = fmt::Write::write_fmt(&mut limited, format_args!("{value:?}"));
+        self.0.record_debug(field, &format_args!("{}{}", limited.text, if limited.cut { "…" } else { "" }));
+    }
+
+    fn record_str(&mut self, field: &Field, value: &str) {
+        // As the default formatting does: the message as it is, the other texts in quotes.
+        if field.name() == "message" {
+            self.record_debug(field, &format_args!("{value}"));
+        } else {
+            self.record_debug(field, &value);
+        }
+    }
+}
+
+/// Takes what is written to it up to [`LONGEST_FIELD`], and forgets the rest.
+struct Limited {
+    text: String,
+    cut: bool,
+}
+
+impl fmt::Write for Limited {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        for character in text.chars() {
+            if self.cut || self.text.len() + character.len_utf8() > LONGEST_FIELD {
+                self.cut = true;
+                break;
+            }
+            self.text.push(character);
+        }
+        Ok(())
+    }
+}
 
 impl<'writer> FormatFields<'writer> for PrintableFields {
     fn format_fields<R: RecordFields>(&self, mut writer: Writer<'writer>, fields: R) -> fmt::Result {
         let mut text = String::new();
-        self.0.format_fields(Writer::new(&mut text), fields)?;
+        fields.record(&mut Bounded(DefaultVisitor::new(Writer::new(&mut text), true)));
         for character in text.chars() {
             // The last two: separators that end a line, characters that change the direction of the text.
             if character.is_control()

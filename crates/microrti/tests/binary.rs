@@ -759,6 +759,30 @@ mod child_process {
         }
     }
 
+    /// The standard sets no limit to a name; a line of the log has one, whatever the names it shows.
+    #[test]
+    fn the_log_shows_names_of_any_length_in_lines_of_bounded_length() {
+        let (child, address) = start(&["--log-level", "debug"]);
+        let long = |name: &str| format!("{name}{}", "é".repeat(100_000));
+        let (federation, federate) = (long("Lunch"), long("Waiter"));
+        let waiter = Federate::connect(&address);
+        let fom =
+            FomModule::file(concat!(env!("CARGO_MANIFEST_DIR"), "/../../fom/RestaurantFOMmodule-2025.xml"));
+        waiter.rti.create_federation_execution(&federation, &fom).unwrap();
+        waiter.rti.join_federation_execution_with_name(&federate, &long("Type"), &federation).unwrap();
+        assert!(waiter.rti.create_federation_execution(&federation, &fom).is_err());
+        waiter.rti.resign_federation_execution(ResignAction::NoAction).unwrap();
+        waiter.rti.destroy_federation_execution(&federation).unwrap();
+        waiter.disconnect();
+        let log = stop_and_read_log(child);
+        let named: Vec<&str> = log.lines().filter(|line| line.contains("Lunchéé")).collect();
+        assert!(named.len() >= 3, "{log}");
+        for line in log.lines() {
+            assert!(line.len() < 8 * 1024, "{} octets: {}", line.len(), &line[..200]);
+        }
+        assert!(named.iter().all(|line| line.contains("é…")), "{named:?}");
+    }
+
     #[test]
     fn a_standard_error_stream_nobody_reads_does_not_stop_the_rti() {
         // One debug line per refused call: far more than a pipe holds (64 KiB on Linux and macOS) plus
@@ -1062,7 +1086,8 @@ mod child_process {
             .create_federation_execution("Missing", &FomModule::url(with_credentials))
             .unwrap_err();
         assert_eq!(error.kind, ExceptionKind::CouldNotOpenFOM, "{error}");
-        // A hundred URLs: the line gives their number and the 64 the RTI looks at, never all of them.
+        // A hundred URLs: the line gives their number and the first of those the RTI looks at, as many as
+        // a field of the log holds; never all of them.
         let many: Vec<FomModule> =
             (0..100).map(|n| FomModule::url(format!("http://127.0.0.1:1/m{n}.xml"))).collect();
         federate.rti.create_federation_execution_with_modules("Many", &many).unwrap_err();
@@ -1075,7 +1100,8 @@ mod child_process {
         assert!(reading[0].contains(" INFO ") && reading[0].contains("/Restaurant.xml"), "{}", reading[0]);
         assert!(reading[0].contains("count=1 "), "{}", reading[0]);
         assert!(reading[1].contains(&format!("http://***@{web}/missing.xml")), "{}", reading[1]);
-        assert!(reading[2].contains("count=100 ") && reading[2].contains("/m63.xml"), "{}", reading[2]);
+        assert!(reading[2].contains("count=100 ") && reading[2].contains("/m0.xml"), "{}", reading[2]);
+        assert!(reading[2].ends_with("…") && reading[2].len() < 1500, "{}", reading[2]);
         assert!(!reading[2].contains("/m64.xml"), "{}", reading[2]);
         assert!(!log.contains("SECRET-PASS"), "{log}");
     }

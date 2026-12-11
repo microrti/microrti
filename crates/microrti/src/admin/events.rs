@@ -23,6 +23,7 @@ use tracing::warn;
 
 use super::api::{compact_utc, rfc3339};
 use super::stream::{StreamRecord, Subscription};
+use crate::text;
 
 /// Records a live stream may fall behind before it loses some.
 pub(crate) const LIVE_BUFFER: usize = 1024;
@@ -228,6 +229,38 @@ impl EventDraft {
         self.details.insert(name.to_owned(), value.into());
         self
     }
+
+    /// The event as the log keeps it: none of its texts is longer than [`text::LONGEST`], and its lists of
+    /// texts have [`LIST`] of them at most. Federates choose names of any length.
+    fn bounded(mut self) -> EventDraft {
+        text::clip(&mut self.message);
+        let names = [&mut self.federation, &mut self.host, &mut self.session, &mut self.hint];
+        names.into_iter().flatten().for_each(text::clip);
+        if let Some(federate) = &mut self.federate {
+            text::clip(&mut federate.name);
+        }
+        self.details.values_mut().for_each(bound);
+        self
+    }
+}
+
+/// Texts kept of a list, in the details of an event.
+const LIST: usize = 64;
+
+fn bound(value: &mut Value) {
+    match value {
+        Value::String(text) => text::clip(text),
+        Value::Array(items) => {
+            let more = items.len().saturating_sub(LIST);
+            if more > 0 && items.iter().all(Value::is_string) {
+                items.truncate(LIST);
+                items.push(format!("… and {more} more").into());
+            }
+            items.iter_mut().for_each(bound);
+        }
+        Value::Object(fields) => fields.values_mut().for_each(bound),
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
 }
 
 /// An event of the log.
@@ -344,6 +377,7 @@ pub(crate) struct EventFilter {
     pub(crate) since: Option<u64>,
     pub(crate) level: Option<Level>,
     pub(crate) kinds: Vec<EventKind>,
+    /// As events name it: [`text::clipped`].
     pub(crate) federation: Option<String>,
     pub(crate) federate: Option<u32>,
     pub(crate) session: Option<String>,
@@ -424,6 +458,7 @@ impl EventLog {
 
     /// Numbers an event, keeps it, hands it to the live streams and to the file. Returns its number.
     pub(crate) fn record(&self, draft: EventDraft) -> u64 {
+        let draft = draft.bounded();
         let record = {
             let mut ring = self.lock_ring();
             let seq = ring.next_seq;
@@ -713,6 +748,37 @@ mod tests {
         let mut draft = EventDraft::new(kind, format!("{} happened", kind.as_str()));
         draft.federation = federation.map(str::to_owned);
         draft
+    }
+
+    #[test]
+    fn the_texts_of_an_event_and_its_lists_are_bounded() {
+        let long = "é".repeat(3 * text::LONGEST);
+        let mut draft = draft(EventKind::FomUrlRead, Some(&long))
+            .detail("urls", (0..100).map(|n| n.to_string()).collect::<Vec<_>>())
+            .detail("report", serde_json::json!({ "findings": [long.clone()], "count": 3 }));
+        draft.message.clone_from(&long);
+        draft.federate = Some(FederateRef { handle: Some(1), name: long.clone() });
+        let bounded = draft.bounded();
+        for text in [&bounded.message, bounded.federation.as_ref().unwrap(), &bounded.federate.unwrap().name]
+        {
+            assert!(text.len() <= text::LONGEST && text.ends_with('…'), "{}", text.len());
+        }
+        let urls = bounded.details["urls"].as_array().unwrap();
+        assert_eq!(
+            (urls.len(), &urls[63], &urls[64]),
+            (65, &Value::from("63"), &Value::from("… and 36 more"))
+        );
+        let finding = bounded.details["report"]["findings"][0].as_str().unwrap();
+        assert!(finding.len() <= text::LONGEST, "{}", finding.len());
+        assert_eq!(bounded.details["report"]["count"], 3);
+        // Handles are no texts: all of them stay.
+        let handles = draft_with_handles();
+        assert_eq!(handles.bounded().details["unsuccessful"].as_array().unwrap().len(), 100);
+    }
+
+    fn draft_with_handles() -> EventDraft {
+        draft(EventKind::SyncPointSynchronized, Some("Lunch"))
+            .detail("unsuccessful", (0..100).collect::<Vec<u32>>())
     }
 
     #[test]

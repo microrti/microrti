@@ -834,3 +834,26 @@ fn what_a_rule_writes_is_bounded() {
     lunch.end();
     rti.shutdown();
 }
+
+/// A call whose arguments have no structured form is traced by its protobuf message, cut beyond 4 KiB: a
+/// name may be of any length.
+#[test]
+fn a_trace_record_has_a_bounded_text() {
+    let (rti, api) = admin::start(|_| {});
+    let lunch = Lunch::start(&rti);
+    let waiter = handle_of(&api, "Waiter");
+    let path = format!("/v1/federations/Lunch/federates/{waiter}/trace");
+    api.send("PUT", &path, &[], Some(r#"{"enabled": true}"#)).data();
+    let (_, _, mut stream) = api.stream(&format!("{path}/stream?max_records=1"), &[]);
+    let reading = std::thread::spawn(move || read_records(&mut stream, true));
+    let long = format!("HLAobjectRoot.{}", "é".repeat(100_000));
+    lunch.waiter.rti.get_object_class_handle(&long).unwrap_err();
+    let record = reading.join().unwrap().remove(0);
+    assert_eq!(record["service"], "GetObjectClassHandle");
+    let debug = record["arguments"]["debug"].as_str().unwrap();
+    assert!(debug.len() <= 4096 && debug.ends_with('…') && debug.contains("ééé"), "{}", debug.len());
+    let message = record["exception"]["message"].as_str().unwrap();
+    assert!(message.len() <= 4096, "{}", message.len());
+    lunch.end();
+    rti.shutdown();
+}

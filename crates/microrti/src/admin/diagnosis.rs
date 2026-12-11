@@ -91,7 +91,7 @@ pub(crate) async fn diagnose_join(
         .rev()
         .filter(|record| {
             record.draft.kind == EventKind::ServiceException
-                && record.draft.federation.as_deref() == Some(federation.as_str())
+                && record.draft.federation.as_deref() == Some(crate::text::clipped(&federation).as_str())
                 && record.draft.details.get("service").and_then(Value::as_str)
                     == Some("JoinFederationExecution")
         })
