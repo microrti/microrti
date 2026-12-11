@@ -406,6 +406,17 @@ impl Run {
     }
 }
 
+/// Gives a file or a directory the rights `mode`, on Unix.
+pub fn private(path: &std::path::Path, mode: u32) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("set the rights");
+    }
+    #[cfg(not(unix))]
+    let _ = (path, mode);
+}
+
 /// A directory of token files (`MICRORTI_TOKEN_DIRECTORY`), removed on drop.
 pub struct TokenDirectory {
     pub path: PathBuf,
@@ -417,6 +428,7 @@ impl TokenDirectory {
         let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!("microrti-cli-{}-{unique}-tokens", std::process::id()));
         std::fs::create_dir_all(&path).expect("make a temporary directory");
+        private(&path, 0o700);
         TokenDirectory { path }
     }
 
@@ -427,7 +439,14 @@ impl TokenDirectory {
 
     /// Leaves `token` there, as a server at `address` does.
     pub fn leave(&self, address: SocketAddr, token: &str) {
-        std::fs::write(self.file(address), format!("{token}\n")).expect("write a token file");
+        self.leave_octets(address, format!("{token}\n").as_bytes());
+    }
+
+    /// Leaves a file with that content.
+    pub fn leave_octets(&self, address: SocketAddr, content: &[u8]) {
+        let file = self.file(address);
+        std::fs::write(&file, content).expect("write a token file");
+        private(&file, 0o600);
     }
 
     /// Runs the tool with this directory.
