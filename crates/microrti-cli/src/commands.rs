@@ -12,7 +12,10 @@ use microrti_cli::admin::failure::codes;
 use microrti_cli::admin::stream::{self, Bounds, Flow};
 use microrti_cli::admin::text::{self, Column, column};
 use microrti_cli::admin::{AdminClient, ClientOptions, Envelope, Exit, Failure, Node, Query, Token};
-use microrti_cli::session::{ConnectOptions, password_hint, print_error, print_line, shutdown_flag};
+use microrti_cli::output::{
+    print_document, print_error, print_error_json, print_json, print_line, print_lines,
+};
+use microrti_cli::session::{ConnectOptions, password_hint, shutdown_flag};
 use microrti_client::fedpro::FedProOptions;
 use microrti_client::{CallbackModel, Credentials, ExceptionKind, NullFederateAmbassador, RtiAmbassador};
 
@@ -58,7 +61,7 @@ pub fn run(cli: &Cli, json: bool) -> Result<(), Failure> {
 /// Reports a failure on the standard error and gives its exit status.
 pub fn report(failure: &Failure, json: bool) -> ExitCode {
     if json {
-        print_error(failure.to_json().to_json());
+        print_error_json(failure.to_json().to_json());
     } else {
         print_error(format!("microrti-cli: {}", failure.message));
         if let Some(hint) = &failure.hint {
@@ -164,14 +167,23 @@ pub struct Output {
 }
 
 impl Output {
-    /// One line on the standard output.
-    pub fn line(self, line: impl std::fmt::Display) -> Result<(), Failure> {
-        print_line(line).map_err(|error| Failure::io(format!("{error:#}")))
+    /// Lines of text on the standard output.
+    fn lines(self, lines: impl IntoIterator<Item = String>) -> Result<(), Failure> {
+        lines.into_iter().try_for_each(|line| print_line(line).map_err(unwritten))
     }
 
-    /// Lines on the standard output.
-    pub fn lines(self, lines: impl IntoIterator<Item = String>) -> Result<(), Failure> {
-        lines.into_iter().try_for_each(|line| self.line(line))
+    /// JSON on the standard output, on one line, unchanged.
+    fn json(self, data: &Node) -> Result<(), Failure> {
+        print_json(data.to_json()).map_err(unwritten)
+    }
+
+    /// A JSON document: on one line, or indented in text output.
+    pub fn document(self, document: &Node) -> Result<(), Failure> {
+        if self.json {
+            self.json(document)
+        } else {
+            print_lines(document.to_json_pretty()).map_err(unwritten)
+        }
     }
 
     /// A note for a person on the standard error, in text output only.
@@ -183,7 +195,7 @@ impl Output {
 
     /// `data` as JSON, or the text that `text` makes of it.
     fn data(self, data: &Node, text: impl FnOnce(&Node) -> Vec<String>) -> Result<(), Failure> {
-        if self.json { self.line(data.to_json()) } else { self.lines(text(data)) }
+        if self.json { self.json(data) } else { self.lines(text(data)) }
     }
 
     /// A record: JSON, or `key: value` lines.
@@ -194,7 +206,7 @@ impl Output {
     /// A list: JSON, or a table with `columns`; a note when it is empty.
     fn list(self, list: &Envelope, columns: &[Column], empty: &str) -> Result<(), Failure> {
         if self.json {
-            return self.line(list.data.to_json());
+            return self.json(&list.data);
         }
         if list.items().is_empty() {
             self.note(empty);
@@ -214,9 +226,11 @@ impl Output {
         Ok(())
     }
 
-    /// One record of a stream, or [`Flow::OutputClosed`] when nobody reads any more.
-    fn stream_line(self, line: String) -> Flow {
-        match print_line(line) {
+    /// One record of a stream, as JSON or as the line that `text` makes of it; [`Flow::OutputClosed`] when
+    /// nobody reads any more.
+    fn stream_record(self, record: &Node, text: impl FnOnce(&Node) -> String) -> Flow {
+        let printed = if self.json { print_json(record.to_json()) } else { print_line(text(record)) };
+        match printed {
             Ok(()) => Flow::Counted,
             Err(_) => Flow::OutputClosed,
         }
@@ -226,7 +240,7 @@ impl Output {
     /// stream in JSON, a note in text. It does not count towards `--count`.
     fn dropped(self, record: &Node) -> Flow {
         if self.json {
-            if print_line(record.to_json()).is_err() {
+            if print_json(record.to_json()).is_err() {
                 return Flow::OutputClosed;
             }
         } else {
@@ -237,6 +251,11 @@ impl Output {
         }
         Flow::Skipped
     }
+}
+
+/// An output that could not be written.
+fn unwritten(error: anyhow::Error) -> Failure {
+    Failure::io(format!("{error:#}"))
 }
 
 /// Lists whose items are the rows of `data.items`, or of `data` itself when it is an array.
@@ -253,7 +272,7 @@ fn rows(envelope: &Envelope) -> Result<&[Node], Failure> {
 fn print_rows(out: Output, envelope: &Envelope, columns: &[Column], empty: &str) -> Result<(), Failure> {
     let items = rows(envelope)?;
     if out.json {
-        return out.line(envelope.data.to_json());
+        return out.json(&envelope.data);
     }
     if items.is_empty() {
         out.note(empty);
@@ -431,7 +450,7 @@ fn server(client: &AdminClient, out: Output, command: &ServerCommand) -> Result<
         }
         ServerCommand::Dump => {
             let dump = client.get("/v1/server/dump", &Query::new())?;
-            out.data(&dump.data, |data| vec![data.to_json_pretty()])
+            out.document(&dump.data)
         }
         ServerCommand::Shutdown { yes, grace } => {
             confirm(*yes, "shut the server down")?;
@@ -550,7 +569,7 @@ fn events(client: &AdminClient, out: Output, arguments: &EventsArgs) -> Result<(
         if !event_wanted(arguments, federate, event) {
             return Ok(Flow::Skipped);
         }
-        Ok(out.stream_line(if out.json { event.to_json() } else { event_line(event) }))
+        Ok(out.stream_record(event, event_line))
     })?;
     Ok(())
 }
@@ -701,7 +720,7 @@ fn federation(client: &AdminClient, out: Output, command: &FederationCommand) ->
                 if record.field("kind").as_str() == Some("dropped") {
                     return Ok(out.dropped(record));
                 }
-                Ok(out.stream_line(if out.json { record.to_json() } else { traffic_line(record) }))
+                Ok(out.stream_record(record, traffic_line))
             })?;
             Ok(())
         }
@@ -724,8 +743,11 @@ fn poll(
     let mut first = true;
     stream::poll(interval, bounds, &stop, || {
         let envelope = client.get(path, &Query::new())?;
-        let mut lines = if out.json { vec![envelope.data.to_json()] } else { text(&envelope)? };
-        if !out.json && !std::mem::take(&mut first) {
+        if out.json {
+            return Ok(out.stream_record(&envelope.data, Node::to_json));
+        }
+        let mut lines = text(&envelope)?;
+        if !std::mem::take(&mut first) {
             lines.insert(0, String::new());
         }
         for line in lines {
@@ -750,12 +772,11 @@ fn document_output(out: Output, document: &[u8], file: Option<&Path>, what: &str
         return out
             .data(&written, |_| vec![format!("{} bytes written to {}", document.len(), file.display())]);
     }
-    let content = String::from_utf8_lossy(document);
     if out.json {
-        let wrapped = Node::Object(vec![(what.into(), Node::from(content.as_ref()))]);
-        return out.line(wrapped.to_json());
+        let content = String::from_utf8_lossy(document);
+        return out.json(&Node::Object(vec![(what.into(), Node::from(content.as_ref()))]));
     }
-    out.line(content.trim_end_matches('\n'))
+    print_document(document).map_err(unwritten)
 }
 
 /// The merged FDD as a tree: object classes with their attributes, interaction classes with their
@@ -983,7 +1004,7 @@ fn federate(client: &AdminClient, out: Output, command: &FederateCommand) -> Res
                     if record.field("kind").as_str() == Some("dropped") {
                         return Ok(out.dropped(record));
                     }
-                    Ok(out.stream_line(if out.json { record.to_json() } else { trace_line(record) }))
+                    Ok(out.stream_record(record, trace_line))
                 })
             });
             // A trace to this command alone ends with it: the configuration of before is put back.
@@ -1174,7 +1195,7 @@ fn api(client: &AdminClient, out: Output, arguments: &ApiArgs) -> Result<(), Fai
         let stop = stop_flag()?;
         // The query string is the caller's, as written.
         let stream = client.stream(&format!("{path}{query}"), &Query::new())?;
-        stream::follow(&stream, bounds, &stop, |record| Ok(out.stream_line(record.to_json())))?;
+        stream::follow(&stream, bounds, &stop, |record| Ok(out.stream_record(record, Node::to_json)))?;
         return Ok(());
     }
     let reply = client.call(&method, &arguments.path, "application/json, */*;q=0.5", body.as_deref())?;
@@ -1182,10 +1203,7 @@ fn api(client: &AdminClient, out: Output, arguments: &ApiArgs) -> Result<(), Fai
         return Err(client.error_reply(&method, &arguments.path, &reply));
     }
     match Node::parse_slice(&reply.body) {
-        Ok(answer) if reply.is_json() || reply.content_type.is_none() => {
-            out.line(if out.json { answer.to_json() } else { answer.to_json_pretty() })
-        }
-        _ if reply.body.is_empty() => Ok(()),
-        _ => out.line(String::from_utf8_lossy(&reply.body).trim_end_matches('\n')),
+        Ok(answer) if reply.is_json() || reply.content_type.is_none() => out.document(&answer),
+        _ => print_document(&reply.body).map_err(unwritten),
     }
 }
