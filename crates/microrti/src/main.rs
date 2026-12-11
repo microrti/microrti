@@ -170,7 +170,9 @@ struct Options {
     /// Serve the HTTP administration API on this address: http://IP[:PORT], https://IP[:PORT] (with the
     /// certificate of the tls and wss listeners) or a bare IP[:PORT]; the default port is 15170. Without a
     /// token option it must be a loopback address: the RTI then generates an admin token at each start, in
-    /// a file that only its user can read and whose path is in the log (microrti-cli finds it by itself)
+    /// a file that only its user can read and whose path is in the log (microrti-cli finds it by itself).
+    /// The file is in .microrti/tokens in the home directory (microrti\tokens in the local application data
+    /// on Windows), or in the directory that the environment variable MICRORTI_TOKEN_DIRECTORY names
     /// [default: off]
     #[arg(long, global = true, value_name = "[http|https://]IP[:PORT]")]
     admin_listen: Option<String>,

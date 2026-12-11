@@ -88,6 +88,12 @@ Command-line overrides: `--admin-listen`, `--admin-token-file`, `--admin-reader-
   - A program that embeds the server has its path in `RunningServer::admin_token_file()`.
   - The listener must be on a loopback address. An address other hosts reach, without a token in the
     settings, is a startup error; so is a file that cannot be written.
+  - A system service or a container often runs as a user without a home directory, or without the right to
+    write in it: the server does not start there until it is given a token (`admin_token_file`,
+    `admin_token_env`) or, in `MICRORTI_TOKEN_DIRECTORY`, a directory of that user. For systemd,
+    `RuntimeDirectory=microrti` with `Environment=MICRORTI_TOKEN_DIRECTORY=/run/microrti`. The loopback
+    address of a container is its own: reached from outside, the API listens on another address, with a
+    token.
 - **Hosts.** A listener on a loopback address answers a request only when the host it asks for (the target
   of the request when it is a whole URI, else `Host`) is an IP address, `localhost`, or the host of one of
   `allowed_origins` (a reverse proxy); otherwise, on every path, `403 host_not_allowed`. A web page whose

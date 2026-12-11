@@ -220,8 +220,8 @@ mod tests {
     /// The reasons of the schema.
     const REASONS: [&str; 4] = ["unauthenticated", "forbidden", "origin_not_allowed", "host_not_allowed"];
 
-    /// The most events there can be in one interval.
-    const MAX_EVENTS: usize = TRACKED + REASONS.len();
+    /// The most events there can be in one interval, as the documentation says.
+    const MAX_EVENTS: usize = 20;
 
     fn refusal(reason: &'static str, path: &str) -> Refusal {
         Refusal { reason, method: "GET".to_owned(), path: path.to_owned(), origin: None, asked_host: None }

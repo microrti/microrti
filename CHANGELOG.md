@@ -12,11 +12,13 @@ for what counts as a breaking change.
 - **Breaking:** every request to the administration API needs a token, except `GET /healthz`. Until now a
   server on a loopback address whose settings gave no token took anybody on its host for an administrator.
   Such a server now generates an admin token at each start and leaves it in a file that only its user can
-  read, removed when it stops: `~/.microrti/tokens/admin-127.0.0.1-15170.token`
-  (`%LOCALAPPDATA%\microrti\tokens` on Windows; `MICRORTI_TOKEN_DIRECTORY` names another directory). Its
-  path is in the log; a server that cannot write it does not start. A script that called the API without a
-  token sends `Authorization: Bearer <token>` with the content of that file, or the server is given a token
-  (`--admin-token-file`). In the library: `AdminToken::generate`, `AdminToken::secret` (now public),
+  read, removed when it stops: `~/.microrti/tokens/admin-127.0.0.1-15170.token`, with the name of the host
+  before `.token` on Linux (`%LOCALAPPDATA%\microrti\tokens` on Windows; `MICRORTI_TOKEN_DIRECTORY` names
+  another directory). Its path is in the log; a server that cannot write it does not start, a system
+  service or a container without a home directory for one. A script that called the API without a token
+  sends `Authorization: Bearer <token>` with the content of that file, or the server is given a token
+  (`--admin-token-file`). Update `microrti-cli` along with the server: the one of 0.6, without
+  `--token-file` or `MICRORTI_TOKEN`, is refused (401, exit status 4). In the library: `AdminToken::generate`, `AdminToken::secret` (now public),
   `RunningServer::admin_token_file`, `AdminSettings::generates_token`, `TokenOrigin::Generated`.
 - **Breaking:** an administration API on a loopback address answers only requests that ask for an IP address,
   `localhost` or the host of one of `allowed_origins`, and refuses the others with the new error
@@ -30,6 +32,11 @@ for what counts as a breaking change.
   nor `MICRORTI_TOKEN` gives one, and sends it to that server only.
 - **Breaking:** in the library of `microrti-cli`, `ClientOptions::token` is a `Token` (given by its user, found
   on this host, or none) and no longer an `Option<String>`.
+- The rate limit of the administration API counts the requests without a token apart from those with one, so
+  that a web page open on the host of the server does not use up the requests of its operator.
+- Every line of the log of `microrti` is printable text on one line: the control characters of what federates
+  choose (their names, those of federation executions) are shown as escape sequences (`\u{1b}`, `\n`). They
+  went raw to the terminal, where they could command it or forge log lines.
 
 ### Added
 
@@ -40,6 +47,14 @@ for what counts as a breaking change.
 - The pages of the administration API's own origin may call it without being in `allowed_origins`.
 - A warning in the log, and a comment in `microrti check-config`, for an administration API over plain HTTP
   on an address other hosts reach: its tokens travel in clear (`AdminListen::sends_tokens_in_clear`).
+- `Rti::save_error` of `microrti-engine` tells why the RTI could not write a federation save.
+
+### Fixed
+
+- The events `save_completed`, `save_failed` and `restore_completed` of the administration API were documented
+  but never recorded, nor was `restore_failed` for a restore that had begun. The log has a line for each too.
+- Setting the trace of a federate again with the configuration the API returned emptied its trace file. A
+  trace file or an event file that exists is never written over any more: the next number is taken.
 
 ## [0.6.0] - 2026-12-10
 

@@ -474,7 +474,7 @@ listeners and serves on its own threads; `RunningServer` gives `local_addrs()`, 
   its own (`microrti-admin`, two workers), reported by `RunningServer::admin_listener` and on the last
   `listening on` line of the binary. One table of operations (`admin/routes.rs`) builds both the router
   and the OpenAPI document (`GET /v1/openapi.json`). Every request goes through the rate limit of its client address (50 per
-  second), the check of the host it asks for (on a loopback listener, against DNS rebinding) and of its
+  second, the requests that present a token and the others apart), the check of the host it asks for (on a loopback listener, against DNS rebinding) and of its
   browser `Origin`, then its bearer token (the HMAC-SHA-256 of each token under a key drawn at start,
   verified in constant time with `ring`), and the role of its operation. There is no way in without a token:
   when the settings give none, the server generates one and leaves it in a file that only its user can read
