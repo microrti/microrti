@@ -51,6 +51,7 @@ event_log_directory = ""            # empty: no event files; else JSON lines wit
 event_log_files_to_keep = 10
 event_log_max_file_size_mb = 100
 trace_directory = "traces"          # the only directory traces are written in (relative to the working directory)
+page = true                         # the administration page, at the root of the listener (2.4)
 ```
 
 Command-line overrides: `--admin-listen`, `--admin-token-file`, `--admin-reader-token-file`.
@@ -67,9 +68,11 @@ Command-line overrides: `--admin-listen`, `--admin-token-file`, `--admin-reader-
 - **Tokens.** A request carries `Authorization: Bearer <token>`.
   - The reader token grants the role `reader`: every `GET` and every stream.
   - The admin token grants `admin`: everything, actions included.
+  - A page token (2.4) grants the role of whoever signed in to the page.
   - Tokens are compared in constant time and never logged.
-  - Every request needs a token, except `GET /healthz`, which answers `{"status":"ok"}`. A missing or wrong
-    token gives `401 unauthenticated`; a valid token with too low a role gives `403 forbidden`.
+  - Every request needs a token, except `GET /healthz`, which answers `{"status":"ok"}`, the files of the
+    administration page, which hold no data, and `POST /v1/page/token`, which wants a ticket (2.4). A missing
+    or wrong token gives `401 unauthenticated`; a valid token with too low a role gives `403 forbidden`.
 - **Generated token.** When the settings give no token, neither the reader's nor the admin's, the server
   generates an admin token at each start: 64 hexadecimal digits, 256 random bits.
   - It leaves it, with a line end, in the file `admin-<address>-<port>.token`
@@ -106,7 +109,7 @@ Command-line overrides: `--admin-listen`, `--admin-token-file`, `--admin-reader-
 
 ### 2.3 Common rules
 
-- **Base path.** Everything is under `/v1`, except `/healthz`.
+- **Base path.** Everything is under `/v1`, except `/healthz` and the administration page (2.4).
 - **Format: ProtoJSON.** Every JSON document, request bodies included, is ProtoJSON (the JSON mapping of
   protobuf) of a message of the schema `microrti.admin.v1`; the message is named below for each resource.
   The server writes it with two options of the ProtoJSON writer, which every ProtoJSON reader accepts:
@@ -131,14 +134,17 @@ Command-line overrides: `--admin-listen`, `--admin-token-file`, `--admin-reader-
 - **Parameters.** A query parameter an operation does not know is refused (`400 invalid_parameter`), so that a
   misspelt filter is not silently ignored.
 - **Errors.** Status and the message `ErrorBody`: `{"error": {"code": "snake_case", "message": "...",
-  "hint": "..."}}`, `hint` absent when there is none.
+  "hint": "...", "command": "..."}}`.
+  - `hint` says what to do about it, and `command` is the command of `microrti-cli` that does it or tells more;
+    each is absent when there is none. The capitals of a command (`F`, `H`) are for its reader to replace: the
+    server never puts there a name that comes from a federate, since the line is made to be pasted.
 
   | Code | Status |
   | --- | --- |
   | `bad_request`, `invalid_parameter` | 400 |
   | `unauthenticated` | 401 |
   | `forbidden`, `origin_not_allowed`, `host_not_allowed` | 403 |
-  | `not_found`, `federation_not_found`, `federate_not_found`, `object_not_found`, `session_not_found`, `event_not_found`, `module_not_found` | 404 |
+  | `not_found`, `federation_not_found`, `federate_not_found`, `object_not_found`, `session_not_found`, `event_not_found`, `module_not_found`, `trace_rule_not_found` | 404 |
   | `method_not_allowed` (the path exists, not with this method) | 405 |
   | `payload_too_large` (a body above 64 KiB) | 413 |
   | `federates_currently_joined`, `conflict` | 409 |
@@ -197,6 +203,53 @@ Command-line overrides: `--admin-listen`, `--admin-token-file`, `--admin-reader-
   API. Its schemas are generated from the `.proto` files, comments included, in their ProtoJSON form: a
   field without presence is required, an integer of 64 bits a string with a pattern of digits.
 
+### 2.4 The administration page
+
+The listener serves a page for a browser at its root, `http://127.0.0.1:15170/`, unless the RID has
+`page = false`. `microrti-cli page` opens it, signed in.
+
+- **Files.** `/`, `/ui/app.css`, `/ui/app.js` and `/ui/icon.svg`, part of the server. They go to whoever asks,
+  without a token, since they hold no data: the page shows what it reads from this API with the token of its
+  user, and does nothing that the API does not do.
+- **What it may reach.** Its own files and the API of its own origin, nothing else: its
+  `Content-Security-Policy` says so, no other page can show it in a frame or keep a window on it, and
+  addresses never leave it (`Referrer-Policy: no-referrer`). It is asked for again each time
+  (`Cache-Control: no-cache`), so that it is always the one of the server that runs.
+- **Signing in.** Whoever has a token gives the page another one, which is good for less:
+  1. `microrti-cli page` asks for a ticket with its token, and opens `http://127.0.0.1:15170/#ticket=<ticket>`.
+     What comes after `#` is not sent to the server, and the page takes it off the address.
+  2. The page exchanges the ticket for a page token, which has the role of the caller of the first step.
+
+  So the token that `microrti-cli` uses is never in an address, in the history of a browser or on a command
+  line. Without a ticket, the page asks its user for a token.
+
+**`POST /v1/page/ticket` [R]** — `PageTicket`
+
+```json
+{ "ticket": "64 hexadecimal digits", "expires_at": "..." }
+```
+
+- A ticket is good once, for 60 seconds. Of two requests that present it at once, one gets a token.
+
+**`POST /v1/page/token`**, without a token — body `PageTokenRequest`, `{"ticket": "..."}`; answer `PageToken`
+
+```json
+{ "token": "64 hexadecimal digits", "role": "reader|admin", "expires_at": "..." }
+```
+
+- The page token goes in `Authorization: Bearer` as the others do. It is good for 12 hours, or until the
+  server stops. One that comes from a ticket that was asked for with a page token ends with that one: a page
+  token cannot be made to last.
+- A ticket that is unknown, used or too old is `401 unauthenticated`, and an `access_refused` event.
+- The server keeps the HMAC-SHA-256 of tickets and page tokens, in memory, never their text; at most 8 tickets
+  and 32 page tokens of each role, the oldest of the same role going first.
+- The page of another origin can neither ask for a ticket nor exchange one, unless the origin is in
+  `allowed_origins` (2.2).
+- With `page = false`, both answer `404 not_found`.
+- While the browser starts, the ticket may be on its command line, which the other users of the host can
+  read. On a host that others use too, `microrti-cli page --print` writes the address, to be pasted in the
+  browser.
+
 ## 3. Resources
 
 Role in brackets: `R` reader, `A` admin.
@@ -219,6 +272,31 @@ Role in brackets: `R` reader, `A` admin.
 - `commit` is absent when the build does not know it.
 
 - `name` comes from a new RID setting `name` (default `"microrti"`).
+
+**`GET /v1/caller` [R]** — `Caller`, `{"role": "reader|admin"}`: what the token of the request may do.
+
+**`GET /v1/overview` [R]** — `Overview`: what to look at first, in one answer and of one moment.
+
+```json
+{ "counts": { "sessions": 3, "connected": 2, "federates": 2, "federations": 1 },
+  "federations": [ {
+    "federation": { "name": "Restaurant", "time_representation": "HLAinteger64Time", "federates": 2 },
+    "time": [ {TimeRow} ],
+    "sync_points": [ {SyncPoint} ],
+    "save": {SaveInProgress}, "restore": {RestoreInProgress},
+    "lost_federates": 1,
+    "load": [ { "handle": 2, "calls_per_second": 12.5, "callbacks_per_second": 40.0,
+                "callback_response_ms_avg": 0.2, "callbacks_waiting": "0",
+                "status": { "connection": "ok", "performance": "ok" } } ] } ] }
+```
+
+- Federation executions in the order of their names. `time`, `sync_points`, `save`, `restore` and
+  `lost_federates` are as in the resources of the federation execution (3.4); `sync_points` only has those
+  that federates have not reached yet, and `save` and `restore` are absent when there is none in progress.
+- `load` is the essence of the performance of each joined federate (3.5), in the order of `time`: the rates and
+  the response time over the last 10 seconds. `callback_response_ms_avg` is absent without a measure,
+  `callbacks_waiting` once the session layer no longer knows the session.
+- It costs one snapshot, whatever the number of federates, and no list of objects.
 
 **`GET /v1/server/settings` [R]** — `Settings`
 
@@ -305,10 +383,11 @@ An event, the message `Event`:
   "message": "federate Waiter (type Waiter) joined Restaurant", "host": "192.168.1.20",
   "session": "5f0c2a9b13d4e877", "federation": "Restaurant", "federate": { "handle": 2, "name": "Waiter" },
   "details": { "federate_joined": { "federate_type": "Waiter", "join_milliseconds": "12" } },
-  "hint": "..." }
+  "hint": "...", "command": "microrti-cli ..." }
 ```
 
-- `host`, `session`, `federation`, `federate` and `hint` are absent when they do not apply.
+- `host`, `session`, `federation`, `federate`, `hint` and `command` (2.3) are absent when they do not apply.
+- The events of a session name the federation execution and the federate that is joined on it, if any.
 - `details` holds one member, named by the kind, with the fields of that kind (the messages of
   `EventDetails` in `events.proto`).
 
@@ -332,13 +411,15 @@ Kinds, with the fields of their details:
 | `federate_joined` | info | `{federate_type, join_milliseconds}` |
 | `federate_resigned` | info | `{resign_action, by_rti, by_admin}` |
 | `federate_lost` | warn | `{cause}` |
+| `sync_point_registered` | info | `{label}`; `federate` is the one that registered it (4.14) |
+| `sync_point_synchronized` | info | `{label, unsuccessful}`: every federate has reached it (4.18); `unsuccessful` holds the handles of those that did without success |
 | `fom_url_read` | info | `{urls}` |
 | `fom_url_failed` | warn | `{url, urls, error}` |
 | `save_requested`, `save_completed`, `save_failed`, `restore_requested`, `restore_completed`, `restore_failed` | info, or warn for the failures | `{label, reason}`; see below |
-| `service_exception` | warn | `{service, exception, message, count}`, with `hint` when the server has one |
+| `service_exception` | warn | `{service, exception, message, count}`, with `hint` and `command` when the server has them |
 | `diagnostic_report` | info | `{report}` (the report of `diagnose-join`) |
 | `log_filter_changed` | info | `{filter}` |
-| `admin_action` | info | `{action, target, role}` and, by action, `grace_seconds`, `enabled`, `resign_action`, `force`, `resigned`: every successful admin action; `host` is the address it comes from; `federation`, `federate` and `session` name what it acted on, absent for the server itself |
+| `admin_action` | info | `{action, target, role}` and, by action, `grace_seconds`, `enabled`, `resign_action`, `force`, `resigned`: every successful admin action. The actions are `set_log_filter`, `shutdown`, `close_session`, `set_trace`, `resign`, `destroy_federation`, `add_trace_rule` and `remove_trace_rule`; `host` is the address it comes from; `federation`, `federate` and `session` name what it acted on, absent for the server itself |
 | `access_refused` | warn | `{reason, method, path, count}`, with `origin` or `asked_host` when it is the cause: requests this API refused. `reason` is `unauthenticated`, `forbidden`, `origin_not_allowed` or `host_not_allowed` |
 
 - `save_requested` and `restore_requested` name the federate that asked; the events of the end, the
@@ -419,15 +500,19 @@ Kinds, with the fields of their details:
   "federates": [ { "handle": 1, "name": "Waiter", "type": "Waiter", "host": "192.168.1.20",
                    "session": "5f0c2a9b13d4e877", "transport": "tcp" } ],
   "save": { "in_progress": { "label": "...", "time": { "integer": "10" }, "state": "requested|in_progress|failing",
-                             "instructed": 0, "failure": "save_aborted" },
+                             "instructed": 0, "failure": "save_aborted",
+                             "since": "...", "unfinished": [1, 2] },
             "last": { "label": "...", "time": { "integer": "10" } }, "next": { "label": "...", "time": { "integer": "20" } } },
-  "restore": { "in_progress": { "label": "...", "state": "in_progress|failing", "failure": "restore_aborted" } },
+  "restore": { "in_progress": { "label": "...", "state": "in_progress|failing", "failure": "restore_aborted",
+                                "since": "...", "unfinished": [1] } },
   "sync_points": 2, "objects": 15, "regions": 0 }
 ```
 
 - `extended_merge` is absent until it is defined against 1516.2-2025, clause 7.
 - `in_progress`, `last`, `next`, a `time` of a save without timestamp and a `failure` that did not happen
   are absent.
+- `since` is the moment of the request, absent when the server did not see it; `unfinished` the handles of the
+  federates that have not reported the end of their save (4.22) or of their restore (4.31): those it waits for.
 - `regions` counts the regions of the federation execution.
 
 **`DELETE /v1/federations/{f}` [A]** destroys the federation.
@@ -479,11 +564,20 @@ Kinds, with the fields of their details:
   "state": "granted|advancing",
   "request": { "kind": "tar|tara|nmr|nmra|fqr", "time": { "integer": "12" } },
   "asynchronous_delivery": false,
-  "queues": { "receive_order": 0, "timestamp_order": 0 }, "grants": "7" }
+  "queues": { "receive_order": 0, "timestamp_order": 0 }, "grants": "7",
+  "held_by": [3], "state_since": "..." }
 ```
 
 - `lookahead` is absent when the federate does not regulate, `galt` and `lits` when they are undefined or
-  infinite, `request` when the federate is granted, `grants` when the server does not know its session.
+  infinite, `request` when the federate is granted, `grants` and `state_since` when the server does not know its
+  session.
+- `held_by`: the handles of the federates that keep this one from the advance it asked for. They are the
+  time-regulating federates that its GALT comes from, as long as that is what holds it back (8.1.6). The list is
+  empty when the federate waits for nothing, or for something else, such as a federation save. A regulating
+  federate that itself waits in a Next Message Request, and only relays the promise of another, is not named:
+  that other one is.
+- `state_since`: since when the federate is granted or advancing: its last grant or its last request, its join
+  before any.
 
 **`GET /v1/federations/{f}/sync-points` [R]** — `SyncPointPage`
 
@@ -561,8 +655,8 @@ Kinds, with the fields of their details:
 
 ```json
 { "seq": "1", "kind": "update", "time": "...", "federation": "Restaurant", "federate": 2,
-  "class": "HLAobjectRoot.Food.Drink.Soda", "timestamp": { "integer": "10" }, "object": "101",
-  "tag": "hex", "values": { "Flavor": {Value} }, "parameters": {} }
+  "federate_name": "Cook", "class": "HLAobjectRoot.Food.Drink.Soda", "timestamp": { "integer": "10" },
+  "object": "101", "object_name": "Soda 1", "tag": "hex", "values": { "Flavor": {Value} }, "parameters": {} }
 { "kind": "interaction", "class": "HLAinteractionRoot.CustomerTransactions.FoodServed", "federate": 2,
   "tag": "hex", "values": {}, "parameters": { "TimelinessOk": {Value} } }
 { "kind": "directed_interaction", "class": "HLAinteractionRoot.ServerAction.TakeOrder", "object": "103",
@@ -574,6 +668,7 @@ Kinds, with the fields of their details:
 - `timestamp` is absent for a message without timestamp, `name` for a registration without name, `object`
   for an interaction; a directed interaction (6.14) has the object instance it is sent to, and its
   interaction class in `class`. `values` and `parameters` are always there, empty when the kind has none.
+  `object_name` goes with `object`, `federate_name` with `federate`, when the server knows the names.
 
 - Records come from the calls the engine accepted (Update Attribute Values, Send Interaction, Send
   Directed Interaction, Register, Delete), taken after the call returns, and only while a stream reads
@@ -679,11 +774,12 @@ federates and the names of trace files keep the handle of their time.
 - The last 100 exceptions raised to this federate's calls, newest first.
 
 ```json
-{ "time": "...", "service": "UpdateAttributeValues", "exception": "AttributeNotOwned", "message": "...", "hint": "..." }
+{ "time": "...", "service": "UpdateAttributeValues", "exception": "AttributeNotOwned", "message": "...",
+  "hint": "...", "command": "microrti-cli federation object F O" }
 ```
 
-- Hints come from a table of the server keyed by exception kind (for example, for `AttributeNotOwned`: check
-  ownership with `federation object`).
+- Hints and commands (2.3) come from a table of the server keyed by exception kind; absent for a kind about
+  which there is nothing to say but the message.
 
 **`GET …/{h}/trace` [R]** and **`PUT …/{h}/trace` [A]** — `TraceConfig`; the body of `PUT` is a
 `TraceConfigRequest`
@@ -706,7 +802,9 @@ federates and the names of trace files keep the handle of their time.
   anything else is `400 invalid_parameter`. `..` is refused, and the symbolic links of the path are resolved
   first. What `GET` returned is always accepted.
 - `file` writes `trace-<federation>-<handle>-<start time>-<n>.jsonl` with rotation; `stream` feeds the
-  stream only; `both` does both. Every `PUT` that writes to files starts a new one, after those there are.
+  stream only; `both` does both. Every `PUT` that writes to files starts a new one, after those there are. The
+  file of a federate that resigned or was lost is written to its end and closed.
+- A federate can be traced before it joins: 3.6.
 
 **`GET …/{h}/trace/stream` [R]** — `TraceRecord`
 
@@ -741,6 +839,37 @@ federates and the names of trace files keep the handle of their time.
 - The federate is told with Federate Resigned (4.13), reason `resigned by the administrator of the RTI`. A
   federate that drops this callback learns it at its next call, from `FederateNotExecutionMember`.
 - Answer: `Resigned`, `{"resigned": true}`.
+
+### 3.6 Trace rules
+
+A federate that fails while it starts has left before anyone can ask for its trace, and one that is started
+again has another handle. A trace rule says which federates to trace from the moment they join, Join Federation
+Execution (4.11) included.
+
+**`GET /v1/trace-rules` [R]** — `TraceRulePage`, in the order the rules were added
+
+```json
+{ "id": 1, "federation": "Restaurant", "federate_name": "Waiter", "federate_type": "Waiter",
+  "config": { "enabled": true, "services": [], "callbacks": true, "destination": "both", "file": {...} },
+  "created_at": "..." }
+```
+
+**`POST /v1/trace-rules` [A]** — body `TraceRuleRequest`, answer `TraceRule`
+
+- `federation`, `federate_name` and `federate_type` choose the federates: those that agree, to the letter, with
+  each of these that is given. Each is optional; a rule that gives none is for every federate. An empty one is
+  `400 invalid_parameter`.
+- `config` is the `TraceConfigRequest` of `PUT …/federates/{h}/trace`, under the same checks, but for `enabled`:
+  absent, it is `true`, and `false` is refused.
+- At most 100 rules, kept in memory until the server stops; one more is `409 conflict`.
+- A rule is for the federates that join from then on. When several match a federate, the one added last counts.
+  A `PUT …/federates/{h}/trace` on the federate replaces what the rule set.
+- The trace begins with the call to Join Federation Execution when it succeeds, without the content of the FOM
+  modules it carries.
+
+**`DELETE /v1/trace-rules/{rule}` [A]** — `TraceRuleRemoved`, `{"removed": true}`
+
+- The federates it has had traced stay traced. A rule that does not exist is `404 trace_rule_not_found`.
 
 ## 4. microrti-cli
 
@@ -784,8 +913,8 @@ federates and the names of trace files keep the handle of their time.
   | 5 | RTI unreachable, or the connection broke |
   | 6 | conflict: `federates_currently_joined`, `conflict` |
 
-- **Errors.** On the standard error, one line `microrti-cli: <message>`, then `hint: <hint>` when there is one.
-  With `--json`, the API error object goes to the standard error instead.
+- **Errors.** On the standard error, one line `microrti-cli: <message>`, then `hint: <hint>` and
+  `command: <command>` when there are some (2.3). With `--json`, the API error object goes to the standard error instead.
 - **No prompts.** Destructive actions refuse to run without `--yes`.
 - **Bounded streams.** `--follow`, with `--seconds N`, `--count N` (records), or both. Without a bound, a stream
   runs until Ctrl-C.
@@ -835,12 +964,22 @@ federates and the names of trace files keep the handle of their time.
 | `federate exceptions F H` | `…/exceptions` |
 | `federate trace F H [--services S]… [--no-callbacks] [--to stream\|file\|both] [--off] [--seconds N] [--count N]` | `PUT …/trace`, then `…/trace/stream` when the destination is a stream |
 | `federate resign F H --resign-action A --yes` | `POST …/resign` |
+| `trace-rules list` | `GET /v1/trace-rules` |
+| `trace-rules add [--federation F] [--federate-name N] [--federate-type T] [--services S]… [--no-callbacks] [--to stream\|file\|both]` | `POST /v1/trace-rules` |
+| `trace-rules remove RULE` | `DELETE /v1/trace-rules/{rule}` |
+| `page [--print]` | `POST /v1/page/ticket`, then the page opens in the browser (2.4) |
 | `ping [--count N] [--fedpro ADDRESS]` | `GET /healthz` and `GET /v1/server`; with `--fedpro`, one Federate Protocol session per count |
 | `api METHOD PATH [--data …]` | any operation |
 | `describe` | command tree and `openapi.json` |
 
 - `H` is a federate handle or, with `--by-name`, a federate name.
 - `C` is a class handle or qualified name.
+- `trace-rules add` writes to files and feeds the stream (`--to both`) unless told otherwise: the command itself
+  follows nothing.
+- `page` prints the address when no browser opens, or with `--print`, which opens none; with `--json`,
+  `{"opened": true}`, or `{"opened": false, "url": "...", "expires_at": "..."}`. With the token that a server on
+  this host left (2.2), the address has the IP address of that server, even if `--rti` says `localhost`:
+  another user could listen on the other address of that name. The browser does not inherit `MICRORTI_TOKEN`.
 
 ## 5. What the implementation settled
 

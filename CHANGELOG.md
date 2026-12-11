@@ -54,10 +54,36 @@ for what counts as a breaking change.
   origin or a host that is not allowed), with the address of the client, at once then grouped every minute.
   There are at most 20 of them a minute, and they take a tenth of the events kept in memory at most.
 - Every `admin_action` event carries in `host` the address it comes from.
+- **The administration page**: the administration API serves a page for a browser at the root of its
+  listener, `http://127.0.0.1:15170/`; `page = false` in `[admin]` does without it
+  ([`docs/ADMIN-API.md`](docs/ADMIN-API.md), 2.4). It shows what the API reads and runs its actions, loads
+  nothing from anywhere else, and its files need no token. `microrti-cli page` opens it, signed in;
+  `--print` writes its address. The page signs in with a ticket, good once and for a minute
+  (`POST /v1/page/ticket`), that it exchanges for a token of its own, with the role of whoever asked for the
+  ticket, for 12 hours at most (`POST /v1/page/token`): no other token is in an address. `GET /v1/caller`
+  tells the role of a token.
+- `GET /v1/overview`: the server and its federation executions in one answer, with the logical time, the load
+  and what holds back each federate, the synchronization points not reached, and the save or the restore in
+  progress.
+- `GET /v1/federations/{f}/time` says which federates hold an advance back (`held_by`: those that GALT comes
+  from, 8.1.6) and since when a federate is granted or advancing (`state_since`); a save or a restore in
+  progress, since when, and the federates it waits for (`since`, `unfinished`).
+- Trace rules: federates traced from the moment they join, Join Federation Execution included, by federation
+  execution, name or type (`/v1/trace-rules`, `microrti-cli trace-rules list`, `add` and `remove`). A federate
+  that fails as it starts, or is started again, can be traced.
+- The events `sync_point_registered` and `sync_point_synchronized` (4.14, 4.18). The events of a session name
+  the federation execution and the federate joined on it.
+- `TrafficRecord` has the names of the object instance and of the federate.
+- Beside its `hint`, an error, an event or a raised exception of the API has the `command` of `microrti-cli`
+  that helps, which the tool prints. More exceptions of HLA 4 have a hint.
 - The pages of the administration API's own origin may call it without being in `allowed_origins`.
 - A warning in the log, and a comment in `microrti check-config`, for an administration API over plain HTTP
   on an address other hosts reach: its tokens travel in clear (`AdminListen::sends_tokens_in_clear`).
-- `Rti::save_error` of `microrti-engine` tells why the RTI could not write a federation save.
+- `microrti-engine`: `Rti::save_error` tells why the RTI could not write a federation save;
+  `Rti::inspect_save_and_restore` and `Rti::object_name_of`; the views of the inspection have `held_by`
+  (`TimeRow`) and `unfinished` (a save, a restore).
+- In the libraries: `AdminSettings::page` and `RidAdmin::page` of `microrti`, `AdminClient::page_url` and
+  `Failure::command` of `microrti-cli`.
 
 ### Fixed
 
@@ -68,6 +94,8 @@ for what counts as a breaking change.
   exceptions and the performance of these federates could not be reached. A trace and its streams now go on
   under the new handle. The last values of the attributes, which a restore undoes, are forgotten: one could
   be shown for another object instance of the same handle.
+- The files of the trace of a federate stayed open after it left, until the server stopped.
+- Four hints of the administration API were for exceptions that HLA 4 does not have, and never came.
 - Setting the trace of a federate again with the configuration the API returned emptied its trace file. A
   trace file or an event file that exists is never written over any more: the next number is taken.
 

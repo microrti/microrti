@@ -176,15 +176,17 @@ Disable Callbacks are implemented in the client library (12.13.3.2), not in the 
 
 For the administration interface of a host the engine has a read-only view and two actions. The view
 (module `inspect`) is a set of copies taken under `&self`, `serde::Serialize`, in handle or name order:
-`Rti::inspect_federations`, `inspect_federation` (identity, modules in load order, switches, federates with
-their host and connection, save and restore), `inspect_time` (one row per federate, `TimeValue` an integer
-or a float by representation, `None` for an undefined or unbounded GALT or LITS), `inspect_sync_points`,
-`inspect_objects` / `inspect_object` (attributes with owner and ownership state, `known_by`),
-`inspect_federates` / `inspect_federate` (MOM counters, switches, save, restore and synchronization point
-states), `inspect_declarations` (scope `user`, `mom` or `all`), `inspect_ddm`, `inspect_known_objects`,
-`inspect_all`, `inspect_authorization` (no password), `federation_fdd`, `current_fdd_document`
-(`HLAcurrentFDD`), `fom_module` (a module as received), and the look-ups `federate_of(conn)`,
-`object_class_of` and the names of classes, attributes and parameters. Nothing is kept for the view and
+`Rti::inspect_federations`, `inspect_federation` (identity, modules in load order, switches, federates
+with their host and connection, save and restore), `inspect_time` (one row per federate, `TimeValue` an
+integer or a float by representation, `None` for an undefined or unbounded GALT or LITS; `held_by`, the
+federates whose promise holds an advance back, 8.1.6), `inspect_sync_points`, `inspect_objects` /
+`inspect_object` (attributes with owner and ownership state, `known_by`), `inspect_federates` /
+`inspect_federate` (MOM counters, switches, save, restore and synchronization point states),
+`inspect_save_and_restore` (those in progress, with the federates they wait for), `inspect_declarations`
+(scope `user`, `mom` or `all`), `inspect_ddm`, `inspect_known_objects`, `inspect_all`,
+`inspect_authorization` (no password), `federation_fdd`, `current_fdd_document` (`HLAcurrentFDD`),
+`fom_module` (a module as received), and the look-ups `federate_of(conn)`, `object_class_of`,
+`object_name_of` and the names of classes, attributes and parameters. Nothing is kept for the view and
 nothing of it is saved: join times, rates, lost federates and every other wall-clock fact belong to the
 host. The actions (module `admin`, `AdminError`) have the semantics of the service they stand for:
 `Rti::admin_resign` is Resign Federation Execution (4.12) on behalf of a joined federate, along the path of
@@ -479,7 +481,11 @@ listeners and serves on its own threads; `RunningServer` gives `local_addrs()`, 
   verified in constant time with `ring`), and the role of its operation. There is no way in without a token:
   when the settings give none, the server generates one and leaves it in a file that only its user can read
   (`admin/token_file.rs`; `microrti_admin_proto::token_file` says where, for the server and for
-  `microrti-cli`), written once the port is bound and before anything serves, removed at the stop. The
+  `microrti-cli`), written once the port is bound and before anything serves, removed at the stop. The four
+  files of the administration page (`ui/`, part of the binary, `admin/page.rs`) need no token and hold no data; the
+  page signs in with a ticket good once, for a minute, that `microrti-cli page` asks for and the page exchanges
+  for a token of its own (`admin/sign_in.rs`, which keeps the HMAC of both, in memory). A test holds the list
+  of the operations that the page calls against the table of operations. The
   requests refused are events, grouped by address and reason (`admin/refusals.rs`), with a bounded share of
   the ring of the event log. JSON
   responses are an envelope `{as_of, revision, data}`; `EngineService` counts the revision (every engine
@@ -494,7 +500,8 @@ listeners and serves on its own threads; `RunningServer` gives `local_addrs()`, 
     and the lock of its books, the inspection views of the engine (`microrti_engine::inspect`) and what
     the server books itself (creation of a federation execution, join time, Time Advance Grants counted,
     lost federates, the last 100 exceptions of a federate, the readings of FOM modules by URL in progress),
-    with the revision; the JSON is built after both locks are released, on a blocking thread. Sessions
+    with the revision; the JSON is built after both locks are released, on a blocking thread.
+    `GET /v1/overview` (`admin/overview.rs`) reads what the page shows first in one such copy. Sessions
     come from the statistics of the session layer (`ServerHandle::session_infos`); a sampler reads them
     once a second for the performance windows (1, 10 and 60 seconds); the events of the session layer
     (`subscribe_events`) are relayed to the event log. Actions (`admin/actions.rs`) run the
@@ -503,11 +510,16 @@ listeners and serves on its own threads; `RunningServer` gives `local_addrs()`, 
   - Traces, traffic and last values (`admin/taps.rs`): the service hands them what they need under the
     engine lock and no more, after a check of a few atomics when nobody wants anything: a copy of the
     protobuf messages of a traced federate into a bounded channel, a record into a broadcast that only
-    exists while a traffic stream reads, the octets of an update into a map bounded by `last_values`
-    (the entry updated longest ago goes first). Names and decoded values come later, from a digest of
-    the FDD of each federation execution (`admin/digest.rs`: names, time representation, `FomCodec`),
-    on the trace thread or in the streams. Trace files are only written under `trace_directory`, the
-    symbolic links of the path asked for resolved before anything is created.
+    exists while a traffic stream reads, the octets of an update into a map bounded by `last_values` (the
+    entry updated longest ago goes first). Names and decoded values come later, from a digest of the FDD
+    of each federation execution (`admin/digest.rs`: names, time representation, `FomCodec`), on the
+    trace thread or in the streams. The trace rules (`admin/trace_rules.rs`) are matched under the same
+    lock, when a Join Federation Execution succeeds; with no rule, that is one atomic read per call. What
+    a trace is configured with belongs to the membership it was set for, by the number of its join: the
+    trace thread closes the files of a membership that ended. Trace files are only written under
+    `trace_directory`, the symbolic links of the path asked for resolved before anything is created.
+  - Hints (`admin/hints.rs`): what to do about an exception, and the command of `microrti-cli` that helps,
+    by `ExceptionKind`.
   - Sessions are named by a public id everywhere (the log, the API, the event log and its files): the
     first 64 bits of the HMAC-SHA-256 of the session identifier of the protocol under a key drawn at
     start (`session_ids.rs`), handed to `microrti-fedpro` for its own log lines

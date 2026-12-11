@@ -55,6 +55,7 @@ More to try, each with `--help`:
 
 ```sh
 cargo run -p microrti-examples --bin restaurant -- demo         # self-checking run of the Restaurant sample FOM
+cargo run -p microrti-cli -- page                               # the administration page, in a browser
 cargo run -p microrti-cli -- federations list                   # federation executions of the RTI
 cargo run -p microrti-cli -- federates list Chat                # who is joined, since when, from where
 cargo run -p microrti-cli -- events --follow                    # the event log of the server, live
@@ -62,12 +63,15 @@ cargo run -p microrti-cli -- ping --fedpro tcp://127.0.0.1:15164 && echo the RTI
 cargo run -p microrti-cli -- describe                           # every command and the API, as JSON
 ```
 
-`microrti-cli` is a client of the administration API of the server ([`docs/ADMIN-API.md`](docs/ADMIN-API.md)):
-`--rti http://host:port` (default `http://127.0.0.1:15170`, or `MICRORTI_RTI`), `--token-file` for the
-token of the server, `--json` for scripts and agents. The server of the quick start generates its token
-and leaves it in a file that only you can read, where `microrti-cli` finds it: there is nothing to give. It
-never joins a federation execution, so it cannot disturb one. `ping --fedpro` checks a Federate Protocol listener instead: `tcp://host[:port]`,
-`tls://`, `ws://host[:port][/path]` or `wss://`, with `--tls-trust-anchors FILE` and `--password`.
+`microrti-cli` is a client of the administration API of the server
+([`docs/ADMIN-API.md`](docs/ADMIN-API.md)): `--rti http://host:port` (default `http://127.0.0.1:15170`,
+or `MICRORTI_RTI`), `--token-file` for the token of the server, `--json` for scripts and agents. The
+server of the quick start generates its token and leaves it in a file that only you can read, where
+`microrti-cli` finds it: there is nothing to give. `microrti-cli page` opens the administration page of
+the server, at the root of the same listener, signed in with a ticket that is good once. The tool never
+joins a federation execution, so it cannot disturb one. `ping --fedpro` checks a Federate Protocol
+listener instead: `tcp://host[:port]`, `tls://`, `ws://host[:port][/path]` or `wss://`, with
+`--tls-trust-anchors FILE` and `--password`.
 
 ## Configuring the RTI
 

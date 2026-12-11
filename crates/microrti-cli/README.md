@@ -31,6 +31,8 @@ on Windows.
 | `federates list F` | the joined federates |
 | `federate show`, `declarations`, `ddm`, `objects`, `perf`, `exceptions`, `trace` | one federate |
 | `federate resign F H --resign-action A --yes` | Resign Federation Execution on behalf of a federate |
+| `trace-rules list`, `add`, `remove RULE` | the federates to trace from the moment they join |
+| `page [--print]` | open the administration page of the server in a browser, signed in; `--print` writes its address |
 | `ping [--fedpro ADDRESS]` | how fast the API answers; with `--fedpro`, one Federate Protocol session without joining |
 | `api METHOD PATH [--data JSON]` | any operation of the API |
 | `describe` | every command and option, and the OpenAPI document of the server, as JSON |
@@ -43,7 +45,8 @@ command line, 3 not found, 4 refused, 5 server unreachable, 6 conflict. Actions 
 The server wants a token. On its own host, the user who runs it has nothing to do: a server whose settings
 give no token generates one and leaves it in a file that only its user reads, where the tool finds it when
 `--rti` is a loopback address or `localhost`. That token is sent to the address of that server and nowhere
-else. For any other server, the token comes from `--token-file FILE` or from the environment variable
+else. `page` signs the browser in with a ticket, good once and for a minute, never with the token. For any
+other server, the token comes from `--token-file FILE` or from the environment variable
 `MICRORTI_TOKEN`, which come first when they are given. A loopback address is never reached through a proxy;
 another host is, when the environment names one (`ALL_PROXY`, `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`), so use
 `https://` there.

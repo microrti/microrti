@@ -220,8 +220,9 @@ enabled = false
 # Tokens. A request carries "Authorization: Bearer <token>". The reader token allows every GET and every
 # stream; the admin token allows everything, actions included (shutdown, log level...). Each comes from
 # a file (the white space around it is not part of it) or from an environment variable of the RTI
-# process; only visible ASCII characters. Every request needs one, except GET /healthz. Tokens are never
-# logged nor shown; over plain http they travel in clear, so use https:// beyond this host.
+# process; only visible ASCII characters. Every request needs one, except GET /healthz and those of the
+# files of the administration page. Tokens are never logged nor shown; over plain http they travel in
+# clear, so use https:// beyond this host.
 #
 # Without any token here the listener must be on a loopback address, and the RTI generates an admin token
 # at each start. It leaves it in a file that only its user can read, whose path is in the log, and removes
