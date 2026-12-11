@@ -125,9 +125,7 @@ impl Token {
     }
 }
 
-/// The loopback addresses that `url` names, the preferred one first; none when it names anything else. The
-/// URL is read by the parser of the HTTP client, so that both see the same host, and only whole IP
-/// addresses and the name `localhost` count: a host that looks like one of them is another host.
+/// The loopback addresses that `url` names, the preferred one first; none when it names anything else.
 fn loopback_addresses(url: &str) -> Vec<SocketAddr> {
     let Ok(uri) = url.parse::<Uri>() else { return Vec::new() };
     let Some(authority) = uri.authority() else { return Vec::new() };
@@ -141,14 +139,24 @@ fn loopback_addresses(url: &str) -> Vec<SocketAddr> {
         _ => return Vec::new(),
     };
     let port = authority.port_u16().unwrap_or(default_port);
-    let host = authority.host();
-    let ips: Vec<IpAddr> = if host.eq_ignore_ascii_case("localhost") {
-        vec![Ipv4Addr::LOCALHOST.into(), Ipv6Addr::LOCALHOST.into()]
-    } else {
-        let bare = host.strip_prefix('[').and_then(|host| host.strip_suffix(']')).unwrap_or(host);
-        bare.parse().ok().filter(IpAddr::is_loopback).into_iter().collect()
-    };
-    ips.into_iter().map(|ip| SocketAddr::new(ip, port)).collect()
+    loopback_ips(&uri).into_iter().map(|ip| SocketAddr::new(ip, port)).collect()
+}
+
+/// Whether the host of `url` is this one: a loopback address or `localhost`.
+pub(super) fn is_loopback(url: &str) -> bool {
+    url.parse().is_ok_and(|uri| !loopback_ips(&uri).is_empty())
+}
+
+/// The loopback addresses that the host of `uri` stands for. The URL was read by the parser of the HTTP
+/// client, so that both see the same host, and only whole IP addresses and the name `localhost` count: a
+/// host that looks like one of them is another host.
+fn loopback_ips(uri: &Uri) -> Vec<IpAddr> {
+    let host = uri.host().unwrap_or_default();
+    if host.eq_ignore_ascii_case("localhost") {
+        return vec![Ipv4Addr::LOCALHOST.into(), Ipv6Addr::LOCALHOST.into()];
+    }
+    let bare = host.strip_prefix('[').and_then(|host| host.strip_suffix(']')).unwrap_or(host);
+    bare.parse().ok().filter(IpAddr::is_loopback).into_iter().collect()
 }
 
 /// The token in `file`: visible ASCII characters, which an HTTP header can carry.

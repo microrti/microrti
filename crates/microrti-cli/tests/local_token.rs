@@ -278,15 +278,43 @@ fn it_is_not_sent_to_a_host_that_is_not_the_loopback_interface() {
 }
 
 #[test]
-fn it_does_not_go_through_a_proxy() {
+fn nothing_for_this_host_goes_through_a_proxy() {
     let (server, tokens) = server();
+    let no_tokens = TokenDirectory::new();
+    let port = server.address().port();
     let proxy = Proxy::start();
-    for url in [server.url(), format!("http://localhost:{}", server.address().port())] {
-        let (run, sent) = proxy.run(&url, &tokens, None);
-        run.success();
-        assert_eq!(sent, "", "{url}");
-        assert_eq!(authorization(&server), bearer(LOCAL), "{url}");
+    for url in [
+        server.url(),
+        format!("http://localhost:{port}"),
+        format!("HTTP://LocalHost:{port}/"),
+        format!("http://user@127.0.0.1:{port}"),
+    ] {
+        // Whatever the token comes from, and without one.
+        for (tokens, given, sent) in [
+            (&tokens, None, bearer(LOCAL)),
+            (&tokens, Some("given"), bearer("given")),
+            (&no_tokens, Some("given"), bearer("given")),
+            (&no_tokens, None, None),
+        ] {
+            if url.contains('@') && given.is_none() {
+                continue; // no token of its own is looked for there
+            }
+            let (run, seen) = proxy.run(&url, tokens, given);
+            run.success();
+            assert_eq!(seen, "", "{url}");
+            assert_eq!(authorization(&server), sent, "{url}");
+        }
     }
+    // The other loopback address.
+    if let Ok(v6) = ApiServer::start_at("[::1]:0").map(answering) {
+        let (run, seen) = proxy.run(&v6.url(), &no_tokens, Some("given"));
+        run.success();
+        assert_eq!((seen.as_str(), authorization(&v6)), ("", bearer("given")));
+    }
+    // The witness: another host is reached through the proxy.
+    let (run, seen) = proxy.run(&format!("http://rti.example:{port}"), &no_tokens, Some("given"));
+    run.success();
+    assert!(seen.starts_with(&format!("CONNECT rti.example:{port} ")), "{seen}");
 }
 
 #[test]

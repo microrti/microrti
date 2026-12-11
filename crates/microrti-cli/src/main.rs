@@ -86,9 +86,14 @@ MICRORTI_TOKEN_DIRECTORY names.
 
 A token is never put on the command line, never printed, and sent only to --rti (the client follows
 no redirection); the one a server on this host generated goes to the address of that server and
-nowhere else. Use https:// for a server that is not on this host. Actions refuse to run without --yes:
-`server shutdown`, `sessions close`, `federation destroy`, `federate resign`; the tool never prompts.
-A destroyed federation, a resigned federate or a closed session cannot be brought back.
+nowhere else. Another host is reached through the proxy of the environment (ALL_PROXY, HTTPS_PROXY,
+HTTP_PROXY, except for the hosts of NO_PROXY) when there is one; a loopback address never is. So
+use https:// for a server that is not on this host: over http://, the network and the proxy read
+the token.
+
+Actions refuse to run without --yes: `server shutdown`, `sessions close`, `federation destroy`,
+`federate resign`; the tool never prompts. A destroyed federation, a resigned federate or a closed
+session cannot be brought back.
 
 UPDATES. At a terminal, at most once a day, the tool asks GitHub for the latest release of MicroRTI
 and says on the standard error when a newer one exists, with the command that updates it. It never
