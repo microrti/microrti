@@ -1,6 +1,7 @@
 //! End-to-end: who may call the administration API: tokens and roles (401, 403), the token generated when
 //! the settings give none, the hosts a request may ask for, browser origins and their CORS preflight, the
-//! requests refused in the event log, the rate limit of 50 requests per second per address (429).
+//! requests refused in the event log, the rate limit of 50 requests per second per address (429), which
+//! requests without a token do not use up for those with one.
 
 mod common;
 
@@ -297,6 +298,38 @@ fn browser_origins_must_be_allowed() {
     assert!(preflight.header("access-control-allow-headers").unwrap().contains("authorization"));
     // Without Origin (curl, microrti-cli), nothing is checked.
     assert_eq!(api.get("/v1/server").status, 200);
+    rti.shutdown();
+}
+
+/// What any web page open in a browser of this host can do: requests as fast as it likes, which the API
+/// refuses, from the address of the operator.
+#[test]
+fn requests_without_a_token_do_not_take_the_api_away_from_the_operator() {
+    let (rti, api) = admin::start(|_| {});
+    let page = api.without_token();
+    let stop = Arc::new(AtomicUsize::new(0));
+    let limited = Arc::new(AtomicUsize::new(0));
+    let threads: Vec<_> = (0..4)
+        .map(|_| {
+            let (page, stop, limited) = (page.clone(), Arc::clone(&stop), Arc::clone(&limited));
+            std::thread::spawn(move || {
+                let deadline = Instant::now() + WAIT;
+                while stop.load(Ordering::Relaxed) == 0 && Instant::now() < deadline {
+                    if page.get("/v1/server").status == 429 {
+                        limited.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            })
+        })
+        .collect();
+    common::wait_until("the page is limited", || limited.load(Ordering::Relaxed) >= 20);
+    // At most half of what one address may ask for in a second.
+    let statuses: Vec<u16> = (0..25).map(|_| api.get("/v1/server").status).collect();
+    stop.store(1, Ordering::Relaxed);
+    for thread in threads {
+        thread.join().unwrap();
+    }
+    assert!(statuses.iter().all(|status| *status == 200), "{statuses:?}");
     rti.shutdown();
 }
 

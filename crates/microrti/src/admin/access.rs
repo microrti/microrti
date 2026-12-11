@@ -17,11 +17,12 @@ use ring::rand::SystemRandom;
 use super::api::ApiError;
 use crate::settings::AdminSettings;
 
-/// Requests per second accepted from one client address; the bucket holds as many.
+/// Requests per second accepted from one client address, of each kind ([`RateLimiter`]); the bucket holds
+/// as many.
 pub(crate) const RATE_LIMIT: u32 = 50;
 
-/// Above this many addresses, the buckets that are full again are forgotten.
-const TRACKED_ADDRESSES: usize = 4096;
+/// Above this many buckets, those that are full again are forgotten.
+const TRACKED_BUCKETS: usize = 4096;
 
 /// What a caller may do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -99,9 +100,10 @@ impl Access {
     }
 
     /// Counts a request of `address` against the rate limit.
-    pub(crate) fn admit(&self, address: IpAddr, now: Instant) -> Result<(), ApiError> {
+    pub(crate) fn admit(&self, address: IpAddr, headers: &HeaderMap, now: Instant) -> Result<(), ApiError> {
+        let source = (address, headers.contains_key(header::AUTHORIZATION));
         let mut limiter = self.limiter.lock().unwrap_or_else(PoisonError::into_inner);
-        if limiter.take(address, now) { Ok(()) } else { Err(ApiError::rate_limited(RATE_LIMIT)) }
+        if limiter.take(source, now) { Ok(()) } else { Err(ApiError::rate_limited(RATE_LIMIT)) }
     }
 
     /// Checks the host a request asks for ([`asked_host`]) on a listener that only this host reaches. A web
@@ -215,12 +217,18 @@ pub(crate) fn require(role: Role, needed: Role) -> Result<(), ApiError> {
     }
 }
 
-/// A token bucket per client address: [`RATE_LIMIT`] requests at once, refilled at [`RATE_LIMIT`] per
-/// second.
+/// Two token buckets per client address, of [`RATE_LIMIT`] requests at once, refilled at [`RATE_LIMIT`]
+/// per second: one for the requests that present a token, one for the others. Any web page open in a
+/// browser of this host can send requests of the second kind as fast as it likes, from the address of
+/// whoever runs `microrti-cli`, but none of the first: a browser asks the server before it sends an
+/// `Authorization` header to another origin. A token is guessed at no more than the limit either way.
 #[derive(Default)]
 struct RateLimiter {
-    buckets: BTreeMap<IpAddr, Bucket>,
+    buckets: BTreeMap<Source, Bucket>,
 }
+
+/// A client address, and whether its request presents a token.
+type Source = (IpAddr, bool);
 
 struct Bucket {
     tokens: f64,
@@ -228,19 +236,19 @@ struct Bucket {
 }
 
 impl RateLimiter {
-    fn take(&mut self, address: IpAddr, now: Instant) -> bool {
+    fn take(&mut self, source: Source, now: Instant) -> bool {
         let capacity = f64::from(RATE_LIMIT);
-        if self.buckets.len() >= TRACKED_ADDRESSES && !self.buckets.contains_key(&address) {
+        if self.buckets.len() >= TRACKED_BUCKETS && !self.buckets.contains_key(&source) {
             self.buckets.retain(|_, bucket| refill(bucket, now, capacity) < capacity);
-            // Still full (many addresses at once): the address heard from longest ago goes.
-            if self.buckets.len() >= TRACKED_ADDRESSES
+            // Still full (many addresses at once): the one heard from longest ago goes.
+            if self.buckets.len() >= TRACKED_BUCKETS
                 && let Some(oldest) =
-                    self.buckets.iter().min_by_key(|(_, bucket)| bucket.updated).map(|(address, _)| *address)
+                    self.buckets.iter().min_by_key(|(_, bucket)| bucket.updated).map(|(source, _)| *source)
             {
                 self.buckets.remove(&oldest);
             }
         }
-        let bucket = self.buckets.entry(address).or_insert(Bucket { tokens: capacity, updated: now });
+        let bucket = self.buckets.entry(source).or_insert(Bucket { tokens: capacity, updated: now });
         refill(bucket, now, capacity);
         if bucket.tokens >= 1.0 {
             bucket.tokens -= 1.0;
@@ -423,18 +431,26 @@ mod tests {
         let start = Instant::now();
         let one: IpAddr = [192, 0, 2, 1].into();
         let other: IpAddr = [192, 0, 2, 2].into();
-        for _ in 0..RATE_LIMIT {
-            assert!(access.admit(one, start).is_ok());
+        // With a token and without: a bucket each.
+        let (with, without) = (headers(&[(header::AUTHORIZATION, "Bearer some-token")]), headers(&[]));
+        for (spent, full) in [(&without, &with), (&with, &without)] {
+            let one: IpAddr = if spent.is_empty() { one } else { [192, 0, 2, 3].into() };
+            for _ in 0..RATE_LIMIT {
+                assert!(access.admit(one, spent, start).is_ok());
+            }
+            let limited = access.admit(one, spent, start).unwrap_err();
+            assert_eq!((limited.status.as_u16(), limited.code), (429, "rate_limited"));
+            assert!(access.admit(one, full, start).is_ok(), "the other kind has its own bucket");
+            assert!(access.admit(other, spent, start).is_ok(), "another address has its own bucket");
+            let later = start + Duration::from_millis(100);
+            assert!(access.admit(one, spent, later).is_ok(), "refilled at 50 per second");
         }
-        let limited = access.admit(one, start).unwrap_err();
-        assert_eq!((limited.status.as_u16(), limited.code), (429, "rate_limited"));
-        assert!(access.admit(other, start).is_ok(), "another address has its own bucket");
-        assert!(access.admit(one, start + Duration::from_millis(100)).is_ok(), "refilled at 50 per second");
         // Many addresses: the full buckets are forgotten, the others kept.
         let mut limiter = RateLimiter::default();
-        for index in 0..TRACKED_ADDRESSES as u32 + 1 {
-            assert!(limiter.take(IpAddr::from(index.to_be_bytes()), start + Duration::from_secs(1)));
+        for index in 0..TRACKED_BUCKETS as u32 + 1 {
+            let source = (IpAddr::from(index.to_be_bytes()), true);
+            assert!(limiter.take(source, start + Duration::from_secs(1)));
         }
-        assert_eq!(limiter.buckets.len(), TRACKED_ADDRESSES, "bounded");
+        assert_eq!(limiter.buckets.len(), TRACKED_BUCKETS, "bounded");
     }
 }

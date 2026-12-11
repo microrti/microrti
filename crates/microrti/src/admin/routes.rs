@@ -351,7 +351,7 @@ async fn guard(
     mut request: Request,
     next: Next,
 ) -> Response {
-    if let Err(error) = state.access.admit(peer.ip(), Instant::now()) {
+    if let Err(error) = state.access.admit(peer.ip(), request.headers(), Instant::now()) {
         return error.into_response();
     }
     let asked = asked_host(request.uri(), request.headers());

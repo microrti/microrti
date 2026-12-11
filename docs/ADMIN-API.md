@@ -177,7 +177,9 @@ Command-line overrides: `--admin-listen`, `--admin-token-file`, `--admin-reader-
     The number of an enumerator follows the representation of its data type the same way:
     `{"enumerator": {"name": "Cola", "int32": 101}}`;
   - `error`: why it is not decoded; absent when it is.
-- **Rate limit.** At most 50 requests per second per client address; above that, `429 rate_limited`.
+- **Rate limit.** At most 50 requests per second per client address; above that, `429 rate_limited`. The
+  requests with an `Authorization` header and those without are counted apart: a web page, which cannot send
+  that header, does not use up what the operator of the same host may ask for.
 - **Streams.**
   - Server-Sent Events by default: `id: <seq>`, `event: <kind>`, `data: <json>`.
   - With `Accept: application/x-ndjson`: one JSON object per line, each with `seq` and `kind`.
