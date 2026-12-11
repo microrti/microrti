@@ -510,6 +510,15 @@ fn a_federate_is_found_by_name_with_by_name() {
     );
     assert_eq!(output.json(), json!({"handle": 2, "name": "Waiter"}));
 
+    // An action says which federate it is for.
+    server.on("POST", "/v1/federations/Restaurant/federates/2/resign", ok(r#"{"resigned":true}"#));
+    server.clear();
+    let resign =
+        ["federate", "resign", "Restaurant", "Waiter", "--by-name", "--resign-action", "no_action", "--yes"];
+    run(&options.args(&resign)).success();
+    let requests = server.requests();
+    assert_eq!(requests[1].json(), json!({"resign_action": "no_action", "federate_name": "Waiter"}));
+
     // In events and objects too.
     server.on("GET", "/v1/events", ok(r#"{"items":[],"total":0}"#));
     server.on("GET", "/v1/federations/Restaurant/objects", ok(r#"{"items":[],"total":0}"#));

@@ -453,6 +453,12 @@ fn federate_handle(
     }
 }
 
+/// The federate an action is for, by its name when it was given by name: should another one have its handle
+/// by the time the action is done, the server does nothing.
+fn meant(at: &FederateRef) -> Option<(String, Node)> {
+    at.by_name.then(|| ("federate_name".to_owned(), Node::from(at.federate.as_str())))
+}
+
 /// The path of a federate.
 fn federate_path(client: &AdminClient, at: &FederateRef) -> Result<String, Failure> {
     let handle = federate_handle(client, &at.federation, &at.federate, at.by_name)?;
@@ -1014,7 +1020,10 @@ fn federate(client: &AdminClient, out: Output, command: &FederateCommand) -> Res
             }
             let bounds = bounds(*seconds, *count)?;
             let previous = client.get(&path, &Query::new())?.data;
-            let configuration = trace_configuration(true, services, !no_callbacks, *to);
+            let mut configuration = trace_configuration(true, services, !no_callbacks, *to);
+            if let Node::Object(fields) = &mut configuration {
+                fields.extend(meant(at));
+            }
             let applied = client.json("PUT", &path, &Query::new(), Some(&configuration))?;
             if *to == Destination::File {
                 return out.record(&applied);
@@ -1050,8 +1059,9 @@ fn federate(client: &AdminClient, out: Output, command: &FederateCommand) -> Res
         FederateCommand::Resign { at, resign_action, yes } => {
             confirm(*yes, &format!("resign federate {} of {}", at.federate, at.federation))?;
             let path = format!("{}/resign", federate_path(client, at)?);
-            let body =
-                Node::Object(vec![("resign_action".into(), Node::from(name_of(*resign_action).as_str()))]);
+            let mut body = vec![("resign_action".into(), Node::from(name_of(*resign_action).as_str()))];
+            body.extend(meant(at));
+            let body = Node::Object(body);
             let resigned = client.json("POST", &path, &Query::new(), Some(&body))?;
             out.data(&resigned.data, |_| {
                 vec![format!("federate {} resigned from {}", at.federate, at.federation)]
