@@ -2,18 +2,23 @@
 //! envelope, of lists and of errors.
 
 use std::io::{BufRead, BufReader};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc;
 use std::time::Duration;
 
+use ureq::config::Config;
 use ureq::http;
 use ureq::tls::{Certificate, RootCerts, TlsConfig, TlsProvider};
+use ureq::unversioned::resolver::{ResolvedSocketAddrs, Resolver};
+use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
 use ureq::{Agent, Body};
 
 use super::failure::{Exit, Failure};
 use super::json::Node;
 use super::stream::{Record, Stream, StreamFormat, StreamParser};
+use super::token::Token;
 
 /// The address of the administration API when neither `--rti` nor `MICRORTI_RTI` gives one: the
 /// default `[admin] listen` of the server.
@@ -40,8 +45,9 @@ pub mod accept {
 pub struct ClientOptions {
     /// The base URL: `http://HOST:PORT` or `https://HOST:PORT`, maybe with a path prefix.
     pub url: String,
-    /// The bearer token, reader or admin.
-    pub token: Option<String>,
+    /// The bearer token, reader or admin. With the one of a server on this host ([`Token::Local`]), the
+    /// client connects to the address of that server only, whatever the URL.
+    pub token: Token,
     /// How long a request may take, answer included (streams: until the answer starts).
     pub timeout: Duration,
     /// PEM file with the certificates the certificate of an `https` server must chain to.
@@ -148,7 +154,7 @@ impl Envelope {
 /// A client of the administration API.
 pub struct AdminClient {
     base: String,
-    token: Option<String>,
+    token: Token,
     timeout: Duration,
     agent: Agent,
     stream_agent: Agent,
@@ -178,18 +184,22 @@ impl AdminClient {
             return Err(Failure::usage("--tls-trust-anchors needs an https:// URL in --rti"));
         }
         let tls = tls_config(options)?;
+        let address = options.token.address();
         let common = || {
-            Agent::config_builder()
+            let builder = Agent::config_builder()
                 .tls_config(tls.clone())
                 .http_status_as_error(false)
                 // The API never redirects; a redirect would carry the token elsewhere.
                 .max_redirects(0)
                 .max_redirects_will_error(false)
-                .user_agent(concat!("microrti-cli/", env!("CARGO_PKG_VERSION")))
+                .user_agent(concat!("microrti-cli/", env!("CARGO_PKG_VERSION")));
+            // A proxy of the environment would be another host.
+            if address.is_some() { builder.proxy(None) } else { builder }
         };
-        let agent = Agent::new_with_config(common().timeout_global(Some(options.timeout)).build());
+        let agent = connecting_to(address, common().timeout_global(Some(options.timeout)).build());
         // A stream lasts as long as it is read: only the wait for its start is bounded.
-        let stream_agent = Agent::new_with_config(
+        let stream_agent = connecting_to(
+            address,
             common()
                 .timeout_connect(Some(options.timeout))
                 .timeout_send_request(Some(options.timeout))
@@ -355,11 +365,12 @@ impl AdminClient {
                 );
             }
         }
+        if failure.code == "unauthenticated" {
+            // The hint of the API is about the HTTP header, which is the business of this client.
+            failure.hint = Some(self.token.hint());
+        }
         if failure.hint.is_none() {
             failure.hint = match failure.exit {
-                Exit::Refused if failure.code == "unauthenticated" => Some(
-                    "give a token with --token-file FILE or the environment variable MICRORTI_TOKEN".into(),
-                ),
                 Exit::Refused if failure.code == "forbidden" => {
                     Some("this needs the admin token; the reader token only reads".into())
                 }
@@ -405,7 +416,7 @@ impl AdminClient {
         body: Option<&[u8]>,
     ) -> Result<http::Response<Body>, Failure> {
         let mut builder = http::Request::builder().method(method).uri(url).header("Accept", accept);
-        if let Some(token) = &self.token {
+        if let Some(token) = self.token.secret() {
             builder = builder.header("Authorization", format!("Bearer {token}"));
         }
         let invalid =
@@ -468,6 +479,33 @@ impl AdminClient {
             }
             other => Failure::unreachable(format!("{method} {url}: {other}")),
         }
+    }
+}
+
+/// An HTTP client that connects to `address` only, or, without one, wherever its requests go.
+fn connecting_to(address: Option<SocketAddr>, config: Config) -> Agent {
+    match address {
+        Some(address) => Agent::with_parts(config, DefaultConnector::default(), Only(address)),
+        None => Agent::new_with_config(config),
+    }
+}
+
+/// The resolver of a client that holds the token of a server on this host: every URL leads to that
+/// server. `localhost`, above all, is what the system makes of it: an address the token is not for, or
+/// even one that is not of this host.
+#[derive(Debug)]
+struct Only(SocketAddr);
+
+impl Resolver for Only {
+    fn resolve(
+        &self,
+        _uri: &http::Uri,
+        _config: &Config,
+        _timeout: NextTimeout,
+    ) -> Result<ResolvedSocketAddrs, ureq::Error> {
+        let mut addresses = self.empty();
+        addresses.push(self.0);
+        Ok(addresses)
     }
 }
 
@@ -565,7 +603,7 @@ mod tests {
     fn only_http_and_https_urls_are_taken() {
         let options = |url: &str| ClientOptions {
             url: url.into(),
-            token: None,
+            token: Token::None(String::new()),
             timeout: Duration::from_secs(1),
             trust_anchors: None,
             insecure: false,

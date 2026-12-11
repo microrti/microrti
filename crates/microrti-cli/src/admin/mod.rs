@@ -9,14 +9,17 @@
 //! * [`failure`]: the exit statuses of `microrti-cli` and the errors in the shape of the API;
 //! * [`json`]: JSON that keeps the order of keys;
 //! * [`stream`]: streams and polled resources, bounded by time, count or signal;
-//! * [`text`]: tables, `key: value` blocks and decoded values.
+//! * [`text`]: tables, `key: value` blocks and decoded values;
+//! * [`token`]: the bearer token, and the one a server on this host left for its user.
 
 pub mod client;
 pub mod failure;
 pub mod json;
 pub mod stream;
 pub mod text;
+pub mod token;
 
 pub use client::{AdminClient, ClientOptions, Envelope, Query, Reply};
 pub use failure::{Exit, Failure};
 pub use json::Node;
+pub use token::Token;

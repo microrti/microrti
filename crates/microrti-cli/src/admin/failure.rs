@@ -23,7 +23,8 @@ pub enum Exit {
     Usage,
     /// 3: what the command names does not exist (`not_found`, `*_not_found`).
     NotFound,
-    /// 4: the API refused the caller (`unauthenticated`, `forbidden`, `origin_not_allowed`).
+    /// 4: the API refused the caller (`unauthenticated`, `forbidden`, `origin_not_allowed`,
+    /// `host_not_allowed`).
     Refused,
     /// 5: the server cannot be reached, or the connection broke.
     Unreachable,
@@ -63,7 +64,7 @@ impl Exit {
             Exit::Failure => "failure (server error, unreadable answer, output not written)",
             Exit::Usage => "bad command line, or a value the API refused (bad_request, invalid_parameter)",
             Exit::NotFound => "not found (not_found, federation_not_found, federate_not_found, ...)",
-            Exit::Refused => "refused (unauthenticated, forbidden, origin_not_allowed)",
+            Exit::Refused => "refused (unauthenticated, forbidden, origin_not_allowed, host_not_allowed)",
             Exit::Unreachable => "the server cannot be reached, or the connection broke",
             Exit::Conflict => "conflict (federates_currently_joined, conflict)",
         }
@@ -73,7 +74,7 @@ impl Exit {
     pub fn for_api_error(code: &str, status: u16) -> Exit {
         match code {
             "bad_request" | "invalid_parameter" => Exit::Usage,
-            "unauthenticated" | "forbidden" | "origin_not_allowed" => Exit::Refused,
+            "unauthenticated" | "forbidden" | "origin_not_allowed" | "host_not_allowed" => Exit::Refused,
             "not_found" => Exit::NotFound,
             code if code.ends_with("_not_found") => Exit::NotFound,
             "federates_currently_joined" | "conflict" => Exit::Conflict,
@@ -220,6 +221,7 @@ mod tests {
             ("unauthenticated", 4),
             ("forbidden", 4),
             ("origin_not_allowed", 4),
+            ("host_not_allowed", 4),
             ("not_found", 3),
             ("federation_not_found", 3),
             ("federate_not_found", 3),

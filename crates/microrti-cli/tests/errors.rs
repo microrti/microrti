@@ -18,6 +18,7 @@ fn api_errors_choose_the_exit_status_and_are_printed_with_their_hint() {
         (401, "unauthenticated", 4),
         (403, "forbidden", 4),
         (403, "origin_not_allowed", 4),
+        (403, "host_not_allowed", 4),
         (404, "federation_not_found", 3),
         (404, "not_found", 3),
         (409, "federates_currently_joined", 6),
@@ -28,7 +29,17 @@ fn api_errors_choose_the_exit_status_and_are_printed_with_their_hint() {
         server.on("GET", "/v1/federations/Restaurant", error(status, code, "it went wrong", Some("do this")));
         let output = run(&options.args(&["federation", "show", "Restaurant"])).exit(exit);
         assert_eq!(output.stdout, "", "{code}");
-        assert_eq!(output.stderr, "microrti-cli: it went wrong\nhint: do this\n", "{code}");
+        // The hint of the API; the one of a 401 is about an HTTP header, and the tool says where its token
+        // comes from instead.
+        let hint = match code {
+            "unauthenticated" => format!(
+                "give a token with --token-file FILE or the environment variable MICRORTI_TOKEN: the server \
+                 does not accept the one that comes from --token-file {}",
+                options.token.text()
+            ),
+            _ => "do this".to_owned(),
+        };
+        assert_eq!(output.stderr, format!("microrti-cli: it went wrong\nhint: {hint}\n"), "{code}");
         // With --json, the error object of the API, unchanged, on the standard error.
         let output = run(&options.args(&["--json", "federation", "show", "Restaurant"])).exit(exit);
         assert_eq!(output.stdout, "", "{code}");
