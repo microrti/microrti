@@ -1,5 +1,6 @@
 //! The `microrti` binary: an HLA 4 RTI behind Federate Protocol listeners.
 
+use std::fmt;
 use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -16,6 +17,9 @@ use tracing::{debug, info, trace, warn};
 use tracing_appender::non_blocking::{ErrorCounter, NonBlockingBuilder, WorkerGuard};
 use tracing_log::{AsLog, LogTracer};
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::field::RecordFields;
+use tracing_subscriber::fmt::FormatFields;
+use tracing_subscriber::fmt::format::{DefaultFields, Writer};
 
 const ABOUT: &str = "MicroRTI: an HLA 4 Run-Time Infrastructure (IEEE Std 1516.1-2025)";
 
@@ -329,6 +333,7 @@ impl Log {
         let builder = tracing_subscriber::fmt()
             .with_writer(writer)
             .with_ansi(std::io::stderr().is_terminal())
+            .fmt_fields(PrintableFields(DefaultFields::new()))
             .with_env_filter(filter)
             .with_filter_reloading();
         let handle = builder.reload_handle();
@@ -359,6 +364,31 @@ impl Log {
             // on the standard output.
             std::mem::forget(self.writer);
         }
+    }
+}
+
+/// The message and the fields of an event, on one line of printable text. Federates choose much of what is
+/// in the log (their names, those of the federation executions, what they put in a request): a character
+/// that commands a terminal, or that ends the line and starts one that the RTI did not write, is shown as
+/// its escape sequence (`\u{1b}`, `\n`). `tracing-subscriber` does it for the escape character of a message,
+/// not for a field shown with `Display`, nor for the line ends.
+struct PrintableFields(DefaultFields);
+
+impl<'writer> FormatFields<'writer> for PrintableFields {
+    fn format_fields<R: RecordFields>(&self, mut writer: Writer<'writer>, fields: R) -> fmt::Result {
+        let mut text = String::new();
+        self.0.format_fields(Writer::new(&mut text), fields)?;
+        for character in text.chars() {
+            // The last two: separators that end a line, characters that change the direction of the text.
+            if character.is_control()
+                || matches!(character, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            {
+                write!(writer, "{}", character.escape_default())?;
+            } else {
+                writer.write_char(character)?;
+            }
+        }
+        Ok(())
     }
 }
 

@@ -724,6 +724,41 @@ mod child_process {
         reader.join().expect("log reader")
     }
 
+    /// What federates name is in the log, but it commands neither the terminal that shows the log (an
+    /// escape sequence, 8-bit ones included) nor its reader (a line end, then a line of its own; text
+    /// that is shown from right to left).
+    #[test]
+    fn the_log_shows_the_control_characters_of_federates_without_obeying_them() {
+        let (child, address) = start(&["--log-level", "debug"]);
+        let hostile = |name: &str| {
+            format!(
+                "{name}\u{1b}]0;owned\u{7}\u{1b}[2J\u{9b}31m\r\nFORGED  INFO {name}\t\u{202e}\u{2028}\u{8}"
+            )
+        };
+        let (federation, federate) = (hostile("Lunch"), hostile("Waiter"));
+        let waiter = Federate::connect(&address);
+        let fom =
+            FomModule::file(concat!(env!("CARGO_MANIFEST_DIR"), "/../../fom/RestaurantFOMmodule-2025.xml"));
+        waiter.rti.create_federation_execution(&federation, &fom).unwrap();
+        waiter.rti.join_federation_execution_with_name(&federate, &hostile("Type"), &federation).unwrap();
+        // A call that fails, whose exception quotes the name, and a FOM module that is not a path.
+        assert!(waiter.rti.create_federation_execution(&federation, &fom).is_err());
+        let url = format!("file:///{}", hostile("module"));
+        assert!(waiter.rti.create_federation_execution(&hostile("Dinner"), &FomModule::url(&url)).is_err());
+        waiter.rti.resign_federation_execution(ResignAction::NoAction).unwrap();
+        waiter.rti.destroy_federation_execution(&federation).unwrap();
+        waiter.disconnect();
+        let log = stop_and_read_log(child);
+        for name in ["Lunch", "Waiter", "Type"] {
+            assert!(log.contains(name), "{name} is missing in:\n{log}");
+        }
+        for line in log.split('\n') {
+            let control = line.chars().find(|c| c.is_control() || matches!(c, '\u{202e}' | '\u{2028}'));
+            assert_eq!(control, None, "{line:?}");
+            assert!(!line.starts_with("FORGED"), "{line:?}");
+        }
+    }
+
     #[test]
     fn a_standard_error_stream_nobody_reads_does_not_stop_the_rti() {
         // One debug line per refused call: far more than a pipe holds (64 KiB on Linux and macOS) plus
