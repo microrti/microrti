@@ -328,13 +328,19 @@ Kinds, with the fields of their details:
 | `federate_lost` | warn | `{cause}` |
 | `fom_url_read` | info | `{urls}` |
 | `fom_url_failed` | warn | `{url, urls, error}` |
-| `save_requested`, `save_completed`, `save_failed`, `restore_requested`, `restore_completed`, `restore_failed` | info, or warn for the failures | `{label, reason}` |
+| `save_requested`, `save_completed`, `save_failed`, `restore_requested`, `restore_completed`, `restore_failed` | info, or warn for the failures | `{label, reason}`; see below |
 | `service_exception` | warn | `{service, exception, message, count}`, with `hint` when the server has one |
 | `diagnostic_report` | info | `{report}` (the report of `diagnose-join`) |
 | `log_filter_changed` | info | `{filter}` |
 | `admin_action` | info | `{action, target, role}` and, by action, `grace_seconds`, `enabled`, `resign_action`, `force`, `resigned`: every successful admin action; `host` is the address it comes from; `federation`, `federate` and `session` name what it acted on, absent for the server itself |
 | `access_refused` | warn | `{reason, method, path, count}`, with `origin` or `asked_host` when it is the cause: requests this API refused. `reason` is `unauthenticated`, `forbidden`, `origin_not_allowed` or `host_not_allowed` |
 
+- `save_requested` and `restore_requested` name the federate that asked; the events of the end, the
+  federation execution alone, once, when the RTI tells its federates (4.23, 4.32).
+  - `reason` is the reason the federates are told, in lower case (`federate_reported_failure_during_save`,
+    `save_aborted`), with what went wrong after `rti_unable_to_save:`; for a restore that is refused at
+    once (4.28), why.
+  - A save that another request or a restore replaces before any federate is instructed has no end.
 - `access_refused`: the first refusal is an event at once; then the refusals of the same address for the same
   reason are one event a minute at most.
   - `count` says how many requests it stands for; the rest describes the last of them. `path` is without the

@@ -292,6 +292,30 @@ enum Event {
         member: Membership,
         label: String,
     },
+    /// How a federation save or a federation restore ended, for the federation execution as a whole.
+    Ended {
+        federation: String,
+        operation: Operation,
+        label: String,
+        /// Why it failed; `None` when it succeeded.
+        failure: Option<String>,
+    },
+}
+
+/// What [`Event::Ended`] ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Operation {
+    Save,
+    Restore,
+}
+
+impl Operation {
+    const fn name(self) -> &'static str {
+        match self {
+            Operation::Save => "save",
+            Operation::Restore => "restore",
+        }
+    }
 }
 
 impl Event {
@@ -330,6 +354,12 @@ impl Event {
             }
             Event::RestoreFailed { member: Membership { federation, federate, .. }, label, reason } => {
                 warn!(%session, %federation, %federate, %label, %reason, "federation restore failed");
+            }
+            Event::Ended { federation, operation, label, failure: None } => {
+                info!(%federation, %label, "federation {} completed", operation.name());
+            }
+            Event::Ended { federation, operation, label, failure: Some(reason) } => {
+                warn!(%federation, %label, %reason, "federation {} failed", operation.name());
             }
             Event::SessionOpened { .. }
             | Event::SessionClosed { .. }
@@ -472,6 +502,24 @@ impl Event {
             )
             .detail("label", label.clone())
             .member(member),
+            Event::Ended { federation, operation, label, failure } => {
+                let (kind, outcome) = match (operation, failure) {
+                    (Operation::Save, None) => (EventKind::SaveCompleted, "completed".to_owned()),
+                    (Operation::Restore, None) => (EventKind::RestoreCompleted, "completed".to_owned()),
+                    (Operation::Save, Some(reason)) => (EventKind::SaveFailed, format!("failed: {reason}")),
+                    (Operation::Restore, Some(reason)) => {
+                        (EventKind::RestoreFailed, format!("failed: {reason}"))
+                    }
+                };
+                let name = operation.name();
+                let mut draft =
+                    EventDraft::new(kind, format!("federation {name} {label} of {federation} {outcome}"))
+                        .detail("label", label.clone())
+                        .detail("reason", failure.clone());
+                // It is about every federate of the federation execution, not about the first one told.
+                draft.federation = Some(federation.clone());
+                return Some(draft);
+            }
         };
         draft.session = Some(session.to_string());
         draft.host = origin.peer.map(|peer| peer.ip().to_string());
@@ -601,6 +649,23 @@ pub(crate) struct FederationBook {
     pub(crate) created_by: Option<(PublicSession, Option<IpAddr>)>,
     /// The federates lost, oldest first, at most [`LOST_FEDERATES`].
     pub(crate) lost: VecDeque<LostFederate>,
+    /// The label of the federation save under way, from its request to its end.
+    saving: Option<String>,
+    /// The label of the federation restore under way.
+    restoring: Option<String>,
+}
+
+impl FederationBook {
+    /// The end of a federation save or restore; `None` when none is under way. Every federate is told
+    /// (4.23, 4.32): the first one told ends it.
+    fn end(&mut self, federation: &str, operation: Operation, failure: Option<String>) -> Option<Event> {
+        let under_way = match operation {
+            Operation::Save => &mut self.saving,
+            Operation::Restore => &mut self.restoring,
+        };
+        let label = under_way.take()?;
+        Some(Event::Ended { federation: federation.to_owned(), operation, label, failure })
+    }
 }
 
 /// A federate lost (4.1.6), as the server saw it go.
@@ -746,8 +811,13 @@ impl Registry {
                     .sessions
                     .get(&session)
                     .map(|entry| (entry.public, origin.peer.map(|peer| peer.ip())));
-                let book =
-                    FederationBook { created_at: SystemTime::now(), created_by, lost: VecDeque::new() };
+                let book = FederationBook {
+                    created_at: SystemTime::now(),
+                    created_by,
+                    lost: VecDeque::new(),
+                    saving: None,
+                    restoring: None,
+                };
                 self.federation_books.insert(creation.federation.clone(), book);
                 note(Event::FederationCreated(creation));
             }
@@ -793,6 +863,9 @@ impl Registry {
                     }
                     Observed::Save(label) => {
                         if let Some(member) = entry.membership.clone() {
+                            if let Some(book) = self.federation_books.get_mut(&member.federation) {
+                                book.saving = Some(label.clone());
+                            }
                             note(Event::SaveRequested { member, label });
                         }
                     }
@@ -803,6 +876,11 @@ impl Registry {
                     }
                     Observed::Restore { label, error: None } => {
                         if let Some(member) = entry.membership.clone() {
+                            if let Some(book) = self.federation_books.get_mut(&member.federation) {
+                                // It takes the place of a save that no federate was instructed to yet.
+                                book.saving = None;
+                                book.restoring = Some(label.clone());
+                            }
                             note(Event::RestoreRequested { member, label });
                         }
                     }
@@ -870,9 +948,61 @@ impl Registry {
                         events.push((origin, Event::ConnectionLost));
                     }
                 }
-                _ => {}
+                other => {
+                    if let Some((operation, failure)) = other.as_ref().and_then(ending)
+                        && let Some(member) = &entry.membership
+                        && let Some(book) = self.federation_books.get_mut(&member.federation)
+                        && let Some(event) = book.end(&member.federation, operation, failure)
+                    {
+                        events.push((origin, event));
+                    }
+                }
             }
         }
+    }
+
+    /// After federates left: the saves and restores that ended with nobody left to be told, in the
+    /// federation executions of those federates.
+    fn note_abandoned(&mut self, rti: &Rti, events: &mut Noted) {
+        let left: Vec<(Origin, String)> = events
+            .iter()
+            .filter_map(|(origin, event)| match event {
+                Event::Resigned { member, .. } | Event::FederateLost { member, .. } => {
+                    Some((*origin, member.federation.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        for (origin, federation) in left {
+            let Some(book) = self.federation_books.get_mut(&federation) else { continue };
+            if book.saving.is_none() && book.restoring.is_none() {
+                continue;
+            }
+            let view = rti.inspect_federation(&federation);
+            let saving = view.as_ref().is_some_and(|view| view.save.in_progress.is_some());
+            let restoring = view.as_ref().is_some_and(|view| view.restore.in_progress.is_some());
+            for (operation, under_way) in [(Operation::Save, saving), (Operation::Restore, restoring)] {
+                let reason = || Some("the federates that took part are gone".to_owned());
+                if !under_way && let Some(event) = book.end(&federation, operation, reason()) {
+                    events.push((origin, event));
+                }
+            }
+        }
+    }
+}
+
+/// What a callback tells of the end of a federation save (4.23) or of a federation restore (4.32): which
+/// of them, and the reason of a failure.
+fn ending(callback: &Callback) -> Option<(Operation, Option<String>)> {
+    let reason = |name: &str| Some(name.to_ascii_lowercase());
+    match callback {
+        Callback::FederationSaved(_) => Some((Operation::Save, None)),
+        Callback::FederationNotSaved(told) => Some((Operation::Save, reason(told.reason().as_str_name()))),
+        Callback::FederationRestored(_) => Some((Operation::Restore, None)),
+        Callback::FederationNotRestored(told) => {
+            Some((Operation::Restore, reason(told.reason().as_str_name())))
+        }
+        _ => None,
     }
 }
 
@@ -1115,11 +1245,22 @@ impl EngineService {
             if rti.awaits_callback_response(conn) && registry.awaited.insert(conn) {
                 self.outcomes_awaited.store(true, Ordering::Release);
             }
+            let noted = events.len();
             registry.note_callbacks(session, &callbacks, events);
+            for (_, event) in &mut events[noted..] {
+                // The callback says that the RTI could not write the save, not why.
+                if let Event::Ended { operation: Operation::Save, failure: Some(reason), .. } = event
+                    && reason == "rti_unable_to_save"
+                    && let Some(error) = rti.save_error(conn)
+                {
+                    *reason = format!("{reason}: {error}");
+                }
+            }
             if let Some(entry) = registry.sessions.get(&session) {
                 self.outbox.stage(entry.callbacks.clone(), callbacks);
             }
         }
+        registry.note_abandoned(rti, events);
     }
 
     /// The address the session was created from.

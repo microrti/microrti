@@ -11,6 +11,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use common::admin;
 use common::{Federate, TestRti, wait_until};
 use microrti::{
     FileSnapshotStore, RtiServer, ServerError, ServerSettings, SettingsError, SnapshotStore, TransportKind,
@@ -18,6 +19,7 @@ use microrti::{
 use microrti_client::{
     AttributeHandleSet, Callback, ExceptionKind, FomModule, ResignAction, SaveFailureReason,
 };
+use serde_json::{Value, json};
 
 fn restaurant() -> FomModule {
     FomModule::file(concat!(env!("CARGO_MANIFEST_DIR"), "/../../fom/RestaurantFOMmodule-2025.xml"))
@@ -204,6 +206,106 @@ fn a_save_in_a_file_is_restored_by_an_rti_started_again() {
     let [e, f] = join(&third, "Persist", [("E", "Cook"), ("F", "Guest")]);
     assert_eq!(restore(&[&e, &f], 0, "S"), None);
     leave(third, "Persist", [e, f]);
+}
+
+/// The event log of the administration API tells how each save (4.23) and each restore (4.32) ended, once
+/// for the federation execution, whatever the number of federates that are told.
+#[test]
+fn the_end_of_every_save_and_restore_is_an_event() {
+    let base = TempDir::new("events");
+    let saves = base.path.join("saves");
+    let directory = saves.clone();
+    let (rti, api) = admin::start(move |settings| settings.save_directory = Some(directory));
+    let [a, b] = join(&rti, "Told", [("A", "test"), ("B", "test")]);
+    // The details of the events of a kind, oldest first.
+    let events = |kind: &str| -> Vec<Value> {
+        let page = api.get(&format!("/v1/events?kind={kind}&federation=Told")).data();
+        let events = page["items"].as_array().unwrap();
+        events.iter().rev().map(|event| event["details"][kind].clone()).collect()
+    };
+    let count_of = |kind: &str| events(kind).len();
+    let nth = |kind: &str, count: usize| -> Value {
+        wait_until(kind, || {
+            // Well below the rate limit of the API.
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            count_of(kind) >= count
+        });
+        events(kind)[count - 1].clone()
+    };
+    let instructed = |federate: &Federate, label: &str| {
+        federate.wait_for(
+            "the instruction to save",
+            |callback| matches!(callback, Callback::InitiateFederateSave { label: l } if l == label),
+        );
+    };
+
+    // A save that succeeds.
+    assert_eq!(save(&[&a, &b], "S"), Callback::FederationSaved);
+    assert_eq!(nth("save_completed", 1), json!({ "label": "S" }));
+    let page = api.get("/v1/events?kind=save_completed").data();
+    let event = &page["items"][0];
+    assert_eq!((&event["level"], &event["federation"]), (&json!("info"), &json!("Told")));
+    for field in ["federate", "session", "host"] {
+        assert!(event.get(field).is_none(), "it is about no federate in particular: {event}");
+    }
+    // One that a federate fails.
+    a.rti.request_federation_save("T").unwrap();
+    for federate in [&a, &b] {
+        instructed(federate, "T");
+        federate.rti.federate_save_begun().unwrap();
+    }
+    a.rti.federate_save_complete().unwrap();
+    b.rti.federate_save_not_complete().unwrap();
+    let failed = nth("save_failed", 1);
+    assert_eq!(failed, json!({ "label": "T", "reason": "federate_reported_failure_during_save" }));
+    // One that the RTI cannot write.
+    let aside = base.path.join("aside");
+    fs::rename(&saves, &aside).unwrap();
+    fs::write(&saves, "not a directory").unwrap();
+    assert!(unable_to_save(&save(&[&a, &b], "U")));
+    let failed = nth("save_failed", 2);
+    assert_eq!(failed["label"], "U");
+    let reason = failed["reason"].as_str().unwrap();
+    assert!(reason.starts_with("rti_unable_to_save: ") && reason.contains("saves"), "{reason}");
+    fs::remove_file(&saves).unwrap();
+    fs::rename(&aside, &saves).unwrap();
+
+    // A restore that succeeds, one that a federate aborts, and one that is refused.
+    assert!(restore(&[&a, &b], 0, "S").is_some());
+    assert_eq!(nth("restore_completed", 1), json!({ "label": "S" }));
+    a.rti.request_federation_restore("S").unwrap();
+    wait_until("the second restore", || {
+        count(&b, |callback| matches!(callback, Callback::InitiateFederateRestore { .. })) == 2
+    });
+    b.rti.abort_federation_restore().unwrap();
+    assert_eq!(nth("restore_failed", 1), json!({ "label": "S", "reason": "restore_aborted" }));
+    assert_eq!(restore(&[&a, &b], 0, "never saved"), None);
+    assert_eq!(nth("restore_failed", 2)["label"], "never saved");
+
+    // A save whose only federate goes: nobody is left to be told.
+    b.rti.resign_federation_execution(ResignAction::NoAction).unwrap();
+    a.rti.request_federation_save("V").unwrap();
+    instructed(&a, "V");
+    let sessions = api.get("/v1/sessions?federation=Told").data();
+    let session = sessions["items"][0]["id"].as_str().unwrap().to_owned();
+    assert_eq!(api.send("DELETE", &format!("/v1/sessions/{session}"), &[], None).status, 200);
+    let failed = nth("save_failed", 3);
+    assert_eq!(failed, json!({ "label": "V", "reason": "the federates that took part are gone" }));
+
+    // Each of them once.
+    let totals = [
+        "save_requested",
+        "save_completed",
+        "save_failed",
+        "restore_requested",
+        "restore_completed",
+        "restore_failed",
+    ]
+    .map(count_of);
+    assert_eq!(totals, [4, 1, 3, 2, 1, 2]);
+    b.rti.destroy_federation_execution("Told").unwrap();
+    b.disconnect();
+    rti.shutdown();
 }
 
 #[test]

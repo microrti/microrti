@@ -642,6 +642,16 @@ impl Rti {
         self.federations.get(&membership.federation)?.coordination.restore_error()
     }
 
+    /// Why the RTI could not write the last federation save of the federation execution this connection is
+    /// joined to (Federation Not Saved with `RTI_UNABLE_TO_SAVE`, 4.23); `None` when the last save it
+    /// wrote was written, before any, and for a connection that is unknown or not joined.
+    ///
+    /// No callback carries this reason; it is for the log of the host.
+    pub fn save_error(&self, conn: ConnId) -> Option<&str> {
+        let membership = self.connections.get(&conn)?.membership()?;
+        self.federations.get(&membership.federation)?.coordination.save_error()
+    }
+
     /// A federation execution together with the connection table and the snapshot store: what a
     /// federation save captures and what a federation restore replaces and binds anew.
     pub(crate) fn coordination_parts(
