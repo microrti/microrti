@@ -71,8 +71,8 @@ for what counts as a breaking change.
   from, 8.1.6) and since when a federate is granted or advancing (`state_since`); a save or a restore in
   progress, since when, and the federates it waits for (`since`, `unfinished`).
 - Trace rules: federates traced from the moment they join, Join Federation Execution included, by federation
-  execution, name or type (`/v1/trace-rules`, `microrti-cli trace-rules list`, `add` and `remove`). A federate
-  that fails as it starts, or is started again, can be traced.
+  execution, name or type (`/v1/trace-rules`, `microrti-cli trace-rules list`, `add` and `remove`, which
+  streams by default). A federate that fails as it starts, or is started again, can be traced.
 - The events `sync_point_registered` and `sync_point_synchronized` (4.14, 4.18). The events of a session name
   the federation execution and the federate joined on it.
 - `TrafficRecord` has the names of the object instance and of the federate.
@@ -86,6 +86,14 @@ for what counts as a breaking change.
   (`TimeRow`) and `unfinished` (a save, a restore).
 - In the libraries: `AdminSettings::page` and `RidAdmin::page` of `microrti`, `AdminClient::page_url` and
   `Failure::command` of `microrti-cli`.
+- Actions say what they are for: `federate_name` in the body of `POST …/federates/{h}/resign` and
+  `PUT …/federates/{h}/trace`, `created_at` in the query of `DELETE /v1/federations/{f}`. When another
+  federate or federation execution has its handle or its name by now, nothing is done (`409 conflict`): a page
+  that showed one could act on the next. `microrti-cli` sends the name with `--by-name`.
+- `DELETE /v1/page/token` signs a page out. `GET …/traffic/stream?values=false` streams the traffic without
+  the values, for a view that does not show them.
+- The event `trace_limit_reached`: a trace rule has all the files it keeps, or no more traces can be written
+  at once.
 
 ### Fixed
 
@@ -100,6 +108,25 @@ for what counts as a breaking change.
 - Four hints of the administration API were for exceptions that HLA 4 does not have, and never came.
 - Setting the trace of a federate again with the configuration the API returned emptied its trace file. A
   trace file or an event file that exists is never written over any more: the next number is taken.
+- A federate that a trace rule sent to files, and that joined and left in a loop, cost a thread and an open
+  file each time, until the server had no thread left and refused federates. One thread now writes every
+  trace, at most 64 traces go to files at once, and the federates of a rule share its files
+  (`trace-rule-<id>-<start>-<n>.jsonl`), as many and as large as its configuration says. The files of a
+  federate have the number of its membership in their name: the rotation of one trace deleted the files of
+  another whose federation had a name that looked the same in a file name ("A B", "A_B").
+- After a quiet moment the server had no thread left for the calls of the federates, and when the system then
+  refused one, the session of the call was lost (a panic of the runtime). One thread now stays for them.
+- The streams of a page token went on after it ended; they end with it, however it ends.
+- The files of the administration page and the exchange of a ticket have a rate limit of their own: whoever
+  took a ticket could keep the browser it was for from presenting it.
+- On macOS, `microrti-cli page` gives the browser a file that only its user reads, which sends it to the
+  address: the ticket was on the command line of the browser, which every user of the host sees there.
+- The texts that federates choose had no limit in what the server keeps: ten thousand events with a name of
+  two megabytes filled its memory. The texts of events, of lost federates and of raised exceptions are cut at
+  1 KiB, the fields of a line of the log at 1 KiB, the `debug` of a trace record at 4 KiB. The engine still
+  takes names of any length.
+- Destroying a federation execution from the API could forget the books of one created again under its name
+  meanwhile.
 
 ## [0.6.0] - 2026-12-10
 

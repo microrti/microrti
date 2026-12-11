@@ -517,8 +517,11 @@ listeners and serves on its own threads; `RunningServer` gives `local_addrs()`, 
     trace thread or in the streams. The trace rules (`admin/trace_rules.rs`) are matched under the same
     lock, when a Join Federation Execution succeeds; with no rule, that is one atomic read per call. What
     a trace is configured with belongs to the membership it was set for, by the number of its join: the
-    trace thread closes the files of a membership that ended. Trace files are only written under
+    trace thread closes the files of a membership that ended. That one thread writes every trace file,
+    64 traces at most at once; the federates of a rule share its files. Trace files are only written under
     `trace_directory`, the symbolic links of the path asked for resolved before anything is created.
+  - Texts that federates choose have no limit in the standard: what the server keeps of them for an
+    administrator does (`text.rs`: events and books at 1 KiB, trace debug at 4 KiB, log fields at 1 KiB).
   - Hints (`admin/hints.rs`): what to do about an exception, and the command of `microrti-cli` that helps,
     by `ExceptionKind`.
   - Sessions are named by a public id everywhere (the log, the API, the event log and its files): the

@@ -189,9 +189,21 @@ Command-line overrides: `--admin-listen`, `--admin-token-file`, `--admin-reader-
     The number of an enumerator follows the representation of its data type the same way:
     `{"enumerator": {"name": "Cola", "int32": 101}}`;
   - `error`: why it is not decoded; absent when it is.
-- **Rate limit.** At most 50 requests per second per client address; above that, `429 rate_limited`. The
-  requests with an `Authorization` header and those without are counted apart: a web page, which cannot send
-  that header, does not use up what the operator of the same host may ask for.
+- **Rate limit.** At most 50 requests per second per client address and kind of request; above that,
+  `429 rate_limited`. Three kinds are counted apart:
+  - those for the administration page (its files and `POST /v1/page/token`), unless the browser says that a
+    page of another site sent them (`Sec-Fetch-Site`) and they are not an address that was opened
+    (`Sec-Fetch-Dest: document`): whoever took a ticket cannot keep the browser it was for from presenting it
+    by using up the rest;
+  - the others with an `Authorization` header;
+  - the others without: a web page, which cannot send that header, does not use up what the operator of the
+    same host may ask for.
+- **Texts.** The standard sets no limit to the names, labels and tags that federates choose, and the engine
+  takes them whole. What the server keeps for an administrator has one: every text of an event, and of a lost
+  federate or a raised exception, is cut at 1 KiB, ending with `…`; a list of texts in the details of an event
+  keeps 64 of them and says how many more there were; the `debug` of a trace record and the message of its
+  exception are cut at 4 KiB; each field of a line of the log at 1 KiB. A filter of the event log on a name
+  finds the events by the name they show.
 - **Streams.**
   - Server-Sent Events by default: `id: <seq>`, `event: <kind>`, `data: <json>`.
   - With `Accept: application/x-ndjson`: one JSON object per line, each with `seq` and `kind`.
@@ -254,8 +266,16 @@ The listener serves a page for a browser at its root, `http://127.0.0.1:15170/`,
 - The page of another origin can neither ask for a ticket nor exchange one, unless the origin is in
   `allowed_origins` (2.2).
 - With `page = false`, both answer `404 not_found`.
-- `microrti-cli page --print` writes the address, to be pasted in the browser: the ticket is then on no command
-  line.
+- On macOS, where every user sees the arguments of every program, `microrti-cli page` has the browser open a
+  file that only its user reads (`page-….html` in the directory of the token files, 2.2), which sends it to the
+  address and is removed five seconds later. On Windows, which does not show the arguments of the programs of
+  others, and on Linux, where a confined browser (a snap) could not read such a file, the browser gets the
+  address: there it may be on its command line while it starts. `microrti-cli page --print` writes the
+  address, to be pasted in the browser.
+
+**`DELETE /v1/page/token` [R]** — `PageTokenEnded`, `{"ended": true}`: signs out. The page token of the
+request ends, with the streams it reads. `{"ended": false}` for any other token, which stays good. A page token
+also ends its streams when its time is up, or when it goes to make room for another.
 
 ## 3. Resources
 
@@ -420,6 +440,7 @@ Kinds, with the fields of their details:
 | `federate_lost` | warn | `{cause}` |
 | `sync_point_registered` | info | `{label}`; `federate` is the one that registered it (4.14) |
 | `sync_point_synchronized` | info | `{label, unsuccessful}`: every federate has reached it (4.18); `unsuccessful` holds the handles of those that did without success |
+| `trace_limit_reached` | warn | `{rule, limit}`: a trace rule has all the files it keeps (`kept_files`), or the server writes as many traces as it does at once (`open_files`); see 3.6 |
 | `fom_url_read` | info | `{urls}` |
 | `fom_url_failed` | warn | `{url, urls, error}` |
 | `save_requested`, `save_completed`, `save_failed`, `restore_requested`, `restore_completed`, `restore_failed` | info, or warn for the failures | `{label, reason}`; see below |
@@ -526,6 +547,9 @@ Kinds, with the fields of their details:
 
 - Without query parameters, it is Destroy Federation Execution (4.6): with joined federates, the answer is
   `409 federates_currently_joined` with the list.
+- `?created_at=` says which federation execution is meant, by its `created_at` as `GET` gives it, to the
+  letter. When the one of this name is another by now (destroyed and created again), nothing is done:
+  `409 conflict`. The check and the action are one step of the engine.
 - With `?force=true&resign_action=<action>`, it resigns every joined federate in handle order with that action
   (as `…/federates/{h}/resign` does), then destroys.
 - `resign_action` is mandatory with `force`. Its values: `unconditionally_divest_attributes`, `delete_objects`,
@@ -658,6 +682,8 @@ Kinds, with the fields of their details:
 
 - Filters: `class=<qualified name>` (repeatable; subclasses included),
   `kind=update,interaction,directed_interaction,register,delete`.
+- `values=false`: the records without the values of their attributes or parameters (`values` and `parameters`
+  empty), for a view that does not show them.
 - Records:
 
 ```json
@@ -808,9 +834,17 @@ federates and the names of trace files keep the handle of their time.
 - `file.directory` is the `trace_directory` of the RID or a directory inside it, created when it is missing;
   anything else is `400 invalid_parameter`. `..` is refused, and the symbolic links of the path are resolved
   first. What `GET` returned is always accepted.
-- `file` writes `trace-<federation>-<handle>-<start time>-<n>.jsonl` with rotation; `stream` feeds the
-  stream only; `both` does both. Every `PUT` that writes to files starts a new one, after those there are. The
-  file of a federate that resigned or was lost is written to its end and closed.
+- `federate_name`, in the body of `PUT`, says which federate is meant: when another one has this handle by
+  now, nothing is done (`409 conflict`).
+- `file` writes `trace-<federation>-<handle>-<start time>-<membership>-<n>.jsonl` with rotation, where
+  `<federation>` keeps the letters and digits of the name, the rest `_`, and `<membership>` is the number of
+  the join of the federate since the server started, so that no other trace has these names: rotation deletes the oldest files of
+  this trace only. `stream` feeds the stream only; `both` does both. Every `PUT` that writes to files starts a
+  new one, after those there are. The file of a federate that resigned or was lost is written to its end and
+  closed.
+- One thread of the server renders and writes every trace. At most 64 traces are written to files at the same
+  time: one more is `409 conflict`. What waits for that thread is bounded (8192 captures, 64 MiB), as are the
+  records kept for `since` (1024, 64 MiB).
 - A federate can be traced before it joins: 3.6.
 
 **`GET …/{h}/trace/stream` [R]** — `TraceRecord`
@@ -840,7 +874,10 @@ federates and the names of trace files keep the handle of their time.
 
 **`POST …/{h}/resign` [A]**
 
-- Body: `ResignRequest`, `{"resign_action": "<action>"}`; the action is mandatory.
+- Body: `ResignRequest`, `{"resign_action": "<action>", "federate_name": "..."}`; the action is mandatory.
+  `federate_name`, optional, says which federate is meant: when another one has this handle by now (it left,
+  and another joined), nothing is done, `409 conflict`. The check and the resignation are one step of the
+  engine.
 - Resign Federation Execution (4.12) on behalf of the federate, through the path of the MOM interaction
   `HLAresignFederationExecution`. Its session stays connected.
 - The federate is told with Federate Resigned (4.13), reason `resigned by the administrator of the RTI`. A
@@ -857,7 +894,7 @@ Execution (4.11) included.
 
 ```json
 { "id": 1, "federation": "Restaurant", "federate_name": "Waiter", "federate_type": "Waiter",
-  "config": { "enabled": true, "services": [], "callbacks": true, "destination": "both", "file": {...} },
+  "config": { "enabled": true, "services": [], "callbacks": true, "destination": "file", "file": {...} },
   "created_at": "..." }
 ```
 
@@ -867,7 +904,14 @@ Execution (4.11) included.
   each of these that is given. Each is optional; a rule that gives none is for every federate. An empty one is
   `400 invalid_parameter`.
 - `config` is the `TraceConfigRequest` of `PUT …/federates/{h}/trace`, under the same checks, but for `enabled`:
-  absent, it is `true`, and `false` is refused.
+  absent, it is `true`, and `false` is refused; and for `federate_name`, refused too.
+- The files of a rule are those of all the federates it traces: `trace-rule-<id>-<start time>-<n>.jsonl`, one
+  line per record, each with its `federation` and `federate`. So a federate that joins and leaves again and
+  again costs no file of its own, and a rule has at most `files_to_keep` files of `max_file_size_mb`. When the
+  oldest has to go, an event `trace_limit_reached` (`limit: kept_files`) says so, once per rule; when the
+  server writes as many traces as it does at once (64), what the rule traces is not written, which the same
+  event says (`limit: open_files`): remove the rule and add it again once others have ended. Its files are
+  opened at the first record, closed when the rule is removed and no federate it traces is left.
 - At most 100 rules, kept in memory until the server stops; one more is `409 conflict`.
 - A rule is for the federates that join from then on. When several match a federate, the one added last counts.
   A `PUT …/federates/{h}/trace` on the federate replaces what the rule set.
@@ -981,8 +1025,8 @@ Execution (4.11) included.
 
 - `H` is a federate handle or, with `--by-name`, a federate name.
 - `C` is a class handle or qualified name.
-- `trace-rules add` writes to files and feeds the stream (`--to both`) unless told otherwise: the command itself
-  follows nothing.
+- `trace-rules add` feeds the stream (`--to stream`) unless told otherwise; `federate trace F H` follows it.
+- With `--by-name`, `federate resign` and `federate trace` send the name as `federate_name`.
 - `page` prints the address when no browser opens, or with `--print`, which opens none; with `--json`,
   `{"opened": true}`, or `{"opened": false, "url": "...", "expires_at": "..."}`. With the token that a server on
   this host left (2.2), the address has the IP address of that server, even if `--rti` says `localhost`:
