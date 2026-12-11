@@ -18,8 +18,8 @@ for what counts as a breaking change.
   before `.token` on Linux (`%LOCALAPPDATA%\microrti\tokens` on Windows; `MICRORTI_TOKEN_DIRECTORY` names
   another directory). Its path is in the log; a server that cannot write it does not start, a system
   service or a container without a home directory for one. A script that called the API without a token
-  sends `Authorization: Bearer <token>` with the content of that file, or the server is given a token
-  (`--admin-token-file`). Update `microrti-cli` along with the server: the one of 0.6, without
+  sends the content of that file as a bearer token in the header `Authorization`, or the server is given a
+  token (`--admin-token-file`). Update `microrti-cli` along with the server: the one of 0.6, without
   `--token-file` or `MICRORTI_TOKEN`, is refused (401, exit status 4). In the library:
   `AdminToken::generate`, `AdminToken::secret` (now public), `RunningServer::admin_token_file`,
   `AdminSettings::generates_token`, `TokenOrigin::Generated`.
