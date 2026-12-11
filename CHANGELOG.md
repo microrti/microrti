@@ -34,8 +34,8 @@ for what counts as a breaking change.
 ### Added
 
 - The event `access_refused`: the requests the administration API refuses (no valid token, too low a role, an
-  origin or a host that is not allowed), with the address of the client, at once then grouped every 10 s.
-  These events take a tenth of the events kept at most.
+  origin or a host that is not allowed), with the address of the client, at once then grouped every minute.
+  There are at most 20 of them a minute, and they take a tenth of the events kept in memory at most.
 - Every `admin_action` event carries in `host` the address it comes from.
 - The pages of the administration API's own origin may call it without being in `allowed_origins`.
 - A warning in the log, and a comment in `microrti check-config`, for an administration API over plain HTTP

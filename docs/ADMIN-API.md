@@ -336,11 +336,12 @@ Kinds, with the fields of their details:
 | `access_refused` | warn | `{reason, method, path, count}`, with `origin` or `asked_host` when it is the cause: requests this API refused. `reason` is `unauthenticated`, `forbidden`, `origin_not_allowed` or `host_not_allowed` |
 
 - `access_refused`: the first refusal is an event at once; then the refusals of the same address for the same
-  reason are one event every 10 s at most.
+  reason are one event a minute at most.
   - `count` says how many requests it stands for; the rest describes the last of them. `path` is without the
-    query; the texts the caller gave are cut at 256 characters, and the token it presented is never shown.
-  - `host` is the address of the client. The server follows 64 pairs of address and reason at once; the
-    refusals of the others share one event per reason, without `host`.
+    query; the texts the caller gave are cut at 128 characters, and the token it presented is never shown.
+  - `host` is the address of the client. The server follows 16 pairs of address and reason at once; the
+    refusals of the others share one event per reason, without `host`. So there are never more than 20 of
+    these events a minute, in memory, in the streams and in the event files.
   - These events take a tenth of `event_log_capacity` at most, so that they never drive the others out: the
     oldest of them goes first. The numbers of the events kept may then have gaps.
 - When `event_log_directory` is set, every event is also written as one JSON line (the same `Event`) to

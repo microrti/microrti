@@ -160,7 +160,7 @@ message OriginRefused {
 }
 
 // Requests the administration API refused. The first refusal is an event at once; then the refusals of the
-// same address for the same reason are one event every 10 s at most. `host` is the address of the client;
+// same address for the same reason are one event a minute at most. `host` is the address of the client;
 // it is absent when the refusals come from more addresses than the server follows at once.
 message AccessRefused {
   enum Reason {
@@ -175,7 +175,7 @@ message AccessRefused {
     host_not_allowed = 4;
   }
   Reason reason = 1;
-  // Of the last request refused, its path without the query; like the two next, at most 256 characters.
+  // Of the last request refused, its path without the query; like the two next, at most 128 characters.
   string method = 2;
   string path = 3;
   // The requests it stands for.

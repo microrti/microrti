@@ -247,7 +247,7 @@ fn the_requests_refused_are_in_the_event_log_grouped() {
             "origin": "https://evil.example"
         } })
     );
-    if start.elapsed() < Duration::from_secs(9) {
+    if start.elapsed() < Duration::from_secs(50) {
         assert_eq!(events.len(), 3, "one event per reason: {page}");
     }
     rti.shutdown();
@@ -266,7 +266,7 @@ fn the_requests_refused_are_in_the_event_log_grouped() {
     assert!(refused.iter().all(|(_, host, _)| host == "127.0.0.1"));
     let counts: Vec<u64> = refused.iter().map(|(.., count)| *count).collect();
     assert_eq!((counts[0], counts.iter().sum::<u64>()), (1, 20), "{counts:?}");
-    if start.elapsed() < Duration::from_secs(9) {
+    if start.elapsed() < Duration::from_secs(50) {
         assert_eq!(counts, [1, 19]);
     }
 }

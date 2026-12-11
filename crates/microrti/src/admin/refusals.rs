@@ -3,9 +3,11 @@
 //!
 //! The first refusal is an event at once; then the refusals of the same address for the same reason are
 //! one event every [`INTERVAL`] at most, which counts them. Addresses beyond [`TRACKED`] share one entry
-//! per reason, so that neither the memory nor the events a flood of requests costs depend on the number
-//! of its addresses; the event log also keeps a share of its own for these events
-//! ([`EventLog`]). What the caller presented as a token is never recorded.
+//! per reason. Neither the memory nor the events a flood of requests costs thus depend on the number of
+//! its requests or of its addresses: at most one event per entry and [`INTERVAL`], twenty in all, which
+//! is some 15 MB a day in the event files, so that the other events stay in them. The event log
+//! also keeps a share of its own in memory for these events ([`EventLog`]). What the caller presented as
+//! a token is never recorded.
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;
@@ -20,16 +22,17 @@ use super::api::ApiError;
 use super::events::{EventDraft, EventKind, EventLog};
 
 /// One event per address and reason in this time; the other refusals are counted.
-const INTERVAL: Duration = Duration::from_secs(10);
+const INTERVAL: Duration = Duration::from_secs(60);
 
 /// How often the refusals counted are looked at, for the events that are due.
 const SWEEP: Duration = Duration::from_secs(1);
 
-/// Addresses and reasons followed on their own.
-const TRACKED: usize = 64;
+/// Addresses and reasons followed on their own. With an entry for the other addresses for each of the four
+/// reasons, this bounds the events of one [`INTERVAL`].
+const TRACKED: usize = 16;
 
 /// Characters kept of a text the caller gave.
-const MAX_TEXT: usize = 256;
+const MAX_TEXT: usize = 128;
 
 /// A refused request.
 #[derive(Clone, Debug, PartialEq)]
@@ -214,6 +217,12 @@ mod tests {
 
     use super::*;
 
+    /// The reasons of the schema.
+    const REASONS: [&str; 4] = ["unauthenticated", "forbidden", "origin_not_allowed", "host_not_allowed"];
+
+    /// The most events there can be in one interval.
+    const MAX_EVENTS: usize = TRACKED + REASONS.len();
+
     fn refusal(reason: &'static str, path: &str) -> Refusal {
         Refusal { reason, method: "GET".to_owned(), path: path.to_owned(), origin: None, asked_host: None }
     }
@@ -242,12 +251,12 @@ mod tests {
         // Another reason, another address: events of their own.
         assert_eq!(table.note(one, refusal("forbidden", "/b"), at(6)).len(), 1);
         assert_eq!(table.note(other, refusal("unauthenticated", "/c"), at(6)).len(), 1);
-        assert_eq!(table.sweep(at(9)), [], "not yet");
-        let grouped = short(table.sweep(at(10)));
+        assert_eq!(table.sweep(at(59)), [], "not yet");
+        let grouped = short(table.sweep(at(60)));
         assert_eq!(grouped, [(Some(one), "unauthenticated", "/499".to_owned(), 500)]);
-        // The ten seconds start again with that event.
-        assert_eq!(table.note(one, refusal("unauthenticated", "/d"), at(11)), []);
-        let later = short(table.note(other, refusal("forbidden", "/e"), at(20)));
+        // The minute starts again with that event.
+        assert_eq!(table.note(one, refusal("unauthenticated", "/d"), at(61)), []);
+        let later = short(table.note(other, refusal("forbidden", "/e"), at(120)));
         assert_eq!(
             later,
             [
@@ -256,8 +265,8 @@ mod tests {
             ],
             "what is due comes with any refusal"
         );
-        // Nothing for ten seconds: all forgotten.
-        assert_eq!(table.sweep(at(60)), []);
+        // Nothing for a minute: all forgotten.
+        assert_eq!(table.sweep(at(300)), []);
         assert!(table.entries.is_empty());
     }
 
@@ -277,23 +286,33 @@ mod tests {
     fn many_addresses_neither_fill_the_memory_nor_the_log() {
         let mut table = Table::default();
         let start = Instant::now();
-        let mut events = 0;
-        let mut requests = 0;
-        // A minute of refusals, each from an address of its own.
-        for second in 0..60 {
-            for index in 0..1000 {
-                let from = address(second * 1000 + index);
+        // Ten minutes of refusals, each from an address of its own, for every reason there is.
+        let (mut requests, mut recorded) = (0u64, Vec::new());
+        for second in 0..600 {
+            for index in 0..100 {
+                let from = address(second * 100 + index);
                 let now = start + Duration::from_secs(second.into());
-                events += table.note(from, refusal("unauthenticated", "/a"), now).len();
-                requests += 1;
-                assert!(table.entries.len() <= TRACKED + 1, "bounded");
+                for reason in REASONS {
+                    recorded.extend(
+                        table.note(from, refusal(reason, "/a"), now).into_iter().map(|due| (second, due)),
+                    );
+                    requests += 1;
+                }
+                assert!(table.entries.len() <= MAX_EVENTS, "bounded");
             }
         }
-        assert!(events <= 7 * (TRACKED + 1), "{events} events for {requests} requests");
-        // The addresses beyond share an event without address.
-        let beyond = table.note(address(1 << 31), refusal("unauthenticated", "/z"), start);
-        assert_eq!(beyond, []);
-        assert!(table.entries.contains_key(&(None, "unauthenticated")));
+        // In any minute, whenever it starts.
+        for from in 0..540 {
+            let events = recorded.iter().filter(|(second, _)| (from..from + 60).contains(second)).count();
+            assert!(
+                events <= MAX_EVENTS,
+                "{events} events in the minute from {from} for {requests} requests"
+            );
+        }
+        // The addresses beyond share an event without address, and no request is left out of the counts.
+        assert!(recorded.iter().any(|(_, due)| due.address.is_none() && due.count > 1));
+        let rest: u64 = table.drain().iter().map(|due| due.count).sum();
+        assert_eq!(recorded.iter().map(|(_, due)| due.count).sum::<u64>() + rest, requests);
     }
 
     #[test]
@@ -314,11 +333,11 @@ mod tests {
         ] {
             let refusal = Refusal::new(&error, &request, asked.as_deref());
             assert_eq!(refusal.reason, error.code);
-            assert_eq!(refusal.path.chars().count(), 256);
+            assert_eq!(refusal.path.chars().count(), 128);
             assert!(refusal.path.starts_with("/v1/aaa"));
             assert_eq!(
                 refusal.origin.as_ref().map(|origin| origin.chars().count()),
-                (error.code == "origin_not_allowed").then_some(256)
+                (error.code == "origin_not_allowed").then_some(128)
             );
             assert_eq!(
                 refusal.asked_host.as_deref(),
