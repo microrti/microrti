@@ -10,7 +10,9 @@
 //! | Module | Role |
 //! | --- | --- |
 //! | `api` | envelope, coded errors, timestamps, query parameters, cursor pagination |
-//! | `access` | tokens and roles, browser origins, rate limit per address |
+//! | `access` | tokens and roles, hosts and browser origins, rate limit per address |
+//! | `token_file` | the token generated when the settings give none, and its file |
+//! | `refusals` | the requests refused, in the event log |
 //! | `events` | the event log: ring, live feed, JSON-lines files with rotation |
 //! | `stream` | Server-Sent Events and JSON lines, bounded by time or count, with counted losses |
 //! | `routes` | the table of every operation, the router, the handlers |
@@ -31,15 +33,18 @@ mod hints;
 mod http;
 mod openapi;
 mod performance;
+mod refusals;
 mod render;
 mod routes;
 mod sessions;
 mod settings_view;
 mod stream;
 mod taps;
+mod token_file;
 mod trace;
 
 use std::net::SocketAddr;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{Duration, Instant, SystemTime};
@@ -50,16 +55,18 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::runtime::Runtime;
 use tokio::sync::watch;
-use tracing::info;
+use tracing::{info, warn};
 
 pub(crate) use events::{EventDraft, EventKind, EventLog, FederateRef};
 pub(crate) use hints::for_exception as exception_hint;
 pub(crate) use taps::Taps;
 
 use crate::service::{EngineService, StatusSnapshot};
-use crate::settings::{AdminListen, ServerSettings, SettingsError};
-use access::{Access, Role};
+use crate::settings::{AdminListen, AdminToken, ServerSettings, SettingsError};
+use access::{Access, Caller};
 use api::Stamp;
+use refusals::Refusals;
+use token_file::TokenFile;
 
 /// How long [`AdminServer::stop`] lets the runtime of the API finish.
 const STOP_WAIT: Duration = Duration::from_secs(3);
@@ -129,6 +136,7 @@ pub(crate) struct AdminState {
     /// The addresses every listener is bound to.
     pub(crate) bound: Vec<SocketAddr>,
     pub(crate) access: Access,
+    pub(crate) refusals: Arc<Refusals>,
     pub(crate) controls: Arc<Controls>,
     /// The session layer: statistics, termination, session events.
     pub(crate) sessions: ServerHandle,
@@ -203,13 +211,13 @@ impl AdminState {
         self.log_changed.store(true, Ordering::Relaxed);
     }
 
-    /// Records a successful administration action; `subject` fills the `federation`, `federate` and
-    /// `session` fields of the event, so that the filters of `GET /v1/events` find it.
+    /// Records a successful administration action; `caller` fills the `host` of the event and `subject`
+    /// its `federation`, `federate` and `session`, so that the filters of `GET /v1/events` find it.
     pub(crate) fn record_action(
         &self,
         action: &str,
         target: &str,
-        role: Role,
+        caller: Caller,
         subject: ActionSubject,
         extra: Option<Value>,
     ) {
@@ -217,7 +225,8 @@ impl AdminState {
             EventDraft::new(EventKind::AdminAction, format!("administration action {action} on {target}"))
                 .detail("action", action)
                 .detail("target", target)
-                .detail("role", role.as_str());
+                .detail("role", caller.role.as_str());
+        draft.host = Some(caller.address.to_string());
         draft.federation = subject.federation;
         draft.federate = subject.federate;
         draft.session = subject.session;
@@ -262,6 +271,8 @@ pub(crate) struct Prepared {
     listen: AdminListen,
     tls: Option<tokio_rustls::TlsAcceptor>,
     access: Access,
+    /// The token generated for want of one in the settings; the file goes when the start fails.
+    token_file: Option<TokenFile>,
     events: Arc<EventLog>,
     taps: Arc<Taps>,
     captures: std::sync::mpsc::Receiver<taps::TraceCapture>,
@@ -291,14 +302,19 @@ pub(crate) enum StartError {
     Other(String),
 }
 
-/// Binds the listener, builds the TLS configuration, the token checks and the event log. `None` when the
-/// API is off.
+/// Binds the listener, builds the TLS configuration, the token checks and the event log. Without a token in
+/// the settings, generates one, which joins them, and leaves it in its file. `None` when the API is off.
 pub(crate) fn prepare(
-    settings: &ServerSettings,
+    settings: &mut ServerSettings,
     tls: Option<&ServerTls>,
     started_at: SystemTime,
 ) -> Result<Option<Prepared>, StartError> {
-    let admin = &settings.admin;
+    // Settings made in code come here without having been checked.
+    settings
+        .admin
+        .validate(settings.tls.is_configured(), &settings.listeners)
+        .map_err(StartError::Settings)?;
+    let admin = &mut settings.admin;
     let Some(listen) = admin.listen else { return Ok(None) };
     let tls = match (listen.https, tls) {
         (false, _) => None,
@@ -315,10 +331,31 @@ pub(crate) fn prepare(
             }));
         }
     };
+    if listen.sends_tokens_in_clear() {
+        warn!(
+            endpoint = %listen,
+            "the administration API is open to other hosts over plain HTTP: the tokens travel in clear, \
+             use https://"
+        );
+    }
     let listener = std::net::TcpListener::bind(listen.address)
         .map_err(|error| StartError::Other(format!("cannot listen on {listen}: {error}")))?;
     listener.set_nonblocking(true).map_err(|error| StartError::Other(error.to_string()))?;
     let bound = listener.local_addr().map_err(|error| StartError::Other(error.to_string()))?;
+    // The file is named after the port the system chose, and is there before the server says it listens.
+    let token_file = if admin.generates_token() {
+        let token = AdminToken::generate().map_err(StartError::Settings)?;
+        let file = TokenFile::write(bound, &token).map_err(StartError::Other)?;
+        info!(
+            file = %file.path().display(),
+            "no token is configured for the administration API: one was generated, in a file that only \
+             this user can read"
+        );
+        admin.admin_token = Some(token);
+        Some(file)
+    } else {
+        None
+    };
     let access = Access::new(admin).map_err(StartError::Other)?;
     let files = match &admin.event_log_directory {
         Some(directory) => Some(
@@ -341,7 +378,7 @@ pub(crate) fn prepare(
     let (trace, captures) = std::sync::mpsc::sync_channel(taps::TRACE_QUEUE);
     let taps = Arc::new(Taps::new(admin.last_values, Some(trace)));
     let listen = AdminListen { address: bound, https: listen.https };
-    Ok(Some(Prepared { listener, listen, tls, access, events, taps, captures }))
+    Ok(Some(Prepared { listener, listen, tls, access, token_file, events, taps, captures }))
 }
 
 /// What the server gives the administration API to serve.
@@ -360,7 +397,10 @@ pub(crate) struct ServedBy {
 /// The running administration API.
 pub(crate) struct AdminServer {
     listen: AdminListen,
+    /// The token the server generated, when its settings gave none.
+    token_file: Option<TokenFile>,
     events: Arc<EventLog>,
+    refusals: Arc<Refusals>,
     shutdown: watch::Sender<bool>,
     runtime: Option<Runtime>,
     /// The accept loop, which lets the open connections finish their response when it stops.
@@ -373,7 +413,7 @@ pub(crate) struct AdminServer {
 impl AdminServer {
     /// Serves the API on the prepared listener, on a runtime of its own.
     pub(crate) fn start(prepared: Prepared, server: ServedBy) -> Result<AdminServer, String> {
-        let Prepared { listener, listen, tls, access, events, taps, captures } = prepared;
+        let Prepared { listener, listen, tls, access, token_file, events, taps, captures } = prepared;
         let ServedBy { settings, service, listeners, bound, controls, sessions, started_at } = server;
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -386,6 +426,7 @@ impl AdminServer {
         let traces = Arc::new(trace::Traces::new(settings.admin.trace_directory.clone(), started_at));
         let trace_writer =
             trace::start_writer(Arc::clone(&traces), Arc::clone(&taps), Arc::clone(&service), captures)?;
+        let refusals = Arc::new(Refusals::new(Arc::clone(&events)));
         let state = Arc::new(AdminState {
             settings,
             service,
@@ -395,6 +436,7 @@ impl AdminServer {
             listeners,
             bound,
             access,
+            refusals: Arc::clone(&refusals),
             controls,
             sessions,
             performance: Arc::new(performance::Performance::default()),
@@ -419,11 +461,14 @@ impl AdminServer {
         };
         runtime.spawn(relay);
         runtime.spawn(sampler);
+        runtime.spawn(refusals::sweeper(Arc::clone(&refusals), stopped.clone()));
         let serving = runtime.spawn(http::serve(listener, tls, router, stopped));
         info!(endpoint = %listen, "administration API listening");
         Ok(AdminServer {
             listen,
+            token_file,
             events,
+            refusals,
             shutdown,
             runtime: Some(runtime),
             serving: Some(serving),
@@ -438,10 +483,17 @@ impl AdminServer {
         self.listen
     }
 
+    /// The file of the token the server generated, when its settings gave none.
+    pub(crate) fn token_file(&self) -> Option<&Path> {
+        self.token_file.as_ref().map(TokenFile::path)
+    }
+
     /// Ends the streams and the connections (each finishes the response it is writing), then the runtime;
     /// writes what the event files have waiting.
     pub(crate) fn stop(&mut self) {
         let Some(runtime) = self.runtime.take() else { return };
+        // While the address is still ours: no other server can have a file of the same name yet.
+        drop(self.token_file.take());
         self.shutdown.send_replace(true);
         if tokio::runtime::Handle::try_current().is_ok() {
             // Inside an asynchronous task: waiting is not possible here.
@@ -459,6 +511,7 @@ impl AdminServer {
             let _ = writer.join();
         }
         self.traces.close();
+        self.refusals.flush();
         self.events.close_file();
     }
 }

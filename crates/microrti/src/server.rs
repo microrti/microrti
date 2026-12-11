@@ -1,6 +1,7 @@
 //! Starting and stopping an RTI server.
 
 use std::net::SocketAddr;
+use std::path::Path;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -109,7 +110,7 @@ impl RtiServer {
     /// `apply_save_directory`, gives the engine the store of the federation saves the settings name, binds
     /// the listeners and serves.
     fn serve(
-        settings: ServerSettings,
+        mut settings: ServerSettings,
         mut rti: Rti,
         apply_save_directory: bool,
     ) -> Result<RunningServer, ServerError> {
@@ -123,10 +124,11 @@ impl RtiServer {
         config.session_labels = SessionLabels::new(move |session| labels.public(session).to_string());
         let started_at = SystemTime::now();
         // The administration listener is bound before anything serves: an address in use stops the start.
-        let prepared = admin::prepare(&settings, tls.as_ref(), started_at).map_err(|error| match error {
-            StartError::Settings(error) => ServerError::Settings(error),
-            StartError::Other(reason) => ServerError::Admin(reason),
-        })?;
+        let prepared =
+            admin::prepare(&mut settings, tls.as_ref(), started_at).map_err(|error| match error {
+                StartError::Settings(error) => ServerError::Settings(error),
+                StartError::Other(reason) => ServerError::Admin(reason),
+            })?;
         // FOM modules and MIMs named by URL (12.13.3.3 a) 1)): read by the server, outside the engine.
         let fom_urls = settings.fom_url_reader()?;
         let policy = fom_urls.policy();
@@ -334,6 +336,13 @@ impl RunningServer {
             });
         }
         Some(listen.url())
+    }
+
+    /// The file with the token the server generated for its administration API, when the API is on and the
+    /// settings give no token: the token of the role `admin` and a line end, readable by the user of this
+    /// process only. It is removed when the server stops. `None` when the settings give a token.
+    pub fn admin_token_file(&self) -> Option<&Path> {
+        self.admin.server.as_ref().and_then(AdminServer::token_file)
     }
 
     /// Gives the administration API the means to change the log filter of the process

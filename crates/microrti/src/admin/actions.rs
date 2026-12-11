@@ -14,7 +14,7 @@ use microrti_engine::AdminError;
 use microrti_engine::admin::{ResignAction, resign_action_from_name};
 use serde_json::json;
 
-use super::access::Role;
+use super::access::Caller;
 use super::api::{self, ApiError, Params, envelope};
 use super::engine::{Args, read};
 use super::events::{EventDraft, EventKind};
@@ -54,7 +54,7 @@ fn admin_error(error: &AdminError) -> ApiError {
 
 pub(crate) async fn resign(
     State(state): State<Arc<AdminState>>,
-    Extension(role): Extension<Role>,
+    Extension(caller): Extension<Caller>,
     args: Args,
     RawQuery(query): RawQuery,
     body: Bytes,
@@ -96,13 +96,13 @@ pub(crate) async fn resign(
         .map_err(|_| ApiError::internal("the federate could not be resigned"))?
         .map_err(|error| admin_error(&error))?;
     let extra = json!({ "resign_action": name });
-    state.record_action("resign", &format!("{federation}/{federate}"), role, subject, Some(extra));
+    state.record_action("resign", &format!("{federation}/{federate}"), caller, subject, Some(extra));
     Ok(envelope(state.stamp(), v1::Resigned { resigned: true }))
 }
 
 pub(crate) async fn destroy(
     State(state): State<Arc<AdminState>>,
-    Extension(role): Extension<Role>,
+    Extension(caller): Extension<Caller>,
     args: Args,
     RawQuery(query): RawQuery,
 ) -> Result<Response, ApiError> {
@@ -146,6 +146,6 @@ pub(crate) async fn destroy(
     let extra =
         json!({ "force": force, "resign_action": params.get("resign_action")?, "resigned": resigned });
     let subject = ActionSubject::federation(&federation);
-    state.record_action("destroy_federation", &federation, role, subject, Some(extra));
+    state.record_action("destroy_federation", &federation, caller, subject, Some(extra));
     Ok(envelope(state.stamp(), v1::Destroyed { destroyed: true, resigned }))
 }

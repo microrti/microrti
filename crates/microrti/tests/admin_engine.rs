@@ -4,8 +4,8 @@
 
 mod common;
 
+use common::Connect;
 use common::admin::{self, Lunch};
-use common::{Connect, TestRti};
 use microrti::TransportKind;
 use serde_json::Value;
 
@@ -227,8 +227,7 @@ fn lost_federates_are_kept_by_the_server() {
 
 #[test]
 fn a_server_without_federations_lists_none() {
-    let rti = TestRti::with(|settings| settings.admin.listen = Some(microrti::AdminListen::loopback()));
-    let api = admin::Api::new(&rti.server().admin_endpoint().unwrap());
+    let (rti, api) = admin::start(|_| {});
     let list = api.get("/v1/federations").data();
     assert_eq!((list["total"].as_u64(), list["items"].as_array().map(Vec::len)), (Some(0), Some(0)));
     rti.shutdown();

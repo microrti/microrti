@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::TempFile;
+use common::TempDirectory;
 use common::admin::{self, Lunch, read_records};
 use microrti_client::{AttributeHandleValueMap, Bytes, Callback, ExceptionKind, LogicalTime};
 use serde_json::Value;
@@ -13,23 +13,6 @@ fn handle_of(api: &admin::Api, name: &str) -> u64 {
     federates["items"].as_array().unwrap().iter().find(|item| item["name"] == name).unwrap()["handle"]
         .as_u64()
         .unwrap()
-}
-
-/// A temporary directory, removed on drop.
-struct TempDirectory(std::path::PathBuf);
-
-impl TempDirectory {
-    fn new(name: &str) -> TempDirectory {
-        let base = TempFile::new(name, "");
-        std::fs::remove_file(&base.path).unwrap();
-        TempDirectory(base.path.clone())
-    }
-}
-
-impl Drop for TempDirectory {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
 }
 
 #[test]
@@ -136,6 +119,54 @@ fn a_traced_federate_shows_its_calls_and_callbacks_decoded() {
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
     assert!(lines.iter().any(|line| line["service"] == "UpdateAttributeValues"), "{lines:?}");
+
+    // The files stay in the directory of the settings, whatever the state asked for; what `GET` answers
+    // goes back as it is.
+    let outside = traces.0.with_extension("outside");
+    let before = api.get(&path(waiter)).data();
+    for directory in [
+        outside.display().to_string(),
+        traces.0.join("..").display().to_string(),
+        traces.0.join("..").join(outside.file_name().unwrap()).display().to_string(),
+        "/".to_owned(),
+        "traces".to_owned(),
+        String::new(),
+    ] {
+        for enabled in [true, false] {
+            let body = serde_json::json!({
+                "enabled": enabled, "destination": "file", "file": { "directory": directory }
+            });
+            let refused = api.send("PUT", &path(waiter), &[], Some(&body.to_string()));
+            assert_eq!((refused.status, refused.error()), (400, "invalid_parameter".to_owned()), "{body}");
+            let error = refused.json()["error"].clone();
+            assert!(error["message"].as_str().unwrap().contains("file.directory"), "{error}");
+            assert!(error["hint"].as_str().unwrap().contains("trace_directory"), "{error}");
+        }
+    }
+    assert!(!outside.exists(), "nothing is created");
+    assert_eq!(api.get(&path(waiter)).data(), before, "nothing is changed");
+    #[cfg(unix)]
+    {
+        std::fs::create_dir_all(&outside).unwrap();
+        let outside = TempDirectory(outside.clone());
+        std::os::unix::fs::symlink(&outside.0, traces.0.join("link")).unwrap();
+        for directory in [traces.0.join("link"), traces.0.join("link").join("sub")] {
+            let body = serde_json::json!({
+                "enabled": true, "destination": "file", "file": { "directory": directory }
+            });
+            let refused = api.send("PUT", &path(waiter), &[], Some(&body.to_string()));
+            assert_eq!((refused.status, refused.error()), (400, "invalid_parameter".to_owned()), "{body}");
+        }
+        assert_eq!(std::fs::read_dir(&outside.0).unwrap().count(), 0, "no file went through the link");
+    }
+    assert_eq!(api.send("PUT", &path(waiter), &[], Some(&before.to_string())).data(), before);
+    let inside = traces.0.join("lunch").join("waiter").display().to_string();
+    let body = serde_json::json!({ "enabled": true, "destination": "file", "file": { "directory": inside } });
+    let on = api.send("PUT", &path(waiter), &[], Some(&body.to_string())).data();
+    assert_eq!(on["file"]["directory"], inside, "as it was asked for");
+    assert_eq!(std::fs::read_dir(&inside).unwrap().count(), 1, "its file is there");
+    assert_eq!(api.send("PUT", &path(waiter), &[], Some(&on.to_string())).data(), on);
+    api.send("PUT", &path(waiter), &[], Some(r#"{"enabled": false}"#)).data();
 
     for (body, code) in [
         (r#"{"services": ["group:everything"]}"#, "invalid_parameter"),

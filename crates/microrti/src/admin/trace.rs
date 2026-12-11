@@ -6,7 +6,8 @@
 //! to the files of the federate. The traffic is rendered by each stream.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::path::PathBuf;
+use std::ffi::OsString;
+use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
@@ -22,7 +23,7 @@ use serde::Serialize;
 use serde_json::json;
 use tokio::sync::broadcast;
 
-use super::access::Role;
+use super::access::Caller;
 use super::api::{self, ApiError, Params, envelope};
 use super::digest::Digests;
 use super::engine::{Args, federate_not_found, federation_not_found, read};
@@ -222,6 +223,7 @@ pub(crate) struct Traces {
     files: Mutex<BTreeMap<FederateKey, FileSink<TraceRecord>>>,
     kept: Mutex<(VecDeque<Arc<TraceRecord>>, u64)>,
     live: broadcast::Sender<Arc<TraceRecord>>,
+    /// The `trace_directory` of the settings, the only one traces are written in.
     default_directory: PathBuf,
     started: SystemTime,
 }
@@ -304,6 +306,41 @@ impl Traces {
     }
 }
 
+/// Where the traces a caller wants in `asked` really go, when it is `root` (the `trace_directory` of the
+/// settings) or inside it: the path with every symbolic link of what exists resolved, to write there and
+/// nowhere a link would lead. Creates nothing. Relative paths are relative to the working directory.
+fn inside(root: &Path, asked: &Path) -> Option<PathBuf> {
+    // What the settings give may lead anywhere, `..` included; what the caller adds to it may not.
+    if asked == root {
+        return Some(root.to_owned());
+    }
+    let added = asked.strip_prefix(root).unwrap_or(asked);
+    if added.components().any(|component| component == Component::ParentDir) {
+        return None;
+    }
+    let asked = resolved(asked)?;
+    asked.starts_with(resolved(root)?).then_some(asked)
+}
+
+/// A path made absolute, its symbolic links resolved; what does not exist yet is left as it is written.
+/// `None` when that cannot be told: a link that leads nowhere, a directory that cannot be read, `..` under
+/// a directory that does not exist.
+fn resolved(path: &Path) -> Option<PathBuf> {
+    let path = std::env::current_dir().ok()?.join(path);
+    let mut missing: Vec<OsString> = Vec::new();
+    let mut existing = path.as_path();
+    while let Err(error) = existing.symlink_metadata() {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            return None;
+        }
+        missing.push(existing.file_name()?.to_owned());
+        existing = existing.parent()?;
+    }
+    let mut resolved = existing.canonicalize().ok()?;
+    resolved.extend(missing.iter().rev());
+    Some(resolved)
+}
+
 /// The trace thread: renders the captures until the taps close the channel.
 pub(crate) fn start_writer(
     traces: Arc<Traces>,
@@ -355,7 +392,7 @@ fn file_name_part(text: &str) -> String {
 
 pub(crate) async fn put_trace(
     State(state): State<Arc<AdminState>>,
-    Extension(role): Extension<Role>,
+    Extension(caller): Extension<Caller>,
     args: Args,
     RawQuery(query): RawQuery,
     body: Bytes,
@@ -366,6 +403,27 @@ pub(crate) async fn put_trace(
     }
     let config = TraceConfig::from(api::read_body::<v1::TraceConfigRequest>(&body)?);
     let filter = config.filter()?;
+    // Checked whether or not there is something to write now, before anything is created.
+    let checked = match config.file.as_ref().and_then(|file| file.directory.clone()) {
+        Some(asked) => {
+            let root = state.traces.default_directory.clone();
+            let directory = tokio::task::spawn_blocking(move || inside(&root, &asked))
+                .await
+                .map_err(|_| ApiError::internal("the directory of the traces could not be checked"))?;
+            Some(directory.ok_or_else(|| {
+                ApiError::invalid_parameter(
+                    "file.directory",
+                    "traces are only written in the trace directory of the server, or in a directory inside it",
+                )
+                .with_hint(format!(
+                    "leave it out, or name {} or a directory inside it, without `..` (trace_directory in the \
+                     [admin] table of the RID)",
+                    state.traces.default_directory.display()
+                ))
+            })?)
+        }
+        None => None,
+    };
     let config = config.resolved(&state.traces.default_directory);
     let files = config.file.clone().unwrap_or(TraceFiles {
         directory: None,
@@ -379,7 +437,7 @@ pub(crate) async fn put_trace(
     let conn = book.conn;
     let key = (federation.clone(), handle);
     let sink = if config.enabled && config.destination != Destination::Stream {
-        let directory = files.directory.clone().unwrap_or_else(|| state.traces.default_directory.clone());
+        let directory = checked.unwrap_or_else(|| state.traces.default_directory.clone());
         let family = format!("trace-{}-{handle}-", file_name_part(&federation));
         let started = state.traces.started;
         let keep = files.files_to_keep.unwrap_or(10);
@@ -414,7 +472,7 @@ pub(crate) async fn put_trace(
     state.taps.set_trace(conn, &federation, handle, config.enabled.then_some(filter));
     let target = format!("{federation}/{handle}");
     let subject = ActionSubject::session(&book);
-    state.record_action("set_trace", &target, role, subject, Some(json!({ "enabled": config.enabled })));
+    state.record_action("set_trace", &target, caller, subject, Some(json!({ "enabled": config.enabled })));
     Ok(envelope(state.stamp(), config.message(&state.traces.default_directory)))
 }
 
@@ -513,6 +571,109 @@ mod tests {
 
     fn parse(json: &str) -> Result<TraceConfig, serde_json::Error> {
         serde_json::from_str::<v1::TraceConfigRequest>(json).map(TraceConfig::from)
+    }
+
+    /// A temporary directory, removed on drop.
+    struct Directory(PathBuf);
+
+    impl Directory {
+        fn new() -> Directory {
+            static COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!("microrti-inside-{}-{unique}", std::process::id()));
+            std::fs::create_dir_all(&path).unwrap();
+            Directory(path)
+        }
+    }
+
+    impl Drop for Directory {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn traces_stay_in_their_directory() {
+        let base = Directory::new();
+        let real = base.0.canonicalize().unwrap();
+        let root = base.0.join("traces");
+        // Whether or not the directory of the traces exists yet.
+        for created in [false, true] {
+            if created {
+                std::fs::create_dir_all(root.join("there")).unwrap();
+            }
+            assert_eq!(inside(&root, &root).as_ref(), Some(&root));
+            for (asked, expected) in [
+                (root.join("there"), real.join("traces").join("there")),
+                (root.join("not").join("yet"), real.join("traces").join("not").join("yet")),
+                (root.join(".").join("there"), real.join("traces").join("there")),
+                // The same place under its real name (the temporary directory is a link on macOS).
+                (real.join("traces").join("there"), real.join("traces").join("there")),
+            ] {
+                assert_eq!(inside(&root, &asked), Some(expected), "{}", asked.display());
+            }
+            for asked in [
+                base.0.clone(),
+                base.0.join("traces-2"),
+                base.0.join("other"),
+                root.join(".."),
+                root.join("..").join("traces"),
+                root.join("there").join("..").join("..").join("other"),
+                root.join("there").join(".."),
+                PathBuf::from("/"),
+                PathBuf::from("/etc"),
+                PathBuf::from(""),
+                PathBuf::from("."),
+                PathBuf::from("traces"),
+            ] {
+                assert_eq!(inside(&root, &asked), None, "{}", asked.display());
+            }
+            assert!(!base.0.join("traces-2").exists() && !base.0.join("other").exists());
+            assert_eq!(root.exists(), created, "nothing is created");
+        }
+        // Relative to the working directory, which a test does not change: nothing here exists.
+        let relative = Path::new("no-such-traces");
+        let here = std::env::current_dir().unwrap().canonicalize().unwrap();
+        assert_eq!(inside(relative, relative), Some(relative.to_owned()));
+        assert_eq!(inside(relative, Path::new("no-such-traces/a")), Some(here.join("no-such-traces/a")));
+        assert_eq!(inside(relative, Path::new("./no-such-traces/a")), Some(here.join("no-such-traces/a")));
+        assert_eq!(inside(relative, &here.join("no-such-traces/a")), Some(here.join("no-such-traces/a")));
+        assert_eq!(inside(relative, Path::new("no-such-traces/../no-such-traces")), None);
+        assert_eq!(inside(relative, Path::new("a")), None);
+        // The settings may say `..`: what they give still comes back.
+        let up = Path::new("../no-such-traces");
+        assert_eq!(inside(up, up), Some(up.to_owned()));
+        assert_eq!(
+            inside(up, Path::new("../no-such-traces/a")).as_deref().and_then(Path::file_name).unwrap(),
+            "a"
+        );
+        assert_eq!(inside(up, Path::new("../no-such-traces/../a")), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_does_not_lead_traces_out_of_their_directory() {
+        use std::os::unix::fs::symlink;
+
+        let base = Directory::new();
+        let real = base.0.canonicalize().unwrap();
+        let root = base.0.join("traces");
+        std::fs::create_dir_all(root.join("there")).unwrap();
+        std::fs::create_dir_all(base.0.join("out")).unwrap();
+        symlink(base.0.join("out"), root.join("escape")).unwrap();
+        symlink("..", root.join("up")).unwrap();
+        symlink(base.0.join("nowhere"), root.join("dangling")).unwrap();
+        symlink("there", root.join("within")).unwrap();
+        for asked in ["escape", "escape/sub", "up", "up/out", "up/new", "dangling", "dangling/sub"] {
+            assert_eq!(inside(&root, &root.join(asked)), None, "{asked}");
+        }
+        assert_eq!(inside(&root, &root.join("within/sub")), Some(real.join("traces/there/sub")));
+        // The directory of the settings may itself be a link: the operator chose it.
+        let link = base.0.join("link");
+        symlink(&root, &link).unwrap();
+        assert_eq!(inside(&link, &link.join("sub")), Some(real.join("traces/sub")));
+        assert_eq!(inside(&link, &link.join("escape")), None);
+        assert!(!base.0.join("nowhere").exists() && !base.0.join("out").join("sub").exists());
     }
 
     #[test]

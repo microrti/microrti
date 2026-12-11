@@ -69,6 +69,7 @@ fn a_federate_is_resigned_by_the_administrator() {
     });
     assert_eq!(action["details"]["admin_action"]["target"].as_str().unwrap(), format!("Lunch/{waiter}"));
     assert_eq!(action["federation"], "Lunch");
+    assert_eq!(action["host"], "127.0.0.1", "where the administrator calls from");
     assert_eq!(action["federate"], serde_json::json!({ "handle": waiter, "name": "Waiter" }));
     assert_eq!(action["session"], resigned["session"], "the session of the federate");
     assert!(action["session"].as_str().is_some_and(|id| id.len() == 16), "{action}");
@@ -148,6 +149,7 @@ fn a_federation_execution_is_destroyed_by_the_administrator() {
         event["details"]["admin_action"]["action"] == "destroy_federation"
     });
     assert_eq!(action["details"]["admin_action"]["force"], true);
+    assert_eq!(action["host"], "127.0.0.1");
     assert_eq!((action["federation"].as_str(), action.get("federate")), (Some("Lunch"), None));
     // The federates can create it again: the name is free.
     lunch

@@ -1,11 +1,11 @@
 //! A client of the administration API for the end-to-end tests: an HTTP client (ureq) that returns every
 //! status as a value, and a server with the API on.
 
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::sync::Arc;
 use std::time::Duration;
 
-use microrti::{AdminListen, ServerSettings};
+use microrti::{AdminListen, AdminToken, ServerSettings};
 use microrti_fedpro::{ClientConfig, Endpoint, blocking};
 use microrti_proto::call_request::CallRequest as Request;
 use microrti_proto::{CallRequest, ConnectRequest};
@@ -13,6 +13,10 @@ use serde_json::Value;
 use ureq::tls::{Certificate, PemItem, RootCerts, TlsConfig, TlsProvider};
 
 use super::{TestRti, WAIT};
+
+/// The admin token of the servers of the tests: a server whose settings give none would generate one and
+/// write it in the home directory of whoever runs the tests.
+pub const TOKEN: &str = "the-admin-token-of-the-tests";
 
 /// A response.
 pub struct Reply {
@@ -106,6 +110,11 @@ impl Api {
         Api { token: Some(token.to_owned()), ..self.clone() }
     }
 
+    /// The same client, sending no token.
+    pub fn without_token(&self) -> Api {
+        Api { token: None, ..self.clone() }
+    }
+
     pub fn get(&self, path: &str) -> Reply {
         self.send("GET", path, &[], None)
     }
@@ -191,11 +200,30 @@ pub fn read_records(reader: &mut impl BufRead, sse: bool) -> Vec<Value> {
     records
 }
 
+/// Sends a request as it is written, over plain HTTP, and reads the status and the rest of the answer:
+/// for what an HTTP client does not send.
+pub fn raw(api: &Api, request: &str) -> (u16, String) {
+    let address = api.base.strip_prefix("http://").expect("plain HTTP");
+    let mut stream = std::net::TcpStream::connect(address).expect("connect");
+    stream.set_read_timeout(Some(WAIT)).unwrap();
+    stream.write_all(request.as_bytes()).expect("send the request");
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).expect("read the answer");
+    let status = answer.split(' ').nth(1).and_then(|status| status.parse().ok());
+    (status.unwrap_or_else(|| panic!("not an HTTP answer: {answer}")), answer)
+}
+
 /// A server with the administration API on the loopback interface; `customize` may change the settings.
+/// The client sends [`TOKEN`], unless `customize` gives the server tokens: it then sends none.
 pub fn start(customize: impl FnOnce(&mut ServerSettings)) -> (TestRti, Api) {
+    let mut own_tokens = false;
     let rti = TestRti::with(|settings| {
         settings.admin.listen = Some(AdminListen::loopback());
         customize(settings);
+        own_tokens = settings.admin.has_tokens();
+        if !own_tokens {
+            settings.admin.admin_token = Some(AdminToken::new(TOKEN).unwrap());
+        }
     });
     let endpoint = rti.server().admin_endpoint().expect("the administration API is on");
     let api = if endpoint.starts_with("https") {
@@ -203,6 +231,7 @@ pub fn start(customize: impl FnOnce(&mut ServerSettings)) -> (TestRti, Api) {
     } else {
         Api::new(&endpoint)
     };
+    let api = if own_tokens { api } else { api.token(TOKEN) };
     (rti, api)
 }
 

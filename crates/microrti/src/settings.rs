@@ -2199,6 +2199,62 @@ mod tests {
     }
 
     #[test]
+    fn a_listener_of_this_host_without_a_token_gets_one_at_the_start() {
+        let token = TempFile::new("configured.token", "configured-token");
+        let token = quoted(&token.0.display().to_string());
+        let settings = |text: &str| ServerSettings::from_toml(&format!("[admin]\n{text}")).unwrap();
+        for (text, generates) in [
+            ("", false),
+            ("listen = \"127.0.0.1:0\"", true),
+            ("listen = \"[::1]:0\"", true),
+            (&format!("listen = \"127.0.0.1:0\"\nadmin_token_file = {token}"), false),
+            (&format!("listen = \"127.0.0.1:0\"\nreader_token_file = {token}"), false),
+            (&format!("listen = \"192.0.2.1:0\"\nreader_token_file = {token}"), false),
+        ] {
+            let settings = settings(text);
+            assert_eq!(settings.admin.generates_token(), generates, "{text}");
+            let shown = settings.to_string();
+            assert_eq!(
+                shown.contains("the RTI generates an admin token at each start"),
+                generates,
+                "{shown}"
+            );
+            // Checking the settings generates nothing.
+            assert_eq!(settings.admin.admin_token.is_some(), text.contains("admin_token_file"));
+        }
+        let mut generated = settings("listen = \"127.0.0.1:0\"");
+        let token = AdminToken::generate().unwrap();
+        assert_eq!(token.origin(), &TokenOrigin::Generated);
+        generated.admin.admin_token = Some(token.clone());
+        let shown = format!("{generated}{generated:?}");
+        assert!(shown.contains("# admin token: generated (not shown)"), "{shown}");
+        assert!(!shown.contains(token.secret()), "{shown}");
+    }
+
+    #[test]
+    fn tokens_in_clear_on_the_network_are_pointed_out() {
+        let token = TempFile::new("clear.token", "clear-token");
+        for (listen, clear) in [
+            ("http://192.0.2.1:0", true),
+            ("http://0.0.0.0:0", true),
+            ("http://[::]:0", true),
+            ("https://192.0.2.1:0", false),
+            ("http://127.0.0.1:0", false),
+            ("http://[::1]:0", false),
+        ] {
+            let settings = ServerSettings::from_toml(&format!(
+                "tls_self_signed = true\n[admin]\nlisten = \"{listen}\"\nadmin_token_file = {}",
+                quoted(&token.0.display().to_string())
+            ))
+            .unwrap();
+            assert_eq!(settings.admin.listen.unwrap().sends_tokens_in_clear(), clear, "{listen}");
+            let shown = settings.to_string();
+            assert_eq!(shown.contains("the tokens travel in clear, use https://"), clear, "{shown}");
+            assert_eq!(ServerSettings::from_toml(&shown).unwrap(), settings);
+        }
+    }
+
+    #[test]
     fn the_admin_listener_address_forms() {
         let parse = |text: &str| AdminListen::parse(text).map(|listen| listen.url());
         assert_eq!(parse("127.0.0.1:15170").unwrap(), "http://127.0.0.1:15170");

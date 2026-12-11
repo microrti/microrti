@@ -133,6 +133,25 @@ fn check_config_refuses_an_administration_listener_it_cannot_secure() {
     assert!(shown.contains("[admin]\nlisten = \"https://0.0.0.0:15170\"\n"), "{shown}");
     assert!(shown.contains(&format!("admin_token_file = \"{}\"", token.path_text())), "{shown}");
     assert!(!shown.contains("check-config-secret"), "{shown}");
+    // Over plain HTTP, the token of a listener other hosts reach travels in clear.
+    assert!(!shown.contains("travel in clear"), "{shown}");
+    let output = microrti(&[
+        "check-config",
+        "--admin-listen",
+        "0.0.0.0:15170",
+        "--admin-token-file",
+        &token.path_text(),
+    ]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(stdout(&output).contains("the tokens travel in clear, use https://"), "{}", stdout(&output));
+    // On the loopback interface without a token, the RTI generates one when it starts.
+    let output = microrti(&["check-config", "--admin-listen", "127.0.0.1:15170"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        stdout(&output).contains("the RTI generates an admin token at each start"),
+        "{}",
+        stdout(&output)
+    );
 }
 
 #[test]

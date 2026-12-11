@@ -1,14 +1,18 @@
 //! `GET /v1/server/settings`: one row per effective setting, with its value as JSON and its source. Secrets
-//! (the password, the tokens) are `"<redacted>"` when set; the only setting that can change at run time is
+//! (the password, the tokens) are `"<redacted>"` when set, `"<generated>"` for the token the server
+//! generated because the settings give none; the only setting that can change at run time is
 //! `log_level`.
 
 use microrti_admin_proto::v1;
 use serde_json::Value;
 
-use crate::settings::{FomUrls, ServerSettings, TlsSettings};
+use crate::settings::{AdminToken, FomUrls, ServerSettings, TlsSettings, TokenOrigin};
 
 /// What stands for a secret that is set.
 pub(crate) const REDACTED: &str = "<redacted>";
+
+/// What stands for a token the server generated.
+pub(crate) const GENERATED: &str = "<generated>";
 
 /// The rows, in a fixed order. `filter` is the log filter in force; `changed` tells that the API changed
 /// it, which is then its source (`api`).
@@ -17,6 +21,11 @@ pub(crate) fn rows(settings: &ServerSettings, filter: &str, changed: bool) -> Ve
     let path = |path: &std::path::Path| Value::from(path.display().to_string());
     let optional_path = |path: Option<&std::path::Path>| path.map_or(Value::Null, path_value);
     let secret = |set: bool| if set { Value::from(REDACTED) } else { Value::Null };
+    let token = |token: &Option<AdminToken>| match token.as_ref().map(AdminToken::origin) {
+        Some(TokenOrigin::Generated) => Value::from(GENERATED),
+        Some(_) => Value::from(REDACTED),
+        None => Value::Null,
+    };
     let (chain, key) = match &settings.tls {
         TlsSettings::PemFiles { certificate_chain, private_key } => {
             (path(certificate_chain), path(private_key))
@@ -63,8 +72,8 @@ pub(crate) fn rows(settings: &ServerSettings, filter: &str, changed: bool) -> Ve
             ),
         ),
         ("admin.listen", admin.listen.map_or(Value::Null, |listen| Value::from(listen.url()))),
-        ("admin.reader_token", secret(admin.reader_token.is_some())),
-        ("admin.admin_token", secret(admin.admin_token.is_some())),
+        ("admin.reader_token", token(&admin.reader_token)),
+        ("admin.admin_token", token(&admin.admin_token)),
         ("admin.allowed_origins", Value::from(admin.allowed_origins.clone())),
         ("admin.last_values", Value::from(admin.last_values)),
         ("admin.event_log_capacity", Value::from(admin.event_log_capacity)),
@@ -132,7 +141,7 @@ mod tests {
     use std::collections::BTreeSet;
 
     use super::*;
-    use crate::settings::{AdminListen, AdminToken};
+    use crate::settings::AdminListen;
 
     #[test]
     fn every_setting_of_the_rid_has_a_row_and_secrets_are_redacted() {
@@ -167,6 +176,13 @@ mod tests {
         let changeable: Vec<&Value> = rows.iter().filter(|row| row["runtime_changeable"] == true).collect();
         assert_eq!(changeable.len(), 1);
         assert_eq!(changeable[0]["key"], "log_level");
+
+        // The token of a server whose settings give none.
+        let mut generated = settings.clone();
+        generated.admin.admin_token = Some(AdminToken::generate().unwrap());
+        let shown = serde_json::to_string(&super::rows(&generated, "info", false)).unwrap();
+        assert!(!shown.contains(generated.admin.admin_token.as_ref().unwrap().secret()), "{shown}");
+        assert!(shown.contains(r#""key":"admin.admin_token","value":{"text":"<generated>"}"#), "{shown}");
 
         // Every key the effective settings print in RID syntax has a row (the sources of a secret are one
         // row: the secret).

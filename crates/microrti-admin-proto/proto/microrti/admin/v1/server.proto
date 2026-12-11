@@ -50,6 +50,8 @@ message Error {
     internal = 18;
     // 501: the program that embeds the server gives no log control or stop handler.
     not_implemented = 19;
+    // 403: a listener on a loopback address asked for another host (DNS rebinding).
+    host_not_allowed = 20;
   }
   Code code = 1;
   string message = 2;

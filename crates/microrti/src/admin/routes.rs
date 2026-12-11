@@ -16,10 +16,11 @@ use axum::routing::{MethodFilter, MethodRouter, on};
 use microrti_admin_proto::v1;
 use serde_json::json;
 
-use super::access::{Role, require};
+use super::access::{Caller, Role, asked_host, require};
 use super::api::{self, ApiError, Page, Params, cursor_after, envelope, enveloped, parse_cursor, plain_json};
 use super::convert::count;
 use super::events::{EventDraft, EventFilter, EventKind, Level};
+use super::refusals::Refusal;
 use super::stream::{self, Format, Limits};
 use super::{ActionSubject, AdminState, actions, diagnosis, engine, environment, openapi, sessions, trace};
 use crate::session_ids::PublicSession;
@@ -274,9 +275,12 @@ pub(crate) fn router(state: Arc<AdminState>) -> Router {
         let filter = MethodFilter::try_from(route.method.clone()).unwrap_or(MethodFilter::GET);
         let handler = method_router(route, filter);
         let handler = match route.role {
-            Some(role) => handler.route_layer(middleware::from_fn(move |request: Request, next: Next| {
-                needs(role, request, next)
-            })),
+            Some(role) => {
+                let state = Arc::clone(&state);
+                handler.route_layer(middleware::from_fn(move |request: Request, next: Next| {
+                    needs(Arc::clone(&state), role, request, next)
+                }))
+            }
             None => handler,
         };
         let entry = paths.remove(route.path).map_or(handler.clone(), |existing| existing.merge(handler));
@@ -338,8 +342,9 @@ fn method_router(route: &Route, filter: MethodFilter) -> MethodRouter<Arc<AdminS
     }
 }
 
-/// The checks of every request, in this order: the rate limit of the client address, the browser origin
-/// (and the CORS preflight), the token. The role is then in the extensions of the request.
+/// The checks of every request, in this order: the rate limit of the client address, the host it asks
+/// for, the browser origin (and the CORS preflight), the token. The [`Caller`] is then in the extensions
+/// of the request.
 async fn guard(
     State(state): State<Arc<AdminState>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -349,9 +354,17 @@ async fn guard(
     if let Err(error) = state.access.admit(peer.ip(), Instant::now()) {
         return error.into_response();
     }
-    let origin = match state.access.origin(request.headers()) {
+    let asked = asked_host(request.uri(), request.headers());
+    let checked = state
+        .access
+        .check_host(asked.as_deref())
+        .and_then(|()| state.access.origin(request.headers(), asked.as_deref()));
+    let origin = match checked {
         Ok(origin) => origin,
-        Err(error) => return error.into_response(),
+        Err(error) => {
+            state.refusals.note(peer.ip(), Refusal::new(&error, &request, asked.as_deref()));
+            return error.into_response();
+        }
     };
     if let Some(origin) = &origin
         && request.method() == Method::OPTIONS
@@ -364,10 +377,13 @@ async fn guard(
     } else {
         match state.access.authenticate(request.headers()) {
             Ok(role) => {
-                request.extensions_mut().insert(role);
+                request.extensions_mut().insert(Caller { role, address: peer.ip() });
                 next.run(request).await
             }
-            Err(error) => error.into_response(),
+            Err(error) => {
+                state.refusals.note(peer.ip(), Refusal::new(&error, &request, asked.as_deref()));
+                error.into_response()
+            }
         }
     };
     response = coded(response).await;
@@ -423,11 +439,14 @@ fn preflight(origin: HeaderValue) -> Response {
     response
 }
 
-async fn needs(role: Role, request: Request, next: Next) -> Response {
-    match request.extensions().get::<Role>().copied() {
-        Some(caller) => match require(caller, role) {
+async fn needs(state: Arc<AdminState>, role: Role, request: Request, next: Next) -> Response {
+    match request.extensions().get::<Caller>().copied() {
+        Some(caller) => match require(caller.role, role) {
             Ok(()) => next.run(request).await,
-            Err(error) => error.into_response(),
+            Err(error) => {
+                state.refusals.note(caller.address, Refusal::new(&error, &request, None));
+                error.into_response()
+            }
         },
         None => ApiError::internal("the request was not authenticated").into_response(),
     }
@@ -519,7 +538,7 @@ fn json_body<T: serde::de::DeserializeOwned + Default>(body: &Bytes) -> Result<O
 
 async fn set_log(
     State(state): State<Arc<AdminState>>,
-    Extension(role): Extension<Role>,
+    Extension(caller): Extension<Caller>,
     RawQuery(query): RawQuery,
     body: Bytes,
 ) -> Result<Response, ApiError> {
@@ -548,13 +567,13 @@ async fn set_log(
         EventDraft::new(EventKind::LogFilterChanged, format!("the log filter is now {current}"))
             .detail("filter", current.clone()),
     );
-    state.record_action("set_log_filter", "server", role, ActionSubject::default(), None);
+    state.record_action("set_log_filter", "server", caller, ActionSubject::default(), None);
     Ok(envelope(state.stamp(), v1::LogFilter { filter: current }))
 }
 
 async fn shutdown(
     State(state): State<Arc<AdminState>>,
-    Extension(role): Extension<Role>,
+    Extension(caller): Extension<Caller>,
     RawQuery(query): RawQuery,
     body: Bytes,
 ) -> Result<Response, ApiError> {
@@ -575,7 +594,7 @@ async fn shutdown(
     state.record_action(
         "shutdown",
         "server",
-        role,
+        caller,
         ActionSubject::default(),
         Some(json!({ "grace_seconds": grace })),
     );

@@ -13,7 +13,7 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::watch;
 use tracing::warn;
 
-use super::access::Role;
+use super::access::Caller;
 use super::api::{self, ApiError, Page, Params, cursor_after, envelope, page_of, parse_cursor, rfc3339};
 use super::convert;
 use super::engine::{Args, federate_detail, federation_message, read};
@@ -175,7 +175,7 @@ pub(crate) async fn show(
 
 pub(crate) async fn close(
     State(state): State<Arc<AdminState>>,
-    Extension(role): Extension<Role>,
+    Extension(caller): Extension<Caller>,
     args: Args,
     RawQuery(query): RawQuery,
 ) -> Result<Response, ApiError> {
@@ -188,7 +188,7 @@ pub(crate) async fn close(
     if tokio::time::timeout(CLOSE_WAIT, ended).await.is_err() {
         return Err(ApiError::internal("the session did not end in time"));
     }
-    state.record_action("close_session", &id.to_string(), role, ActionSubject::session(&book), None);
+    state.record_action("close_session", &id.to_string(), caller, ActionSubject::session(&book), None);
     Ok(envelope(state.stamp(), v1::Closed { closed: true }))
 }
 

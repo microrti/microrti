@@ -84,6 +84,23 @@ impl Drop for TempFile {
     }
 }
 
+/// The path of a temporary directory that does not exist yet, removed on drop.
+pub struct TempDirectory(pub PathBuf);
+
+impl TempDirectory {
+    pub fn new(name: &str) -> TempDirectory {
+        let base = TempFile::new(name, "");
+        std::fs::remove_file(&base.path).unwrap();
+        TempDirectory(base.path.clone())
+    }
+}
+
+impl Drop for TempDirectory {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// A self-signed certificate for `localhost` and `127.0.0.1`, with its private key.
 pub struct TestCertificate {
     pub certificate_pem: String,

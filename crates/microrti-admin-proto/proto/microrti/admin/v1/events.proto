@@ -48,6 +48,8 @@ message Event {
     admin_action = 27;
     // A WebSocket handshake from a browser page whose origin is not in `websocket_allowed_origins`.
     origin_refused = 28;
+    // A request the administration API refused for want of a right.
+    access_refused = 29;
   }
   // From 1, without gaps, for the life of the server.
   uint64 seq = 1;
@@ -102,6 +104,7 @@ message EventDetails {
     LogFilter log_filter_changed = 26;
     AdminAction admin_action = 27;
     OriginRefused origin_refused = 28;
+    AccessRefused access_refused = 29;
   }
 }
 
@@ -154,6 +157,33 @@ message OriginRefused {
   optional string peer = 2;
   // As the `Origin` header gave it.
   string origin = 3;
+}
+
+// Requests the administration API refused. The first refusal is an event at once; then the refusals of the
+// same address for the same reason are one event every 10 s at most. `host` is the address of the client;
+// it is absent when the refusals come from more addresses than the server follows at once.
+message AccessRefused {
+  enum Reason {
+    reason_unspecified = 0;
+    // 401: no token, or not a valid one.
+    unauthenticated = 1;
+    // 403: the token gives too low a role.
+    forbidden = 2;
+    // 403: a browser page of an origin that is not allowed.
+    origin_not_allowed = 3;
+    // 403: a listener on a loopback address asked for another host.
+    host_not_allowed = 4;
+  }
+  Reason reason = 1;
+  // Of the last request refused, its path without the query; like the two next, at most 256 characters.
+  string method = 2;
+  string path = 3;
+  // The requests it stands for.
+  uint64 count = 4;
+  // `origin_not_allowed`: the `Origin` header.
+  optional string origin = 5;
+  // `host_not_allowed`: the host asked for.
+  optional string asked_host = 6;
 }
 
 message FederationCreated {

@@ -1,16 +1,16 @@
-//! Who may call the administration API: tokens and roles, browser origins, a rate limit per address
-//! (docs/ADMIN-API.md, 2.2 and 2.3).
+//! Who may call the administration API: tokens and roles, the host a request asks for, browser origins, a
+//! rate limit per address (docs/ADMIN-API.md, 2.2 and 2.3).
 //!
 //! A token is never compared as text: the server keeps the HMAC-SHA-256 of each configured token under a
 //! key drawn at start, and verifies the presented token against it with `ring::hmac::verify`, in constant
 //! time whatever the length of what was presented. Tokens are never logged.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 
-use axum::http::{HeaderMap, HeaderValue, header};
+use axum::http::{HeaderMap, HeaderValue, Uri, header};
 use ring::hmac;
 use ring::rand::SystemRandom;
 
@@ -41,12 +41,25 @@ impl Role {
     }
 }
 
+/// Who makes a request, once its token is verified.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Caller {
+    pub(crate) role: Role,
+    /// The address the request comes from.
+    pub(crate) address: IpAddr,
+}
+
 /// The checks every request goes through.
 pub(crate) struct Access {
     key: hmac::Key,
     reader: Option<hmac::Tag>,
     admin: Option<hmac::Tag>,
     origins: BTreeSet<String>,
+    /// `http` or `https`, for the origin of the pages the server serves itself.
+    scheme: &'static str,
+    /// On a loopback address: the host names a request may ask for, besides `localhost` and any IP
+    /// address. `None` on another address: any name.
+    hosts: Option<BTreeSet<String>>,
     limiter: Mutex<RateLimiter>,
 }
 
@@ -56,6 +69,7 @@ impl std::fmt::Debug for Access {
             .field("reader_token", &self.reader.is_some())
             .field("admin_token", &self.admin.is_some())
             .field("origins", &self.origins)
+            .field("hosts", &self.hosts)
             .finish_non_exhaustive()
     }
 }
@@ -68,11 +82,18 @@ impl Access {
         let tag = |token: &Option<crate::settings::AdminToken>| {
             token.as_ref().map(|token| hmac::sign(&key, token.secret().as_bytes()))
         };
+        let local = settings.listen.is_some_and(|listen| listen.address.ip().is_loopback());
+        let hosts = local.then(|| {
+            let origin_host = |origin: &String| host_name(origin.split_once("://")?.1);
+            settings.allowed_origins.iter().filter_map(origin_host).collect()
+        });
         Ok(Access {
             reader: tag(&settings.reader_token),
             admin: tag(&settings.admin_token),
             key,
             origins: settings.allowed_origins.iter().cloned().collect(),
+            scheme: settings.listen.map_or("http", |listen| listen.scheme()),
+            hosts,
             limiter: Mutex::new(RateLimiter::default()),
         })
     }
@@ -83,22 +104,39 @@ impl Access {
         if limiter.take(address, now) { Ok(()) } else { Err(ApiError::rate_limited(RATE_LIMIT)) }
     }
 
-    /// The `Origin` of a browser request, when it is allowed; `Ok(None)` without the header.
-    pub(crate) fn origin(&self, headers: &HeaderMap) -> Result<Option<HeaderValue>, ApiError> {
+    /// Checks the host a request asks for ([`asked_host`]) on a listener that only this host reaches. A web
+    /// page whose name is made to lead to a loopback address (DNS rebinding) is of the same origin as the
+    /// API for the browser, but still asks for its own name. A request that names no host does not come
+    /// from a browser.
+    pub(crate) fn check_host(&self, asked: Option<&str>) -> Result<(), ApiError> {
+        let (Some(hosts), Some(asked)) = (&self.hosts, asked) else { return Ok(()) };
+        match host_name(asked) {
+            Some(name) if name == "localhost" || name.parse::<IpAddr>().is_ok() || hosts.contains(&name) => {
+                Ok(())
+            }
+            _ => Err(ApiError::host_not_allowed(asked)),
+        }
+    }
+
+    /// The `Origin` of a request of another page, when it is allowed. `Ok(None)` without the header, and
+    /// for a page the API serves itself, from the host `asked` for: no CORS header is needed then.
+    pub(crate) fn origin(
+        &self,
+        headers: &HeaderMap,
+        asked: Option<&str>,
+    ) -> Result<Option<HeaderValue>, ApiError> {
         let Some(origin) = headers.get(header::ORIGIN) else { return Ok(None) };
+        let own = asked.map(|host| format!("{}://{host}", self.scheme));
         match origin.to_str() {
             Ok(text) if self.origins.contains(text) => Ok(Some(origin.clone())),
+            Ok(text) if own.as_deref() == Some(text) => Ok(None),
             Ok(text) => Err(ApiError::origin_not_allowed(text)),
             Err(_) => Err(ApiError::origin_not_allowed("(not text)")),
         }
     }
 
-    /// The role of the caller. Without any token configured, every caller is admin (the listener is then
-    /// on a loopback address).
+    /// The role the token of a request gives.
     pub(crate) fn authenticate(&self, headers: &HeaderMap) -> Result<Role, ApiError> {
-        if self.reader.is_none() && self.admin.is_none() {
-            return Ok(Role::Admin);
-        }
         let Some(value) = headers.get(header::AUTHORIZATION) else {
             return Err(ApiError::unauthenticated("this request needs a token"));
         };
@@ -124,6 +162,43 @@ impl Access {
             Err(ApiError::unauthenticated("the token is not valid"))
         }
     }
+}
+
+/// The host a request asks for, as `host[:port]`: the one of its target when that is a whole URI, else its
+/// `Host` header. `None` when it names none.
+pub(crate) fn asked_host(uri: &Uri, headers: &HeaderMap) -> Option<String> {
+    let asked = match uri.authority() {
+        Some(authority) => authority.as_str().to_owned(),
+        None => {
+            // More than one is not a host, nor is what is not text.
+            let named: Vec<_> = headers
+                .get_all(header::HOST)
+                .iter()
+                .map(|host| String::from_utf8_lossy(host.as_bytes()).into_owned())
+                .collect();
+            if named.is_empty() {
+                return None;
+            }
+            named.join(", ")
+        }
+    };
+    // Credentials before the host are no part of it, and are not for the event log.
+    Some(asked.rsplit('@').next().unwrap_or_default().to_owned())
+}
+
+/// The host of a `host[:port]`, to compare: in lower case, an IPv6 address without its brackets, a name
+/// without its final dot. `None` when the text is not of that form.
+fn host_name(authority: &str) -> Option<String> {
+    let is_port = |port: &str| port.bytes().all(|byte| byte.is_ascii_digit());
+    if let Some(rest) = authority.strip_prefix('[') {
+        let (address, after) = rest.split_once(']')?;
+        let port = if after.is_empty() { after } else { after.strip_prefix(':')? };
+        let address: Ipv6Addr = address.parse().ok()?;
+        return is_port(port).then(|| address.to_string());
+    }
+    let (name, port) = authority.split_once(':').unwrap_or((authority, ""));
+    let name = name.strip_suffix('.').unwrap_or(name);
+    (is_port(port) && !name.is_empty()).then(|| name.to_ascii_lowercase())
 }
 
 /// Checks that `role` is enough for an operation that needs `needed`.
@@ -188,7 +263,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::settings::AdminToken;
+    use crate::settings::{AdminListen, AdminToken};
 
     fn headers(pairs: &[(header::HeaderName, &str)]) -> HeaderMap {
         let mut map = HeaderMap::new();
@@ -199,7 +274,12 @@ mod tests {
     }
 
     fn access(reader: Option<&str>, admin: Option<&str>, origins: &[&str]) -> Access {
+        access_on(AdminListen::loopback(), reader, admin, origins)
+    }
+
+    fn access_on(listen: AdminListen, reader: Option<&str>, admin: Option<&str>, origins: &[&str]) -> Access {
         let settings = AdminSettings {
+            listen: Some(listen),
             reader_token: reader.map(|token| AdminToken::new(token).unwrap()),
             admin_token: admin.map(|token| AdminToken::new(token).unwrap()),
             allowed_origins: origins.iter().map(|origin| (*origin).to_owned()).collect(),
@@ -232,8 +312,11 @@ mod tests {
         assert!(require(Role::Reader, Role::Admin).is_err_and(|error| error.code == "forbidden"));
         assert!(require(Role::Admin, Role::Reader).is_ok());
         assert!(!format!("{access:?}").contains("run-me"));
-        // Without any token every caller is admin.
-        assert_eq!(super::tests::access(None, None, &[]).authenticate(&headers(&[])), Ok(Role::Admin));
+        // Without any token nobody passes.
+        let closed = super::tests::access(None, None, &[]);
+        for refused in [headers(&[]), bearer(""), bearer("run-me")] {
+            assert_eq!(closed.authenticate(&refused).unwrap_err().code, "unauthenticated");
+        }
         // A single token: the other role cannot be reached, and nothing passes without a token.
         let reader_only = super::tests::access(Some("only"), None, &[]);
         assert_eq!(reader_only.authenticate(&bearer("only")), Ok(Role::Reader));
@@ -243,11 +326,95 @@ mod tests {
     #[test]
     fn origins_must_be_allowed() {
         let access = access(None, None, &["https://console.example"]);
-        assert_eq!(access.origin(&headers(&[])), Ok(None));
-        let allowed = headers(&[(header::ORIGIN, "https://console.example")]);
-        assert_eq!(access.origin(&allowed).unwrap().unwrap(), "https://console.example");
-        let refused = access.origin(&headers(&[(header::ORIGIN, "https://evil.example")])).unwrap_err();
-        assert_eq!((refused.status.as_u16(), refused.code), (403, "origin_not_allowed"));
+        let own = Some("127.0.0.1:15170");
+        assert_eq!(access.origin(&headers(&[]), own), Ok(None));
+        let origin = |text: &str| headers(&[(header::ORIGIN, text)]);
+        assert_eq!(
+            access.origin(&origin("https://console.example"), own).unwrap().unwrap(),
+            "https://console.example"
+        );
+        // The pages of the API itself: the scheme of the listener and the host asked for, to the letter.
+        assert_eq!(access.origin(&origin("http://127.0.0.1:15170"), own), Ok(None));
+        for refused in [
+            "https://evil.example",
+            "null",
+            "https://127.0.0.1:15170",
+            "http://127.0.0.1:15171",
+            "http://127.0.0.1",
+            "http://127.0.0.1:15170.evil.example",
+            "http://localhost:15170",
+        ] {
+            let refused = access.origin(&origin(refused), own).unwrap_err();
+            assert_eq!((refused.status.as_u16(), refused.code), (403, "origin_not_allowed"));
+        }
+        assert!(access.origin(&origin("http://127.0.0.1:15170"), None).is_err(), "no host is asked for");
+        let https = access_on(AdminListen::https(([127, 0, 0, 1], 0).into()), None, None, &[]);
+        assert_eq!(https.origin(&origin("https://127.0.0.1:15170"), own), Ok(None));
+        assert!(https.origin(&origin("http://127.0.0.1:15170"), own).is_err());
+    }
+
+    #[test]
+    fn a_loopback_listener_answers_to_the_names_of_this_host_only() {
+        let access = access(None, None, &["https://console.example:8443", "http://[2001:DB8::1]"]);
+        for allowed in [
+            None,
+            Some("127.0.0.1:15170"),
+            Some("127.0.0.1"),
+            Some("[::1]:15170"),
+            Some("[::1]"),
+            Some("192.0.2.1:80"),
+            Some("localhost:15170"),
+            Some("LocalHost"),
+            Some("localhost.:15170"),
+            Some("console.example"),
+            Some("Console.Example.:1"),
+            Some("[2001:db8::1]:9"),
+        ] {
+            assert_eq!(access.check_host(allowed), Ok(()), "{allowed:?}");
+        }
+        for refused in [
+            "evil.example",
+            "evil.example:15170",
+            "console.example.evil.example",
+            "evil-console.example",
+            "localhost.evil.example:15170",
+            "127.0.0.1.evil.example",
+            "127.0.0.1:evil.example",
+            "[::1].evil.example",
+            "[::1",
+            "[localhost]",
+            "::1",
+            "",
+            ":15170",
+            ".",
+            "localhost..",
+            "127.0.0.1, evil.example",
+            "\u{fffd}",
+        ] {
+            let error = access.check_host(Some(refused)).expect_err(refused);
+            assert_eq!((error.status.as_u16(), error.code), (403, "host_not_allowed"), "{refused}");
+        }
+        // Other hosts reach this one, under names it does not know.
+        let open = access_on(AdminListen::http(([192, 0, 2, 1], 0).into()), None, Some("token"), &[]);
+        assert_eq!(open.check_host(Some("rti.example:15170")), Ok(()));
+    }
+
+    #[test]
+    fn the_host_a_request_asks_for() {
+        let asked = |uri: &str, pairs: &[(header::HeaderName, &str)]| {
+            asked_host(&uri.parse::<Uri>().unwrap(), &headers(pairs))
+        };
+        assert_eq!(asked("/v1/server", &[]), None);
+        assert_eq!(asked("/v1/server", &[(header::HOST, "Rti:15170")]).as_deref(), Some("Rti:15170"));
+        // The target of the request wins over the header (RFC 9112, 3.2.2).
+        let both = asked("http://evil.example/v1/server", &[(header::HOST, "127.0.0.1")]);
+        assert_eq!(both.as_deref(), Some("evil.example"));
+        assert_eq!(asked("http://me:secret@evil.example:1/", &[]).as_deref(), Some("evil.example:1"));
+        assert_eq!(asked("/", &[(header::HOST, "me:secret@evil.example")]).as_deref(), Some("evil.example"));
+        let mut twice = headers(&[(header::HOST, "127.0.0.1")]);
+        twice.append(header::HOST, HeaderValue::from_static("evil.example"));
+        let twice = asked_host(&"/".parse().unwrap(), &twice).unwrap();
+        assert!(access(None, None, &[]).check_host(Some(&twice)).is_err(), "{twice}");
     }
 
     #[test]

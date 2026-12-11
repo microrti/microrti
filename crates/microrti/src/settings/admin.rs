@@ -8,6 +8,7 @@ use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
+use ring::rand::{SecureRandom, SystemRandom};
 use serde::Deserialize;
 
 use super::{ListenerSettings, SettingsError, invalid, quoted};
@@ -29,6 +30,9 @@ pub const DEFAULT_EVENT_LOG_MAX_FILE_SIZE_MB: u64 = 100;
 
 /// Default of `trace_directory`, relative to the working directory.
 pub const DEFAULT_TRACE_DIRECTORY: &str = "traces";
+
+/// Random octets of a token the server generates, written as twice as many hexadecimal digits.
+const GENERATED_TOKEN_OCTETS: usize = 32;
 
 /// Largest accepted `event_log_capacity`.
 pub const MAX_EVENT_LOG_CAPACITY: usize = 1_000_000;
@@ -134,6 +138,12 @@ impl AdminListen {
         if self.https { "admin-tls" } else { "admin" }
     }
 
+    /// True when the tokens of the callers cross the network in clear: plain HTTP on an address other hosts
+    /// can reach.
+    pub fn sends_tokens_in_clear(&self) -> bool {
+        !self.https && !self.address.ip().is_loopback()
+    }
+
     /// The URL form, `http://127.0.0.1:15170`.
     pub fn url(&self) -> String {
         format!("{}://{}", self.scheme(), self.address)
@@ -166,6 +176,9 @@ pub enum TokenOrigin {
     Environment(String),
     /// Given in code ([`AdminToken::new`]).
     Code,
+    /// Drawn at random ([`AdminToken::generate`]), as the server does at each start when the settings give
+    /// no token.
+    Generated,
 }
 
 /// A bearer token of the administration API. The secret is never shown, and compared in constant time.
@@ -188,6 +201,16 @@ impl AdminToken {
         let secret = secret.into();
         check_token("admin token", &secret)?;
         Ok(AdminToken { secret, origin: TokenOrigin::Code })
+    }
+
+    /// A new token: 256 random bits in hexadecimal. Fails only when the system provides no random bytes.
+    pub fn generate() -> Result<AdminToken, SettingsError> {
+        let mut octets = [0; GENERATED_TOKEN_OCTETS];
+        SystemRandom::new()
+            .fill(&mut octets)
+            .map_err(|_| invalid("admin token", "the system provides no random bytes to generate one"))?;
+        let secret = octets.iter().map(|octet| format!("{octet:02x}")).collect();
+        Ok(AdminToken { secret, origin: TokenOrigin::Generated })
     }
 
     /// Reads a token from a file; `key` names the setting in the errors.
@@ -225,8 +248,8 @@ impl AdminToken {
         &self.origin
     }
 
-    /// The secret itself, for the comparison of the API only.
-    pub(crate) fn secret(&self) -> &str {
+    /// The secret itself: what a client sends as `Authorization: Bearer <secret>`. Keep it out of logs.
+    pub fn secret(&self) -> &str {
         &self.secret
     }
 }
@@ -408,10 +431,14 @@ pub struct AdminSettings {
     pub reader_token: Option<AdminToken>,
     /// The token of the role `admin`: everything, actions included. Default: none.
     ///
-    /// Without any token, the listener must be on a loopback address and every caller is `admin`.
+    /// Without any token, the listener must be on a loopback address; the server then generates an admin
+    /// token at each start and leaves it in a file that only its user can read
+    /// ([`crate::RunningServer::admin_token_file`]).
     pub admin_token: Option<AdminToken>,
     /// Browser origins (`scheme://host[:port]`) allowed to call the API; a request with another
-    /// `Origin` header is refused. Requests without `Origin` pass. Default: none.
+    /// `Origin` header is refused, unless it is the one of the API itself. Requests without `Origin` pass.
+    /// A listener on a loopback address also answers to their hosts (a reverse proxy in front of it).
+    /// Default: none.
     pub allowed_origins: Vec<String>,
     /// Attribute values kept by the last-value cache, 0 for no cache. Default 100000.
     pub last_values: usize,
@@ -423,7 +450,8 @@ pub struct AdminSettings {
     pub event_log_files_to_keep: usize,
     /// Size of an event file, in mebibytes, beyond which the next one is started. Default 100.
     pub event_log_max_file_size_mb: u64,
-    /// Where trace files are written. Default `traces` in the working directory.
+    /// Where trace files are written: the API may name this directory or one inside it, no other. Default
+    /// `traces` in the working directory.
     pub trace_directory: PathBuf,
 }
 
@@ -445,14 +473,20 @@ impl Default for AdminSettings {
 }
 
 impl AdminSettings {
-    /// True when a token is configured: callers then authenticate.
+    /// True when a token is configured, of either role.
     pub fn has_tokens(&self) -> bool {
         self.reader_token.is_some() || self.admin_token.is_some()
     }
 
+    /// True when the server will generate the admin token at its start: the API is on, on a loopback
+    /// address, and no token is configured.
+    pub fn generates_token(&self) -> bool {
+        self.listen.is_some_and(|listen| listen.address.ip().is_loopback()) && !self.has_tokens()
+    }
+
     /// Checks the settings against the rest of the server settings: the certificate of an `https`
     /// listener, the tokens of a listener other hosts can reach, the origins, the bounds.
-    pub(super) fn validate(
+    pub(crate) fn validate(
         &self,
         tls_configured: bool,
         listeners: &[ListenerSettings],
@@ -540,7 +574,12 @@ impl AdminSettings {
     pub(super) fn write_rid(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(f, "\n[admin]")?;
         match &self.listen {
-            Some(listen) => writeln!(f, "listen = {}", quoted(&listen.url()))?,
+            Some(listen) => {
+                writeln!(f, "listen = {}", quoted(&listen.url()))?;
+                if listen.sends_tokens_in_clear() {
+                    writeln!(f, "# http beyond this host: the tokens travel in clear, use https://")?;
+                }
+            }
             None => writeln!(f, "# no listen: the administration API is off")?,
         }
         for (name, token) in [("reader", &self.reader_token), ("admin", &self.admin_token)] {
@@ -552,8 +591,16 @@ impl AdminSettings {
                     writeln!(f, "{name}_token_env = {}", quoted(variable))?
                 }
                 Some(TokenOrigin::Code) => writeln!(f, "# {name} token: set in code (not shown)")?,
+                Some(TokenOrigin::Generated) => writeln!(f, "# {name} token: generated (not shown)")?,
                 None => writeln!(f, "# no {name} token")?,
             }
+        }
+        if self.generates_token() {
+            writeln!(
+                f,
+                "# no token is configured: the RTI generates an admin token at each start, in a file that only \
+                 its user can read"
+            )?;
         }
         let origins: Vec<String> = self.allowed_origins.iter().map(|origin| quoted(origin)).collect();
         writeln!(f, "allowed_origins = [{}]", origins.join(", "))?;

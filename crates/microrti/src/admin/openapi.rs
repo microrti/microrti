@@ -40,7 +40,8 @@ pub(crate) fn document() -> Value {
                     "type": "http",
                     "scheme": "bearer",
                     "description": "The reader token (every GET and stream) or the admin token (everything). \
-                        Without any token configured, the listener is on a loopback address and needs none.",
+                        A server whose settings give none generates an admin token at its start and leaves \
+                        it in a file of its user.",
                 },
             },
             "schemas": schemas(),
@@ -78,8 +79,10 @@ fn operation(route: &Route) -> Value {
     if route.role.is_some() {
         responses.insert("401".to_owned(), error("unauthenticated: no token, or not a valid one"));
     }
-    responses
-        .insert("403".to_owned(), error("forbidden (the token gives too low a role), origin_not_allowed"));
+    responses.insert(
+        "403".to_owned(),
+        error("forbidden (the token gives too low a role), origin_not_allowed, host_not_allowed"),
+    );
     if !path_parameters(route.path).is_empty() {
         responses.insert("404".to_owned(), error("not found"));
     }

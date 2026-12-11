@@ -80,11 +80,12 @@ pub(crate) enum EventKind {
     DiagnosticReport,
     LogFilterChanged,
     AdminAction,
+    AccessRefused,
 }
 
 impl EventKind {
     /// Every kind, for the filters and the documentation.
-    pub(crate) const ALL: [EventKind; 28] = [
+    pub(crate) const ALL: [EventKind; 29] = [
         EventKind::ServerStarted,
         EventKind::ServerStopping,
         EventKind::SessionOpened,
@@ -113,6 +114,7 @@ impl EventKind {
         EventKind::DiagnosticReport,
         EventKind::LogFilterChanged,
         EventKind::AdminAction,
+        EventKind::AccessRefused,
     ];
 
     pub(crate) const fn as_str(self) -> &'static str {
@@ -145,6 +147,7 @@ impl EventKind {
             EventKind::DiagnosticReport => "diagnostic_report",
             EventKind::LogFilterChanged => "log_filter_changed",
             EventKind::AdminAction => "admin_action",
+            EventKind::AccessRefused => "access_refused",
         }
     }
 
@@ -161,7 +164,8 @@ impl EventKind {
             | EventKind::FomUrlFailed
             | EventKind::SaveFailed
             | EventKind::RestoreFailed
-            | EventKind::ServiceException => Level::Warn,
+            | EventKind::ServiceException
+            | EventKind::AccessRefused => Level::Warn,
             _ => Level::Info,
         }
     }
@@ -302,6 +306,7 @@ pub(crate) fn typed_details(kind: EventKind, details: &Map<String, Value>) -> v1
         EventKind::DiagnosticReport => D::DiagnosticReport(read(kind, details)),
         EventKind::LogFilterChanged => D::LogFilterChanged(read(kind, details)),
         EventKind::AdminAction => D::AdminAction(read(kind, details)),
+        EventKind::AccessRefused => D::AccessRefused(read(kind, details)),
     };
     v1::EventDetails { details: Some(details) }
 }
@@ -344,9 +349,38 @@ impl EventFilter {
 }
 
 struct Ring {
+    /// In the order of their numbers, not always without gaps: see [`Ring::keep`].
     records: VecDeque<Arc<EventRecord>>,
     capacity: usize,
     next_seq: u64,
+    /// How many of the records are `access_refused`.
+    refusals: usize,
+}
+
+impl Ring {
+    /// Keeps a record in place of the oldest one when the ring is full. The `access_refused` events, which
+    /// anybody who reaches the API can cause, take a tenth of the ring at most: beyond it, the oldest of
+    /// them goes, never another event.
+    fn keep(&mut self, record: Arc<EventRecord>) {
+        if self.capacity == 0 {
+            return;
+        }
+        let refused = |record: &Arc<EventRecord>| record.draft.kind == EventKind::AccessRefused;
+        if refused(&record)
+            && self.refusals >= (self.capacity / 10).max(1)
+            && let Some(oldest) = self.records.iter().position(refused)
+        {
+            self.records.remove(oldest);
+            self.refusals -= 1;
+        }
+        if self.records.len() == self.capacity
+            && let Some(oldest) = self.records.pop_front()
+        {
+            self.refusals -= usize::from(refused(&oldest));
+        }
+        self.refusals += usize::from(refused(&record));
+        self.records.push_back(record);
+    }
 }
 
 /// The event log of one server.
@@ -361,7 +395,7 @@ impl EventLog {
     pub(crate) fn new(capacity: usize, files: Option<FileSink<EventRecord>>) -> EventLog {
         let (live, _) = broadcast::channel(LIVE_BUFFER);
         EventLog {
-            ring: Mutex::new(Ring { records: VecDeque::new(), capacity, next_seq: 1 }),
+            ring: Mutex::new(Ring { records: VecDeque::new(), capacity, next_seq: 1, refusals: 0 }),
             live,
             file: Mutex::new(files),
         }
@@ -385,12 +419,7 @@ impl EventLog {
                 draft,
                 details,
             });
-            if ring.capacity > 0 {
-                if ring.records.len() == ring.capacity {
-                    ring.records.pop_front();
-                }
-                ring.records.push_back(Arc::clone(&record));
-            }
+            ring.keep(Arc::clone(&record));
             // Under the lock: a subscription taken under it neither misses nor repeats a record.
             let _ = self.live.send(Arc::clone(&record));
             record
@@ -404,8 +433,7 @@ impl EventLog {
     /// One event, while it is still kept.
     pub(crate) fn get(&self, seq: u64) -> Option<Arc<EventRecord>> {
         let ring = self.lock_ring();
-        let first = ring.records.front()?.seq;
-        let index = usize::try_from(seq.checked_sub(first)?).ok()?;
+        let index = ring.records.binary_search_by_key(&seq, |record| record.seq).ok()?;
         ring.records.get(index).cloned()
     }
 
@@ -428,8 +456,8 @@ impl EventLog {
         let Some(since) = since else { return Subscription::new(VecDeque::new(), 0, live) };
         let backlog: VecDeque<Arc<EventRecord>> =
             ring.records.iter().filter(|record| record.seq > since).cloned().collect();
-        let first_kept = backlog.front().map_or(ring.next_seq, |record| record.seq);
-        let missed = first_kept.saturating_sub(since.saturating_add(1));
+        let recorded = ring.next_seq.saturating_sub(1).saturating_sub(since);
+        let missed = recorded.saturating_sub(backlog.len() as u64);
         Subscription::new(backlog, missed, live)
     }
 
@@ -673,6 +701,43 @@ mod tests {
         let nothing_kept = EventLog::new(0, None);
         nothing_kept.record(draft(EventKind::AdminAction, None));
         assert_eq!(nothing_kept.subscribe(Some(0)).missed(), 1);
+    }
+
+    #[test]
+    fn refused_requests_do_not_drive_the_other_events_out() {
+        let log = EventLog::new(20, None);
+        let refused = |index: u64| {
+            draft(EventKind::AccessRefused, None)
+                .detail("reason", "unauthenticated")
+                .detail("path", format!("/{index}"))
+        };
+        for _ in 0..10 {
+            log.record(draft(EventKind::FederateJoined, Some("Lunch")));
+        }
+        for index in 0..1000 {
+            log.record(refused(index));
+        }
+        let kept = |kind: EventKind| -> Vec<u64> {
+            log.kept().iter().filter(|record| record.draft.kind == kind).map(|record| record.seq).collect()
+        };
+        assert_eq!(kept(EventKind::FederateJoined), (1..=10).collect::<Vec<_>>());
+        assert_eq!(kept(EventKind::AccessRefused), [1009, 1010], "the last ones, a tenth of the log");
+        // The numbers have no gap, the events kept do: each is still found under its number.
+        assert_eq!(log.get(10).unwrap().seq, 10);
+        assert!(log.get(11).is_none());
+        assert_eq!(log.get(1010).unwrap().seq, 1010);
+        assert_eq!(log.subscribe(Some(5)).missed(), 998, "of 1005 events after 5, 7 are kept");
+        // The other events still drive the refusals out, and the count follows.
+        for _ in 0..19 {
+            log.record(draft(EventKind::FederateLost, Some("Lunch")));
+        }
+        assert_eq!(kept(EventKind::AccessRefused), [1010]);
+        for index in 0..5 {
+            log.record(refused(index));
+        }
+        assert_eq!(kept(EventKind::AccessRefused).len(), 2);
+        assert_eq!(kept(EventKind::FederateLost).len(), 18);
+        assert_eq!(log.kept().len(), 20);
     }
 
     #[test]

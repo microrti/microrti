@@ -95,8 +95,10 @@ impl ApiError {
     }
 
     pub(crate) fn unauthenticated(message: impl Into<String>) -> ApiError {
-        ApiError::new(StatusCode::UNAUTHORIZED, "unauthenticated", message)
-            .with_hint("send the header `Authorization: Bearer <token>` with the reader or the admin token")
+        ApiError::new(StatusCode::UNAUTHORIZED, "unauthenticated", message).with_hint(
+            "send the header `Authorization: Bearer <token>` with the reader or the admin token; an RTI \
+                 whose settings give none generates one at its start and logs the path of its file",
+        )
     }
 
     pub(crate) fn forbidden(message: impl Into<String>) -> ApiError {
@@ -110,6 +112,18 @@ impl ApiError {
             format!("the origin `{}` is not allowed to call the API", printable(origin)),
         )
         .with_hint("add the origin to allowed_origins in the [admin] table of the RID")
+    }
+
+    pub(crate) fn host_not_allowed(host: &str) -> ApiError {
+        ApiError::new(
+            StatusCode::FORBIDDEN,
+            "host_not_allowed",
+            format!("the API does not answer to the host `{}`", printable(host)),
+        )
+        .with_hint(
+            "ask for localhost or the IP address; for a reverse proxy, add the origin of its pages to \
+             allowed_origins in the [admin] table of the RID",
+        )
     }
 
     pub(crate) fn not_found(code: &'static str, message: impl Into<String>) -> ApiError {

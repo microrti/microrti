@@ -186,6 +186,7 @@ fn the_log_filter_is_changed_through_the_control_the_host_gives() {
             "admin_action": { "action": "set_log_filter", "target": "server", "role": "admin", "resigned": [] }
         })
     );
+    assert_eq!(action["host"], "127.0.0.1", "where the administrator calls from");
     // The server is no federation, federate or session: none is written.
     assert_eq!([action.get("federation"), action.get("federate"), action.get("session")], [None, None, None]);
 
