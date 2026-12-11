@@ -9,6 +9,7 @@
 //! describe the API.
 
 pub mod convert;
+pub mod token_file;
 
 /// Version 1 of the API.
 ///
