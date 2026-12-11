@@ -436,7 +436,7 @@ fn a_refusal_says_where_the_token_was_looked_for() {
         assert!(!run.stderr.contains("t0ken"), "{run:#?}");
     }
     // None anywhere: the file that was looked for.
-    check(tokens.run(&info), give, &format!("no server on this host has left one for this user in {file}"));
+    check(tokens.run(&info), give, &format!("no server has left one for this user in {file}, so"));
     let localhost = format!("http://localhost:{}", server.address().port());
     let v6 = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, server.address().port()));
     let both = format!("{file} or {}", tokens.file(v6).display());

@@ -87,7 +87,8 @@ impl Token {
             }
         }
         Token::None(format!(
-            "no server on this host has left one for this user in {} (is it run by another user?)",
+            "no server has left one for this user in {}, so that server has a token in its settings or is run \
+             by another user",
             looked.join(" or ")
         ))
     }
@@ -410,7 +411,9 @@ mod tests {
         let (v4, v6) = (path("127.0.0.1:15170"), path("[::1]:15170"));
 
         let hint = directory.find("http://localhost:15170").hint();
-        assert!(hint.starts_with(give) && hint.contains(&format!("{v4} or {v6} (")), "{hint}");
+        assert!(hint.starts_with(give) && hint.contains(&format!(" in {v4} or {v6}, so ")), "{hint}");
+        // A server leaves none when it has a token of its own, the usual case, or leaves it to its user.
+        assert!(hint.ends_with("has a token in its settings or is run by another user"), "{hint}");
         let hint = directory.find("http://rti.example:15170").hint();
         assert!(hint.starts_with(give) && hint.contains("only on its own host"), "{hint}");
         let hint = Token::local_in(None, "http://127.0.0.1:15170").hint();
