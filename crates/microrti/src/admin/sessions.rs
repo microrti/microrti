@@ -322,6 +322,11 @@ fn draft(service: &EngineService, event: &SessionEvent) -> Option<EventDraft> {
             let cause = match cause {
                 InactiveCause::HeartbeatTimeout => "no message within RTI_TIMEOUT_HEART".to_owned(),
                 InactiveCause::ConnectionClosed(text) => format!("connection closed: {text}"),
+                InactiveCause::Replaced => {
+                    "connection closed: the federate came back on a new connection before this one was seen \
+                     to close"
+                        .to_owned()
+                }
                 other => format!("{other:?}"),
             };
             EventDraft::new(EventKind::SessionInactive, format!("{named}inactive: {cause}"))

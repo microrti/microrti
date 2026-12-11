@@ -319,6 +319,9 @@ pub enum InactiveCause {
     HeartbeatTimeout,
     /// The connection broke or the federate closed it; the text describes it.
     ConnectionClosed(String),
+    /// The federate resumed the session on a new connection before this side saw the previous one close:
+    /// it had given that one up, so the session was inactive in between.
+    Replaced,
 }
 
 /// A request refused by the RTI side of the session layer.
@@ -371,6 +374,11 @@ impl fmt::Display for SessionEvent {
             SessionEventKind::Inactive { silent, cause: InactiveCause::ConnectionClosed(detail) } => {
                 write!(f, ": inactive, {detail}; last message {:.1} s ago", silent.as_secs_f64())
             }
+            SessionEventKind::Inactive { silent, cause: InactiveCause::Replaced } => write!(
+                f,
+                ": inactive, its federate came back on a new connection; last message {:.1} s ago",
+                silent.as_secs_f64()
+            ),
             SessionEventKind::Resumed { resent } => write!(f, ": resumed, {resent} messages sent again"),
             SessionEventKind::TlsHandshakeFailed { error } => write!(f, ": TLS handshake failed: {error}"),
             SessionEventKind::OriginRefused { origin } => write!(f, ": WebSocket origin {origin:?} refused"),

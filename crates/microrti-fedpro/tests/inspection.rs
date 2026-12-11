@@ -383,6 +383,50 @@ async fn terminate_lets_the_call_being_executed_end_before_the_service_is_told()
     .await;
 }
 
+/// A federate that resumes on a new connection while the RTI still holds the previous one had given that one
+/// up: the events report the session inactive, on the previous connection, before the resume on the new one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_resume_while_the_previous_connection_looks_alive_reports_the_session_inactive_first() {
+    bounded(async {
+        let server = TestServer::start(tcp_server_config()).await;
+        let mut events = server.handle.subscribe_events();
+        let (first, id) = raw_session(server.addr()).await;
+        let mut second = raw_connect(server.addr()).await;
+        second.send(resume_request(id, None, None)).await.expect("send");
+
+        let event = next_event(&mut events).await;
+        assert_eq!(event.session, SessionId::new(id));
+        assert_eq!(event.peer, first.local_addr(), "the previous connection");
+        assert!(
+            matches!(&event.kind, SessionEventKind::Inactive { cause: InactiveCause::Replaced, .. }),
+            "{event:?}"
+        );
+        assert!(event.to_string().contains("new connection"), "{event}");
+        let event = next_event(&mut events).await;
+        assert_eq!(event.session, SessionId::new(id));
+        assert_eq!(event.peer, second.local_addr(), "the new connection");
+        assert!(matches!(event.kind, SessionEventKind::Resumed { .. }), "{event:?}");
+        let resumed =
+            wait_for_info(&server, "the resume to be counted", |info| info.counters.resumes == 1).await;
+        assert_eq!(resumed.phase, SessionPhase::Active);
+
+        // The previous connection, closed now, reports nothing more.
+        drop(first);
+        drop(second);
+        let event = next_event(&mut events).await;
+        assert!(
+            matches!(
+                &event.kind,
+                SessionEventKind::Inactive { cause: InactiveCause::ConnectionClosed(_), .. }
+            ),
+            "only the new connection closing is reported: {event:?}"
+        );
+        assert_eq!(event.peer, resumed.peer, "{event:?}");
+        server.stop().await;
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_session_that_becomes_inactive_and_resumes_is_reported_and_can_be_terminated() {
     bounded(async {

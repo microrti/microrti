@@ -1423,9 +1423,14 @@ impl Session {
         oldest_available_federate: Option<SequenceNumber>,
         acknowledged: Option<SequenceNumber>,
     ) {
-        // The federate has given up the previous connection, whatever it looks like from here.
+        // The federate has given up the previous connection, whatever it looks like from here: the session
+        // was inactive in between, which is reported as it would have been had that connection been seen
+        // to close.
         if let Some(previous) = self.link.take() {
             previous.abort();
+            self.stats.detach_link();
+            let silent = self.stats.silent_for(Instant::now().into_std());
+            self.emit(SessionEventKind::Inactive { silent, cause: InactiveCause::Replaced });
         }
         self.transport = stream.kind();
         self.peer = stream.peer_addr();

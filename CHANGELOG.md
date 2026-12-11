@@ -7,6 +7,13 @@ for what counts as a breaking change.
 
 ## [Unreleased]
 
+### Fixed
+
+- A federate that resumed its session on a new connection before the RTI saw the previous one close left no
+  `session_inactive` event, only `session_resumed`: the event log missed that the connection had been lost.
+  The session layer now reports the session inactive, on the previous connection, before the resume
+  (`InactiveCause::Replaced` in `microrti-fedpro`).
+
 ## [0.7.0] - 2026-12-11
 
 ### Changed
