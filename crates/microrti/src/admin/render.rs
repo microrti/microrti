@@ -144,8 +144,8 @@ pub(crate) fn traffic_kind(kind: &str) -> v1::traffic_record::Kind {
     v1::traffic_record::Kind::from_str_name(kind).unwrap_or(v1::traffic_record::Kind::Unspecified)
 }
 
-/// A record of the traffic stream.
-pub(crate) fn traffic(record: &TrafficRecord, digest: Option<&Digest>) -> v1::TrafficRecord {
+/// A record of the traffic stream, with the values of its attributes or parameters or not.
+pub(crate) fn traffic(record: &TrafficRecord, digest: Option<&Digest>, values: bool) -> v1::TrafficRecord {
     use v1::traffic_record::Kind;
     let kind = traffic_kind(record.kind);
     let interaction = matches!(kind, Kind::Interaction | Kind::DirectedInteraction);
@@ -155,6 +155,7 @@ pub(crate) fn traffic(record: &TrafficRecord, digest: Option<&Digest>) -> v1::Tr
         object_class_name(digest, record.class)
     };
     let (values, parameters) = match kind {
+        _ if !values => (BTreeMap::new(), BTreeMap::new()),
         Kind::Update => (attribute_values(digest, &record.values), BTreeMap::new()),
         Kind::Interaction | Kind::DirectedInteraction => {
             (BTreeMap::new(), parameter_values(digest, &record.values))
@@ -414,6 +415,44 @@ pub(crate) fn trace(seq: u64, capture: &TraceCapture, digest: Option<&Digest>) -
                 exception: None,
                 duration_us: None,
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::SystemTime;
+
+    use super::*;
+
+    #[test]
+    fn a_traffic_record_goes_with_or_without_its_values() {
+        for (kind, values, parameters) in
+            [("update", 1, 0), ("interaction", 0, 1), ("directed_interaction", 0, 1), ("delete", 0, 0)]
+        {
+            let record = TrafficRecord {
+                seq: 1,
+                kind,
+                time: SystemTime::UNIX_EPOCH,
+                federation: "Lunch".to_owned(),
+                federate: 1,
+                federate_name: None,
+                object: Some(101),
+                object_name: None,
+                class: None,
+                name: None,
+                timestamp: None,
+                tag: Some(Bytes::from_static(b"t")),
+                values: vec![(7, Bytes::from_static(&[1, 2]))],
+            };
+            let whole = traffic(&record, None, true);
+            assert_eq!((whole.values.len(), whole.parameters.len()), (values, parameters), "{kind}");
+            let bare = traffic(&record, None, false);
+            assert!(bare.values.is_empty() && bare.parameters.is_empty(), "{kind}");
+            assert_eq!(
+                bare,
+                v1::TrafficRecord { values: BTreeMap::new(), parameters: BTreeMap::new(), ..whole }
+            );
         }
     }
 }

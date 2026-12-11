@@ -615,7 +615,7 @@ pub(crate) async fn traffic_stream(
     RawQuery(query): RawQuery,
 ) -> Result<Response, ApiError> {
     let params = Params::parse(query.as_deref())?;
-    params.allow(&["class", "kind", "max_seconds", "max_records"])?;
+    params.allow(&["class", "kind", "values", "max_seconds", "max_records"])?;
     let limits = Limits::from_params(&params)?;
     let kinds: BTreeSet<String> = params.all("kind").into_iter().map(str::to_owned).collect();
     for kind in &kinds {
@@ -626,6 +626,11 @@ pub(crate) async fn traffic_stream(
             ));
         }
     }
+    let values = match params.get("values")? {
+        None | Some("true") => true,
+        Some("false") => false,
+        Some(_) => return Err(ApiError::invalid_parameter("values", "true or false")),
+    };
     let classes: Vec<String> = params.all("class").into_iter().map(str::to_owned).collect();
     let federation = args.federation();
     let lookup = federation.clone();
@@ -639,15 +644,14 @@ pub(crate) async fn traffic_stream(
         if record.federation != federation || !(kinds.is_empty() || kinds.contains(record.kind)) {
             return None;
         }
-        let attributes: Vec<u32> =
-            if record.kind == "update" { record.values.iter().map(|(id, _)| *id).collect() } else { vec![] };
-        let parameters: Vec<u32> = if matches!(record.kind, "interaction" | "directed_interaction") {
-            record.values.iter().map(|(id, _)| *id).collect()
-        } else {
-            vec![]
+        let handles = || if values { record.values.iter().map(|(id, _)| *id).collect() } else { vec![] };
+        let (attributes, parameters): (Vec<u32>, Vec<u32>) = match record.kind {
+            "update" => (handles(), vec![]),
+            "interaction" | "directed_interaction" => (vec![], handles()),
+            _ => (vec![], vec![]),
         };
         let digest = taps.digests.get(&service, &record.federation, &attributes, &parameters);
-        let message = render::traffic(record, digest.as_deref());
+        let message = render::traffic(record, digest.as_deref(), values);
         class_matches(message.class.as_deref().unwrap_or_default(), &classes)
             .then(|| serde_json::to_string(&message).ok())
             .flatten()

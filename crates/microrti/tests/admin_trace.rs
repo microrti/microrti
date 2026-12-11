@@ -224,6 +224,10 @@ fn the_traffic_of_a_federation_is_streamed_decoded() {
     let waiter = handle_of(&api, "Waiter");
     let (_, _, mut all) = api
         .stream("/v1/federations/Lunch/traffic/stream?max_records=3", &[("accept", "application/x-ndjson")]);
+    let (_, _, mut bare) = api.stream(
+        "/v1/federations/Lunch/traffic/stream?values=false&max_records=3",
+        &[("accept", "application/x-ndjson")],
+    );
     let (_, _, mut updates) = api.stream(
         "/v1/federations/Lunch/traffic/stream?kind=update&class=Food.Drink&max_records=1",
         &[("accept", "application/x-ndjson")],
@@ -235,6 +239,7 @@ fn the_traffic_of_a_federation_is_streamed_decoded() {
     let reading = std::thread::spawn(move || {
         (
             read_records(&mut all, false),
+            read_records(&mut bare, false),
             read_records(&mut updates, false),
             read_records(&mut employees, false),
         )
@@ -244,7 +249,7 @@ fn the_traffic_of_a_federation_is_streamed_decoded() {
     lunch.waiter.rti.update_attribute_values(&soda, &values, b"t").unwrap();
     let name = lunch.waiter.rti.get_object_instance_name(&soda).unwrap();
     lunch.waiter.rti.delete_object_instance(&soda, b"gone").unwrap();
-    let (all, updates, employees) = reading.join().unwrap();
+    let (all, bare, updates, employees) = reading.join().unwrap();
     for record in &all {
         // The name the RTI gave the instance, and the one of the federate.
         assert_eq!(record["object_name"], name, "{record}");
@@ -268,12 +273,19 @@ fn the_traffic_of_a_federation_is_streamed_decoded() {
         (all[2]["object"].as_str(), all[2]["tag"].as_str()),
         (Some(object.as_str()), Some("676f6e65"))
     );
+    // The same without their values.
+    let mut stripped = all.clone();
+    stripped[1]["values"] = serde_json::json!({});
+    assert_eq!(bare, stripped);
     let seqs: Vec<u64> = all.iter().map(|record| admin::uint64(&record["seq"]).unwrap()).collect();
     assert!(seqs.windows(2).all(|pair| pair[0] < pair[1]), "{seqs:?}");
     assert_eq!(updates.len(), 1);
     assert_eq!(updates[0]["kind"], "update");
     assert!(employees.is_empty(), "no traffic of that class");
-    assert_eq!(api.get("/v1/federations/Lunch/traffic/stream?kind=talk").error(), "invalid_parameter");
+    for wrong in ["kind=talk", "values=no"] {
+        let path = format!("/v1/federations/Lunch/traffic/stream?{wrong}");
+        assert_eq!(api.get(&path).error(), "invalid_parameter", "{wrong}");
+    }
     assert_eq!(api.get("/v1/federations/Nope/traffic/stream").error(), "federation_not_found");
     lunch.end();
     rti.shutdown();
