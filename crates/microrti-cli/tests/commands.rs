@@ -432,6 +432,66 @@ fn federate_commands_call_their_operation() {
 }
 
 #[test]
+fn trace_rule_commands_call_their_operation() {
+    let server = ApiServer::start();
+    let options = Options::new(&server);
+    let rule = r#"{"id":3,"federation":"Restaurant","federate_name":"Waiter","config":{"enabled":true,"services":["group:time_management","JoinFederationExecution"],"callbacks":false,"destination":"file","file":{"directory":"traces","files_to_keep":10,"max_file_size_mb":100}},"created_at":"2026-12-11T09:00:00Z"}"#;
+    for case in [
+        list_case(&["trace-rules", "list"], "/v1/trace-rules?limit=1000", &format!("[{rule}]")),
+        case(&["trace-rules", "add"], "POST", "/v1/trace-rules", rule).with_body(json!({
+            "config": {"enabled": true, "services": [], "callbacks": true, "destination": "both"},
+        })),
+        case(
+            &[
+                "trace-rules",
+                "add",
+                "--federation",
+                "Restaurant",
+                "--federate-name",
+                "Waiter",
+                "--federate-type",
+                "W",
+                "--services",
+                "group:time_management,JoinFederationExecution",
+                "--no-callbacks",
+                "--to",
+                "file",
+            ],
+            "POST",
+            "/v1/trace-rules",
+            rule,
+        )
+        .with_body(json!({
+            "federation": "Restaurant",
+            "federate_name": "Waiter",
+            "federate_type": "W",
+            "config": {
+                "enabled": true,
+                "services": ["group:time_management", "JoinFederationExecution"],
+                "callbacks": false,
+                "destination": "file",
+            },
+        })),
+        case(&["trace-rules", "remove", "3"], "DELETE", "/v1/trace-rules/3", r#"{"removed":true}"#),
+    ] {
+        check(&server, &options, case);
+    }
+
+    // In text: a table, the rule added, and a line.
+    let text = |arguments: &[&str]| run(&options.args(arguments)).success().stdout;
+    let listed = text(&["trace-rules", "list"]);
+    let mut lines = listed.lines();
+    assert!(lines.next().unwrap().starts_with("RULE  FEDERATION  FEDERATE  TYPE  SERVICES"), "{listed}");
+    assert!(
+        lines.next().unwrap().starts_with("3     Restaurant  Waiter    -     group:time_management"),
+        "{listed}"
+    );
+    assert!(text(&["trace-rules", "add"]).contains("created_at"));
+    assert_eq!(text(&["trace-rules", "remove", "3"]), "trace rule 3 removed\n");
+    run(&options.args(&["trace-rules", "remove", "three"])).exit(2);
+}
+
+#[test]
 fn a_federate_is_found_by_name_with_by_name() {
     let server = ApiServer::start();
     let options = Options::new(&server);

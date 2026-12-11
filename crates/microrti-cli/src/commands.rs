@@ -22,7 +22,7 @@ use microrti_client::{CallbackModel, Credentials, ExceptionKind, NullFederateAmb
 use crate::{
     ApiArgs, Cli, Command, Destination, EventsArgs, EventsCommand, FederateCommand, FederateRef,
     FederatesCommand, FederationCommand, FederationsCommand, Follow, Global, Level, PingArgs, ServerCommand,
-    SessionsCommand,
+    SessionsCommand, TraceRulesCommand,
 };
 
 /// The environment variable with the bearer token itself.
@@ -46,6 +46,7 @@ pub fn run(cli: &Cli, json: bool) -> Result<(), Failure> {
             out.list(&list, FEDERATES, &format!("no federates joined to {federation}"))
         }
         Command::Federate(command) => federate(&client(&cli.global)?, out, command),
+        Command::TraceRules(command) => trace_rules(&client(&cli.global)?, out, command),
         Command::Ping(arguments) => match &arguments.fedpro {
             Some(address) => ping_fedpro(&cli.global, out, arguments, address),
             None => ping(&client(&cli.global)?, out, arguments.count),
@@ -311,6 +312,17 @@ const SESSIONS: &[Column] = &[
     column("FEDERATION", &["federate", "federation"]),
     column("FEDERATE", &["federate"]),
     column("LAST_ACTIVITY_AT", &["last_activity_at"]),
+];
+
+const TRACE_RULES: &[Column] = &[
+    column("RULE", &["id"]),
+    column("FEDERATION", &["federation"]),
+    column("FEDERATE", &["federate_name"]),
+    column("TYPE", &["federate_type"]),
+    column("SERVICES", &["config", "services"]),
+    column("CALLBACKS", &["config", "callbacks"]),
+    column("TO", &["config", "destination"]),
+    column("CREATED_AT", &["created_at"]),
 ];
 
 const EVENTS: &[Column] = &[
@@ -1060,6 +1072,32 @@ fn trace_configuration(
         ("callbacks".into(), Node::Bool(callbacks)),
         ("destination".into(), Node::from(name_of(destination).as_str())),
     ])
+}
+
+fn trace_rules(client: &AdminClient, out: Output, command: &TraceRulesCommand) -> Result<(), Failure> {
+    match command {
+        TraceRulesCommand::List => {
+            let list = client.get_all("/v1/trace-rules", &Query::new())?;
+            out.list(&list, TRACE_RULES, "no trace rules")
+        }
+        TraceRulesCommand::Add { federation, federate_name, federate_type, services, no_callbacks, to } => {
+            let mut rule: Vec<(String, Node)> = [
+                ("federation", federation),
+                ("federate_name", federate_name),
+                ("federate_type", federate_type),
+            ]
+            .into_iter()
+            .filter_map(|(key, value)| Some((key.into(), Node::from(value.as_deref()?))))
+            .collect();
+            rule.push(("config".into(), trace_configuration(true, services, !no_callbacks, *to)));
+            let body = Node::Object(rule);
+            out.record(&client.json("POST", "/v1/trace-rules", &Query::new(), Some(&body))?)
+        }
+        TraceRulesCommand::Remove { rule } => {
+            let removed = client.json("DELETE", &format!("/v1/trace-rules/{rule}"), &Query::new(), None)?;
+            out.data(&removed.data, |_| vec![format!("trace rule {rule} removed")])
+        }
+    }
 }
 
 /// Milliseconds, rounded to microseconds.

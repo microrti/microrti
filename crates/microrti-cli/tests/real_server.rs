@@ -341,6 +341,16 @@ fn streams_against_a_real_server() {
         "put back"
     );
 
+    // The federates traced from their join on.
+    let rule = ["trace-rules", "add", "--federation", "Dinner", "--no-callbacks", "--to", "stream"];
+    let rule = lunch.json(&rule);
+    assert_eq!((&rule["federation"], &rule["config"]["destination"]), (&"Dinner".into(), &"stream".into()));
+    let id = rule["id"].to_string();
+    assert!(lunch.cli(&["trace-rules", "list"]).success().stdout.contains("Dinner"));
+    lunch.cli(&["trace-rules", "remove", &id]).success();
+    lunch.cli(&["trace-rules", "remove", &id]).exit(3);
+    assert_eq!(lunch.json(&["trace-rules", "list"])["total"], 0);
+
     // The event log, followed.
     let follow = lunch.spawn(&[
         "--json",

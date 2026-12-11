@@ -78,6 +78,7 @@ fn record() -> Value {
         "count",
         "status",
         "detail",
+        "federate_type",
     ] {
         record[key] = HOSTILE.into();
     }
@@ -158,6 +159,8 @@ fn no_command_lets_a_server_write_to_the_terminal() {
         ("federate perf F 1", "GET", "/v1/federations/F/federates/1/performance", ok(&one)),
         ("federate exceptions F 1", "GET", "/v1/federations/F/federates/1/exceptions", ok(&page)),
         ("federate trace F 1 --off", "PUT", "/v1/federations/F/federates/1/trace", ok(&one)),
+        ("trace-rules list", "GET", "/v1/trace-rules", ok_list(&format!("[{one}]"))),
+        ("trace-rules add", "POST", "/v1/trace-rules", ok(&one)),
         ("api GET /v1/x", "GET", "/v1/x", ok(&one)),
         ("api GET /v1/x/stream", "GET", "/v1/x/stream", ndjson(&[&one])),
         ("describe", "GET", "/v1/openapi.json", json(200, &one)),

@@ -35,6 +35,7 @@ joins a federation and cannot slow one down: what it reads is a snapshot taken b
   federates    the federates of a federation
   federate     one federate: details, declarations, DDM, known objects, performance, exceptions,
                trace; resign
+  trace-rules  which federates the server traces from the moment they join
   ping         how fast the API answers; --fedpro checks a Federate Protocol listener instead
   api          call any operation of the API (METHOD PATH) and print the answer
   describe     every command, argument and option, and the OpenAPI document of the API, as JSON
@@ -224,6 +225,9 @@ pub enum Command {
     /// One federate: details, declarations, DDM, objects, performance, exceptions, trace; resign
     #[command(subcommand)]
     Federate(FederateCommand),
+    /// Which federates the server traces from the moment they join, until it stops
+    #[command(subcommand)]
+    TraceRules(TraceRulesCommand),
     /// How fast the API answers (GET /healthz and GET /v1/server); --fedpro checks a Federate
     /// Protocol listener instead
     Ping(PingArgs),
@@ -675,6 +679,43 @@ pub enum FederateCommand {
         /// Confirm the action
         #[arg(long)]
         yes: bool,
+    },
+}
+
+/// `trace-rules ...`
+#[derive(Subcommand, Debug)]
+pub enum TraceRulesCommand {
+    /// The rules, in the order they were added (GET /v1/trace-rules)
+    List,
+    /// Trace every federate that joins from now on and agrees with each of the options given, its Join
+    /// Federation Execution included (POST /v1/trace-rules; admin token). Of several rules for one
+    /// federate, the last one added counts; `federate trace` replaces it for that federate
+    Add {
+        /// Only federates that join this federation execution [default: any]
+        #[arg(long, value_name = "NAME")]
+        federation: Option<String>,
+        /// Only the federate with this name [default: any]
+        #[arg(long, value_name = "NAME")]
+        federate_name: Option<String>,
+        /// Only federates of this type [default: any]
+        #[arg(long, value_name = "TYPE")]
+        federate_type: Option<String>,
+        /// Only these services, or groups such as group:time_management, comma-separated or repeated
+        /// [default: every service]
+        #[arg(long = "services", value_name = "S", value_delimiter = ',')]
+        services: Vec<String>,
+        /// Leave the callbacks out
+        #[arg(long)]
+        no_callbacks: bool,
+        /// Where the trace goes: stream keeps the last records, for who follows the federate later
+        #[arg(long = "to", value_enum, value_name = "DESTINATION", default_value = "both")]
+        to: Destination,
+    },
+    /// Remove a rule (DELETE /v1/trace-rules/{rule}; admin token). The federates it already traces
+    /// stay traced
+    Remove {
+        /// The number of the rule, as `trace-rules list` gives it
+        rule: u32,
     },
 }
 
