@@ -271,6 +271,8 @@ message AdminAction {
     set_trace = 4;
     resign = 5;
     destroy_federation = 6;
+    add_trace_rule = 7;
+    remove_trace_rule = 8;
   }
   enum Role {
     role_unspecified = 0;
@@ -278,7 +280,7 @@ message AdminAction {
     admin = 2;
   }
   Action action = 1;
-  // `server`, a session id, `<federation>/<handle>` or a federation name.
+  // `server`, a session id, `<federation>/<handle>`, a federation name or `trace rule <number>`.
   string target = 2;
   Role role = 3;
   // `shutdown`.

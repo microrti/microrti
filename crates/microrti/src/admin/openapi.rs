@@ -126,6 +126,7 @@ fn path_description(name: &str) -> &'static str {
         "object" => "The handle of the object instance, in decimal digits (JSON gives it as a string).",
         "id" => "The session id: 16 lowercase hexadecimal digits.",
         "seq" => "The sequence number of the event.",
+        "rule" => "The number of the trace rule.",
         "index" => "The position of the module in merge order, from 0.",
         _ => "",
     }

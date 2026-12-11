@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError};
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::{Duration, SystemTime};
 
 use axum::body::Bytes;
@@ -21,6 +21,8 @@ use tokio::sync::broadcast;
 
 use super::digest::Digests;
 use super::stream::StreamRecord;
+use super::trace::{Destination, TraceConfig};
+use super::trace_rules::Rules;
 
 /// Records a traffic stream may fall behind before it loses some.
 const TRAFFIC_BUFFER: usize = 4096;
@@ -181,12 +183,35 @@ pub(crate) struct Traced {
     pub(crate) filter: TraceFilter,
 }
 
+/// How a federate is traced.
+#[derive(Clone, Debug)]
+pub(crate) struct Configured {
+    pub(crate) config: TraceConfig,
+    /// Its files are still to be opened, by the trace thread: a rule asked for them, under the engine lock.
+    pub(crate) unopened: bool,
+}
+
+/// A federate that has just joined.
+pub(crate) struct Joined<'a> {
+    /// The number of its membership.
+    pub(crate) join: u64,
+    pub(crate) federation: &'a str,
+    /// Its handle.
+    pub(crate) federate: u32,
+    pub(crate) name: &'a str,
+    pub(crate) federate_type: &'a str,
+}
+
 /// The taps of one server.
 pub(crate) struct Taps {
     traced: RwLock<BTreeMap<ConnId, Traced>>,
     any_traced: AtomicBool,
-    /// The memberships that ended while they were traced, for the trace thread to close their files.
+    /// How federates are traced, by their memberships.
+    configs: Mutex<BTreeMap<u64, Configured>>,
+    /// The memberships that ended and have a trace, for the trace thread to close their files.
     ended: Mutex<Vec<u64>>,
+    /// The federates to trace from their join on.
+    pub(crate) rules: Rules,
     trace: Mutex<Option<SyncSender<TraceCapture>>>,
     /// Captures dropped because the trace thread was behind.
     pub(crate) trace_dropped: AtomicU64,
@@ -284,7 +309,9 @@ impl Taps {
         Taps {
             traced: RwLock::new(BTreeMap::new()),
             any_traced: AtomicBool::new(false),
+            configs: Mutex::new(BTreeMap::new()),
             ended: Mutex::new(Vec::new()),
+            rules: Rules::default(),
             trace: Mutex::new(trace),
             trace_dropped: AtomicU64::new(0),
             traffic,
@@ -313,21 +340,65 @@ impl Taps {
         self.any_traced.store(!traced.is_empty(), Ordering::Release);
     }
 
-    /// Stops the traces of a connection that ended or whose federate left. All its federate did is
-    /// captured by then.
-    pub(crate) fn forget_connection(&self, conn: ConnId) {
-        if !self.any_traced.load(Ordering::Acquire) {
-            return;
+    /// Stops the trace of a federate that left its federation execution, on this connection; another one may
+    /// have joined on it since. All the federate did is captured by then.
+    pub(crate) fn forget_federate(&self, conn: ConnId, join: u64) {
+        {
+            let mut traced = self.traced.write().unwrap_or_else(PoisonError::into_inner);
+            if traced.get(&conn).is_some_and(|traced| traced.join == join) {
+                traced.remove(&conn);
+                self.any_traced.store(!traced.is_empty(), Ordering::Release);
+            }
         }
-        let traced = self.traced.read().unwrap_or_else(PoisonError::into_inner).get(&conn).cloned();
-        if let Some(traced) = traced {
-            self.set_trace(conn, None);
-            self.ended.lock().unwrap_or_else(PoisonError::into_inner).push(traced.join);
+        if self.configs().contains_key(&join) {
+            self.ended.lock().unwrap_or_else(PoisonError::into_inner).push(join);
         }
     }
 
-    /// The memberships that ended since the last time this was asked, while they were traced. Every capture
-    /// of theirs was queued before.
+    /// How the federates are traced, by their memberships.
+    pub(crate) fn configs(&self) -> MutexGuard<'_, BTreeMap<u64, Configured>> {
+        self.configs.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A federate joined, with this call: when a rule is for it, it is traced from now on, and the call is
+    /// the first of its trace. Under the engine lock, before the federate is told anything.
+    pub(crate) fn joined(
+        &self,
+        conn: ConnId,
+        joined: &Joined<'_>,
+        request: CallRequest,
+        response: &CallResponse,
+        duration: Duration,
+    ) {
+        const SERVICE: &str = "JoinFederationExecution";
+        let rule = self.rules.of(joined.federation, joined.name, joined.federate_type);
+        let Some((config, filter)) = rule else { return };
+        let unopened = config.destination != Destination::Stream;
+        self.configs().insert(joined.join, Configured { config, unopened });
+        if filter.call(SERVICE, ServiceGroup::FederationManagement) {
+            self.push_trace(TraceCapture::Call {
+                join: joined.join,
+                time: SystemTime::now(),
+                federation: joined.federation.to_owned(),
+                federate: joined.federate,
+                service: SERVICE.to_owned(),
+                request,
+                response: response.clone(),
+                duration,
+                object_class: None,
+            });
+        }
+        let traced = Traced {
+            join: joined.join,
+            federation: joined.federation.to_owned(),
+            federate: joined.federate,
+            filter,
+        };
+        self.set_trace(conn, Some(traced));
+    }
+
+    /// The memberships that ended since the last time this was asked, and were traced at some time. Every
+    /// capture of theirs was queued before.
     pub(crate) fn take_ended(&self) -> Vec<u64> {
         std::mem::take(&mut *self.ended.lock().unwrap_or_else(PoisonError::into_inner))
     }

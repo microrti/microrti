@@ -234,8 +234,11 @@ fn a_shutdown_is_asked_of_the_host() {
 }
 
 /// Every operation of the contract (docs/ADMIN-API.md, written independently of the code).
-const CONTRACT: [(&str, &str); 43] = [
+const CONTRACT: [(&str, &str); 46] = [
     ("get", "/healthz"),
+    ("get", "/v1/trace-rules"),
+    ("post", "/v1/trace-rules"),
+    ("delete", "/v1/trace-rules/{rule}"),
     ("get", "/v1/overview"),
     ("get", "/v1/caller"),
     ("post", "/v1/page/ticket"),
@@ -309,6 +312,7 @@ fn the_openapi_document_describes_every_route_of_the_router() {
             .replace("{object}", "1")
             .replace("{id}", "00000000000000ff")
             .replace("{seq}", "1")
+            .replace("{rule}", "1")
             .replace("{index}", "0");
         if concrete.ends_with("/stream") {
             concrete.push_str("?max_seconds=0.1");

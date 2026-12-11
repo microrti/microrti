@@ -23,7 +23,7 @@ use super::refusals::Refusal;
 use super::stream::{self, Format, Limits};
 use super::{
     ActionSubject, AdminState, actions, diagnosis, engine, environment, openapi, overview, page, sessions,
-    trace,
+    trace, trace_rules,
 };
 use crate::session_ids::PublicSession;
 
@@ -77,6 +77,9 @@ pub(crate) enum Op {
     GetTrace,
     PutTrace,
     TraceStream,
+    TraceRules,
+    AddTraceRule,
+    RemoveTraceRule,
     TrafficStream,
     Resign,
     Destroy,
@@ -275,6 +278,9 @@ pub(crate) const ROUTES: &[Route] = &[
     route!(PUT "/v1/federations/{federation}/federates/{federate}/trace", A, Op::PutTrace, "setTrace", "federates", "Change the trace configuration of the federate.", &[], Some("TraceConfigRequest"), Answer::Data("TraceConfig")),
     route!(GET "/v1/federations/{federation}/federates/{federate}/trace/stream", R, Op::TraceStream, "streamTrace", "federates", "The calls and callbacks of the federate, live.", &STREAM_ONLY, None, Answer::Stream("TraceRecord")),
     route!(POST "/v1/federations/{federation}/federates/{federate}/resign", A, Op::Resign, "resignFederate", "federates", "Resign Federation Execution (4.12) on behalf of the federate.", &[], Some("ResignRequest"), Answer::Data("Resigned")),
+    route!(GET "/v1/trace-rules", R, Op::TraceRules, "listTraceRules", "federates", "The federates that are traced from their join on.", &PAGE, None, Answer::List("TraceRule")),
+    route!(POST "/v1/trace-rules", A, Op::AddTraceRule, "addTraceRule", "federates", "Trace federates from their join on, now and each time they join again.", &[], Some("TraceRuleRequest"), Answer::Data("TraceRule")),
+    route!(DELETE "/v1/trace-rules/{rule}", A, Op::RemoveTraceRule, "removeTraceRule", "federates", "Remove a trace rule; the federates it traces go on being traced.", &[], None, Answer::Data("TraceRuleRemoved")),
     route!(GET "/v1/openapi.json", R, Op::OpenApi, "getOpenApi", "server", "This document.", &[], None, Answer::Plain("OpenApi")),
 ];
 
@@ -352,6 +358,9 @@ fn method_router(route: &Route, filter: MethodFilter) -> MethodRouter<Arc<AdminS
         Op::GetTrace => on(filter, trace::get_trace),
         Op::PutTrace => on(filter, trace::put_trace),
         Op::TraceStream => on(filter, trace::trace_stream),
+        Op::TraceRules => on(filter, trace_rules::list),
+        Op::AddTraceRule => on(filter, trace_rules::add),
+        Op::RemoveTraceRule => on(filter, trace_rules::remove),
         Op::TrafficStream => on(filter, trace::traffic_stream),
         Op::Resign => on(filter, actions::resign),
         Op::Destroy => on(filter, actions::destroy),

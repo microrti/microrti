@@ -55,6 +55,35 @@ message TraceFileRequest {
   optional uint64 max_file_size_mb = 3;
 }
 
+// `GET /v1/trace-rules`: federates that are traced from their join on, their Join Federation Execution
+// included (4.11). Of several rules that match a federate, the last one added counts; what is then asked
+// for that federate alone (`PUT …/trace`) wins. The rules last as long as the server runs.
+message TraceRule {
+  // The number of the rule, from 1.
+  uint32 id = 1;
+  // The federates the rule is for: those that agree, to the letter, with each of these that is there.
+  optional string federation = 2;
+  optional string federate_name = 3;
+  optional string federate_type = 4;
+  TraceConfig config = 5;
+  // RFC 3339.
+  string created_at = 6;
+}
+
+// `POST /v1/trace-rules`: the body.
+message TraceRuleRequest {
+  optional string federation = 1;
+  optional string federate_name = 2;
+  optional string federate_type = 3;
+  // As for `PUT …/federates/{h}/trace`, but for `enabled`, true when it is absent.
+  TraceConfigRequest config = 4;
+}
+
+// `DELETE /v1/trace-rules/{rule}`: the answer.
+message TraceRuleRemoved {
+  bool removed = 1;
+}
+
 // `GET …/federates/{h}/trace/stream`, and each line of the trace files: one call or one callback.
 message TraceRecord {
   enum Direction {

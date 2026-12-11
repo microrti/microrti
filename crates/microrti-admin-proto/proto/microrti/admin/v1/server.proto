@@ -52,6 +52,8 @@ message Error {
     not_implemented = 19;
     // 403: a listener on a loopback address asked for another host (DNS rebinding).
     host_not_allowed = 20;
+    // 404
+    trace_rule_not_found = 21;
   }
   Code code = 1;
   string message = 2;

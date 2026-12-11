@@ -39,7 +39,7 @@ use microrti_proto::{CallRequest, CallResponse, CallbackRequest, CallbackRespons
 use serde_json::Value;
 use tracing::{debug, info, warn};
 
-use crate::admin::{EventDraft, EventKind, EventLog, FederateRef, Hint, Taps, exception_hint};
+use crate::admin::{EventDraft, EventKind, EventLog, FederateRef, Hint, Joined, Taps, exception_hint};
 use crate::outbox::Outbox;
 use crate::session_ids::{PublicSession, SessionIds};
 
@@ -229,6 +229,41 @@ fn observe(request: &Request) -> Observed {
         | Request::FlushQueueRequestRequest(_) => Observed::Advance,
         _ => Observed::Other,
     }
+}
+
+/// A Join Federation Execution as its trace shows it: the modules by their designators, without their
+/// content. `None` for another request.
+fn join_alone(request: &CallRequest) -> Option<CallRequest> {
+    use microrti_proto::fom_module::FomModule as Form;
+    let light = |module: &mut microrti_proto::FomModule| match &mut module.fom_module {
+        Some(Form::File(file)) => {
+            file.name = format!("{} ({} octets)", file.name, file.content.len());
+            file.content = Default::default();
+        }
+        Some(Form::CompressedModule(content)) => {
+            let name = format!("(Zip archive, {} octets)", content.len());
+            let file = microrti_proto::FileFomModule { name, content: Default::default() };
+            module.fom_module = Some(Form::File(file));
+        }
+        Some(Form::Url(url)) => *url = mask_credentials(url).into_owned(),
+        None => {}
+    };
+    let mut join = match request.call_request.as_ref()? {
+        Request::JoinFederationExecutionRequest(_)
+        | Request::JoinFederationExecutionWithNameRequest(_)
+        | Request::JoinFederationExecutionWithModulesRequest(_)
+        | Request::JoinFederationExecutionWithNameAndModulesRequest(_) => request.clone(),
+        _ => return None,
+    };
+    let modules = match &mut join.call_request {
+        Some(Request::JoinFederationExecutionWithModulesRequest(r)) => r.additional_fom_modules.as_mut(),
+        Some(Request::JoinFederationExecutionWithNameAndModulesRequest(r)) => {
+            r.additional_fom_modules.as_mut()
+        }
+        _ => None,
+    };
+    modules.into_iter().flat_map(|set| &mut set.fom_module).for_each(light);
+    Some(join)
 }
 
 /// Something worth a line in the log, and an event of the event log of the administration API; emitted once
@@ -627,6 +662,9 @@ struct Membership {
     handle: Option<u32>,
     /// How long the Join Federation Execution took, reading of FOM modules named by URL included.
     join_milliseconds: Option<u64>,
+    /// The number of the membership among all those the server saw begin: what the server keeps about a
+    /// federate beyond these books is kept under it, since the handle changes with a restore.
+    join: u64,
 }
 
 struct SessionEntry {
@@ -637,9 +675,6 @@ struct SessionEntry {
     /// The Connect service has succeeded and Disconnect has not.
     connected: bool,
     membership: Option<Membership>,
-    /// The number of the membership among all those the server saw begin: what the server keeps about a
-    /// federate beyond these books is kept under it, since the handle changes with a restore.
-    join: u64,
     /// When the federate of the membership joined.
     joined_at: Option<SystemTime>,
     /// Time Advance Grant callbacks sent to the federate of the membership.
@@ -673,7 +708,6 @@ impl SessionEntry {
             callbacks,
             connected: false,
             membership: None,
-            join: 0,
             joined_at: None,
             grants: 0,
             state_since: None,
@@ -793,7 +827,7 @@ impl Books<'_> {
                 .membership
                 .as_ref()
                 .map(|member| (member.federation.clone(), member.handle, member.federate.clone())),
-            join: entry.join,
+            join: entry.membership.as_ref().map_or(0, |member| member.join),
             joined_at: entry.joined_at,
             grants: entry.grants,
             state_since: entry.state_since,
@@ -884,7 +918,7 @@ struct Registry {
     sessions_lost: u64,
     calls: u64,
     callbacks: u64,
-    /// The memberships that began ([`SessionEntry::join`]).
+    /// The memberships that began ([`Membership::join`]).
     joins: u64,
 }
 
@@ -949,11 +983,17 @@ impl Registry {
                         }
                     }
                     Observed::Join { federation, federate, federate_type, handle, join_milliseconds } => {
-                        let member =
-                            Membership { federation, federate, federate_type, handle, join_milliseconds };
-                        entry.membership = Some(member.clone());
                         self.joins += 1;
-                        entry.join = self.joins;
+                        let join = self.joins;
+                        let member = Membership {
+                            federation,
+                            federate,
+                            federate_type,
+                            handle,
+                            join_milliseconds,
+                            join,
+                        };
+                        entry.membership = Some(member.clone());
                         entry.joined_at = Some(SystemTime::now());
                         entry.state_since = entry.joined_at;
                         entry.grants = 0;
@@ -1452,9 +1492,9 @@ impl EngineService {
             if let Some(taps) = &self.taps {
                 match &event {
                     // The trace of a federate ends with its membership.
-                    Event::Resigned { .. } | Event::FederateLost { .. } => {
+                    Event::Resigned { member, .. } | Event::FederateLost { member, .. } => {
                         if let Some(conn) = origin.conn {
-                            taps.forget_connection(conn);
+                            taps.forget_federate(conn, member.join);
                         }
                     }
                     Event::FederationDestroyed(federation) => taps.federation_gone(federation),
@@ -1691,6 +1731,10 @@ impl EngineService {
                 }
                 _ => None,
             };
+            // The join of a federate that a trace rule is for is traced, as its next calls are.
+            let joining =
+                self.taps.as_ref().filter(|taps| taps.rules.any()).and_then(|_| join_alone(&request));
+            let called = Instant::now();
             let response = match contents {
                 None => rti.call(conn, request),
                 Some(contents) => rti.call_with_fom_urls(conn, request, contents),
@@ -1721,6 +1765,20 @@ impl EngineService {
             self.advance();
             if succeeded {
                 registry.apply(session, observed, &mut events);
+                if let (Some(taps), Some(request)) = (&self.taps, joining)
+                    && let Some(member) =
+                        registry.sessions.get(&session).and_then(|entry| entry.membership.as_ref())
+                    && let Some(federate) = member.handle
+                {
+                    let joined = Joined {
+                        join: member.join,
+                        federation: &member.federation,
+                        federate,
+                        name: &member.federate,
+                        federate_type: &member.federate_type,
+                    };
+                    taps.joined(conn, &joined, request, &response, called.elapsed());
+                }
             } else if self.events.is_some()
                 && let Some(Response::ExceptionData(exception)) = &response.call_response
             {
@@ -1922,8 +1980,8 @@ impl RtiService for EngineService {
             registry.by_conn.remove(&entry.conn);
             registry.by_public.remove(&entry.public);
             registry.reading.remove(&session);
-            if let Some(taps) = &self.taps {
-                taps.forget_connection(entry.conn);
+            if let (Some(taps), Some(member)) = (&self.taps, &entry.membership) {
+                taps.forget_federate(entry.conn, member.join);
             }
             self.advance();
             self.no_outcome_awaited(&mut registry, entry.conn);

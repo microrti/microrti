@@ -18,6 +18,7 @@
 //! | `routes` | the table of every operation, the router, the handlers |
 //! | `overview` | the first thing to look at, in one answer |
 //! | `openapi` | the OpenAPI document, built from the same table |
+//! | `trace`, `trace_rules`, `taps`, `render` | the traces of federates, the traffic of federation executions |
 //! | `page`, `sign_in` | the administration page, and signing in to it |
 //! | `http` | connections over TCP or TLS |
 //! | `settings_view`, `environment`, `hints` | what some resources show |
@@ -47,6 +48,7 @@ mod stream;
 mod taps;
 mod token_file;
 mod trace;
+mod trace_rules;
 
 use std::net::SocketAddr;
 use std::path::Path;
@@ -64,7 +66,7 @@ use tracing::{info, warn};
 
 pub(crate) use events::{EventDraft, EventKind, EventLog, FederateRef};
 pub(crate) use hints::{Hint, for_exception as exception_hint};
-pub(crate) use taps::Taps;
+pub(crate) use taps::{Joined, Taps};
 
 use crate::service::{EngineService, StatusSnapshot};
 use crate::settings::{AdminListen, AdminToken, ServerSettings, SettingsError};

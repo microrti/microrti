@@ -64,13 +64,15 @@ fn callback(alternative: Callback) -> CallbackRequest {
     CallbackRequest { callback_request: Some(alternative) }
 }
 
-fn member(federate: &str) -> Membership {
+/// A federate whose membership is the `join`th the server saw begin.
+fn member(federate: &str, join: u64) -> Membership {
     Membership {
         federation: "Lunch".to_owned(),
         federate: federate.to_owned(),
         federate_type: "Cook".to_owned(),
         handle: None,
         join_milliseconds: None,
+        join,
     }
 }
 
@@ -116,17 +118,17 @@ fn the_books_follow_what_passes_through() {
 
     let expected = [
         Event::Connected,
-        Event::Joined(member("Chef")),
+        Event::Joined(member("Chef", 1)),
         Event::Resigned {
-            member: member("Chef"),
+            member: member("Chef", 1),
             by_rti: false,
             by_admin: false,
             action: Some("unconditionally_divest_attributes"),
         },
-        Event::Joined(member("Waiter")),
-        Event::Resigned { member: member("Waiter"), by_rti: true, by_admin: false, action: None },
-        Event::Joined(member("Guest")),
-        Event::FederateLost { member: member("Guest"), cause: None },
+        Event::Joined(member("Waiter", 2)),
+        Event::Resigned { member: member("Waiter", 2), by_rti: true, by_admin: false, action: None },
+        Event::Joined(member("Guest", 3)),
+        Event::FederateLost { member: member("Guest", 3), cause: None },
         Event::ConnectionLost,
         Event::Connected,
         Event::Disconnected,

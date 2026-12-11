@@ -241,6 +241,13 @@ fn every_json_answer_is_the_canonical_protojson_of_its_message() {
 
     // Every other envelope.
     let _: v1::ServerResponse = get(&api, "/v1/server");
+    let rule: v1::TraceRuleResponse =
+        answer(&api, "POST", "/v1/trace-rules", Some(r#"{"federate_name": "Nobody"}"#), 200);
+    let rules: v1::TraceRulePageResponse = get(&api, "/v1/trace-rules");
+    assert_eq!(rules.data.unwrap().items, [rule.data.clone().unwrap()]);
+    let path = format!("/v1/trace-rules/{}", rule.data.unwrap().id);
+    let removed: v1::TraceRuleRemovedResponse = answer(&api, "DELETE", &path, None, 200);
+    assert!(removed.data.unwrap().removed);
     let caller: v1::CallerResponse = get(&api, "/v1/caller");
     assert_eq!(caller.data.unwrap().role(), v1::caller::Role::Admin);
     let ticket: v1::PageTicketResponse = answer(&api, "POST", "/v1/page/ticket", None, 200);

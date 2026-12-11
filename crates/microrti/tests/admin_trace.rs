@@ -573,3 +573,178 @@ fn directed_interactions_are_streamed_and_traced_decoded() {
     robot.disconnect();
     rti.shutdown();
 }
+
+/// A federate fails early: in its join, its declarations. A rule traces it from there on, and again when it
+/// is started again, under a handle that nobody could name before.
+#[test]
+fn a_rule_traces_federates_from_their_join_on() {
+    use microrti_client::{FomModule, ResignAction};
+
+    let traces = TempDirectory::new("rules");
+    let directory = traces.0.clone();
+    let (rti, api) = admin::start(move |settings| {
+        settings.admin.trace_directory = directory;
+        settings.admin.reader_token = Some(microrti::AdminToken::new("a-reader").unwrap());
+        settings.admin.admin_token = Some(microrti::AdminToken::new("an-admin").unwrap());
+    });
+    let (reader, api) = (api.token("a-reader"), api.token("an-admin"));
+    let rules = || api.get("/v1/trace-rules").data();
+    let add = |rule: &Value| api.send("POST", "/v1/trace-rules", &[], Some(&rule.to_string()));
+    assert_eq!(rules(), serde_json::json!({ "items": [], "total": 0 }));
+    let directory = traces.0.join("twin").display().to_string();
+    let rule = serde_json::json!({ "federation": "Lunch", "federate_name": "Twin",
+        "config": { "destination": "both", "file": { "directory": directory } } });
+    let added = add(&rule).data();
+    assert_eq!((added["id"].as_u64(), &added["config"]["enabled"]), (Some(1), &Value::from(true)));
+    assert_eq!(
+        (&added["federation"], &added["federate_name"]),
+        (&rule["federation"], &rule["federate_name"])
+    );
+    assert_eq!(added.get("federate_type"), None);
+    assert_eq!(added["config"]["file"]["directory"], directory);
+    assert_eq!(rules()["items"], serde_json::json!([added]));
+    assert_eq!(reader.get("/v1/trace-rules").data()["items"], serde_json::json!([added]));
+    assert!(!traces.0.exists(), "nothing is written before there is something to write");
+
+    // The others are not traced.
+    let lunch = Lunch::start(&rti);
+    let trace = |handle: u64| format!("/v1/federations/Lunch/federates/{handle}/trace");
+    for name in ["Waiter", "Cook"] {
+        assert_eq!(api.get(&trace(handle_of(&api, name))).data()["enabled"], false, "{name}");
+    }
+
+    // The one the rule is for is, its join included, which shows its modules without their content.
+    let restaurant = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fom/RestaurantFOMmodule-2025.xml");
+    let twin = common::Federate::connect(&rti.address(microrti::TransportKind::Tcp));
+    let join = || {
+        twin.rti
+            .join_federation_execution_with_name_and_modules(
+                "Twin",
+                "Server",
+                "Lunch",
+                &[FomModule::file(restaurant)],
+            )
+            .unwrap();
+        handle_of(&api, "Twin")
+    };
+    let first = join();
+    twin.rti.get_object_class_handle("HLAobjectRoot.Nothing").unwrap_err();
+    let records = |handle: u64, until: &str| -> Vec<Value> {
+        let mut found = Vec::new();
+        common::wait_until(until, || {
+            let path = format!("{}/stream?since=0&max_seconds=0.2", trace(handle));
+            let (status, _, mut stream) = api.stream(&path, &[("accept", "application/x-ndjson")]);
+            assert_eq!(status, 200);
+            found = read_records(&mut stream, false);
+            found.iter().any(|record| record["service"] == until)
+        });
+        found
+    };
+    let configured = api.get(&trace(first)).data();
+    assert_eq!(configured, added["config"]);
+    let seen = records(first, "GetObjectClassHandle");
+    let services: Vec<&str> = seen.iter().map(|record| record["service"].as_str().unwrap()).collect();
+    // The synchronization point of the federation execution is announced to it at its join (4.16).
+    assert_eq!(services, ["JoinFederationExecution", "AnnounceSynchronizationPoint", "GetObjectClassHandle"]);
+    let joined = &seen[0];
+    assert_eq!((&joined["direction"], &joined["federate"]), (&"call".into(), &first.into()));
+    assert_eq!(joined["federation"], "Lunch");
+    let arguments = joined["arguments"]["debug"].as_str().unwrap();
+    assert!(
+        arguments.contains("Twin") && arguments.contains("RestaurantFOMmodule-2025.xml ("),
+        "{arguments}"
+    );
+    assert!(arguments.contains(" octets)") && arguments.len() < 1000, "{arguments}");
+    assert!(joined["result"].is_object() && joined.get("exception").is_none(), "{joined}");
+    assert_eq!(seen[2]["exception"]["kind"], "NameNotFound");
+    let files = || -> Vec<String> {
+        let mut files: Vec<String> = std::fs::read_dir(&directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        files.sort();
+        files
+    };
+    assert_eq!(files().len(), 1);
+    assert!(files()[0].starts_with(&format!("trace-Lunch-{first}-")), "{:?}", files());
+    let file = std::path::Path::new(&directory).join(&files()[0]);
+    common::wait_until("the file has the join", || {
+        std::fs::read_to_string(&file).unwrap().contains("JoinFederationExecution")
+    });
+
+    // Started again, it has another handle, and is traced again. What is asked for it alone wins.
+    let again = || {
+        twin.rti.resign_federation_execution(ResignAction::NoAction).unwrap();
+        join()
+    };
+    let second = again();
+    assert_ne!(second, first);
+    assert_eq!(records(second, "JoinFederationExecution")[0]["federate"], second);
+    common::wait_until("a file of its own", || files().len() == 2);
+    api.send("PUT", &trace(second), &[], Some(r#"{"enabled": false}"#)).data();
+    assert_eq!(api.get(&trace(second)).data()["enabled"], false);
+    twin.rti.get_object_class_handle("HLAobjectRoot.Nothing").unwrap_err();
+    let third = again();
+    assert_eq!(api.get(&trace(third)).data()["enabled"], true);
+
+    // Of two rules that match, the last one added counts.
+    let quiet = serde_json::json!({ "federate_type": "Server", "config": { "services": ["PublishObjectClassAttributes"] } });
+    assert_eq!(add(&quiet).data()["id"], 2);
+    let fourth = again();
+    let narrow = api.get(&trace(fourth)).data();
+    assert_eq!(
+        (&narrow["destination"], &narrow["services"]),
+        (&"stream".into(), &serde_json::json!(["PublishObjectClassAttributes"]))
+    );
+
+    // A rule that is removed is for nobody any more, but for those it traces already.
+    for rule in [1, 2] {
+        let path = format!("/v1/trace-rules/{rule}");
+        assert_eq!(reader.send("DELETE", &path, &[], None).error(), "forbidden");
+        let removed = api.send("DELETE", &path, &[], None).data();
+        assert_eq!(removed, serde_json::json!({ "removed": true }));
+        assert_eq!(api.send("DELETE", &path, &[], None).error(), "trace_rule_not_found");
+    }
+    assert_eq!(api.send("DELETE", "/v1/trace-rules/first", &[], None).error(), "invalid_parameter");
+    assert_eq!(rules()["total"], 0);
+    assert_eq!(api.get(&trace(fourth)).data()["enabled"], true);
+    assert_eq!(api.get(&trace(again())).data()["enabled"], false);
+
+    // The checks are those of the trace of a federate, and the actions are in the event log.
+    assert_eq!(reader.send("POST", "/v1/trace-rules", &[], Some("{}")).error(), "forbidden");
+    for (body, code) in [
+        ("", "bad_request"),
+        (r#"{"federate": "Twin"}"#, "bad_request"),
+        (r#"{"federate_name": ""}"#, "invalid_parameter"),
+        (r#"{"config": {"enabled": false}}"#, "invalid_parameter"),
+        (r#"{"config": {"services": ["group:everything"]}}"#, "invalid_parameter"),
+        (r#"{"config": {"file": {"directory": "/"}}}"#, "invalid_parameter"),
+        (r#"{"config": {"file": {"files_to_keep": 0}}}"#, "invalid_parameter"),
+    ] {
+        let refused = api.send("POST", "/v1/trace-rules", &[], Some(body));
+        assert_eq!((refused.status, refused.error()), (400, code.to_owned()), "{body}");
+    }
+    let actions = api.get("/v1/events?kind=admin_action").data();
+    let targets: Vec<(&str, &str)> = actions["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .map(|event| &event["details"]["admin_action"])
+        .map(|action| (action["action"].as_str().unwrap(), action["target"].as_str().unwrap()))
+        .filter(|(action, _)| action.ends_with("_trace_rule"))
+        .collect();
+    assert_eq!(
+        targets,
+        [
+            ("add_trace_rule", "trace rule 1"),
+            ("add_trace_rule", "trace rule 2"),
+            ("remove_trace_rule", "trace rule 1"),
+            ("remove_trace_rule", "trace rule 2"),
+        ]
+    );
+    twin.rti.resign_federation_execution(ResignAction::NoAction).unwrap();
+    twin.disconnect();
+    lunch.end();
+    rti.shutdown();
+}

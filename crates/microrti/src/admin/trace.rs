@@ -22,14 +22,14 @@ use microrti_engine::meta::ServiceGroup;
 use serde::Serialize;
 use serde_json::json;
 use tokio::sync::broadcast;
+use tracing::warn;
 
 use super::access::Caller;
 use super::api::{self, ApiError, Params, envelope};
-use super::digest::Digests;
 use super::engine::{Args, federate_not_found, federation_not_found, read};
 use super::events::FileSink;
 use super::stream::{self, Format, Limits, StreamRecord, Subscription};
-use super::taps::{TraceCapture, TraceFilter, Traced};
+use super::taps::{Configured, TraceCapture, TraceFilter, Traced};
 use super::{ActionSubject, AdminState, render};
 use crate::service::{EngineService, SessionBook};
 
@@ -177,7 +177,7 @@ impl TraceConfig {
     }
 
     /// The configuration as the API gives it, every default filled in.
-    fn message(&self, default_directory: &std::path::Path) -> v1::TraceConfig {
+    pub(crate) fn message(&self, default_directory: &std::path::Path) -> v1::TraceConfig {
         let resolved = self.clone().resolved(default_directory);
         let file = resolved.file.unwrap_or(TraceFiles {
             directory: None,
@@ -224,7 +224,6 @@ type Join = u64;
 
 /// The traces of one server.
 pub(crate) struct Traces {
-    configs: Mutex<BTreeMap<Join, TraceConfig>>,
     files: Mutex<BTreeMap<Join, FileSink<TraceRecord>>>,
     kept: Mutex<(VecDeque<Arc<TraceRecord>>, u64)>,
     live: broadcast::Sender<Arc<TraceRecord>>,
@@ -237,7 +236,6 @@ impl Traces {
     pub(crate) fn new(default_directory: PathBuf, started: SystemTime) -> Traces {
         let (live, _) = broadcast::channel(LIVE);
         Traces {
-            configs: Mutex::new(BTreeMap::new()),
             files: Mutex::new(BTreeMap::new()),
             kept: Mutex::new((VecDeque::new(), 1)),
             live,
@@ -246,25 +244,76 @@ impl Traces {
         }
     }
 
-    fn config(&self, join: Join) -> TraceConfig {
-        let configs = self.configs.lock().unwrap_or_else(PoisonError::into_inner);
-        configs.get(&join).cloned().unwrap_or_default().resolved(&self.default_directory)
+    /// The only directory traces are written in.
+    pub(crate) fn default_directory(&self) -> &Path {
+        &self.default_directory
+    }
+
+    /// Starts the files of the trace of a federate, in `directory`. Their name has the handle of the
+    /// federate at this time.
+    fn open(
+        &self,
+        config: &TraceConfig,
+        directory: &Path,
+        federation: &str,
+        federate: u32,
+    ) -> Result<FileSink<TraceRecord>, String> {
+        let family = format!("trace-{}-{federate}-", file_name_part(federation));
+        let files = config.file.as_ref();
+        let keep = files.and_then(|files| files.files_to_keep).unwrap_or(10);
+        let megabytes = files.and_then(|files| files.max_file_size_mb).unwrap_or(100);
+        FileSink::start_family(directory, &family, self.started, megabytes.saturating_mul(1024 * 1024), keep)
+    }
+
+    /// Starts the files that a rule asked for, for a federate that has joined.
+    fn open_for_rule(
+        &self,
+        taps: &super::Taps,
+        join: Join,
+        federation: &str,
+        federate: u32,
+        config: &TraceConfig,
+    ) {
+        let asked = config.file.as_ref().and_then(|file| file.directory.as_deref());
+        // Checked again: the rule may be old, and what is in the directory another.
+        let opened = inside(&self.default_directory, asked.unwrap_or(&self.default_directory))
+            .ok_or_else(|| "not in the trace directory of the server any more".to_owned())
+            .and_then(|directory| self.open(config, &directory, federation, federate));
+        let mut files = self.files.lock().unwrap_or_else(PoisonError::into_inner);
+        // What was asked for this federate alone meanwhile wins.
+        let wanted =
+            taps.configs().get_mut(&join).is_some_and(|configured| std::mem::take(&mut configured.unopened));
+        match opened {
+            Ok(sink) if wanted => {
+                files.insert(join, sink);
+            }
+            Ok(sink) => sink.close(),
+            Err(error) => {
+                warn!(federation, federate, %error, "the files of the trace cannot be written");
+            }
+        }
     }
 
     /// Renders and hands out one capture.
-    fn publish(&self, capture: &TraceCapture, digests: &Digests, service: &EngineService) {
-        let (join, federation) = match capture {
-            TraceCapture::Call { join, federation, .. } | TraceCapture::Callback { join, federation, .. } => {
-                (*join, federation)
-            }
+    fn publish(&self, capture: &TraceCapture, taps: &super::Taps, service: &EngineService) {
+        let (join, federation, federate) = match capture {
+            TraceCapture::Call { join, federation, federate, .. }
+            | TraceCapture::Callback { join, federation, federate, .. } => (*join, federation, *federate),
         };
-        let destination = {
-            let configs = self.configs.lock().unwrap_or_else(PoisonError::into_inner);
-            configs.get(&join).map(|config| config.destination)
+        let configured = {
+            let configs = taps.configs();
+            configs.get(&join).map(|configured| {
+                // The whole of it only when it is needed.
+                let unopened = configured.unopened.then(|| configured.config.clone());
+                (configured.config.destination, unopened)
+            })
         };
-        let Some(destination) = destination else { return };
+        let Some((destination, unopened)) = configured else { return };
+        if let Some(config) = unopened {
+            self.open_for_rule(taps, join, federation, federate, &config);
+        }
         let (attributes, parameters) = render::handles_of(capture);
-        let digest = digests.get(service, federation, &attributes, &parameters);
+        let digest = taps.digests.get(service, federation, &attributes, &parameters);
         let record = {
             let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
             let seq = kept.1;
@@ -302,8 +351,8 @@ impl Traces {
     }
 
     /// Forgets the trace of a federate that left, its files written and closed.
-    fn end(&self, join: Join) {
-        self.configs.lock().unwrap_or_else(PoisonError::into_inner).remove(&join);
+    fn end(&self, taps: &super::Taps, join: Join) {
+        taps.configs().remove(&join);
         let sink = self.files.lock().unwrap_or_else(PoisonError::into_inner).remove(&join);
         if let Some(sink) = sink {
             sink.close();
@@ -370,12 +419,12 @@ pub(crate) fn start_writer(
                 let ended = taps.take_ended();
                 if !ended.is_empty() {
                     for capture in captures.try_iter().take(super::taps::TRACE_QUEUE) {
-                        traces.publish(&capture, &taps.digests, &service);
+                        traces.publish(&capture, &taps, &service);
                     }
-                    ended.into_iter().for_each(|join| traces.end(join));
+                    ended.into_iter().for_each(|join| traces.end(&taps, join));
                 }
                 match captures.recv_timeout(CLOSING) {
-                    Ok(capture) => traces.publish(&capture, &taps.digests, &service),
+                    Ok(capture) => traces.publish(&capture, &taps, &service),
                     Err(RecvTimeoutError::Timeout) => {}
                     Err(RecvTimeoutError::Disconnected) => return,
                 }
@@ -408,12 +457,53 @@ pub(crate) async fn get_trace(
 ) -> Result<Response, ApiError> {
     Params::parse(query.as_deref())?.allow(&[])?;
     let (_, _, book) = connection_of(&state, &args).await?;
-    Ok(envelope(state.stamp(), state.traces.config(book.join).message(&state.traces.default_directory)))
+    let config = state.taps.configs().get(&book.join).map(|configured| configured.config.clone());
+    let config = config.unwrap_or_default().resolved(state.traces.default_directory());
+    Ok(envelope(state.stamp(), config.message(state.traces.default_directory())))
 }
 
 /// A name that fits in a file name.
 fn file_name_part(text: &str) -> String {
     text.chars().take(40).map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect()
+}
+
+/// A trace configuration that was asked for, checked.
+pub(crate) struct Checked {
+    /// With every default filled in.
+    pub(crate) config: TraceConfig,
+    pub(crate) filter: TraceFilter,
+    /// Where its files really go.
+    directory: PathBuf,
+}
+
+/// Checks a trace configuration, whether or not there is something to write now, before anything is
+/// created.
+pub(crate) async fn check(state: &AdminState, request: v1::TraceConfigRequest) -> Result<Checked, ApiError> {
+    let config = TraceConfig::from(request);
+    let filter = config.filter()?;
+    let config = config.resolved(&state.traces.default_directory);
+    let files = config.file.as_ref();
+    let asked = files.and_then(|files| files.directory.clone());
+    let root = state.traces.default_directory.clone();
+    let asked = asked.unwrap_or_else(|| root.clone());
+    let directory = tokio::task::spawn_blocking(move || inside(&root, &asked))
+        .await
+        .map_err(|_| ApiError::internal("the directory of the traces could not be checked"))?
+        .ok_or_else(|| {
+            ApiError::invalid_parameter(
+                "file.directory",
+                "traces are only written in the trace directory of the server, or in a directory inside it",
+            )
+            .with_hint(format!(
+                "leave it out, or name {} or a directory inside it, without `..` (trace_directory in the \
+                 [admin] table of the RID)",
+                state.traces.default_directory.display()
+            ))
+        })?;
+    if files.is_some_and(|files| files.files_to_keep == Some(0) || files.max_file_size_mb == Some(0)) {
+        return Err(ApiError::invalid_parameter("file", "keep at least one file of at least 1 MiB"));
+    }
+    Ok(Checked { config, filter, directory })
 }
 
 pub(crate) async fn put_trace(
@@ -427,57 +517,19 @@ pub(crate) async fn put_trace(
     if body.iter().all(u8::is_ascii_whitespace) {
         return Err(ApiError::bad_request("the body is empty: give a trace configuration"));
     }
-    let config = TraceConfig::from(api::read_body::<v1::TraceConfigRequest>(&body)?);
-    let filter = config.filter()?;
-    // Checked whether or not there is something to write now, before anything is created.
-    let checked = match config.file.as_ref().and_then(|file| file.directory.clone()) {
-        Some(asked) => {
-            let root = state.traces.default_directory.clone();
-            let directory = tokio::task::spawn_blocking(move || inside(&root, &asked))
-                .await
-                .map_err(|_| ApiError::internal("the directory of the traces could not be checked"))?;
-            Some(directory.ok_or_else(|| {
-                ApiError::invalid_parameter(
-                    "file.directory",
-                    "traces are only written in the trace directory of the server, or in a directory inside it",
-                )
-                .with_hint(format!(
-                    "leave it out, or name {} or a directory inside it, without `..` (trace_directory in the \
-                     [admin] table of the RID)",
-                    state.traces.default_directory.display()
-                ))
-            })?)
-        }
-        None => None,
-    };
-    let config = config.resolved(&state.traces.default_directory);
-    let files = config.file.clone().unwrap_or(TraceFiles {
-        directory: None,
-        files_to_keep: None,
-        max_file_size_mb: None,
-    });
-    if files.files_to_keep == Some(0) || files.max_file_size_mb == Some(0) {
-        return Err(ApiError::invalid_parameter("file", "keep at least one file of at least 1 MiB"));
-    }
+    let Checked { config, filter, directory } = check(&state, api::read_body(&body)?).await?;
     let (federation, handle, book) = connection_of(&state, &args).await?;
     let sink = if config.enabled && config.destination != Destination::Stream {
-        let directory = checked.unwrap_or_else(|| state.traces.default_directory.clone());
-        let family = format!("trace-{}-{handle}-", file_name_part(&federation));
-        let started = state.traces.started;
-        let keep = files.files_to_keep.unwrap_or(10);
-        let bytes = files.max_file_size_mb.unwrap_or(100).saturating_mul(1024 * 1024);
-        let opened = tokio::task::spawn_blocking(move || {
-            FileSink::start_family(&directory, &family, started, bytes, keep)
-        })
-        .await
-        .map_err(|_| ApiError::internal("the trace files could not be opened"))?;
+        let (traces, config, federation) = (Arc::clone(&state.traces), config.clone(), federation.clone());
+        let opened =
+            tokio::task::spawn_blocking(move || traces.open(&config, &directory, &federation, handle))
+                .await
+                .map_err(|_| ApiError::internal("the trace files could not be opened"))?;
         Some(opened.map_err(|error| ApiError::invalid_parameter("file.directory", error))?)
     } else {
         None
     };
-    {
-        state.traces.configs.lock().unwrap_or_else(PoisonError::into_inner).insert(book.join, config.clone());
-    }
+    state.taps.configs().insert(book.join, Configured { config: config.clone(), unopened: false });
     let old = {
         let mut files = state.traces.files.lock().unwrap_or_else(PoisonError::into_inner);
         match sink {
@@ -634,7 +686,7 @@ mod tests {
             let join = conn * 10;
             let config =
                 TraceConfig { enabled: true, destination: Destination::File, ..TraceConfig::default() };
-            traces.configs.lock().unwrap().insert(join, config);
+            taps.configs().insert(join, Configured { config, unopened: false });
             let family = format!("trace-Lunch-{conn}-");
             let sink = FileSink::start_family(&directory.0, &family, SystemTime::now(), 1 << 20, 10).unwrap();
             traces.files.lock().unwrap().insert(join, sink);
@@ -660,7 +712,7 @@ mod tests {
             capture(2);
         }
         // It leaves while most of what it did is still to be written.
-        taps.forget_connection(1);
+        taps.forget_federate(1, 10);
         let writer =
             start_writer(Arc::clone(&traces), Arc::clone(&taps), Arc::clone(&service), captures).unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(20);
@@ -675,7 +727,7 @@ mod tests {
             mine.map(|entry| std::fs::read_to_string(entry.path()).unwrap().lines().count()).sum::<usize>()
         };
         assert_eq!(lines(1), CAPTURES, "written to the end");
-        assert!(!traces.configs.lock().unwrap().contains_key(&10));
+        assert!(!taps.configs().contains_key(&10));
         // The other goes on.
         assert!(traces.files.lock().unwrap().contains_key(&20));
         capture(2);

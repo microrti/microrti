@@ -44,6 +44,22 @@ message OverviewResponse {
   Overview data = 3;
 }
 
+message TraceRuleResponse {
+  // RFC 3339: the moment of the snapshot.
+  string as_of = 1;
+  // Grows with every engine call, tick and session end.
+  uint64 revision = 2;
+  TraceRule data = 3;
+}
+
+message TraceRuleRemovedResponse {
+  // RFC 3339: the moment of the snapshot.
+  string as_of = 1;
+  // Grows with every engine call, tick and session end.
+  uint64 revision = 2;
+  TraceRuleRemoved data = 3;
+}
+
 message ServerResponse {
   // RFC 3339: the moment of the snapshot.
   string as_of = 1;
@@ -353,4 +369,17 @@ message RaisedExceptionPageResponse {
   string as_of = 1;
   uint64 revision = 2;
   RaisedExceptionPage data = 3;
+}
+
+message TraceRulePage {
+  repeated TraceRule items = 1;
+  // Give it as `cursor` to read the next page; absent on the last one.
+  optional string next_cursor = 2;
+  uint32 total = 3;
+}
+
+message TraceRulePageResponse {
+  string as_of = 1;
+  uint64 revision = 2;
+  TraceRulePage data = 3;
 }
