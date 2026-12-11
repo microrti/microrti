@@ -38,6 +38,7 @@ html {
   scroll-padding-top: 64px;
 }
 body {
+  overflow-wrap: break-word;
   margin: 0;
   background: var(--bg);
   color: var(--ink);
@@ -803,6 +804,9 @@ svg text.strong {
 }
 .feds th.c-n {
   width: 92px;
+}
+.feds td:first-child a {
+  display: block;
 }
 .feds .name {
   font-size: 16px;
