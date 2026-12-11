@@ -220,14 +220,21 @@ enabled = false
 # Tokens. A request carries "Authorization: Bearer <token>". The reader token allows every GET and every
 # stream; the admin token allows everything, actions included (shutdown, log level...). Each comes from
 # a file (the white space around it is not part of it) or from an environment variable of the RTI
-# process; only visible ASCII characters. Without any token the listener must be on a loopback address
-# and every caller has the role admin: an address other hosts can reach needs a token. Tokens are never
-# logged nor shown.
+# process; only visible ASCII characters. Every request needs one, except GET /healthz. Tokens are never
+# logged nor shown; over plain http they travel in clear, so use https:// beyond this host.
+#
+# Without any token here the listener must be on a loopback address, and the RTI generates an admin token
+# at each start. It leaves it in a file that only its user can read, whose path is in the log, and removes
+# the file when it stops: ~/.microrti/tokens/admin-127.0.0.1-15170.token for the address above
+# (%LOCALAPPDATA%\microrti\tokens on Windows; the environment variable MICRORTI_TOKEN_DIRECTORY names
+# another directory). microrti-cli, run by the same user on the same host, finds it by itself.
 # reader_token_file = "reader.token"          # or reader_token_env = "MICRORTI_READER_TOKEN"
 # admin_token_file = "admin.token"            # or admin_token_env = "MICRORTI_ADMIN_TOKEN"
 #
 # Browser origins (scheme://host[:port]) allowed to call the API; a request with another Origin header is
-# refused. Requests without Origin (curl, microrti-cli) are not concerned.
+# refused, except that of the API itself. Requests without Origin (curl, microrti-cli) are not concerned.
+# A listener on a loopback address only answers to an IP address, to localhost and to the hosts of these
+# origins: behind a reverse proxy, give the origin of its pages here.
 # allowed_origins = []
 #
 # Attribute values the last-value cache keeps (0: no cache).
@@ -243,5 +250,6 @@ enabled = false
 # event_log_files_to_keep = 10
 # event_log_max_file_size_mb = 100
 #
-# Where the traces of federates written to file go.
+# Where the traces of federates written to file go: the API may ask for this directory or for one inside it,
+# no other.
 # trace_directory = "traces"

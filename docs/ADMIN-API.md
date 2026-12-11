@@ -43,20 +43,21 @@ The listener is off by default. It is configured in the RID:
 [admin]
 listen = "127.0.0.1:15170"          # "http://IP:PORT" or "https://IP:PORT"; a bare IP:PORT is http
 reader_token_file = "reader.token"  # or reader_token_env = "VARIABLE"
-admin_token_file = "admin.token"    # or admin_token_env = "VARIABLE"
+admin_token_file = "admin.token"    # or admin_token_env = "VARIABLE"; neither token: one is generated (2.2)
 allowed_origins = []                # browser origins allowed to call the API
 last_values = 100000                # attribute values kept (0 = no last-value cache)
 event_log_capacity = 10000          # events kept in memory
 event_log_directory = ""            # empty: no event files; else JSON lines with rotation
 event_log_files_to_keep = 10
 event_log_max_file_size_mb = 100
-trace_directory = "traces"          # where traces written to file go (relative to the working directory)
+trace_directory = "traces"          # the only directory traces are written in (relative to the working directory)
 ```
 
 Command-line overrides: `--admin-listen`, `--admin-token-file`, `--admin-reader-token-file`.
 
 - `https` uses the certificate of the `tls` and `wss` listeners (`tls_certificate_chain`, `tls_private_key`, or
-  `tls_self_signed`).
+  `tls_self_signed`). An `http` listener that other hosts reach starts with a warning in the log: the tokens
+  travel in clear.
 - `RtiServer` serves the API too, so a program that embeds the server gets it.
 - The listener appears in `GET /v1/server` and in `RunningServer::listeners()` as transport `admin` (or
   `admin-tls`).
@@ -67,14 +68,32 @@ Command-line overrides: `--admin-listen`, `--admin-token-file`, `--admin-reader-
   - The reader token grants the role `reader`: every `GET` and every stream.
   - The admin token grants `admin`: everything, actions included.
   - Tokens are compared in constant time and never logged.
-- **No token configured.** The listener must be on a loopback address, and every caller is `admin`. A
-  non-loopback address without tokens is a startup error.
-- **Tokens configured.** A missing token gives `401 unauthenticated`. A valid token with too low a role gives
-  `403 forbidden`.
-- **Browsers.** A request with an `Origin` header whose value is not in `allowed_origins` is refused with
-  `403 origin_not_allowed`. Requests without `Origin` (curl, the CLI) pass. No cookies are used, so there is no
-  CSRF.
-- **Health probe.** `GET /healthz` needs no token and answers `{"status":"ok"}`.
+  - Every request needs a token, except `GET /healthz`, which answers `{"status":"ok"}`. A missing or wrong
+    token gives `401 unauthenticated`; a valid token with too low a role gives `403 forbidden`.
+- **Generated token.** When the settings give no token, neither the reader's nor the admin's, the server
+  generates an admin token at each start: 64 hexadecimal digits, 256 random bits.
+  - It leaves it, with a line end, in the file `admin-<address>-<port>.token`
+    (`admin-127.0.0.1-15170.token`, `admin-__1-15170.token` for `[::1]:15170`). The directory is
+    `.microrti/tokens` in the home directory of its user (`microrti\tokens` in the local application data on
+    Windows), or the one that the environment variable `MICRORTI_TOKEN_DIRECTORY` names.
+  - Only that user can read it: the server makes the directory `0700` and the file `0600`, and does not
+    start when the directory belongs to another user.
+  - The file is there before the server says that it listens, its path is in the log, and it is removed when
+    the server stops. `microrti-cli` finds it by itself; any other client reads it. With curl, off the
+    command line, which every user of the host sees:
+    `printf 'Authorization: Bearer %s' "$(cat FILE)" | curl -H @- http://127.0.0.1:15170/v1/server`.
+  - A program that embeds the server has its path in `RunningServer::admin_token_file()`.
+  - The listener must be on a loopback address. An address other hosts reach, without a token in the
+    settings, is a startup error; so is a file that cannot be written.
+- **Hosts.** A listener on a loopback address answers a request only when the host it asks for (the target
+  of the request when it is a whole URI, else `Host`) is an IP address, `localhost`, or the host of one of
+  `allowed_origins` (a reverse proxy); otherwise, on every path, `403 host_not_allowed`. A web page whose
+  name is made to lead to this host (DNS rebinding) thus reaches nothing. A request that names no host
+  passes: it does not come from a browser.
+- **Browsers.** A request with an `Origin` header is refused with `403 origin_not_allowed`, unless its value
+  is in `allowed_origins` or is the origin of the API itself: the scheme of the listener and the host the
+  request asks for, to the letter. Requests without `Origin` (curl, the CLI) pass. No cookies are used, so
+  there is no CSRF.
 
 ### 2.3 Common rules
 
@@ -109,7 +128,7 @@ Command-line overrides: `--admin-listen`, `--admin-token-file`, `--admin-reader-
   | --- | --- |
   | `bad_request`, `invalid_parameter` | 400 |
   | `unauthenticated` | 401 |
-  | `forbidden`, `origin_not_allowed` | 403 |
+  | `forbidden`, `origin_not_allowed`, `host_not_allowed` | 403 |
   | `not_found`, `federation_not_found`, `federate_not_found`, `object_not_found`, `session_not_found`, `event_not_found`, `module_not_found` | 404 |
   | `method_not_allowed` (the path exists, not with this method) | 405 |
   | `payload_too_large` (a body above 64 KiB) | 413 |
@@ -205,7 +224,8 @@ Role in brackets: `R` reader, `A` admin.
   for a setting without value.
 - Secrets are always `{"text": "<redacted>"}` when set, absent when not: the password, the passwords of
   `authorization.federation_passwords` (`{"map": {"entries": {"Name": "<redacted>"}}}`) and the tokens
-  (`admin.reader_token`, `admin.admin_token`).
+  (`admin.reader_token`, `admin.admin_token`). The value of `admin.admin_token` is `{"text": "<generated>"}`
+  when the server generated it.
 - Only `log_level` is `runtime_changeable`; its value is the filter in force, and its source `api` once
   `PUT /v1/server/log` changed it. A filter taken from `RUST_LOG` has the source `environment`.
 
@@ -307,8 +327,17 @@ Kinds, with the fields of their details:
 | `service_exception` | warn | `{service, exception, message, count}`, with `hint` when the server has one |
 | `diagnostic_report` | info | `{report}` (the report of `diagnose-join`) |
 | `log_filter_changed` | info | `{filter}` |
-| `admin_action` | info | `{action, target, role}` and, by action, `grace_seconds`, `enabled`, `resign_action`, `force`, `resigned`: every successful admin action; `federation`, `federate` and `session` name what it acted on, absent for the server itself |
+| `admin_action` | info | `{action, target, role}` and, by action, `grace_seconds`, `enabled`, `resign_action`, `force`, `resigned`: every successful admin action; `host` is the address it comes from; `federation`, `federate` and `session` name what it acted on, absent for the server itself |
+| `access_refused` | warn | `{reason, method, path, count}`, with `origin` or `asked_host` when it is the cause: requests this API refused. `reason` is `unauthenticated`, `forbidden`, `origin_not_allowed` or `host_not_allowed` |
 
+- `access_refused`: the first refusal is an event at once; then the refusals of the same address for the same
+  reason are one event every 10 s at most.
+  - `count` says how many requests it stands for; the rest describes the last of them. `path` is without the
+    query; the texts the caller gave are cut at 256 characters, and the token it presented is never shown.
+  - `host` is the address of the client. The server follows 64 pairs of address and reason at once; the
+    refusals of the others share one event per reason, without `host`.
+  - These events take a tenth of `event_log_capacity` at most, so that they never drive the others out: the
+    oldest of them goes first. The numbers of the events kept may then have gaps.
 - When `event_log_directory` is set, every event is also written as one JSON line (the same `Event`) to
   `events-<start time>-<n>.jsonl`, with rotation by `event_log_max_file_size_mb` and `event_log_files_to_keep`.
 
@@ -648,6 +677,9 @@ The paths below are relative to `/v1/federations/{f}/federates`.
   selected by name (`ReflectAttributeValues`), or all of them with an empty `services`.
 - Missing fields take their default: off, every service, callbacks, `stream`, and for `file` the
   `trace_directory` of the RID, 10 files, 100 MiB. `GET` returns the configuration with these filled in.
+- `file.directory` is the `trace_directory` of the RID or a directory inside it, created when it is missing;
+  anything else is `400 invalid_parameter`. `..` is refused, and the symbolic links of the path are resolved
+  first. What `GET` returned is always accepted.
 - `file` writes `trace-<federation>-<handle>-<start time>-<n>.jsonl` with rotation; `stream` feeds the
   stream only; `both` does both.
 
@@ -695,7 +727,9 @@ The paths below are relative to `/v1/federations/{f}/federates`.
   - `monitor` is replaced by `federation watch`.
 - **Global options.**
   - `--rti URL`: the admin API. Default `http://127.0.0.1:15170`; environment `MICRORTI_RTI`.
-  - `--token-file FILE`: environment `MICRORTI_TOKEN`.
+  - `--token-file FILE`: the file of the token; else the environment variable `MICRORTI_TOKEN`, the token
+    itself; else the file of the token that a server on this host generated (2.2), when the host of `--rti`
+    is a loopback address or `localhost`. That last token never goes anywhere else.
   - `--json`: environment `MICRORTI_CLI_FORMAT=json`. JSON output is the API `data`, unchanged: ProtoJSON of
     the schema, integers of 64 bits as strings, exact for any reader; a stream prints one record per line.
   - `--timeout SECONDS`: default 10.
@@ -709,7 +743,7 @@ The paths below are relative to `/v1/federations/{f}/federates`.
   | 1 | failure |
   | 2 | bad command line |
   | 3 | not found |
-  | 4 | refused: `unauthenticated`, `forbidden`, `origin_not_allowed` |
+  | 4 | refused: `unauthenticated`, `forbidden`, `origin_not_allowed`, `host_not_allowed` |
   | 5 | RTI unreachable, or the connection broke |
   | 6 | conflict: `federates_currently_joined`, `conflict` |
 

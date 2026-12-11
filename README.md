@@ -63,9 +63,10 @@ cargo run -p microrti-cli -- describe                           # every command 
 ```
 
 `microrti-cli` is a client of the administration API of the server ([`docs/ADMIN-API.md`](docs/ADMIN-API.md)):
-`--rti http://host:port` (default `http://127.0.0.1:15170`, or `MICRORTI_RTI`), `--token-file` for a
-server that requires a token, `--json` for scripts and agents. It never joins a federation execution, so
-it cannot disturb one. `ping --fedpro` checks a Federate Protocol listener instead: `tcp://host[:port]`,
+`--rti http://host:port` (default `http://127.0.0.1:15170`, or `MICRORTI_RTI`), `--token-file` for the
+token of the server, `--json` for scripts and agents. The server of the quick start generates its token
+and leaves it in a file that only you can read, where `microrti-cli` finds it: there is nothing to give. It
+never joins a federation execution, so it cannot disturb one. `ping --fedpro` checks a Federate Protocol listener instead: `tcp://host[:port]`,
 `tls://`, `ws://host[:port][/path]` or `wss://`, with `--tls-trust-anchors FILE` and `--password`.
 
 ## Configuring the RTI
@@ -115,7 +116,8 @@ enabled = true
 password_env = "MICRORTI_PASSWORD"
 
 # The administration API (docs/ADMIN-API.md), here over HTTPS with the certificate above: the reader
-# token reads, the admin token acts. Off without `listen`.
+# token reads, the admin token acts. Off without `listen`. Other hosts reach this one, so the tokens must
+# be given; on 127.0.0.1 the RTI can generate one.
 [admin]
 listen = "https://0.0.0.0:15170"
 reader_token_file = "/etc/microrti/reader.token"

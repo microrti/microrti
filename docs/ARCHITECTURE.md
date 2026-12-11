@@ -474,8 +474,14 @@ listeners and serves on its own threads; `RunningServer` gives `local_addrs()`, 
   its own (`microrti-admin`, two workers), reported by `RunningServer::admin_listener` and on the last
   `listening on` line of the binary. One table of operations (`admin/routes.rs`) builds both the router
   and the OpenAPI document (`GET /v1/openapi.json`). Every request goes through the rate limit of its client address (50 per
-  second), the check of its browser `Origin`, then its bearer token (the HMAC-SHA-256 of each token under
-  a key drawn at start, verified in constant time with `ring`), and the role of its operation. JSON
+  second), the check of the host it asks for (on a loopback listener, against DNS rebinding) and of its
+  browser `Origin`, then its bearer token (the HMAC-SHA-256 of each token under a key drawn at start,
+  verified in constant time with `ring`), and the role of its operation. There is no way in without a token:
+  when the settings give none, the server generates one and leaves it in a file that only its user can read
+  (`admin/token_file.rs`; `microrti_admin_proto::token_file` says where, for the server and for
+  `microrti-cli`), written once the port is bound and before anything serves, removed at the stop. The
+  requests refused are events, grouped by address and reason (`admin/refusals.rs`), with a bounded share of
+  the ring of the event log. JSON
   responses are an envelope `{as_of, revision, data}`; `EngineService` counts the revision (every engine
   call, tick and session end, changed with both of its locks held). The event log (`admin/events.rs`) is
   fed by the bookkeeping of `service.rs` after the locks are released: a bounded ring, a live
@@ -500,7 +506,8 @@ listeners and serves on its own threads; `RunningServer` gives `local_addrs()`, 
     exists while a traffic stream reads, the octets of an update into a map bounded by `last_values`
     (the entry updated longest ago goes first). Names and decoded values come later, from a digest of
     the FDD of each federation execution (`admin/digest.rs`: names, time representation, `FomCodec`),
-    on the trace thread or in the streams.
+    on the trace thread or in the streams. Trace files are only written under `trace_directory`, the
+    symbolic links of the path asked for resolved before anything is created.
   - Sessions are named by a public id everywhere (the log, the API, the event log and its files): the
     first 64 bits of the HMAC-SHA-256 of the session identifier of the protocol under a key drawn at
     start (`session_ids.rs`), handed to `microrti-fedpro` for its own log lines

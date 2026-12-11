@@ -7,6 +7,38 @@ for what counts as a breaking change.
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** every request to the administration API needs a token, except `GET /healthz`. Until now a
+  server on a loopback address whose settings gave no token took anybody on its host for an administrator.
+  Such a server now generates an admin token at each start and leaves it in a file that only its user can
+  read, removed when it stops: `~/.microrti/tokens/admin-127.0.0.1-15170.token`
+  (`%LOCALAPPDATA%\microrti\tokens` on Windows; `MICRORTI_TOKEN_DIRECTORY` names another directory). Its
+  path is in the log; a server that cannot write it does not start. A script that called the API without a
+  token sends `Authorization: Bearer <token>` with the content of that file, or the server is given a token
+  (`--admin-token-file`). In the library: `AdminToken::generate`, `AdminToken::secret` (now public),
+  `RunningServer::admin_token_file`, `AdminSettings::generates_token`, `TokenOrigin::Generated`.
+- **Breaking:** an administration API on a loopback address answers only requests that ask for an IP address,
+  `localhost` or the host of one of `allowed_origins`, and refuses the others with the new error
+  `403 host_not_allowed`: a web page whose name is made to lead to this host (DNS rebinding) does not reach
+  it. A reverse proxy that passes another `Host` on needs its origin in `allowed_origins`.
+- **Breaking:** `PUT …/trace` only takes a `file.directory` that is `trace_directory` or inside it, symbolic
+  links resolved; another one is `400 invalid_parameter`.
+- The settings of the administration API that a program gives `RtiServer::start` are checked as those of a
+  RID are. An address that other hosts reach, without a token, was served open to all; it is now refused.
+- `microrti-cli` finds by itself the token that a server on its host generated, when neither `--token-file`
+  nor `MICRORTI_TOKEN` gives one, and sends it to that server only.
+
+### Added
+
+- The event `access_refused`: the requests the administration API refuses (no valid token, too low a role, an
+  origin or a host that is not allowed), with the address of the client, at once then grouped every 10 s.
+  These events take a tenth of the events kept at most.
+- Every `admin_action` event carries in `host` the address it comes from.
+- The pages of the administration API's own origin may call it without being in `allowed_origins`.
+- A warning in the log, and a comment in `microrti check-config`, for an administration API over plain HTTP
+  on an address other hosts reach: its tokens travel in clear (`AdminListen::sends_tokens_in_clear`).
+
 ## [0.6.0] - 2026-12-10
 
 ### Added
