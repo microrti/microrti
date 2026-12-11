@@ -3,6 +3,7 @@
 //! document for programs and agents.
 
 use clap::{ArgAction, CommandFactory};
+use microrti_admin_proto::token_file;
 use microrti_cli::admin::client::accept;
 use microrti_cli::admin::{AdminClient, Exit, Failure, Node};
 
@@ -13,6 +14,11 @@ use crate::commands::{Output, TOKEN_VARIABLE};
 const ENVIRONMENT: &[(&str, &str)] = &[
     ("MICRORTI_RTI", "the URL of the administration API, when --rti is not given"),
     (TOKEN_VARIABLE, "the bearer token itself, when --token-file is not given"),
+    (
+        token_file::DIRECTORY_VARIABLE,
+        "the directory where the servers of this host leave their tokens, in place of ~/.microrti/tokens \
+         (%LOCALAPPDATA%\\microrti\\tokens on Windows)",
+    ),
     ("MICRORTI_CLI_FORMAT", "json for JSON output, as --json; text (or empty) for text"),
     ("MICRORTI_PASSWORD", "the password of ping --fedpro, when --password is not given"),
     ("MICRORTI_NO_UPDATE_CHECK", "anything but empty or 0: never look for a newer release"),

@@ -140,6 +140,7 @@ fn the_tree_has_every_command_of_the_contract_with_its_help() {
     for variable in [
         "MICRORTI_RTI",
         "MICRORTI_TOKEN",
+        "MICRORTI_TOKEN_DIRECTORY",
         "MICRORTI_CLI_FORMAT",
         "MICRORTI_PASSWORD",
         "MICRORTI_NO_UPDATE_CHECK",
@@ -209,6 +210,10 @@ fn the_help_describes_the_api_the_exit_statuses_security_and_examples() {
         "SECURITY.",
         "--token-file FILE",
         "MICRORTI_TOKEN",
+        "~/.microrti/tokens",
+        "%LOCALAPPDATA%\\microrti\\tokens",
+        "MICRORTI_TOKEN_DIRECTORY",
+        "host_not_allowed",
         "without --yes",
         "never prompts",
         "UPDATES.",

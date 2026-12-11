@@ -3,7 +3,7 @@
 #![allow(dead_code)]
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -129,6 +129,7 @@ struct State {
 
 /// A test server of the administration API on a port of the loopback interface chosen by the system.
 pub struct ApiServer {
+    address: SocketAddr,
     url: String,
     state: Arc<Mutex<State>>,
 }
@@ -136,7 +137,14 @@ pub struct ApiServer {
 impl ApiServer {
     /// A server over plain HTTP.
     pub fn start() -> ApiServer {
-        ApiServer::serve(None)
+        ApiServer::start_at("127.0.0.1:0").expect("bind a port")
+    }
+
+    /// A server over plain HTTP on `address`.
+    pub fn start_at(address: &str) -> std::io::Result<ApiServer> {
+        let listener = TcpListener::bind(address)?;
+        let url = format!("http://{}", listener.local_addr()?);
+        Ok(ApiServer::serve(listener, url, None))
     }
 
     /// A server over HTTPS with `certificate`.
@@ -149,14 +157,13 @@ impl ApiServer {
             .with_no_client_auth()
             .with_single_cert(vec![certificate.certificate_der.clone().into()], key)
             .expect("the server certificate");
-        ApiServer::serve(Some(Arc::new(config)))
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind a port");
+        let url = format!("https://localhost:{}", listener.local_addr().expect("the address").port());
+        ApiServer::serve(listener, url, Some(Arc::new(config)))
     }
 
-    fn serve(tls: Option<Arc<rustls::ServerConfig>>) -> ApiServer {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind a port");
+    fn serve(listener: TcpListener, url: String, tls: Option<Arc<rustls::ServerConfig>>) -> ApiServer {
         let address = listener.local_addr().expect("the address");
-        let scheme = if tls.is_some() { "https" } else { "http" };
-        let host = if tls.is_some() { "localhost" } else { "127.0.0.1" };
         let state = Arc::new(Mutex::new(State::default()));
         let shared = Arc::clone(&state);
         std::thread::spawn(move || {
@@ -172,7 +179,12 @@ impl ApiServer {
                 });
             }
         });
-        ApiServer { url: format!("{scheme}://{host}:{}", address.port()), state }
+        ApiServer { address, url, state }
+    }
+
+    /// The address it listens on.
+    pub fn address(&self) -> SocketAddr {
+        self.address
     }
 
     pub fn url(&self) -> String {
@@ -394,7 +406,51 @@ impl Run {
     }
 }
 
-/// The tool with a clean environment: none of its variables, no update check.
+/// A directory of token files (`MICRORTI_TOKEN_DIRECTORY`), removed on drop.
+pub struct TokenDirectory {
+    pub path: PathBuf,
+}
+
+impl TokenDirectory {
+    pub fn new() -> TokenDirectory {
+        static COUNTER: AtomicU32 = AtomicU32::new(0);
+        let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("microrti-cli-{}-{unique}-tokens", std::process::id()));
+        std::fs::create_dir_all(&path).expect("make a temporary directory");
+        TokenDirectory { path }
+    }
+
+    /// The file of the server at `address`.
+    pub fn file(&self, address: SocketAddr) -> PathBuf {
+        self.path.join(microrti_admin_proto::token_file::file_name(address))
+    }
+
+    /// Leaves `token` there, as a server at `address` does.
+    pub fn leave(&self, address: SocketAddr, token: &str) {
+        std::fs::write(self.file(address), format!("{token}\n")).expect("write a token file");
+    }
+
+    /// Runs the tool with this directory.
+    pub fn run(&self, arguments: &[&str]) -> Run {
+        self.run_with(arguments, &[])
+    }
+
+    /// Runs the tool with this directory and other environment variables.
+    pub fn run_with(&self, arguments: &[&str], variables: &[(&str, &str)]) -> Run {
+        let mut command = command(arguments);
+        command.envs(variables.iter().copied()).env("MICRORTI_TOKEN_DIRECTORY", &self.path);
+        run_command(command)
+    }
+}
+
+impl Drop for TokenDirectory {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+/// The tool with a clean environment: none of its variables, no update check, and no token of a server that
+/// runs on this host.
 pub fn command(arguments: &[&str]) -> Command {
     let mut command = Command::new(CLI);
     command.args(arguments);
@@ -403,6 +459,7 @@ pub fn command(arguments: &[&str]) -> Command {
         command.env_remove(variable);
     }
     command.env("MICRORTI_NO_UPDATE_CHECK", "1");
+    command.env("MICRORTI_TOKEN_DIRECTORY", std::env::temp_dir().join("microrti-cli-no-tokens-here"));
     command
 }
 
@@ -468,7 +525,12 @@ pub struct Options {
 
 impl Options {
     pub fn new(server: &ApiServer) -> Options {
-        Options { url: server.url(), token: TempFile::new("token", &format!("{TOKEN}\n")) }
+        Options::of(server.url())
+    }
+
+    /// The options for the server at `url`.
+    pub fn of(url: String) -> Options {
+        Options { url, token: TempFile::new("token", &format!("{TOKEN}\n")) }
     }
 
     /// `--rti URL --token-file FILE`, then `arguments`.

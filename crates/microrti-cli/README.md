@@ -37,8 +37,14 @@ on Windows.
 
 Text output is aligned tables and `key: value` blocks; `--json` (or `MICRORTI_CLI_FORMAT=json`) prints the
 `data` of the API unchanged, one object per line for streams. Exit statuses: 0 success, 1 failure, 2 bad
-command line, 3 not found, 4 refused, 5 server unreachable, 6 conflict. A token for a server that requires one
-comes from `--token-file FILE` or `MICRORTI_TOKEN`; actions refuse to run without `--yes`.
+command line, 3 not found, 4 refused, 5 server unreachable, 6 conflict. Actions refuse to run without
+`--yes`.
+
+The server wants a token. On its own host, the user who runs it has nothing to do: a server whose settings
+give no token generates one and leaves it in a file of its user, where the tool finds it when `--rti` is a
+loopback address or `localhost`. That token is sent to the address of that server and nowhere else. For any
+other server, the token comes from `--token-file FILE` or from the environment variable `MICRORTI_TOKEN`,
+which come first when they are given.
 
 At a terminal, at most once a day, the tool asks GitHub for the latest release of MicroRTI and says on the
 standard error when a newer one exists, with the command that updates it. It never asks with `--json`, in

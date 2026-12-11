@@ -59,7 +59,7 @@ EXIT STATUS.
   1  failure: server error, unreadable answer, output not written
   2  bad command line, or a value the API refused (bad_request, invalid_parameter)
   3  not found (not_found, federation_not_found, federate_not_found, object_not_found, ...)
-  4  refused (unauthenticated, forbidden, origin_not_allowed)
+  4  refused (unauthenticated, forbidden, origin_not_allowed, host_not_allowed)
   5  the server cannot be reached, or the connection broke
   6  conflict (federates_currently_joined, conflict)
 
@@ -69,13 +69,19 @@ after --count N records, at the end of the stream, or on Ctrl-C (or SIGTERM, SIG
 status 0. Without a bound they run until Ctrl-C. A second signal quits at once. Records the server
 dropped because the reader was too slow are reported as {\"kind\": \"dropped\", \"count\": n}.
 
-SECURITY. The server may require a bearer token: the reader token reads, the admin token also acts.
-The token comes from --token-file FILE or from the environment variable MICRORTI_TOKEN (the token
-itself); it is never put on the command line, never printed, and sent only to --rti (the client
-follows no redirection). Use https:// for a server that is not on this host. Actions refuse to run
-without --yes: `server shutdown`, `sessions close`, `federation destroy`, `federate resign`; the
-tool never prompts. A destroyed federation, a resigned federate or a closed session cannot be
-brought back.
+SECURITY. The server wants a bearer token: the reader token reads, the admin token also acts. The
+token comes from --token-file FILE, else from the environment variable MICRORTI_TOKEN (the token
+itself), else from the server: one whose settings give no token generates one and leaves it in a
+file of its user, where the tool finds it when --rti is a loopback address or localhost. So the
+user who runs a server needs no option on its host. The files are in ~/.microrti/tokens
+(%LOCALAPPDATA%\\microrti\\tokens on Windows), or in the directory that the environment variable
+MICRORTI_TOKEN_DIRECTORY names.
+
+A token is never put on the command line, never printed, and sent only to --rti (the client follows
+no redirection); the one a server on this host generated goes to the address of that server and
+nowhere else. Use https:// for a server that is not on this host. Actions refuse to run without --yes:
+`server shutdown`, `sessions close`, `federation destroy`, `federate resign`; the tool never prompts.
+A destroyed federation, a resigned federate or a closed session cannot be brought back.
 
 UPDATES. At a terminal, at most once a day, the tool asks GitHub for the latest release of MicroRTI
 and says on the standard error when a newer one exists, with the command that updates it. It never
@@ -113,6 +119,7 @@ Kinds of events, with their level:
   session_inactive, session_lost, connect_refused       warn
   tls_handshake_failed, protocol_error                  warn
   origin_refused                                        warn
+  access_refused (a request the API refused)            warn
   federation_created, federation_destroyed              info
   federate_joined, federate_resigned                    info
   federate_lost                                         warn
@@ -155,7 +162,7 @@ pub struct Global {
     pub rti: String,
 
     /// File that holds the bearer token, reader or admin [default: the token in the environment
-    /// variable MICRORTI_TOKEN, if it is set]
+    /// variable MICRORTI_TOKEN, else the one that a server on this host left for its user]
     #[arg(long, global = true, value_name = "FILE")]
     pub token_file: Option<PathBuf>,
 

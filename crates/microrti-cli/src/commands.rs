@@ -11,7 +11,7 @@ use microrti_cli::admin::client::{accept, encode};
 use microrti_cli::admin::failure::codes;
 use microrti_cli::admin::stream::{self, Bounds, Flow};
 use microrti_cli::admin::text::{self, Column, column};
-use microrti_cli::admin::{AdminClient, ClientOptions, Envelope, Exit, Failure, Node, Query};
+use microrti_cli::admin::{AdminClient, ClientOptions, Envelope, Exit, Failure, Node, Query, Token};
 use microrti_cli::session::{ConnectOptions, password_hint, print_error, print_line, shutdown_flag};
 use microrti_client::fedpro::FedProOptions;
 use microrti_client::{CallbackModel, Credentials, ExceptionKind, NullFederateAmbassador, RtiAmbassador};
@@ -93,8 +93,9 @@ fn client(global: &Global) -> Result<AdminClient, Failure> {
     })
 }
 
-/// The bearer token: from `--token-file`, else from [`TOKEN_VARIABLE`].
-fn token(global: &Global) -> Result<Option<String>, Failure> {
+/// The bearer token: from `--token-file`, else from [`TOKEN_VARIABLE`], else the one that a server on this
+/// host left for its user.
+fn token(global: &Global) -> Result<Token, Failure> {
     if let Some(file) = &global.token_file {
         let text = std::fs::read_to_string(file).map_err(|error| {
             Failure::usage(format!("cannot read the token file {}: {error}", file.display()))
@@ -103,12 +104,16 @@ fn token(global: &Global) -> Result<Option<String>, Failure> {
         if token.is_empty() {
             return Err(Failure::usage(format!("the token file {} is empty", file.display())));
         }
-        return Ok(Some(token.to_owned()));
+        return Ok(Token::Given {
+            secret: token.to_owned(),
+            source: format!("--token-file {}", file.display()),
+        });
     }
-    Ok(std::env::var(TOKEN_VARIABLE)
-        .ok()
-        .map(|token| token.trim().to_owned())
-        .filter(|token| !token.is_empty()))
+    let variable = std::env::var(TOKEN_VARIABLE).unwrap_or_default();
+    Ok(match variable.trim() {
+        "" => Token::local(&global.rti),
+        token => Token::Given { secret: token.to_owned(), source: TOKEN_VARIABLE.to_owned() },
+    })
 }
 
 /// A positive number of seconds given as `option`.
