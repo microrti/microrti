@@ -225,9 +225,10 @@ enabled = false
 #
 # Without any token here the listener must be on a loopback address, and the RTI generates an admin token
 # at each start. It leaves it in a file that only its user can read, whose path is in the log, and removes
-# the file when it stops: ~/.microrti/tokens/admin-127.0.0.1-15170.token for the address above
-# (%LOCALAPPDATA%\microrti\tokens on Windows; the environment variable MICRORTI_TOKEN_DIRECTORY names
-# another directory). microrti-cli, run by the same user on the same host, finds it by itself.
+# the file when it stops: ~/.microrti/tokens/admin-127.0.0.1-15170.token for the address above, with the
+# name of the host before .token on Linux (%LOCALAPPDATA%\microrti\tokens on Windows; the environment
+# variable MICRORTI_TOKEN_DIRECTORY names another directory). microrti-cli, run by the same user on the same
+# host, finds it by itself.
 # reader_token_file = "reader.token"          # or reader_token_env = "MICRORTI_READER_TOKEN"
 # admin_token_file = "admin.token"            # or admin_token_env = "MICRORTI_ADMIN_TOKEN"
 #

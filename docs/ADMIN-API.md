@@ -73,7 +73,9 @@ Command-line overrides: `--admin-listen`, `--admin-token-file`, `--admin-reader-
 - **Generated token.** When the settings give no token, neither the reader's nor the admin's, the server
   generates an admin token at each start: 64 hexadecimal digits, 256 random bits.
   - It leaves it, with a line end, in the file `admin-<address>-<port>.token`
-    (`admin-127.0.0.1-15170.token`, `admin-__1-15170.token` for `[::1]:15170`). The directory is
+    (`admin-127.0.0.1-15170.token`, `admin-__1-15170.token` for `[::1]:15170`). On Linux the name of the
+    host comes next (`admin-127.0.0.1-15170-kitchen.token`): hosts that share a home directory each have a
+    `127.0.0.1`, and the token of one is not for what listens on another. The directory is
     `.microrti/tokens` in the home directory of its user (`microrti\tokens` in the local application data on
     Windows), or the one that the environment variable `MICRORTI_TOKEN_DIRECTORY` names.
   - Only that user can read it: the file has the mode `0600`, and the directory `0700` when the server
