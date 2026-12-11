@@ -3,6 +3,7 @@
 // `microrti_cli::output` is the one place that writes there.
 #![warn(clippy::print_stdout, clippy::print_stderr)]
 
+mod browser;
 mod commands;
 mod describe;
 
@@ -36,6 +37,7 @@ joins a federation and cannot slow one down: what it reads is a snapshot taken b
   federate     one federate: details, declarations, DDM, known objects, performance, exceptions,
                trace; resign
   trace-rules  which federates the server traces from the moment they join
+  page         open the administration page of the server in a browser, signed in
   ping         how fast the API answers; --fedpro checks a Federate Protocol listener instead
   api          call any operation of the API (METHOD PATH) and print the answer
   describe     every command, argument and option, and the OpenAPI document of the API, as JSON
@@ -85,6 +87,9 @@ user who runs a server needs no option on its host. The files are in ~/.microrti
 (%LOCALAPPDATA%\\microrti\\tokens on Windows), or in the directory that the environment variable
 MICRORTI_TOKEN_DIRECTORY names; a file that another user reads or could have put there is ignored.
 
+`page` signs in to the administration page without the token: with a ticket, good once and for a
+minute, in the address it opens.
+
 A token is never put on the command line, never printed, and sent only to --rti (the client follows
 no redirection); the one a server on this host generated goes to the address of that server and
 nowhere else. Another host is reached through the proxy of the environment (ALL_PROXY, HTTPS_PROXY,
@@ -118,6 +123,7 @@ Examples:
       --force --resign-action cancel_then_delete_then_divest
   microrti-cli --rti https://rti.example:15170 --tls-trust-anchors ca.pem server info
   microrti-cli api GET '/v1/events?level=error&limit=5'
+  microrti-cli page                                     # the administration page, in a browser
   microrti-cli ping --fedpro tcp://localhost:15164
   microrti-cli describe > microrti-cli.json             # for a program or an agent";
 
@@ -228,6 +234,10 @@ pub enum Command {
     /// Which federates the server traces from the moment they join, until it stops
     #[command(subcommand)]
     TraceRules(TraceRulesCommand),
+    /// Open the administration page of the server in a browser, signed in with the role of the token of
+    /// this command (POST /v1/page/ticket). The address has a ticket in it, good once and for a minute;
+    /// it is printed when no browser opens
+    Page(PageArgs),
     /// How fast the API answers (GET /healthz and GET /v1/server); --fedpro checks a Federate
     /// Protocol listener instead
     Ping(PingArgs),
@@ -717,6 +727,14 @@ pub enum TraceRulesCommand {
         /// The number of the rule, as `trace-rules list` gives it
         rule: u32,
     },
+}
+
+/// `page`
+#[derive(Args, Debug)]
+pub struct PageArgs {
+    /// Print the address and open nothing: whoever opens it within the minute is signed in
+    #[arg(long)]
+    pub print: bool,
 }
 
 /// `ping`

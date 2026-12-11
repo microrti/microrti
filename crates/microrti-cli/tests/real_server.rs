@@ -183,6 +183,16 @@ fn the_token_of_a_real_server_is_found_in_its_file() {
     tokens.run(&["--rti", &localhost, "server", "info"]).success();
     let close = ["--rti", url.as_str(), "sessions", "close", "5f0c2a9b13d4e877", "--yes"];
     tokens.run(&close).exit(3); // no such session
+    // The page: the ticket in its address gives, once, a token with the role of the one that asked for it.
+    let printed = tokens.run(&["--rti", &localhost, "page", "--print"]).success().stdout;
+    let ticket = printed.trim().strip_prefix(&format!("{url}/#ticket=")).expect(&printed);
+    let body = serde_json::json!({ "ticket": ticket }).to_string();
+    let exchange = ["--rti", url.as_str(), "api", "POST", "/v1/page/token", "--data", &body];
+    let given: Value = serde_json::from_str(&tokens.run(&exchange).success().stdout).unwrap();
+    assert_eq!(given["data"]["role"], "admin", "{given}");
+    let token = given["data"]["token"].as_str().unwrap();
+    tokens.run_with(&close, &[("MICRORTI_TOKEN", token)]).exit(3);
+    tokens.run(&exchange).exit(4);
     server.shutdown();
 }
 

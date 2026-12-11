@@ -21,12 +21,15 @@ use microrti_client::{CallbackModel, Credentials, ExceptionKind, NullFederateAmb
 
 use crate::{
     ApiArgs, Cli, Command, Destination, EventsArgs, EventsCommand, FederateCommand, FederateRef,
-    FederatesCommand, FederationCommand, FederationsCommand, Follow, Global, Level, PingArgs, ServerCommand,
-    SessionsCommand, TraceRulesCommand,
+    FederatesCommand, FederationCommand, FederationsCommand, Follow, Global, Level, PageArgs, PingArgs,
+    ServerCommand, SessionsCommand, TraceRulesCommand,
 };
 
 /// The environment variable with the bearer token itself.
 pub const TOKEN_VARIABLE: &str = "MICRORTI_TOKEN";
+
+/// The environment variable with the password of `ping --fedpro`.
+pub const PASSWORD_VARIABLE: &str = "MICRORTI_PASSWORD";
 
 /// Runs the command of `cli`; `json` is the output format.
 pub fn run(cli: &Cli, json: bool) -> Result<(), Failure> {
@@ -47,6 +50,7 @@ pub fn run(cli: &Cli, json: bool) -> Result<(), Failure> {
         }
         Command::Federate(command) => federate(&client(&cli.global)?, out, command),
         Command::TraceRules(command) => trace_rules(&client(&cli.global)?, out, command),
+        Command::Page(arguments) => page(&client(&cli.global)?, out, arguments),
         Command::Ping(arguments) => match &arguments.fedpro {
             Some(address) => ping_fedpro(&cli.global, out, arguments, address),
             None => ping(&client(&cli.global)?, out, arguments.count),
@@ -1098,6 +1102,35 @@ fn trace_rules(client: &AdminClient, out: Output, command: &TraceRulesCommand) -
             out.data(&removed.data, |_| vec![format!("trace rule {rule} removed")])
         }
     }
+}
+
+fn page(client: &AdminClient, out: Output, arguments: &PageArgs) -> Result<(), Failure> {
+    let path = "/v1/page/ticket";
+    let given = client.json("POST", path, &Query::new(), None)?.data;
+    let Some(ticket) = given.field("ticket").as_str().filter(|ticket| !ticket.is_empty()) else {
+        return Err(Failure::invalid_response(format!(
+            "POST {}{path}: no ticket in the answer",
+            client.base()
+        )));
+    };
+    let url = client.page_url(ticket);
+    if !arguments.print {
+        match crate::browser::open(&url) {
+            Ok(()) => {
+                let opened = Node::Object(vec![("opened".into(), Node::Bool(true))]);
+                return out.data(&opened, |_| vec!["the administration page opens in the browser".into()]);
+            }
+            Err(reason) => {
+                out.note(format!("no browser opened ({reason}): open this address within a minute"))
+            }
+        }
+    }
+    let printed = Node::Object(vec![
+        ("opened".into(), Node::Bool(false)),
+        ("url".into(), Node::from(url.as_str())),
+        ("expires_at".into(), given.field("expires_at").clone()),
+    ]);
+    out.data(&printed, |_| vec![url.clone()])
 }
 
 /// Milliseconds, rounded to microseconds.

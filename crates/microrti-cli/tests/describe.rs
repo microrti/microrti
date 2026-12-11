@@ -46,6 +46,7 @@ const COMMANDS: &[&str] = &[
     "trace-rules list",
     "trace-rules add",
     "trace-rules remove",
+    "page",
     "ping",
     "api",
     "describe",

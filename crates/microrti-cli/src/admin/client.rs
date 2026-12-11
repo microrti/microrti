@@ -221,6 +221,21 @@ impl AdminClient {
         format!("{}{path}{}", self.base, query.to_query_string())
     }
 
+    /// The address of the administration page of the server, which signs in with `ticket`. With the token of
+    /// a server on this host, an `http` address names that server by its IP address: a browser could find
+    /// another one, of another user, at the other address of `localhost`.
+    pub fn page_url(&self, ticket: &str) -> String {
+        let parts = self.base.split_once("://");
+        let base = match (self.token.address(), parts) {
+            (Some(address), Some((scheme, rest))) if scheme.eq_ignore_ascii_case("http") => {
+                let path = rest.find('/').map_or("", |start| &rest[start..]);
+                format!("http://{address}{path}")
+            }
+            _ => self.base.clone(),
+        };
+        format!("{base}/#ticket={}", encode(ticket))
+    }
+
     /// Sends a request and reads the whole answer, whatever its status. `target` is a path with its
     /// query string.
     pub fn call(
@@ -431,6 +446,11 @@ impl AdminClient {
                     .map_err(invalid)?;
                 agent.run(request)
             }
+            // An empty body, said to be: without one, the HTTP library announces chunks and sends none but
+            // the last.
+            None if ["POST", "PUT"].contains(&method) => {
+                agent.run(builder.body(Vec::new()).map_err(invalid)?)
+            }
             None => agent.run(builder.body(()).map_err(invalid)?),
         };
         sent.map_err(|error| self.transport_failure(error, method, url))
@@ -618,5 +638,46 @@ mod tests {
         let client = AdminClient::new(&options("HTTP://127.0.0.1:15170/")).expect("http");
         assert_eq!(client.url("/v1/server", &Query::new()), "HTTP://127.0.0.1:15170/v1/server");
         AdminClient::new(&options("https://rti.example/admin")).expect("https with a path prefix");
+    }
+
+    #[test]
+    fn the_page_of_a_server_is_where_its_token_goes() {
+        let page = |url: &str, token: &Token| {
+            let options = ClientOptions {
+                url: url.into(),
+                token: token.clone(),
+                timeout: Duration::from_secs(1),
+                trust_anchors: None,
+                insecure: false,
+            };
+            AdminClient::new(&options).expect(url).page_url("5f0c")
+        };
+        let given = Token::Given { secret: "s".into(), source: "a test".into() };
+        for url in ["http://localhost:15170", "https://rti.example/admin"] {
+            assert_eq!(page(url, &given), format!("{url}/#ticket=5f0c"));
+            assert_eq!(page(&format!("{url}/"), &given), format!("{url}/#ticket=5f0c"));
+        }
+        // The server that left its token on this host listens on that address, whatever `localhost` is for
+        // a browser.
+        let local = |address: &str| Token::Local {
+            secret: "s".into(),
+            file: PathBuf::new(),
+            address: address.parse().expect(address),
+        };
+        let four = local("127.0.0.1:15170");
+        assert_eq!(page("http://localhost:15170", &four), "http://127.0.0.1:15170/#ticket=5f0c");
+        assert_eq!(page("HTTP://localhost:15170/a/", &four), "http://127.0.0.1:15170/a/#ticket=5f0c");
+        assert_eq!(page("http://localhost", &local("[::1]:80")), "http://[::1]:80/#ticket=5f0c");
+        // The name is what a certificate is for, and only that server has it.
+        assert_eq!(page("https://localhost:15170", &four), "https://localhost:15170/#ticket=5f0c");
+        // What a server gives for a ticket stays one.
+        let client = AdminClient::new(&ClientOptions {
+            url: "http://rti.example".into(),
+            token: given,
+            timeout: Duration::from_secs(1),
+            trust_anchors: None,
+            insecure: false,
+        });
+        assert_eq!(client.unwrap().page_url("a b\"&c"), "http://rti.example/#ticket=a%20b%22%26c");
     }
 }
