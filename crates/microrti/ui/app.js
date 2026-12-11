@@ -828,6 +828,17 @@ function icon(tone, shape = tone, label = null) {
 
 /* ---------- Events ---------- */
 
+/**
+ * Whether an event is about the federation execution `name`. The server cuts the long names of its events,
+ * and marks the cut: such a name is the start of the one it stands for.
+ */
+function about(told, name) {
+  if (told === name) return true;
+  if (typeof told !== "string" || told.length < SHORT) return false;
+  const [start, whole] = [real(told), real(name)];
+  return start.endsWith("…") && start.length < whole.length && whole.startsWith(start.slice(0, -1));
+}
+
 /** The events of a filter of the API, newest first: those kept, and those that came since. */
 function events(query, match = () => true) {
   const kept = use("listEvents", {}, query, 60)?.items ?? [];
@@ -986,9 +997,10 @@ function blockers(waiting, by) {
 
 /** The federates lost lately, from the events. */
 const lostLately = (name) =>
-  events({ ...ALL, limit: 200 }, (event) => event.kind === "federate_lost" && event.federation === name).map(
-    (event) => ({ ...event.federate, lost_at: event.time, cause: event.details?.federate_lost?.cause }),
-  );
+  events(
+    { ...ALL, limit: 200 },
+    (event) => event.kind === "federate_lost" && about(event.federation, name),
+  ).map((event) => ({ ...event.federate, lost_at: event.time, cause: event.details?.federate_lost?.cause }));
 
 /** How fast the lowest logical time moved over the last ten seconds, per second of wall clock. */
 function pace(m) {
@@ -2986,7 +2998,7 @@ function departed(m, handle, tab) {
   );
   const [told] = events(
     { federation: m.name, federate: handle, limit: 80 },
-    (event) => event.federation === m.name && event.federate?.handle === handle,
+    (event) => about(event.federation, m.name) && event.federate?.handle === handle,
   );
   const name = gone?.name ?? told?.federate.name;
   const back = m.rows.find((row) => row.name === name);
@@ -5365,7 +5377,7 @@ function screens(area, first, kind, second, third, query) {
   if (area === "federations" && first && !reachable(first))
     return {
       body: unreachable(first),
-      side: rail("Events of this federation", {}, (one) => one.federation === first),
+      side: rail("Events of this federation", {}, (one) => about(one.federation, first)),
     };
   if (area === "federations" && first) {
     if (problem("getFederation", { federation: first }, {})?.status === 404) return { body: absent(first) };
@@ -5376,7 +5388,7 @@ function screens(area, first, kind, second, third, query) {
         side: rail(
           "Events of this federate",
           { federation: first, federate: handle },
-          (one) => one.federation === first && one.federate?.handle === handle,
+          (one) => about(one.federation, first) && one.federate?.handle === handle,
           false,
         ),
       };
@@ -5388,7 +5400,7 @@ function screens(area, first, kind, second, third, query) {
     if (kind === "fom") return { body: fom(first) };
     return {
       body: federation(first),
-      side: rail(`Events of ${first}`, { federation: first }, (one) => one.federation === first),
+      side: rail(`Events of ${first}`, { federation: first }, (one) => about(one.federation, first)),
     };
   }
   if (area === "server") return { body: server(first ?? "", query) };
