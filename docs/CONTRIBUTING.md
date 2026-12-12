@@ -19,8 +19,9 @@ Read `docs/ARCHITECTURE.md` first. Then:
   (no `skip_serializing_if`, no `untagged`: snapshots use postcard).
 * Never let `HashMap` iteration order influence behaviour visible to federates: use `BTreeMap`/`BTreeSet`
   or sort. The RTI must be deterministic.
-* The dev profile has no debug info and no incremental compilation on purpose (disk space). Do not change
-  the profiles. Do not create extra target directories.
+* The dev profile has no debug info on purpose (disk space, link time). Do not change the profiles. Do not
+  create extra target directories. Incremental compilation is on; several builds in parallel on a small
+  disk can turn it off with `CARGO_INCREMENTAL=0`.
 * macOS has no `timeout` command. Tests must terminate on their own (use bounded waits in code).
 
 ## Tests

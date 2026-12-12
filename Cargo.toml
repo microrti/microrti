@@ -84,14 +84,11 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
 [workspace.lints.rust]
 unsafe_code = "forbid"
 
-# Several git worktrees build in parallel on a small disk: keep target directories small.
+# No debug information: smaller target directories and shorter links. Incremental compilation stays on (the
+# default of Cargo, inherited by the test profile); builds that run in parallel on a small disk can turn it
+# off with CARGO_INCREMENTAL=0.
 [profile.dev]
 debug = false
-incremental = false
-
-[profile.test]
-debug = false
-incremental = false
 
 [profile.release]
 debug = false
