@@ -7,7 +7,7 @@
 //! The campaigns use the harness of `tests/fuzz/mod.rs` (`MICRORTI_FUZZ_ITERATIONS`,
 //! `MICRORTI_FUZZ_SEED`, `MICRORTI_FUZZ_CASE`); the slowest input of each campaign is reported.
 
-mod fuzz;
+use crate::fuzz;
 
 use std::time::{Duration, Instant};
 

@@ -1,8 +1,8 @@
 //! Transportation types (6.1.11): the attribute services 6.25 to 6.29, the interaction services 6.30 to
 //! 6.33, and their effect on passels (6.1.12), reflections and received interactions.
 
-mod common;
-mod om;
+use crate::common;
+use crate::om;
 
 use common::*;
 use om::*;

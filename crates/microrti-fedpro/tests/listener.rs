@@ -1,7 +1,7 @@
 //! Listening addresses of the RTI side: a port another listener already serves is refused, and a port
 //! whose last connections are still in TIME_WAIT can be bound again at once (quick restart).
 
-mod common;
+use crate::common;
 
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 

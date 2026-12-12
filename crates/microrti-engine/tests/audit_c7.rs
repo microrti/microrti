@@ -3,8 +3,8 @@
 //! precedence between them (1.5: the exception listed later wins); for every callback its arguments
 //! and the grouping rules of 7.4, 7.5, 7.11 and 7.16.
 
-mod common;
-mod om;
+use crate::common;
+use crate::om;
 
 use std::fmt::Debug;
 

@@ -12,7 +12,7 @@
 //! engine does with what was read in `crates/microrti-engine/tests/fom_urls.rs`.
 #![cfg(unix)]
 
-mod common;
+use crate::common;
 
 use std::fs;
 use std::io::{Read, Write};

@@ -2,7 +2,7 @@
 //! embedded RTI. The RTI sees the connection end as it sees a lost one (4.1.6): it resigns the federate
 //! with its Automatic Resign Directive (10.45), and the other federates see the effect.
 
-mod common;
+use crate::common;
 
 use std::time::Duration;
 

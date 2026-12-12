@@ -1,7 +1,7 @@
 //! End-to-end: the administration page: its files, which need no token and hold no data, the headers that
 //! keep it to itself, signing in to it with a ticket, and the setting that does without it.
 
-mod common;
+use crate::common;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier, mpsc};

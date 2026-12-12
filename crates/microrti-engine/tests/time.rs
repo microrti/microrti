@@ -7,7 +7,7 @@
 //! `flush @1 olt 3`, `retract`; of a federation save and restore `initiate save <label>` (`@5` with a
 //! timestamp), `saved`, `not saved`, `restore accepted`, `restore begun`, `initiate restore`, `restored`.
 
-mod common;
+use crate::common;
 
 use common::ExceptionKind::*;
 use common::*;

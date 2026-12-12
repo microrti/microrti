@@ -3,7 +3,7 @@
 //! and interactions by region overlap, discovery, conveyed regions, the life cycle of regions, the
 //! relevance advisories of declaration management with regions, and federation save and restore.
 
-mod common;
+use crate::common;
 
 use common::*;
 

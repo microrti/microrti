@@ -1,6 +1,6 @@
 //! The standard MIM as loaded by `Fdd::with_standard_mim` (4.1.4, Annex G).
 
-mod common;
+use crate::common;
 
 use microrti_fom::*;
 

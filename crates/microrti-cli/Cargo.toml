@@ -10,6 +10,8 @@ categories.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
+# The test executables are listed below ([[test]]).
+autotests = false
 
 [[bin]]
 name = "microrti-cli"
@@ -46,6 +48,11 @@ rustix = { workspace = true, features = ["fs"] }
 microrti.workspace = true
 # The certificate of the HTTPS test server of the administration API.
 rcgen.workspace = true
+
+# The files of tests/ are modules of one executable: one program to link, not one per file.
+[[test]]
+name = "integration"
+path = "tests/main.rs"
 
 [lints]
 workspace = true

@@ -10,6 +10,8 @@ categories.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
+# The test executables are listed below ([[test]]).
+autotests = false
 
 # The binaries are the files of src/bin: `chat` and `restaurant`. The operator tool `microrti-cli` has a
 # crate of its own; the examples use its library (connection options, FOM codec, observer).
@@ -35,6 +37,11 @@ serde_json.workspace = true
 # The scenario tests start a real RTI server and give it certificates.
 microrti.workspace = true
 rcgen.workspace = true
+
+# The files of tests/ are modules of one executable: one program to link, not one per file.
+[[test]]
+name = "integration"
+path = "tests/main.rs"
 
 [lints]
 workspace = true

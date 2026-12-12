@@ -4,8 +4,8 @@
 //!
 //! Parameter and attribute values are written and compared as octets, in the encodings of the MIM.
 
-mod common;
-mod om;
+use crate::common;
+use crate::om;
 
 use common::*;
 use proto::ResignAction;

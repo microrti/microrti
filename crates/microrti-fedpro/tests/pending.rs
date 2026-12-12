@@ -1,7 +1,7 @@
 //! Calls answered later ([`CallOutcome::Pending`]): the session awaits them without a thread, keeps its
 //! heartbeats and the order of its calls, and abandons them when it ends first.
 
-mod common;
+use crate::common;
 
 use std::sync::atomic::Ordering;
 use std::time::Duration;

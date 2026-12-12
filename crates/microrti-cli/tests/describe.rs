@@ -1,7 +1,7 @@
 //! `describe`: the command tree from the parser, the exit statuses, the environment, and the OpenAPI
 //! document of the server when it answers.
 
-mod common;
+use crate::common;
 
 use common::{ApiServer, Options, closed_port, envelope, json, run};
 use serde_json::Value;

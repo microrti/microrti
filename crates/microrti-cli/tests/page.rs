@@ -1,6 +1,6 @@
 //! `page`: the ticket it asks for, the address it opens or prints, and what it keeps for itself.
 
-mod common;
+use crate::common;
 
 use common::{ApiServer, Options, TOKEN, TokenDirectory, json, ok, run};
 use serde_json::json;

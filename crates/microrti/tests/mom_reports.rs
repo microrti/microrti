@@ -2,7 +2,7 @@
 //! the service report log (11.5.2), the host of a federate (Table 19), the periodic updates driven by
 //! the tick thread (11.2 a), the service reports (11.5), a resignation by MOM interaction (11.3 d).
 
-mod common;
+use crate::common;
 
 use common::{Connect, Federate, TestRti};
 use std::time::{Duration, Instant};

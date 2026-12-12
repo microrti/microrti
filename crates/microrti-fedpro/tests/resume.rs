@@ -1,7 +1,7 @@
 //! Fault tolerance (IEEE 1516.1-2025, 12.13.4.4): session resume after a connection fault, refused
 //! resumes, purge of inactive sessions and the reconnection time limit.
 
-mod common;
+use crate::common;
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};

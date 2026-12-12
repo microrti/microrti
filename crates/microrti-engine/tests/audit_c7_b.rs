@@ -3,8 +3,8 @@
 //! negotiation is pending (6.16.4 c, 6.17.4), update region associations across a transfer (9.1.3.2),
 //! resignation (4.12, 7.1), publication (7.1.1), the privilege to delete (7.1.3) and save / restore.
 
-mod common;
-mod om;
+use crate::common;
+use crate::om;
 
 use common::*;
 

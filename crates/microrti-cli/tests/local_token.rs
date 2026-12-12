@@ -1,7 +1,7 @@
 //! The token that a server on this host left for its user: found without an option, and sent to that server
 //! only, whatever the URL, the name resolution or the proxy of the environment.
 
-mod common;
+use crate::common;
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};

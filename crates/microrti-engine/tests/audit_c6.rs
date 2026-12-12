@@ -6,8 +6,8 @@
 //! Every test names the request message and the exception it is about. The second half of clause 6 is
 //! in `audit_c6_b.rs`.
 
-mod common;
-mod om;
+use crate::common;
+use crate::om;
 
 use common::ExceptionKind::*;
 use common::*;

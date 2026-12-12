@@ -2,8 +2,8 @@
 //! Instance † (6.24), governed by the Attribute Relevance Advisory Switch (10.36, 10.37), with the
 //! maximum subscribed update rate, and update rate reduction (6.1.13).
 
-mod common;
-mod om;
+use crate::common;
+use crate::om;
 
 use common::*;
 use om::*;

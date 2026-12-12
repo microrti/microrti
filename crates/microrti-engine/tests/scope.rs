@@ -1,8 +1,8 @@
 //! Attribute scope (6.1.2): Attributes In Scope † (6.19) and Attributes Out Of Scope † (6.20), governed
 //! by the Attribute Scope Advisory Switch (10.38, 10.39).
 
-mod common;
-mod om;
+use crate::common;
+use crate::om;
 
 use common::*;
 use om::*;

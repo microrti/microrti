@@ -1,7 +1,7 @@
 //! Authorization of the Connect service (4.1.7, 4.2, 12.5, 12.6): the matrix of RTI configuration and
 //! supplied credentials.
 
-mod common;
+use crate::common;
 
 use std::sync::{Arc, Mutex};
 

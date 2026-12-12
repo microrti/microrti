@@ -2,7 +2,7 @@
 //! federates (`RtiAmbassador`) against a real server over the Federate Protocol. One scenario per
 //! family of services; the exceptions and the corner cases are tested against the engine.
 
-mod common;
+use crate::common;
 
 use std::time::Duration;
 

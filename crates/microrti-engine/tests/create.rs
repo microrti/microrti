@@ -1,7 +1,7 @@
 //! Create Federation Execution (4.5), Destroy Federation Execution (4.6), List Federation Executions
 //! (4.7, 4.8) and List Federation Execution Members (4.9, 4.10).
 
-mod common;
+use crate::common;
 
 use common::*;
 
@@ -565,7 +565,7 @@ fn list_members_of_a_federation_execution_that_does_not_exist() {
     conn.call_ok(proto::ListFederationExecutionMembersRequest { federation_name: "nowhere".into() });
     let report: proto::ReportFederationExecutionDoesNotExist = conn.expect();
     assert_eq!(report.federation_name, "nowhere");
-    assert_eq!(rti.ready(), [], "taking the callback cleared the ready mark");
+    assert_eq!(rti.ready(), Vec::<u64>::new(), "taking the callback cleared the ready mark");
 }
 
 #[test]

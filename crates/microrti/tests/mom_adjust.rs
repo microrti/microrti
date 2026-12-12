@@ -1,7 +1,7 @@
 //! End-to-end: a managing federate adjusts another federate through MOM interactions (11.3 a) and gets
 //! the reports of the RTI, across two transports.
 
-mod common;
+use crate::common;
 
 use common::{Federate, TestRti};
 use microrti::TransportKind;

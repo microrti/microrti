@@ -2,7 +2,7 @@
 //! own that federation executions can have with the `HLAauthorizer`: each with its normal case and every
 //! error, on federation executions driven through the public API.
 
-mod common;
+use crate::common;
 
 use common::*;
 use microrti_engine::AdminError;

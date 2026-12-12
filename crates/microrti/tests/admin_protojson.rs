@@ -5,7 +5,7 @@
 //! without presence), and must come out identical. A `null`, a missing field without presence, an integer
 //! of 64 bits written as a number or an unknown field all break the equality.
 
-mod common;
+use crate::common;
 
 use std::io::BufRead;
 use std::sync::{Arc, Mutex, mpsc};

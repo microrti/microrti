@@ -567,7 +567,7 @@ SERVICES_TEST_PRELUDE = r"""
 //! message and decodes the response into the expected value. The sample values come from `common`: `t_*`
 //! builds the API value and `p_*` the protobuf field for the same sample number.
 
-mod common;
+use crate::common;
 
 use common::*;
 
@@ -794,7 +794,7 @@ CALLBACKS_TEST_PRELUDE = r"""
 //! expected [`FederateAmbassador`] method with the expected arguments. The sample values come from
 //! `common`: `t_*` builds the API value and `p_*` the protobuf field for the same sample number.
 
-mod common;
+use crate::common;
 
 use common::*;
 

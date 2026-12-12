@@ -2,7 +2,7 @@
 //! configuration given at Connect, the termination of a session by the operator, and the events of the
 //! session layer (inactive and resumed sessions, failed TLS handshakes, protocol errors, refusals).
 
-mod common;
+use crate::common;
 
 use std::time::{Duration, SystemTime};
 

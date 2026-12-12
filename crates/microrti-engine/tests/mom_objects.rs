@@ -1,7 +1,7 @@
 //! MOM objects through the standard object and ownership services (11.2).
 
-mod common;
-mod om;
+use crate::common;
+use crate::om;
 use common::*;
 use microrti_encoding::fom::{FomCodec, Value};
 

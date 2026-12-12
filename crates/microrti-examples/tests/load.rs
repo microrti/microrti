@@ -6,7 +6,7 @@
 //! measurements: `MICRORTI_LOAD_TRANSPORTS` (for example `tcp` or `tcp,ws`; default all four) and
 //! `MICRORTI_LOAD_MODEL` (`immediate` or `evoked`; default both).
 
-mod common;
+use crate::common;
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};

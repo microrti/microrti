@@ -10,6 +10,8 @@ categories.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
+# The test executables are listed below ([[test]]).
+autotests = false
 
 [features]
 default = ["fedpro"]
@@ -42,6 +44,11 @@ tracing.workspace = true
 microrti-client = { path = ".", features = ["test-util"] }
 # The tests of the call timeout run a Federate Protocol server of `microrti-fedpro`, which needs a runtime.
 tokio.workspace = true
+
+# The files of tests/ are modules of one executable: one program to link, not one per file.
+[[test]]
+name = "integration"
+path = "tests/main.rs"
 
 [lints]
 workspace = true

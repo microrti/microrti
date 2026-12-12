@@ -10,6 +10,8 @@ categories.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
+# The test executables are listed below ([[test]]).
+autotests = false
 
 [dependencies]
 bytes.workspace = true
@@ -28,6 +30,11 @@ zip.workspace = true
 protox.workspace = true
 # The inspection views are checked in the JSON shape a host gives them.
 serde_json.workspace = true
+
+# The files of tests/ are modules of one executable: one program to link, not one per file.
+[[test]]
+name = "integration"
+path = "tests/main.rs"
 
 [lints]
 workspace = true

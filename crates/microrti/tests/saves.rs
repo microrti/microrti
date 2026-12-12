@@ -5,7 +5,7 @@
 //!
 //! The restart of the `microrti` process itself is in `binary.rs`.
 
-mod common;
+use crate::common;
 
 use std::fs;
 use std::path::{Path, PathBuf};

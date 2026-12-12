@@ -1,7 +1,7 @@
 //! Join Federation Execution (4.11), Resign Federation Execution (4.12) with its six resign actions,
 //! and the lost federate (4.1.6).
 
-mod common;
+use crate::common;
 
 use common::*;
 use proto::ResignAction;

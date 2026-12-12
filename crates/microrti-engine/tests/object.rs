@@ -2,7 +2,7 @@
 //! Instance (6.8), Discover Object Instance (6.9), Update and Reflect Attribute Values (6.10, 6.11), Send
 //! and Receive Interaction (6.12, 6.13), Delete and Remove Object Instance (6.16, 6.17).
 
-mod common;
+use crate::common;
 
 use common::*;
 
@@ -568,7 +568,7 @@ fn a_refused_update_reaches_nobody() {
     );
     b.expect_no_callbacks();
     a.callbacks(); // the advisories for the owner (5.14, 6.23, auto provide), which the harness does not show
-    assert_eq!(rti.ready(), []);
+    assert_eq!(rti.ready(), Vec::<u64>::new());
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -782,7 +782,7 @@ fn removal_reaches_every_federate_that_knows_the_instance() {
     let _: proto::RemoveObjectInstance = c.expect();
     d.expect_no_callbacks();
     a.callbacks(); // the advisories for the owner (5.14, 6.23, auto provide), which the harness does not show
-    assert_eq!(rti.ready(), []);
+    assert_eq!(rti.ready(), Vec::<u64>::new());
 }
 
 // ---------------------------------------------------------------------------------------------------

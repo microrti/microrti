@@ -1,7 +1,7 @@
 //! Byte-exact vectors for the constructed datatypes: padding in records and arrays, variant records,
 //! and the agreement of the typed layer with the dynamic containers.
 
-mod common;
+use crate::common;
 
 use common::{check, check_dynamic};
 use microrti_encoding::*;

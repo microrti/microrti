@@ -1,7 +1,7 @@
 //! End-to-end: the actions of the administrator: resign a federate (4.12 on its behalf) and destroy a
 //! federation execution (4.6), forced or not; each with its errors and its events.
 
-mod common;
+use crate::common;
 
 use common::admin::{self, Lunch};
 use microrti_client::Callback;

@@ -2,7 +2,7 @@
 //! resources, the envelope, the settings with their sources, the actions the host carries out, the OpenAPI
 //! document against the routes, the coded errors, HTTPS.
 
-mod common;
+use crate::common;
 
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;

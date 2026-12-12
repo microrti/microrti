@@ -2,7 +2,7 @@
 //! containers the way an RTI or a MOM-aware federate builds them, with byte-exact vectors. Each one is
 //! cross-checked against a declaration of the same datatype in the typed layer.
 
-mod common;
+use crate::common;
 
 use common::{check, check_dynamic};
 use microrti_core::{LogicalTime, LogicalTimeInterval, TimeKind};

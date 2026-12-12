@@ -2,7 +2,7 @@
 //! the link did itself (`RtiLink::configuration_usage`), since the link is part of the RTI for the
 //! federate.
 
-mod common;
+use crate::common;
 
 use common::*;
 use microrti_client::AdditionalSettingsResultCode::{

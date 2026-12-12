@@ -13,8 +13,8 @@
 //! The campaign uses the harness of `tests/fuzz/mod.rs` (`MICRORTI_FUZZ_ITERATIONS`, `MICRORTI_FUZZ_SEED`,
 //! `MICRORTI_FUZZ_CASE`).
 
-mod common;
-mod fuzz;
+use crate::common;
+use crate::fuzz;
 
 use std::time::{Duration, Instant};
 

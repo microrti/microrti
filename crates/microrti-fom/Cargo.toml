@@ -10,6 +10,8 @@ categories.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
+# The test executables are listed below ([[test]]).
+autotests = false
 
 [features]
 # `FomUrlReader` and `FomUrlPolicy`: reads the FOM modules and MIMs named by `file:`, `http:` and `https:`
@@ -36,6 +38,16 @@ stats_alloc.workspace = true
 # docs.rs builds the default features only: document the URL reader as well.
 [package.metadata.docs.rs]
 features = ["url-reader"]
+
+# The files of tests/ are modules of one executable: one program to link, not one per file.
+[[test]]
+name = "integration"
+path = "tests/main.rs"
+
+# Counts the allocations of the whole process (its own global allocator): alone in its executable.
+[[test]]
+name = "markup"
+path = "tests/markup.rs"
 
 [lints]
 workspace = true

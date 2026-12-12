@@ -6,7 +6,7 @@
 //! subclass `Unit.Tank` (adds `Order.Fire`), `Depot` without any; interaction classes `Order`
 //! (parameter `Priority`), `Order.Fire` (`Target`), `Order.Fire.Salvo` (`Rounds`) and `Chat` (`Text`).
 
-mod common;
+use crate::common;
 
 use common::*;
 

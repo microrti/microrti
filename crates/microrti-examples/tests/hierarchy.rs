@@ -2,7 +2,7 @@
 //! interactions at the class each federate subscribed to (5.1.2, 5.1.3), with the attributes and
 //! parameters of that class.
 
-mod common;
+use crate::common;
 
 use common::{Federate, TestRti};
 use microrti::TransportKind;

@@ -2,7 +2,7 @@
 //! proof of their own, each checked for both roles where it applies, by a scripted peer that writes and
 //! reads the bytes on the wire. The clause of each rule is named on its test.
 
-mod common;
+use crate::common;
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};

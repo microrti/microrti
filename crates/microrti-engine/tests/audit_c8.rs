@@ -7,7 +7,7 @@
 //! sent order > received order), `receive <tag>`, `directed <tag>`, `remove <tag>`, `discover`,
 //! `regulating @0`, `constrained @0`, `grant @5`, `flush @1 olt 3`, `retract`.
 
-mod common;
+use crate::common;
 
 use common::ExceptionKind::*;
 use common::*;

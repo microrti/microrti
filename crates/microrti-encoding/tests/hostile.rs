@@ -1,7 +1,7 @@
 //! Hostile and malformed inputs: decoding fails with a typed error, never panics and never allocates
 //! on the word of an element count.
 
-mod common;
+use crate::common;
 
 use std::fmt::Debug;
 

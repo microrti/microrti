@@ -4,7 +4,7 @@
 //!
 //! What the crate compares, completes or leaves out is described in its documentation ("Rules applied").
 
-mod common;
+use crate::common;
 
 use common::*;
 use microrti_core::ExceptionKind;

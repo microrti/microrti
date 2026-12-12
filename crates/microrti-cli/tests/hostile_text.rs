@@ -1,7 +1,7 @@
 //! Names and messages made to act on the terminal of the operator, from a federate or from a server: no
 //! text output lets a control character or a change of the direction of writing through.
 
-mod common;
+use crate::common;
 
 use common::{ApiServer, Options, Reply, Run, document, json, list, ndjson, ok, ok_list, run};
 use serde_json::{Value, json};

@@ -3,8 +3,8 @@
 //! Switch (6.1.9), orphan object instances (6.1.6), the rules for object instance names (6.2 to 6.8),
 //! and the common preconditions of the services 6.18 to 6.32.
 
-mod common;
-mod om;
+use crate::common;
+use crate::om;
 
 use common::*;
 use om::*;

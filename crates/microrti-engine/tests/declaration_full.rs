@@ -4,7 +4,7 @@
 //! interaction classes (5.6, 5.7, 5.12, 5.13) with every exception. What the directed declarations do to
 //! Send Directed Interaction is in `directed.rs`, the advisories are in `advisories.rs`.
 
-mod common;
+use crate::common;
 
 use common::*;
 

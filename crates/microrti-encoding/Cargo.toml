@@ -10,6 +10,8 @@ categories.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
+# The test executables are listed below ([[test]]).
+autotests = false
 
 [features]
 default = []
@@ -32,6 +34,16 @@ postcard.workspace = true
 serde_json.workspace = true
 # `tests/allocation.rs`: what a decoder allocates on the word of a length.
 stats_alloc.workspace = true
+
+# The files of tests/ are modules of one executable: one program to link, not one per file.
+[[test]]
+name = "integration"
+path = "tests/main.rs"
+
+# Counts the allocations of the whole process (its own global allocator): alone in its executable.
+[[test]]
+name = "allocation"
+path = "tests/allocation.rs"
 
 [lints]
 workspace = true

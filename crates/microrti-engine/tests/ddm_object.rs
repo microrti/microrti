@@ -5,8 +5,8 @@
 //! what is routed through regions, Local Delete Object Instance rediscovers by regions, and a federation
 //! restore brings the state established through regions back.
 
-mod common;
-mod om;
+use crate::common;
+use crate::om;
 
 use common::*;
 use om::*;

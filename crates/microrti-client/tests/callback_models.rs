@@ -2,7 +2,7 @@
 //! Callbacks (10.59, 10.60), reentrancy and concurrency (12.8), failed callbacks, Connection Lost (4.4) and
 //! shutdown.
 
-mod common;
+use crate::common;
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Condvar, mpsc};

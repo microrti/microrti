@@ -2,7 +2,7 @@
 //! over TCP and one over WebSocket, through the ownership services and callbacks that the handoff
 //! scenario of `federates.rs` does not reach (7.2, 7.4, 7.9, 7.10, 7.12 to 7.18).
 
-mod common;
+use crate::common;
 
 use common::{Federate, TestRti};
 use microrti::TransportKind;

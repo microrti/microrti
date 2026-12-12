@@ -2,7 +2,7 @@
 //! the occasion and hostile input.
 #![cfg(feature = "fom")]
 
-mod common;
+use crate::common;
 
 use std::collections::BTreeMap;
 

@@ -6,8 +6,8 @@
 //! `Depot`; `Order` is reliable, `Order.Fire` best effort, `Chat` reliable) and the DDM FOM (`Track`
 //! with dimensions X and Y, `Event` with X, `Notice` without, update rate Slow 0.5 Hz).
 
-mod common;
-mod om;
+use crate::common;
+use crate::om;
 use common::*;
 
 const DIRECTED_FOM: &[u8] = include_bytes!("data/DirectedFOM.xml");

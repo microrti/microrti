@@ -3,7 +3,7 @@
 //! message and decodes the response into the expected value. The sample values come from `common`: `t_*`
 //! builds the API value and `p_*` the protobuf field for the same sample number.
 
-mod common;
+use crate::common;
 
 use common::*;
 

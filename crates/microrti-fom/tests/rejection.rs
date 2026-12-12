@@ -1,6 +1,6 @@
 //! The rejection rules of 4.1.4.1, one test per rule, plus the structural rules of module merging.
 
-mod common;
+use crate::common;
 
 use common::*;
 use microrti_core::ExceptionKind;

@@ -1,7 +1,7 @@
 //! Wire-level behaviour of both roles against a scripted peer: header fields, bad messages (12.13.4.7),
 //! protocol version, start-up, resume and termination errors, WebSocket framing.
 
-mod common;
+use crate::common;
 
 use std::time::{Duration, Instant};
 

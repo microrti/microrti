@@ -3,7 +3,7 @@
 //! `federate trace`, `events --follow`) and the actions (`federation destroy --force`, `federate resign`,
 //! `sessions close`).
 
-mod common;
+use crate::common;
 
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};

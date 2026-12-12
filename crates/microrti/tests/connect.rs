@@ -1,7 +1,7 @@
 //! End-to-end: what a federate learns from Connect (4.2) about its RTI configuration and its
 //! credentials, with the Federate Protocol link of `microrti-client` against a real server.
 
-mod common;
+use crate::common;
 
 use common::{ALL_TRANSPORTS, TestCertificate, TestRti, round_trip};
 use microrti::{RtiConfig, TransportKind};

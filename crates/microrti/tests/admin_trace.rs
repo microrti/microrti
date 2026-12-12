@@ -1,7 +1,7 @@
 //! End-to-end: the trace of a federate (configuration, stream, files), the traffic of a federation
 //! execution, and the last values of the attributes, decoded with the FOM.
 
-mod common;
+use crate::common;
 
 use common::TempDirectory;
 use common::admin::{self, Lunch, read_records};

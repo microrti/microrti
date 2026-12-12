@@ -1,8 +1,8 @@
 //! The MOM adjust interactions and the unsolicited federate reports (11.3 a, 11.4.1, 11.5), through
 //! the services a managing federate uses.
 
-mod common;
-mod om;
+use crate::common;
+use crate::om;
 use common::*;
 
 const SET_TIMING: &str = "HLAmanager.HLAfederate.HLAadjust.HLAsetTiming";

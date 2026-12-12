@@ -2,7 +2,7 @@
 //! behind, Connect, Join and Disconnect given up, and, over a real Federate Protocol session under load,
 //! that a response arriving after its call was given up is never taken for the response of another call.
 
-mod common;
+use crate::common;
 
 use std::collections::BTreeSet;
 use std::sync::Condvar;

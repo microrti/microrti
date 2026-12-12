@@ -1,7 +1,7 @@
 //! Which services are still stubs for a joined federate, and what the implemented ones answer to a
 //! request without any argument.
 
-mod common;
+use crate::common;
 
 use common::*;
 

@@ -3,8 +3,8 @@
 //! the README of the crate states: discoveries, scope, update relevance, auto provide, then registration
 //! and interaction relevance.
 
-mod common;
-mod om;
+use crate::common;
+use crate::om;
 
 use common::*;
 use om::*;

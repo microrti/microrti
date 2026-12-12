@@ -2,7 +2,7 @@
 //! execution: federations, FOM, modules, time, synchronization points, objects, federates, declarations,
 //! regions, known objects and lost federates.
 
-mod common;
+use crate::common;
 
 use common::Connect;
 use common::admin::{self, Lunch};

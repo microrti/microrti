@@ -1,7 +1,7 @@
 //! Byte-exact vectors for the basic representations, the simple datatypes, strings, opaque data, handle
 //! elements and logical time elements.
 
-mod common;
+use crate::common;
 
 use common::check;
 use microrti_core::{ExceptionKind, LogicalTime, LogicalTimeInterval, RtiError, TimeKind};

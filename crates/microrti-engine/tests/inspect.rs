@@ -2,7 +2,7 @@
 //! driven through the public API: every view against what the federates did, in the JSON shape a host
 //! gives it.
 
-mod common;
+use crate::common;
 
 use common::*;
 use microrti_engine::inspect::*;

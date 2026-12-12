@@ -3,7 +3,7 @@
 //! queries and the lookahead, asynchronous delivery, the advance requests answered by Time Advance
 //! Grant † and Flush Queue Grant †, retraction, disabling, and the order type services.
 
-mod common;
+use crate::common;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;

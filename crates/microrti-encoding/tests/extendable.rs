@@ -1,7 +1,7 @@
 //! `HLAextendableVariantRecord`: byte-exact vectors of the layout documented in the `extendable`
 //! module, skipping of unknown alternatives, and the errors specific to this encoding.
 
-mod common;
+use crate::common;
 
 use common::check;
 use microrti_encoding::*;

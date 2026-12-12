@@ -3,7 +3,7 @@
 //! stand-in of the API); here, `ping --fedpro` checks the Federate Protocol listeners over all four
 //! transports without joining, and a tool whose output nobody reads ends without a panic.
 
-mod common;
+use crate::common;
 
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};

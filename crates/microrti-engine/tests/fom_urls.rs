@@ -4,7 +4,7 @@
 //! host is the test, and what it "read" is written by hand: the reading itself, files and downloads, runs
 //! against the server and the embedded RTI in `crates/microrti/tests/fom_urls.rs`.
 
-mod common;
+use crate::common;
 
 use common::*;
 

@@ -1,7 +1,7 @@
 //! Every `CallRequest` alternative reaches its handler, after the common pre-checks of its row of the
 //! service table.
 
-mod common;
+use crate::common;
 
 use common::*;
 

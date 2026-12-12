@@ -7,7 +7,7 @@
 //!
 //! `tests/ddm.rs` holds the larger scenarios (routing matrices, conveyed regions, save and restore).
 
-mod common;
+use crate::common;
 
 use common::*;
 

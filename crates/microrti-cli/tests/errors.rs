@@ -1,7 +1,7 @@
 //! Every exit status, the error on the standard error (text and `--json`), and the actions that refuse to
 //! run without `--yes`.
 
-mod common;
+use crate::common;
 
 use std::time::Duration;
 

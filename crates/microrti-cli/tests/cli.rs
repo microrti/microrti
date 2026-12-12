@@ -2,7 +2,7 @@
 //! connects and disconnects without joining; its exit statuses and the password hints. The commands of
 //! the administration API are tested against a stand-in of the API in the other files.
 
-mod common;
+use crate::common;
 
 use std::time::{Duration, Instant};
 

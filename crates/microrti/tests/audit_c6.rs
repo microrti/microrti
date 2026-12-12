@@ -5,7 +5,7 @@
 //! (6.25 to 6.29), delete and remove (6.16, 6.17), local delete (6.18), and the unsubscribe and
 //! unpublish services of clause 5 with their effect.
 
-mod common;
+use crate::common;
 
 use common::{Federate, TestRti};
 use microrti::TransportKind;

@@ -3,7 +3,7 @@
 //! that each defect gives. A defect a module has on its own is InvalidFOM; a defect that only shows with
 //! the other modules of the call or the current FDD is InconsistentFOM.
 
-mod common;
+use crate::common;
 
 use common::*;
 use microrti_core::ExceptionKind;

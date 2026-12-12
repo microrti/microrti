@@ -5,7 +5,7 @@
 //! exceptions the service can raise, checked in decreasing precedence (1.6), then the normal case with
 //! the RTI-initiated services that answer it.
 
-mod common;
+use crate::common;
 
 use common::ExceptionKind::*;
 use common::*;

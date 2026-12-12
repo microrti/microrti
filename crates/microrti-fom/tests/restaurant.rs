@@ -1,6 +1,6 @@
 //! The Restaurant sample FOM and its extension module merged on the standard MIM.
 
-mod common;
+use crate::common;
 
 use common::*;
 use microrti_fom::*;

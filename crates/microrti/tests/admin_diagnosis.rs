@@ -1,7 +1,7 @@
 //! End-to-end: the authorization state (with passwords per federation execution) and the diagnosis of
 //! joins: a password refused, a download of a FOM module that keeps a join waiting, a missing federation.
 
-mod common;
+use crate::common;
 
 use std::net::TcpListener;
 use std::time::Duration;

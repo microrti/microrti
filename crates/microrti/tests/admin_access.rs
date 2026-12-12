@@ -3,7 +3,7 @@
 //! requests refused in the event log, the rate limit of 50 requests per second per address (429), which
 //! requests without a token do not use up for those with one.
 
-mod common;
+use crate::common;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -87,7 +87,7 @@ fn a_program_that_embeds_the_server_finds_the_generated_token() {
     if std::env::var_os(CHILD).is_none() {
         let tokens = TempDirectory::new("tokens");
         let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "a_program_that_embeds_the_server_finds_the_generated_token"])
+            .args(["--exact", "admin_access::a_program_that_embeds_the_server_finds_the_generated_token"])
             .env(CHILD, "1")
             .env(token_file::DIRECTORY_VARIABLE, &tokens.0)
             .output()

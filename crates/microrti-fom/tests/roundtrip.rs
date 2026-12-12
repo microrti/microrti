@@ -1,6 +1,6 @@
 //! Writing the current FDD as XML, reading it back, and snapshotting an FDD with serde.
 
-mod common;
+use crate::common;
 
 use common::*;
 use microrti_fom::*;

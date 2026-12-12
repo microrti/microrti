@@ -2,7 +2,7 @@
 //! (11.5, Table 18 and Table 20, `HLAreportServiceInvocation`) when the host of the engine tells it:
 //! `Rti::expect_callback_responses` and `Rti::callback_response`.
 
-mod common;
+use crate::common;
 use std::cell::Cell;
 
 use common::*;

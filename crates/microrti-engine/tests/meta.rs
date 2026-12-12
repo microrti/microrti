@@ -1,6 +1,6 @@
 //! Sanity of the generated service table (`meta.rs`).
 
-mod common;
+use crate::common;
 
 use std::collections::{BTreeMap, BTreeSet};
 

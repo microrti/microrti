@@ -9,7 +9,7 @@
 //! `MICRORTI_FUZZ_CASE`).
 #![cfg(feature = "fom")]
 
-mod fuzz;
+use crate::fuzz;
 
 use fuzz::{Campaign, Rng, mutate};
 use microrti_encoding::DecoderError;

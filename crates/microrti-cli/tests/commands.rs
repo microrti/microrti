@@ -1,7 +1,7 @@
 //! Every command against the test server of the administration API: the method, the path and query, the
 //! body and the token it sends, and its JSON output, which is the `data` of the answer unchanged.
 
-mod common;
+use crate::common;
 
 use common::{ApiServer, Options, Reply, TOKEN, document, envelope, ndjson, ok, ok_list, run, run_with};
 use serde_json::{Value, json};

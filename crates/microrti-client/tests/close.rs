@@ -1,7 +1,7 @@
 //! `RtiAmbassador::close`: the end of a connection without Disconnect, whatever the state of the federate,
 //! from outside a callback, from inside one, and from another thread while one is in progress.
 
-mod common;
+use crate::common;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;

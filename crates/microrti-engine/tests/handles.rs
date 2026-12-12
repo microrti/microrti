@@ -1,6 +1,6 @@
 //! Handle newtypes and their wire codecs (`handles.rs`).
 
-mod common;
+use crate::common;
 
 use std::collections::{BTreeSet, HashSet};
 

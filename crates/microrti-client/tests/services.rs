@@ -2,7 +2,7 @@
 //! designators, logical time handling, exception mapping, and a selection of services of every clause with
 //! their messages spelled out (the complete, generated table is in `generated_services.rs`).
 
-mod common;
+use crate::common;
 
 use common::*;
 

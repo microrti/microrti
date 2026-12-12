@@ -1,6 +1,6 @@
 //! Parsing: document structure, encodings, the 2010 namespace and malformed input.
 
-mod common;
+use crate::common;
 
 use common::*;
 use microrti_core::ExceptionKind;

@@ -1,7 +1,7 @@
 //! Support services (clause 10): name and handle lookups (10.2 to 10.26), handle normalization (10.30
 //! to 10.33) and the switches (10.34 to 10.56).
 
-mod common;
+use crate::common;
 
 use common::*;
 

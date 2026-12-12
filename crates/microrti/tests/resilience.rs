@@ -1,7 +1,7 @@
 //! End-to-end: connection faults under live sessions (12.13.4.4, 4.1.6). A small TCP proxy between the
 //! federate and the RTI breaks connections on demand.
 
-mod common;
+use crate::common;
 
 use std::time::Duration;
 

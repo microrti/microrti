@@ -1,7 +1,7 @@
 //! The README of the repository stays true: its federate is the example that the gates build and that
 //! runs here against a real RTI, and its RID is one the server accepts.
 
-mod common;
+use crate::common;
 
 use std::path::Path;
 

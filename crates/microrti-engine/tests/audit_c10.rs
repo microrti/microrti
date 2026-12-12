@@ -19,8 +19,8 @@
 //! Evoke Callback, Evoke Multiple Callbacks, Enable Callbacks and Disable Callbacks (10.57 to 10.60)
 //! belong to the federate side of the Federate Protocol (12.13.3.2): `microrti-client`.
 
-mod common;
-mod om;
+use crate::common;
+use crate::om;
 
 use common::ExceptionKind::*;
 use common::*;

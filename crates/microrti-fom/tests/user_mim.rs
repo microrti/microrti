@@ -1,6 +1,6 @@
 //! User-supplied MIMs (4.5): designator rule, completeness against the standard MIM, MIM exceptions.
 
-mod common;
+use crate::common;
 
 use common::*;
 use microrti_core::ExceptionKind;

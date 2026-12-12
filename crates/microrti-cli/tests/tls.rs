@@ -1,7 +1,7 @@
 //! The administration API over HTTPS: a certificate checked against `--tls-trust-anchors`, refused
 //! without it, accepted with `--tls-insecure`.
 
-mod common;
+use crate::common;
 
 use common::{ApiServer, TempFile, TestCertificate, ok, run};
 

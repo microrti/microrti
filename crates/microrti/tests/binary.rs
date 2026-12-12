@@ -1,7 +1,7 @@
 //! End-to-end: the `microrti` binary itself: help, version, `check-config`, and a child process that
 //! serves a federate and stops on SIGTERM.
 
-mod common;
+use crate::common;
 
 use std::process::{Command, Output};
 

@@ -1,7 +1,7 @@
 //! The text output: aligned tables, `key: value` blocks in the order of the server, values decoded, the
 //! FDD as a tree, notes for empty lists and further pages.
 
-mod common;
+use crate::common;
 
 use common::{ApiServer, Options, ok, ok_list, run};
 

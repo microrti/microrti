@@ -8,7 +8,7 @@
 //! regions ends with ` in {X 5..6, Y 0..100} {...}`, one group per region, or ` in default` for the
 //! default region.
 
-mod common;
+use crate::common;
 
 use std::cell::RefCell;
 

@@ -1,6 +1,6 @@
 //! Connect (4.2), Disconnect (4.3), Connection Lost (4.4) and the connection table.
 
-mod common;
+use crate::common;
 
 use common::*;
 use proto::AdditionalSettingsResultCode::SettingsIgnored;

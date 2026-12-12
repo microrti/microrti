@@ -1,7 +1,7 @@
 //! Streams and polls: bounded by `--count` and `--seconds` on both sides, ended by the server, by Ctrl-C or
 //! by a closed output; JSON lines and Server-Sent Events; records dropped by the server; values decoded.
 
-mod common;
+use crate::common;
 
 use std::io::{BufRead, BufReader};
 use std::process::Stdio;

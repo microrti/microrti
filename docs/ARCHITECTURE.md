@@ -585,7 +585,7 @@ differently.
 A long campaign, one crate at a time:
 
 ```
-MICRORTI_FUZZ_ITERATIONS=3000 MICRORTI_FUZZ_SEED=1 cargo test -p microrti-engine --test hostile_calls -- --nocapture
+MICRORTI_FUZZ_ITERATIONS=3000 MICRORTI_FUZZ_SEED=1 cargo test -p microrti-engine --test integration hostile_calls:: -- --nocapture
 MICRORTI_FUZZ_ITERATIONS=2000000 cargo test -p microrti-encoding --all-features --test allocation -- --nocapture
 ```
 
@@ -646,9 +646,9 @@ delivery (8.15) or outside the RTI, waits forever: it asks to advance first. The
 message before the grant, not earlier.
 
 ```
-cargo test -p microrti --test reproducibility                       # 4 executions per variant
-MICRORTI_REPRO_RUNS=200 cargo test -p microrti --test reproducibility -- --nocapture
-MICRORTI_REPRO_RUNS=200 cargo test -p microrti --test reproducibility -- --ignored --nocapture
+cargo test -p microrti --test integration reproducibility::        # 4 executions per variant
+MICRORTI_REPRO_RUNS=200 cargo test -p microrti --test integration reproducibility:: -- --nocapture
+MICRORTI_REPRO_RUNS=200 cargo test -p microrti --test integration reproducibility:: -- --ignored --nocapture
 ```
 
 The last line runs the federates that do not sort; it reports how many executions differ and asserts

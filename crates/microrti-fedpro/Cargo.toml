@@ -10,6 +10,8 @@ categories.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
+# The test executables are listed below ([[test]]).
+autotests = false
 # Throw-away TLS keys of the tests: kept in the repository, not shipped on crates.io.
 exclude = ["tests/data/tls/", "tests/tls_keys.rs"]
 
@@ -28,6 +30,21 @@ tracing.workspace = true
 
 [dev-dependencies]
 rcgen.workspace = true
+
+# The files of tests/ are modules of one executable: one program to link, not one per file.
+[[test]]
+name = "integration"
+path = "tests/main.rs"
+
+# Counts the panics of the whole process (a panic hook): alone in its executable.
+[[test]]
+name = "hostile"
+path = "tests/hostile.rs"
+
+# Not shipped on crates.io (see `exclude`), so not a module of tests/main.rs.
+[[test]]
+name = "tls_keys"
+path = "tests/tls_keys.rs"
 
 [lints]
 workspace = true

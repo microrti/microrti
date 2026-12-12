@@ -27,11 +27,12 @@ before touching code; [`docs/COMPLIANCE.md`](docs/COMPLIANCE.md) lists every ser
 cargo fmt --all
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace --all-features --no-fail-fast
-cargo test -p microrti-engine --test <file>        # one test file while iterating
+cargo test -p microrti-engine --test integration <file>::   # the tests of one file while iterating
 cargo build -p microrti -p microrti-cli -p microrti-examples --bins --examples   # `--examples` alone does not rebuild the server
 ```
 
-All three gates must pass before a change is proposed. Report the real `test result:` totals; never state
+The files of `crates/<crate>/tests/` are modules of one executable, `tests/main.rs`: a new file is declared
+there (a test fails otherwise). All three gates must pass before a change is proposed. Report the real `test result:` totals; never state
 that a test passes without having run it.
 
 ## Rules that are easy to break

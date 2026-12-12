@@ -2,7 +2,7 @@
 //! tools say where the password came from, whether `--password` or `MICRORTI_PASSWORD`. The operator tool
 //! sends a password with `ping --fedpro` only, and says no with exit status 4; `chat` with 1.
 
-mod common;
+use crate::common;
 
 use std::process::Command;
 

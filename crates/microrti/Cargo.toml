@@ -10,6 +10,8 @@ categories.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
+# The test executables are listed below ([[test]]).
+autotests = false
 
 [[bin]]
 name = "microrti"
@@ -67,6 +69,16 @@ crc32fast.workspace = true
 microrti-client = { workspace = true, features = ["embedded"] }
 # The HTTP client of the tests of the administration API (already the HTTP client of microrti-fom).
 ureq.workspace = true
+
+# The files of tests/ are modules of one executable: one program to link, not one per file.
+[[test]]
+name = "integration"
+path = "tests/main.rs"
+
+# Counts the panics of the whole process (a panic hook): alone in its executable.
+[[test]]
+name = "hostile_wire"
+path = "tests/hostile_wire.rs"
 
 [lints]
 workspace = true

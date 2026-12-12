@@ -1,6 +1,6 @@
 //! Conversions between protobuf values and engine values (`convert.rs`).
 
-mod common;
+use crate::common;
 
 use std::collections::{BTreeMap, BTreeSet};
 

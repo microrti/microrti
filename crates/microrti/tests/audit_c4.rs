@@ -7,7 +7,7 @@
 //! * federation restore with its status and abort (4.27 to 4.35),
 //! * the services that cannot be invoked from within a callback (12.8).
 
-mod common;
+use crate::common;
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

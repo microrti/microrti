@@ -1,7 +1,7 @@
 //! Scenario: the Restaurant federation. The demo checks itself on an RTI inside its process and through
 //! a server on every transport; a waiter and a guest in two processes show the decoded values.
 
-mod common;
+use crate::common;
 
 use std::time::{Duration, Instant};
 

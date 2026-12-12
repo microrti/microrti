@@ -3,8 +3,8 @@
 //! request message named next to it, and the rules of 6.21, 6.25, 6.29 and 6.33 that had no test of
 //! their own. The first half of the audit is in `audit_c6.rs`.
 
-mod common;
-mod om;
+use crate::common;
+use crate::om;
 
 use common::ExceptionKind::*;
 use common::*;

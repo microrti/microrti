@@ -6,7 +6,7 @@
 //! save with timestamp is refused. What depends on time-constrained federates is tested with the state
 //! machines themselves (`src/coordination/tests.rs`).
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};

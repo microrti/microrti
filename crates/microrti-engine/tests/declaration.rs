@@ -2,7 +2,7 @@
 //! interaction classes (5.4, 5.5), subscribe and unsubscribe object class attributes (5.8, 5.9) and
 //! interaction classes (5.10, 5.11), with their effects on discovery, reflection and reception.
 
-mod common;
+use crate::common;
 
 use common::*;
 
@@ -357,7 +357,7 @@ fn subscriber_discovers_a_new_instance() {
     assert_eq!(federate_of(&discovery.producing_federate), a.handle);
     a.expect_no_callbacks();
     c.expect_no_callbacks();
-    assert_eq!(rti.ready(), [], "nothing else is queued");
+    assert_eq!(rti.ready(), Vec::<u64>::new(), "nothing else is queued");
 }
 
 #[test]

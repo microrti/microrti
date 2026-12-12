@@ -1,7 +1,7 @@
 //! End-to-end: a MOM service interaction (`HLAmanager.HLAfederate.HLAservice`) and an update of the
 //! HLAfederation object travel between federates on TCP and on WebSocket (clause 11).
 
-mod common;
+use crate::common;
 
 use std::collections::BTreeMap;
 

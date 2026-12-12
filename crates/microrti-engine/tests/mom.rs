@@ -1,6 +1,6 @@
 //! Clause 11 through the same HLA services used by a federation manager.
 
-mod common;
+use crate::common;
 use common::*;
 
 const REQUEST_POINTS: &str = "HLAmanager.HLAfederation.HLArequest.HLArequestSynchronizationPoints";

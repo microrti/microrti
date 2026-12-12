@@ -3,7 +3,7 @@
 //! and JSON lines, from a sequence number or `Last-Event-ID`, ended by count, time or the server); the
 //! records no longer kept reported as dropped; the event files.
 
-mod common;
+use crate::common;
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};

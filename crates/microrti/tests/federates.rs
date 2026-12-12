@@ -1,7 +1,7 @@
 //! End-to-end: real federates (`RtiAmbassador`) against a real server over the four transports, with
 //! authorization, concurrently, with TLS validation, and against the embedded RTI.
 
-mod common;
+use crate::common;
 
 use std::net::TcpListener;
 use std::sync::mpsc;

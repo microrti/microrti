@@ -1,7 +1,7 @@
 //! Complete sessions between the federate side and the RTI side over the four transports, heartbeats,
 //! TLS modes, session limits, shutdown and the blocking facade.
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 use std::time::Duration;

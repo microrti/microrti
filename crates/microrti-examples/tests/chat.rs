@@ -1,7 +1,7 @@
 //! Scenario: `chat` processes talk to each other through a real RTI, over every transport, and the room
 //! notices who comes, who leaves and who vanishes.
 
-mod common;
+use crate::common;
 
 use std::time::{Duration, Instant};
 

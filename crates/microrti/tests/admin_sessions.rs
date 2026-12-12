@@ -2,7 +2,7 @@
 //! Protocol never leaves the session layer: the API, the event log, its files and the log of the server
 //! name a session by its public id.
 
-mod common;
+use crate::common;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};

@@ -5,7 +5,7 @@
 //!
 //! The Restaurant FOM enables both advisory switches for every federate that joins.
 
-mod common;
+use crate::common;
 
 use common::*;
 

@@ -1,7 +1,7 @@
 //! Ownership management through the public RTI API (clause 7).
 
-mod common;
-mod om;
+use crate::common;
+use crate::om;
 
 use common::*;
 

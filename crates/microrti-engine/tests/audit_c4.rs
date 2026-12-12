@@ -10,7 +10,7 @@
 //! and `CouldNotCreateLogicalTimeFactory` of Join Federation Execution to the federate library, which
 //! instantiates the logical time implementation the RTI names in the join result.
 
-mod common;
+use crate::common;
 
 use std::fmt::Debug;
 

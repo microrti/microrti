@@ -4,7 +4,7 @@
 //! Every expected octet string is written out from the rule it checks (two's complement, byte order,
 //! padding equations of 4.14.10), never taken from the output of the code under test.
 
-mod common;
+use crate::common;
 
 use common::{check, check_dynamic};
 use microrti_encoding::*;

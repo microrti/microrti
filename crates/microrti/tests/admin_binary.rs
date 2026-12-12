@@ -2,7 +2,7 @@
 //! generates and the file it leaves it in, an environment that is never shown, the log filter changed while
 //! it runs, the source of the log level, the stop through the API.
 
-mod common;
+use crate::common;
 
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
