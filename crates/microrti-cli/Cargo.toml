@@ -10,6 +10,7 @@ categories.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
+documentation = "https://microrti.org/docs/server/operate/"
 # The test executables are listed below ([[test]]).
 autotests = false
 
