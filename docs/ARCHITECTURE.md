@@ -57,7 +57,7 @@ licence (see `NOTICE`).
 
 ## 2. Crates
 
-```
+```text
 microrti-proto     prost types generated from proto/*.proto (CallRequest, CallResponse, CallbackRequest...)
 microrti-core      ExceptionKind / RtiError, LogicalTime / LogicalTimeInterval / TimeKind, default ports
 microrti-encoding  HLA data encoding helpers (basic types, arrays, records, variant records)
@@ -211,7 +211,7 @@ against accidental damage, not a signature: decoding has to stay robust on its o
 
 ### 4.2 Source layout and ownership
 
-```
+```text
 src/lib.rs            crate docs, re-exports
 src/rti.rs            Rti, RtiConfig, connection table, federation directory
 src/conn.rs           Connection (connected?, credentials, joined federate, callback outbox)
@@ -535,7 +535,7 @@ listeners and serves on its own threads; `RunningServer` gives `local_addrs()`, 
 
 ## 9. Quality gates
 
-```
+```sh
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace --all-features --no-fail-fast
@@ -572,7 +572,7 @@ written in the tests, in `tests/fuzz/mod.rs` of each crate concerned.
 A panic of any thread (tokio tasks and the blocking threads of the server included) is counted by a panic
 hook in the network campaigns. Three variables steer every campaign:
 
-```
+```sh
 MICRORTI_FUZZ_ITERATIONS=<n>   # cases per campaign instead of the default, for a long campaign
 MICRORTI_FUZZ_SEED=<n>         # another seed (the default seed is fixed per campaign)
 MICRORTI_FUZZ_CASE=<n>         # plays one case alone
@@ -584,7 +584,7 @@ before it have not touched, and threads are scheduled by the system: the same in
 differently.
 A long campaign, one crate at a time:
 
-```
+```sh
 MICRORTI_FUZZ_ITERATIONS=3000 MICRORTI_FUZZ_SEED=1 cargo test -p microrti-engine --test integration hostile_calls:: -- --nocapture
 MICRORTI_FUZZ_ITERATIONS=2000000 cargo test -p microrti-encoding --all-features --test allocation -- --nocapture
 ```
@@ -645,7 +645,7 @@ Granted state until a receiver of such a message reacts, by a receive-order mess
 delivery (8.15) or outside the RTI, waits forever: it asks to advance first. The standard promises such a
 message before the grant, not earlier.
 
-```
+```sh
 cargo test -p microrti --test integration reproducibility::        # 4 executions per variant
 MICRORTI_REPRO_RUNS=200 cargo test -p microrti --test integration reproducibility:: -- --nocapture
 MICRORTI_REPRO_RUNS=200 cargo test -p microrti --test integration reproducibility:: -- --ignored --nocapture
