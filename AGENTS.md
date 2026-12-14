@@ -32,7 +32,10 @@ cargo build -p microrti -p microrti-cli -p microrti-examples --bins --examples  
 ```
 
 The files of `crates/<crate>/tests/` are modules of one executable, `tests/main.rs`: a new file is declared
-there (a test fails otherwise). All three gates must pass before a change is proposed. Report the real `test result:` totals; never state
+there (a test fails otherwise). A file that must stay out of that executable (a test that installs a panic
+hook or counts the allocations of the process, a file left out of the published crate) gets its own
+`[[test]]` in the crate's `Cargo.toml` and a place in the `OWN_EXECUTABLE` list of `tests/main.rs`.
+All three gates must pass before a change is proposed. Report the real `test result:` totals; never state
 that a test passes without having run it.
 
 ## Rules that are easy to break

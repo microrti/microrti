@@ -29,7 +29,10 @@ Read `docs/ARCHITECTURE.md` first. Then:
 * Test real behaviour through public APIs. Each service: normal case plus every exception it can raise.
 * Tests must be deterministic and fast (no sleeps longer than needed, no fixed ports: bind port 0).
 * The files of `crates/<crate>/tests/` are modules of one executable, `tests/main.rs`: declare a new file
-  there (a test fails otherwise). The tests of one file: `cargo test -p <crate> --test integration <file>::`.
+  there (a test fails otherwise). A file that must stay out of that executable (a test that installs a
+  panic hook or counts the allocations of the process, a file left out of the published crate) gets its
+  own `[[test]]` in the crate's `Cargo.toml` and a place in the `OWN_EXECUTABLE` list of `tests/main.rs`.
+  The tests of one file: `cargo test -p <crate> --test integration <file>::`.
 * Before you report, run for your crate(s):
   `cargo fmt --all`, `cargo clippy -p <crate> --all-targets -- -D warnings`, `cargo test -p <crate>`.
   Report the real `test result:` lines. Never claim a test passes without having run it.
