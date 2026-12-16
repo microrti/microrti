@@ -222,8 +222,9 @@ What has been checked, and how:
   chat between its federates and those of this repository.
 * The Rust client of this repository passes the 24 steps of `interop/other-rti` (connect to destroy,
   with ownership, time management, a synchronization point, save and restore and data distribution
-  management) against MicroRTI, and the same scenario ran successfully against one other RTI that serves
-  the Federate Protocol.
+  management) against MicroRTI, and against Pitch pRTI Free 5.5.10 through its Federate Protocol server,
+  with the FOM module in its 2010 format. pRTI is a trademark of Pitch Technologies; MicroRTI is not
+  affiliated with Pitch.
 
 What is not established:
 
@@ -231,8 +232,8 @@ What is not established:
   publicly available results certified by a recognized authority (IEEE 1516.1 clause 13).
 * The third-party client scenarios use two federates at most and leave out, among others, a save at a
   logical time, retraction, Next Message Request, Flush Queue Request, update rate reduction and
-  authorization (the list is in `interop/pitch-fedpro/README.md`). Against the other RTI, session resume,
-  TLS, WebSocket, more than two federates and authorization were not tried.
+  authorization (the list is in `interop/pitch-fedpro/README.md`). Against pRTI, session resume, TLS,
+  WebSocket, more than two federates and authorization were not tried.
 * The points of the MOM that the standard leaves open, and the choices made, are listed in
   `crates/microrti-engine/README.md` (section "MOM: what the standard leaves open, and what is not
   verified").

@@ -45,10 +45,10 @@ did>` lines for points the standard leaves to the implementation, so that two RT
 
 ## What has been checked
 
-The scenario passes its 24 steps against `microrti`, with both FOM files. It has also been run
-successfully against one third-party RTI that serves the Federate Protocol; that RTI implements a draft
-of the standard and needed the FOM in the 2010 format. The choices `microrti` makes on the probed points
-are documented in `crates/microrti-engine/README.md`.
+The scenario passes its 24 steps against `microrti`, with both FOM files. It also passes them
+against Pitch pRTI Free 5.5.10 through its Federate Protocol server, with the FOM in the 2010 format
+(pRTI is a trademark of Pitch Technologies; MicroRTI is not affiliated with Pitch). The choices
+`microrti` makes on the probed points are documented in `crates/microrti-engine/README.md`.
 
-Not checked against another RTI: session resume, TLS and WebSocket transports, more than two federates,
+Not checked against pRTI: session resume, TLS and WebSocket transports, more than two federates,
 authorization.
