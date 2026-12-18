@@ -28,6 +28,7 @@ The documentation is at [microrti.org](https://microrti.org): how to
 | `microrti-admin-proto` | the schema of the administration API of the server (protobuf, written and read as ProtoJSON) and its Rust types |
 | `microrti-cli` | the operator tool `microrti-cli` (`cargo install microrti-cli`): a client of the administration API of the server, made for people and for agents |
 | `microrti-examples` | example federates (`chat`, `restaurant`) and the interoperability scenario |
+| `microrti-dis-gateway` | a gateway federate between a DIS network (IEEE 1278.1, versions 6 and 7) and a federation on the RPR FOM 2.0, with DIS test traffic (`inject`) and a DIS monitor (`dump`) |
 
 `docs/ARCHITECTURE.md` describes how they fit together, `docs/CONTRIBUTING.md` the rules of the
 repository.

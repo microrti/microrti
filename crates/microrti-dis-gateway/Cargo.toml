@@ -1,0 +1,55 @@
+[package]
+name = "microrti-dis-gateway"
+description = "A DIS (IEEE 1278.1, versions 6 and 7) to HLA 4 gateway federate for MicroRTI: entities, weapons fire and detonations, radios, translated both ways through the RPR FOM 2.0, without echoes."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+readme = "README.md"
+keywords = ["hla", "dis", "rpr-fom", "simulation", "gateway"]
+categories.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+# The test executables are listed below ([[test]]).
+autotests = false
+
+[[bin]]
+name = "microrti-dis-gateway"
+path = "src/main.rs"
+
+# Not in the binary releases yet: installed with Cargo or run from a clone.
+[package.metadata.dist]
+dist = false
+
+[dependencies]
+anyhow.workspace = true
+bytes.workspace = true
+clap.workspace = true
+microrti-client.workspace = true
+microrti-encoding.workspace = true
+serde.workspace = true
+socket2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+# The integration tests run the gateway against an RTI in the test process, and one test against the
+# `microrti` server over the Federate Protocol.
+microrti-client = { workspace = true, features = ["embedded"] }
+microrti.workspace = true
+# An independent DIS implementation: what the codec writes it reads, and what it writes the codec reads
+# (tests/open_dis.rs).
+open-dis-rust.workspace = true
+# The local test against the RPR FOM 2.0 modules reads their datatypes.
+roxmltree.workspace = true
+
+# The files of tests/ are modules of one executable: one program to link, not one per file.
+[[test]]
+name = "integration"
+path = "tests/main.rs"
+
+[lints]
+workspace = true

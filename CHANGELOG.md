@@ -7,6 +7,20 @@ for what counts as a breaking change.
 
 ## [Unreleased]
 
+### Added
+
+- `microrti-dis-gateway`, a new crate and binary: a gateway federate between a DIS network (IEEE 1278.1,
+  versions 6 and 7; versions 4 and 5 tolerated) and a federation execution that uses the RPR FOM 2.0. Entity
+  State and Entity State Update, Fire and Detonation, Transmitter, Signal and Receiver cross both ways (the
+  RPR FOM modules are given at run time, not included). DIS objects silent too long leave the federation,
+  federation entities get heartbeats on DIS with their positions extrapolated, and nothing comes back to the
+  side it came from (fingerprints of the PDUs sent, ownership of every object). Datagrams are cut on their
+  length fields (bundles, padding, wrong lengths of older simulators); PDU types not translated are counted
+  and logged without disturbing the others. Configuration by a TOML file and the command line;
+  `microrti-dis-gateway inject` sends DIS test traffic, `dump` shows the DIS traffic of an exercise. Its DIS
+  codec is checked against open-dis-rust, an independent implementation, by the tests: the same fields and
+  the same octets both ways, for every translated PDU type in DIS 6 and 7.
+
 ### Fixed
 
 - A federate that resumed its session on a new connection before the RTI saw the previous one close left no

@@ -1,0 +1,106 @@
+# microrti-dis-gateway: every key, with its default value. Any key can be left out.
+# Command line options override the file (see `microrti-dis-gateway run --help`).
+
+[dis]
+# How the exercise is reached: "broadcast", "multicast" or "unicast".
+mode = "broadcast"
+# The UDP port of the exercise (shared with the simulators of this machine).
+port = 3000
+# The local address to bind.
+bind_address = "0.0.0.0"
+# Mode "multicast": the group, and the interface to join it on (0.0.0.0: chosen by the system).
+# multicast_group = "239.1.2.3"
+interface = "0.0.0.0"
+# Mode "broadcast": the limited broadcast address, or a directed one such as 192.168.1.255.
+broadcast_address = "255.255.255.255"
+# Mode "unicast": where to send ("host:port"); the gateway receives on bind_address:port.
+destinations = []
+# Outgoing multicast: time to live, and whether this machine hears it (other DIS applications on it
+# need it; the gateway recognizes its own PDUs anyway).
+multicast_ttl = 1
+multicast_loopback = true
+# The exercise: PDUs of other exercises are ignored, PDUs sent carry it.
+exercise_id = 1
+# The DIS version of the PDUs sent: 6 (IEEE 1278.1a-1998) or 7 (IEEE 1278.1-2012).
+output_version = 7
+# Timestamps of the PDUs sent: "relative" or "absolute" (this machine's clock is synchronized to UTC).
+timestamp = "relative"
+
+[hla]
+# The RTI: tcp://host:port, tls://, ws://, wss://.
+rti = "tcp://localhost:15164"
+federation = "RPR"
+federate_name = "dis-gateway"
+federate_type = "microrti-dis-gateway"
+# The FOM modules: files or file:, http:, https: URLs. They must hold the RPR FOM 2.0 classes the
+# gateway uses (RPR-Foundation, RPR-Enumerations, RPR-Base, RPR-Physical, RPR-Warfare,
+# RPR-Communication); they are not shipped with the gateway.
+fom_modules = []
+# Create the federation execution with these modules when it does not exist (and destroy it on exit
+# when nobody else is joined).
+create_federation = true
+# The password of an RTI that requires one (better: the environment variable MICRORTI_PASSWORD).
+# password = "..."
+# tls:// and wss://: PEM file with the certificates the RTI certificate must chain to.
+# tls_trust_anchors = "/etc/microrti/ca.pem"
+# Additional settings of the connection, such as "FED_TIMEOUT_CONNECT=3".
+settings = []
+# How long a service may wait for the RTI, and for the reservation of an object name, in seconds.
+call_timeout = 10.0
+name_reservation_timeout = 5.0
+# Join again when the federation is lost, after this many seconds.
+reconnect = true
+reconnect_interval = 5.0
+
+[timing]
+# A DIS entity silent this long is deleted from the federation (DIS 7: 2.4 heartbeats of 5 s).
+entity_timeout = 12.0
+# The same for transmitters and receivers.
+radio_timeout = 4.8
+# A federation entity is sent to DIS at least this often, its position extrapolated.
+heartbeat = 5.0
+# The same for federation transmitters and receivers.
+radio_heartbeat = 2.0
+# How long the gateway remembers the PDUs it sent, to recognize them when they come back.
+echo_window = 5.0
+# Period of the internal clock of heartbeats and timeouts.
+tick = 0.1
+# Period of the statistics in the log (0: never).
+stats_interval = 60.0
+
+[translate]
+# Directions.
+dis_to_hla = true
+hla_to_dis = true
+# Domains: Entity State and BaseEntity; Fire, Detonation and WeaponFire, MunitionDetonation;
+# Transmitter, Signal, Receiver and RadioTransmitter, RadioSignal, RadioReceiver.
+entities = true
+warfare = true
+radio = true
+# Send to DIS what a gateway brought into the federation from DIS (its tags end with "/DIS"). Off: a
+# second gateway on the same DIS network would send everything back. Turn it on only when each gateway of
+# the federation serves a DIS network of its own, to relay between DIS sites.
+relay_other_gateways = false
+
+[legacy]
+# DIS versions accepted on input (4: 1278 draft 1994, 5: 1278.1-1995, 6: 1278.1a-1998, 7: 1278.1-2012).
+accept_versions = [4, 5, 6, 7]
+# A PDU alone in its datagram whose length field is wrong is read from the datagram.
+lenient_length = true
+# Zero padding between bundled PDUs (up to an 8-octet boundary) is skipped.
+realign_bundles = true
+# Markings are cleaned: nothing after the first NUL, unprintable characters shown as "?".
+clean_marking = true
+
+# What to assume of particular simulators, chosen by site (and application, if given).
+# appearance_layout: "land-platform", "air-platform", "surface-platform", "subsurface-platform",
+# "space-platform", "munition", "life-form", "cultural-feature", "supply", "expendable",
+# "sensor-emitter" or "other": the layout of every appearance it sends, whatever the entity type.
+# dead_reckoning: the algorithm of all its entities. marking_character_set: 1 for ASCII.
+#
+# [[legacy.senders]]
+# site = 12
+# application = 3
+# appearance_layout = "land-platform"
+# dead_reckoning = 2
+# marking_character_set = 1
