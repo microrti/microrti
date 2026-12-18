@@ -20,7 +20,6 @@ before touching code; [`docs/COMPLIANCE.md`](docs/COMPLIANCE.md) lists every ser
 | `microrti-admin-proto` | the schema of the administration API (protobuf, served as ProtoJSON) and its types |
 | `microrti-cli` | the operator tool `microrti-cli` and its library |
 | `microrti-examples` | example federates, the interoperability scenario |
-| `microrti-dis-gateway` | a DIS (IEEE 1278.1) to HLA gateway federate on the RPR FOM 2.0; its core (`bridge`) has no I/O |
 
 ## Commands
 
