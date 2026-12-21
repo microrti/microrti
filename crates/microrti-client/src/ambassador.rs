@@ -813,16 +813,22 @@ impl RtiAmbassador {
     /// Exchanges one request over the link. Exceptions raised by the RTI and link failures become errors;
     /// anything else is the response alternative for the caller to check.
     pub(crate) fn invoke(&self, request: Call) -> RtiResult<Reply> {
+        match self.exchange(request)?.call_response {
+            Some(Reply::ExceptionData(data)) => Err(RtiError::from_exception_data(&data)),
+            Some(reply) => Ok(reply),
+            None => Err(malformed("call response without a known alternative")),
+        }
+    }
+
+    /// Exchanges one request over the link and returns the response message, an exception of the RTI
+    /// included. Link failures become errors; a lost link leaves the Connected state (4.4).
+    fn exchange(&self, request: Call) -> RtiResult<proto::CallResponse> {
         let Some(link) = self.shared().lock().link.clone() else {
             return Err(RtiError::new(ExceptionKind::NotConnected, "not connected to an RTI"));
         };
         let name = request_name(&request);
         match self.send(&*link, request) {
-            Ok(Some(response)) => match response.call_response {
-                Some(Reply::ExceptionData(data)) => Err(RtiError::from_exception_data(&data)),
-                Some(reply) => Ok(reply),
-                None => Err(malformed("call response without a known alternative")),
-            },
+            Ok(Some(response)) => Ok(response),
             Ok(None) => Err(call_timed_out(name, self.call_timeout.unwrap_or_default())),
             Err(LinkError::Lost(reason)) => {
                 let error = RtiError::new(ExceptionKind::NotConnected, format!("connection lost: {reason}"));
@@ -834,6 +840,63 @@ impl RtiAmbassador {
             }
             Err(error) => Err(RtiError::internal(error.to_string())),
         }
+    }
+
+    /// Exchanges a service request the caller has encoded and returns the response of the RTI as it
+    /// came, exception included. An extension of this library, not a service of the standard: for a
+    /// binding to another language that encodes and decodes the Federate Protocol messages (Annex D)
+    /// itself, while this ambassador keeps the state of the connection.
+    ///
+    /// The exchange is the one of the typed methods: it needs a connection, waits no longer than the call
+    /// timeout of this handle ([`RtiAmbassador::with_call_timeout`]), and a link lost on the way leaves
+    /// the Connected state as with any service: the error is `NotConnected` and the federate ambassador
+    /// receives Connection Lost (4.4) once. It may be invoked from inside a callback.
+    ///
+    /// The response holds the alternative of the service, or `ExceptionData` for an exception the RTI
+    /// raised, for the caller to map to its own exceptions (the typed methods use
+    /// [`RtiError::from_exception_data`]). Its alternative is not compared with the one of the request.
+    ///
+    /// Fails, before anything is sent, with `RTIinternalError` for a request without an alternative and
+    /// for the services whose outcome this ambassador must know: Connect (4.2) and Join Federation
+    /// Execution (4.11) in their four forms, Disconnect (4.3), Resign Federation Execution (4.12). Their
+    /// methods carry them out. Then with `NotConnected` without a connection or when the link is lost or
+    /// closed, and with `RTIinternalError` when the call timeout passes ([`is_call_timeout`]), for a
+    /// response without an alternative, or for another failure of the link.
+    ///
+    /// ```
+    /// # use microrti_client::testing::MockLink;
+    /// use microrti_client::proto::{self, call_request::CallRequest as Call, call_response::CallResponse as Reply};
+    /// use microrti_client::{CallbackModel, NullFederateAmbassador, RtiAmbassador};
+    /// # let link = MockLink::new();
+    /// # let rti = RtiAmbassador::with_link(link.clone());
+    /// rti.connect(NullFederateAmbassador, CallbackModel::Evoked)?;
+    /// let request = Call::GetObjectClassHandleRequest(proto::GetObjectClassHandleRequest {
+    ///     object_class_name: "HLAobjectRoot.Food".to_owned(),
+    /// });
+    /// # link.push_exception("FederateNotExecutionMember", "not joined");
+    /// let response = rti.call_raw(proto::CallRequest { call_request: Some(request) })?;
+    /// match response.call_response {
+    ///     Some(Reply::GetObjectClassHandleResponse(found)) => println!("{:?}", found.result),
+    ///     Some(Reply::ExceptionData(raised)) => println!("the RTI raised {}", raised.exception_name),
+    ///     _ => println!("the response of another service"),
+    /// }
+    /// # Ok::<(), microrti_client::RtiError>(())
+    /// ```
+    pub fn call_raw(&self, request: proto::CallRequest) -> RtiResult<proto::CallResponse> {
+        let Some(request) = request.call_request else {
+            return Err(RtiError::internal("call request without a known alternative"));
+        };
+        if let Some(method) = typed_only(&request) {
+            return Err(RtiError::internal(format!(
+                "{} is not exchanged as a raw call request: invoke RtiAmbassador::{method}",
+                request_name(&request)
+            )));
+        }
+        let response = self.exchange(request)?;
+        if response.call_response.is_none() {
+            return Err(malformed("call response without a known alternative"));
+        }
+        Ok(response)
     }
 
     fn forbid_within_callback(&self, service: &str) -> RtiResult<()> {
@@ -1367,6 +1430,28 @@ impl RtiAmbassador {
         }
         Ok(())
     }
+}
+
+/// The method of [`RtiAmbassador`] that carries out `request`, when the ambassador must know its outcome
+/// and [`RtiAmbassador::call_raw`] refuses it.
+fn typed_only(request: &Call) -> Option<&'static str> {
+    Some(match request {
+        Call::ConnectRequest(_) => "connect",
+        Call::ConnectWithCredentialsRequest(_) => "connect_with_credentials",
+        Call::ConnectWithConfigurationRequest(_) => "connect_with_configuration",
+        Call::ConnectWithConfigurationAndCredentialsRequest(_) => {
+            "connect_with_configuration_and_credentials"
+        }
+        Call::DisconnectRequest(_) => "disconnect",
+        Call::JoinFederationExecutionRequest(_) => "join_federation_execution",
+        Call::JoinFederationExecutionWithModulesRequest(_) => "join_federation_execution_with_modules",
+        Call::JoinFederationExecutionWithNameRequest(_) => "join_federation_execution_with_name",
+        Call::JoinFederationExecutionWithNameAndModulesRequest(_) => {
+            "join_federation_execution_with_name_and_modules"
+        }
+        Call::ResignFederationExecutionRequest(_) => "resign_federation_execution",
+        _ => return None,
+    })
 }
 
 fn decode_join_result(result: Option<proto::JoinResult>) -> RtiResult<JoinResult> {

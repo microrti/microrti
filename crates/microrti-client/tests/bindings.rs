@@ -1,6 +1,7 @@
 //! The extensions of the library meant for bindings to other languages, which encode the Federate
-//! Protocol messages themselves and keep the state of the connection in this library: whether a thread
-//! is within a callback, whether the federate is joined, the removal of process-wide connectors.
+//! Protocol messages themselves and keep the state of the connection in this library: the raw call,
+//! whether a thread is within a callback, whether the federate is joined, connectors that delegate, the
+//! removal of process-wide connectors.
 
 use crate::common;
 
@@ -215,4 +216,217 @@ fn an_embedded_rti_removes_only_the_schemes_that_still_lead_to_it() {
     let refused =
         rti.connect_with_configuration(NullFederateAmbassador, CallbackModel::Evoked, &configuration);
     assert_eq!(refused.unwrap_err().kind, ExceptionKind::ConnectionFailed);
+}
+
+// ---- call_raw ----
+
+fn class_handle_request(name: &str) -> Call {
+    Call::GetObjectClassHandleRequest(proto::GetObjectClassHandleRequest {
+        object_class_name: name.to_owned(),
+    })
+}
+
+fn raw(request: Call) -> proto::CallRequest {
+    proto::CallRequest { call_request: Some(request) }
+}
+
+#[test]
+fn a_raw_call_returns_the_response_as_it_came() {
+    let h = Harness::joined();
+    let found = Reply::GetObjectClassHandleResponse(proto::GetObjectClassHandleResponse {
+        result: p_object_class_handle(4),
+    });
+    h.link.push_reply(found.clone());
+    let response = h.rti.call_raw(raw(class_handle_request("Food"))).unwrap();
+    assert_eq!(response.call_response, Some(found));
+    assert_eq!(h.link.last_request(), Some(class_handle_request("Food")));
+
+    // An exception of the RTI is a response like any other.
+    h.link.push_exception("NameNotFound", "no class Drink");
+    let response = h.rti.call_raw(raw(class_handle_request("Drink"))).unwrap();
+    let raised = proto::ExceptionData {
+        exception_name: "NameNotFound".to_owned(),
+        details: "no class Drink".to_owned(),
+    };
+    assert_eq!(response.call_response, Some(Reply::ExceptionData(raised)));
+
+    // The alternative of the response is the caller's to check.
+    let other = Reply::GetFederateNameResponse(proto::GetFederateNameResponse { result: "Chef".to_owned() });
+    h.link.push_reply(other.clone());
+    let response = h.rti.call_raw(raw(class_handle_request("Food"))).unwrap();
+    assert_eq!(response.call_response, Some(other));
+    assert!(h.rti.is_joined());
+}
+
+#[test]
+fn a_raw_call_refuses_the_services_whose_outcome_the_ambassador_must_know() {
+    let h = Harness::joined();
+    let refused: Vec<(Call, &str)> = vec![
+        (Call::ConnectRequest(Default::default()), "connect"),
+        (Call::ConnectWithCredentialsRequest(Default::default()), "connect_with_credentials"),
+        (Call::ConnectWithConfigurationRequest(Default::default()), "connect_with_configuration"),
+        (
+            Call::ConnectWithConfigurationAndCredentialsRequest(Default::default()),
+            "connect_with_configuration_and_credentials",
+        ),
+        (Call::DisconnectRequest(Default::default()), "disconnect"),
+        (Call::JoinFederationExecutionRequest(Default::default()), "join_federation_execution"),
+        (
+            Call::JoinFederationExecutionWithModulesRequest(Default::default()),
+            "join_federation_execution_with_modules",
+        ),
+        (
+            Call::JoinFederationExecutionWithNameRequest(Default::default()),
+            "join_federation_execution_with_name",
+        ),
+        (
+            Call::JoinFederationExecutionWithNameAndModulesRequest(Default::default()),
+            "join_federation_execution_with_name_and_modules",
+        ),
+        (Call::ResignFederationExecutionRequest(Default::default()), "resign_federation_execution"),
+    ];
+    let sent = h.link.requests().len();
+    for (request, method) in refused {
+        let name = request_name(&request);
+        let error = h.rti.call_raw(raw(request)).unwrap_err();
+        assert_eq!(error.kind, ExceptionKind::RTIinternalError, "{name}");
+        assert!(error.message.contains(&format!("RtiAmbassador::{method}")), "{name}: {error}");
+    }
+    let error = h.rti.call_raw(proto::CallRequest { call_request: None }).unwrap_err();
+    assert_eq!(error.kind, ExceptionKind::RTIinternalError);
+    // Nothing reached the RTI, and the ambassador is as it was.
+    assert_eq!(h.link.requests().len(), sent);
+    assert!(h.rti.is_joined());
+}
+
+#[test]
+fn a_raw_call_needs_a_connection() {
+    let (rti, link) = unconnected();
+    let error = rti.call_raw(raw(class_handle_request("Food"))).unwrap_err();
+    assert_eq!(error.kind, ExceptionKind::NotConnected);
+    rti.connect(NullFederateAmbassador, CallbackModel::Evoked).unwrap();
+    rti.disconnect().unwrap();
+    let error = rti.call_raw(raw(class_handle_request("Food"))).unwrap_err();
+    assert_eq!(error.kind, ExceptionKind::NotConnected);
+    // Connect and Disconnect only.
+    assert_eq!(link.requests().len(), 2);
+}
+
+#[test]
+fn a_link_lost_during_a_raw_call_ends_the_connection_and_is_reported_once() {
+    let (seen, federate) = collector();
+    let h = Harness::joined_with(federate, CallbackModel::Evoked, TimeKind::Float64);
+    h.link.push_failure(LinkError::Lost("cable cut".to_owned()));
+    let error = h.rti.call_raw(raw(class_handle_request("Food"))).unwrap_err();
+    assert_eq!(error.kind, ExceptionKind::NotConnected);
+    assert!(error.message.contains("cable cut"), "{error}");
+    assert!(!h.rti.is_connected());
+    assert!(h.link.is_closed(), "the ambassador let go of the link");
+    let error = h.rti.call_raw(raw(class_handle_request("Food"))).unwrap_err();
+    assert_eq!(error.kind, ExceptionKind::NotConnected);
+    h.rti.evoke_multiple_callbacks(Duration::ZERO, Duration::from_secs(10)).unwrap();
+    h.rti.evoke_multiple_callbacks(Duration::ZERO, Duration::from_millis(50)).unwrap();
+    let expected = vec![Callback::ConnectionLost { fault_description: "cable cut".to_owned() }];
+    assert_eq!(*seen.lock().unwrap(), expected);
+}
+
+#[test]
+fn a_raw_call_fails_like_a_service_on_the_other_faults() {
+    let h = Harness::joined();
+    // A closed link: not connected, as for a typed service.
+    h.link.push_failure(LinkError::Closed);
+    let error = h.rti.call_raw(raw(class_handle_request("Food"))).unwrap_err();
+    assert_eq!(error.kind, ExceptionKind::NotConnected);
+    // Another failure of the link.
+    h.link.push_failure(LinkError::Failed("cannot encode".to_owned()));
+    let error = h.rti.call_raw(raw(class_handle_request("Food"))).unwrap_err();
+    assert_eq!(error.kind, ExceptionKind::RTIinternalError);
+    assert!(error.message.contains("cannot encode"), "{error}");
+    // A response without an alternative.
+    h.link.push_raw_reply(proto::CallResponse { call_response: None });
+    let error = h.rti.call_raw(raw(class_handle_request("Food"))).unwrap_err();
+    assert_eq!(error.kind, ExceptionKind::RTIinternalError);
+    // The call timeout of the handle.
+    h.link.push_no_reply();
+    let bounded = h.rti.with_call_timeout(Some(Duration::from_millis(20)));
+    let error = bounded.call_raw(raw(class_handle_request("Food"))).unwrap_err();
+    assert!(is_call_timeout(&error), "{error}");
+    assert!(error.message.contains("GetObjectClassHandleRequest"), "{error}");
+    assert!(h.rti.is_joined(), "none of these ends the connection");
+}
+
+#[test]
+fn a_raw_call_may_be_invoked_from_a_callback() {
+    let (rti, link) = unconnected();
+    let weak = rti.downgrade();
+    let answers = Arc::new(Mutex::new(Vec::new()));
+    let sink = answers.clone();
+    let federate = CallbackFn::new(move |_: Callback| {
+        let rti = weak.upgrade().expect("the ambassador");
+        let response = rti.call_raw(raw(class_handle_request("Food"))).map(|response| response.call_response);
+        sink.lock().unwrap().push(response);
+        Ok(())
+    });
+    rti.connect(federate, CallbackModel::Evoked).unwrap();
+    link.push_callback(restore_begun());
+    let found = Reply::GetObjectClassHandleResponse(proto::GetObjectClassHandleResponse {
+        result: p_object_class_handle(4),
+    });
+    link.push_reply(found.clone());
+    rti.evoke_callback(Duration::from_secs(10)).unwrap();
+    assert_eq!(*answers.lock().unwrap(), vec![Ok(Some(found))]);
+}
+
+// ---- Connectors that delegate ----
+
+/// A connector that hands the opening to a set of connectors.
+struct Delegating {
+    connectors: Connectors,
+    /// Whether it passes on the flag of the set, or only the link.
+    tells: bool,
+}
+
+impl LinkFactory for Delegating {
+    fn open(&self, configuration: &RtiConfiguration) -> Result<Arc<dyn RtiLink>, LinkError> {
+        self.connectors.open(configuration)
+    }
+
+    fn open_selected(&self, configuration: &RtiConfiguration) -> Result<(Arc<dyn RtiLink>, bool), LinkError> {
+        if self.tells {
+            self.connectors.open_selected(configuration)
+        } else {
+            self.open(configuration).map(|link| (link, false))
+        }
+    }
+}
+
+fn lab_connectors() -> Connectors {
+    let mut connectors = Connectors::new();
+    connectors.register("lab", mock_connector).register_default(mock_connector);
+    connectors
+}
+
+#[test]
+fn a_set_of_connectors_tells_whether_the_scheme_chose_the_connector() {
+    let connectors = lab_connectors();
+    assert!(connectors.open_selected(&at("LAB://host")).unwrap().1);
+    assert!(!connectors.open_selected(&at("host:15164")).unwrap().1, "the default connector");
+    let error = Connectors::new().open_selected(&at("sea://host")).err().expect("no connector");
+    assert!(matches!(error, LinkError::Unreachable(_)), "{error}");
+}
+
+/// Connects through `factory` to `address`; whether the result says the address was used.
+fn address_used(factory: impl LinkFactory + 'static, address: &str) -> bool {
+    let rti = RtiAmbassador::with_connector(factory);
+    let result = rti.connect_with_configuration(NullFederateAmbassador, CallbackModel::Evoked, &at(address));
+    result.unwrap().address_used
+}
+
+#[test]
+fn a_connector_that_delegates_reports_that_the_address_chose_the_link() {
+    assert!(address_used(Delegating { connectors: lab_connectors(), tells: true }, "lab://host"));
+    assert!(!address_used(Delegating { connectors: lab_connectors(), tells: true }, "host"));
+    // Without the flag the ambassador cannot know: one connector serves every address.
+    assert!(!address_used(Delegating { connectors: lab_connectors(), tells: false }, "lab://host"));
+    assert!(!address_used(mock_connector, "lab://host"));
 }

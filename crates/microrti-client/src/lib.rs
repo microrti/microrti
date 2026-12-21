@@ -69,16 +69,24 @@
 //!   whether the calling thread is executing one of its callbacks.
 //! * [`Callback::encode`] makes the callback request message of a [`Callback`], the inverse of
 //!   [`Callback::decode`].
-//! * [`unregister_connector`] and [`Connectors::unregister`] remove the connector of an address scheme.
+//! * [`RtiAmbassador::call_raw`] exchanges a `CallRequest` the caller has encoded and returns the
+//!   `CallResponse` as it came.
+//! * [`unregister_connector`] and [`Connectors::unregister`] remove the connector of an address scheme;
+//!   [`LinkFactory::open_selected`] lets a connector that delegates to others tell that the RTI address
+//!   chose the link.
 //!
 //! ## For bindings to other languages
 //!
 //! A binding that encodes and decodes the Federate Protocol messages (Annex D) itself still lets
 //! [`RtiAmbassador`] keep the state of the connection: Connect, Disconnect, Join and Resign Federation
 //! Execution, the callback models, Evoke Callback, Evoke Multiple Callbacks, Enable and Disable Callbacks
-//! go through its typed methods. Besides those, the extensions above serve it: `Callback::encode` hands a
-//! callback over as a message, `is_within_callback` refuses the services of 12.8 before the binding does
-//! work of its own (such as reading a FOM module file), `is_joined` answers its state queries.
+//! go through its typed methods. Every other service goes through [`RtiAmbassador::call_raw`], with the
+//! same handling of the connection as a typed method (no connection, call timeout, lost link). Besides
+//! those, `Callback::encode` hands a callback over as a message, `is_within_callback` refuses the services
+//! of 12.8 before the binding does work of its own (such as reading a FOM module file), `is_joined`
+//! answers its state queries, and a connector of the binding that prepares something before delegating
+//! to the process-wide connectors keeps the `address_used` of the configuration result right
+//! (`open_selected`).
 //!
 //! # Generated code
 //!
