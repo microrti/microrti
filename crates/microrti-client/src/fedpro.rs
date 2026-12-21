@@ -67,10 +67,12 @@
 //! be the trust anchors written wrong fails Connect with `ConnectionFailed` naming the line and the key:
 //! a `TLS_` key that cannot be used (`TLS_TRUST_ANCHORS` with an empty value, a key the link does not know
 //! such as `TLS_TRUST_ANCHOR`, a server name with a blank, `=`, `;` or `,` in it), a line without `=` that
-//! starts with `TLS_` or names `TLS_TRUST`, a key the RTI would get that contains `TLS_TRUST`
-//! (`export TLS_TRUST_ANCHORS=...`). Connecting would then silently drop the validation of the RTI
-//! certificate the federate asked for (12.13.5.1), and send the credentials of Connect to whoever answers.
-//! The decision is taken on the key of each line. `TLS_SERVER_NAME=` with an empty value never stops
+//! starts with `TLS_`, and any other line that names trust anchors in its text, behind another key too
+//! (its letters, all marks set aside, contain `TLSTRUST` or `TRUSTANCHOR`: `export TLS_TRUST_ANCHORS=...`,
+//! `FED_INT_HEART=5;TLS_TRUST_ANCHORS=...`, `TLS-TRUST-ANCHORS=...`, `TRUST_ANCHORS=...`). Connecting
+//! would then silently drop the validation of the RTI certificate the federate asked for (12.13.5.1), and
+//! send the credentials of Connect to whoever answers. The decision is taken on the key and the text of
+//! each line. `TLS_SERVER_NAME=` with an empty value never stops
 //! Connect: without trust anchors the name is only sent to the server (SNI), with them the certificate is
 //! validated against the host of the address instead, as without the line. Nor does any line once trust
 //! anchors are in effect: the certificate is validated whatever it says. A byte order mark at the start
@@ -292,44 +294,64 @@ impl FedProOptions {
 }
 
 /// The lines of an additional settings text that may be trust anchors written wrong, described as by
-/// [`SettingsError`], in the order of the text. Decided on the key of each line, never on a message:
+/// [`SettingsError`], in the order of the text. Decided on the key and the text of each line, never on a
+/// message:
 ///
 /// * a line with a `TLS_` key that cannot be used (its error in `errors`), except `TLS_SERVER_NAME` with
 ///   an empty value: a name alone cannot turn the validation of a certificate off;
-/// * a line with another key that contains `TLS_TRUST` (`export TLS_TRUST_ANCHORS=...`), which would go to
-///   the RTI;
-/// * a line without `=` that starts with `TLS_` or contains `TLS_TRUST` (`TLS_TRUST_ANCHORS /etc/ca.pem`).
+/// * a line without `=` that starts with `TLS_` (`TLS_SERVER_NAME rti.example`);
+/// * any other line that names trust anchors in its text, behind another key too: once blanks,
+///   punctuation and every other mark are set aside, its letters contain `TLSTRUST` or `TRUSTANCHOR`
+///   (`export TLS_TRUST_ANCHORS=...`, `FED_INT_HEART=5;TLS_TRUST_ANCHORS=...`, `TLS-TRUST-ANCHORS=...`,
+///   `TRUST_ANCHORS=...`, a carriage return or U+2028 between two keys).
+///
+/// Called only when no trust anchors are in effect: a usable `TLS_TRUST_ANCHORS` line puts them in effect.
 fn unusable_tls_lines(settings: &str, errors: &[SettingsError]) -> Vec<String> {
     let mut lines: Vec<SettingsError> = Vec::new();
     for setting in entries(settings) {
-        match setting.key {
-            Some(key) if is_federate_key(key) => {
-                let harmless = key.eq_ignore_ascii_case("TLS_SERVER_NAME") && setting.value.is_empty();
-                if starts_with_tls_key(key) && !harmless {
-                    lines.extend(errors.iter().filter(|error| error.line == setting.line).cloned());
-                }
-            }
-            Some(key) if contains_trust(key) => lines.push(SettingsError {
-                line: setting.line,
-                message: format!("{key}: not a key of the federate side, and it may be TLS_TRUST_ANCHORS"),
-            }),
-            None if starts_with_tls_key(setting.value) || contains_trust(setting.value) => {
+        let text = match setting.key {
+            Some(key) => format!("{key}={}", setting.value),
+            None => setting.value.to_owned(),
+        };
+        let label = match setting.key {
+            Some(key) => key.to_owned(),
+            None => {
                 let word =
                     setting.value.split(|c: char| c.is_whitespace() || c == ':').next().unwrap_or_default();
-                lines.push(SettingsError {
-                    line: setting.line,
-                    message: format!("{}: a KEY=VALUE line is expected", word.to_ascii_uppercase()),
-                });
+                word.to_ascii_uppercase()
             }
-            _ => {}
+        };
+        let unusable_tls_key = setting.key.is_some_and(|key| {
+            is_federate_key(key)
+                && starts_with_tls_key(key)
+                && !(key.eq_ignore_ascii_case("TLS_SERVER_NAME") && setting.value.is_empty())
+        });
+        let error = errors.iter().find(|error| error.line == setting.line);
+        if let (true, Some(error)) = (unusable_tls_key, error) {
+            lines.push(error.clone());
+        } else if setting.key.is_none() && starts_with_tls_key(setting.value) {
+            lines.push(SettingsError {
+                line: setting.line,
+                message: format!("{label}: a KEY=VALUE line is expected"),
+            });
+        } else if names_trust_anchors(&text) {
+            lines.push(SettingsError {
+                line: setting.line,
+                message: format!(
+                    "{label}: the line names trust anchors but is no usable TLS_TRUST_ANCHORS line"
+                ),
+            });
         }
     }
     lines.iter().map(ToString::to_string).collect()
 }
 
-/// True for a text that contains `TLS_TRUST`, in any case.
-fn contains_trust(text: &str) -> bool {
-    text.to_ascii_uppercase().contains("TLS_TRUST")
+/// True for a text whose letters and digits, in upper case and with everything else set aside, contain
+/// `TLSTRUST` or `TRUSTANCHOR`.
+fn names_trust_anchors(text: &str) -> bool {
+    let letters: String =
+        text.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_uppercase()).collect();
+    letters.contains("TLSTRUST") || letters.contains("TRUSTANCHOR")
 }
 
 /// True for a text that starts with `TLS_`, in any case.
@@ -819,12 +841,38 @@ mod tests {
                 // A key the RTI would get that may be the anchors, with or without `=`.
                 (
                     "export TLS_TRUST_ANCHORS=/ca.pem",
-                    "additional settings, line 1: export TLS_TRUST_ANCHORS: not a key of the federate side",
+                    "additional settings, line 1: export TLS_TRUST_ANCHORS: the line names trust anchors",
                 ),
                 (
                     "export tls_trust_anchors /ca.pem",
-                    "additional settings, line 1: EXPORT: a KEY=VALUE line is expected: over TLS",
+                    "additional settings, line 1: EXPORT: the line names trust anchors",
                 ),
+                // Behind another key, whatever separates them, and in other spellings.
+                (
+                    "FED_INT_RECONNECT=1;TLS_TRUST_ANCHORS=/ca.pem",
+                    "additional settings, line 1: FED_INT_RECONNECT: the line names trust anchors",
+                ),
+                (
+                    "vendorOption=1,TLS_TRUST_ANCHORS=/ca.pem",
+                    "additional settings, line 1: vendorOption: the line names trust anchors",
+                ),
+                (
+                    "FED_TIMEOUT_CONNECT=10\rTLS_TRUST_ANCHORS=/ca.pem",
+                    "additional settings, line 1: FED_TIMEOUT_CONNECT: the line names trust anchors",
+                ),
+                (
+                    "FED_TIMEOUT_CONNECT=10\u{2028}TLS_TRUST_ANCHORS=/ca.pem",
+                    "additional settings, line 1: FED_TIMEOUT_CONNECT: the line names trust anchors",
+                ),
+                (
+                    "TLS-TRUST-ANCHORS=/ca.pem",
+                    "additional settings, line 1: TLS-TRUST-ANCHORS: the line names",
+                ),
+                (
+                    "TLS TRUST ANCHORS=/ca.pem",
+                    "additional settings, line 1: TLS TRUST ANCHORS: the line names",
+                ),
+                ("TRUST_ANCHORS=/ca.pem", "additional settings, line 1: TRUST_ANCHORS: the line names"),
             ] {
                 let configuration =
                     RtiConfiguration::new().with_rti_address(address).with_additional_settings(settings);

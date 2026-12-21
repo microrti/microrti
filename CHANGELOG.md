@@ -47,10 +47,11 @@ for what counts as a breaking change.
   `TLS_TRUST_ANCHORS` line), no longer fail Connect. They cannot turn the validation of the RTI
   certificate off: they are reported in the `ConfigurationResult` and the connection is made, as 4.2
   asks. Without trust anchors in effect, a line that may be the trust anchors written wrong still fails
-  Connect with `ConnectionFailed`, decided on the key of the line: a `TLS_*` key that cannot be used, a
-  line without `=` that starts with `TLS_` or names `TLS_TRUST`, and now also a key the RTI would get that
-  contains `TLS_TRUST` (`export TLS_TRUST_ANCHORS=...`). A server name with a blank, `=`, `;` or `,`
-  cannot be used.
+  Connect with `ConnectionFailed`, decided on the key and the text of the line: a `TLS_*` key that cannot
+  be used, a line without `=` that starts with `TLS_`, and now also any line whose text names trust
+  anchors, behind another key too (its letters, all marks set aside, contain `TLSTRUST` or `TRUSTANCHOR`:
+  `export TLS_TRUST_ANCHORS=...`, `FED_INT_HEART=5;TLS_TRUST_ANCHORS=...`, `TRUST_ANCHORS=...`). A server
+  name with a blank, `=`, `;` or `,` cannot be used.
 - `microrti-encoding`, codec driven by the FOM: every field, alternative and enumerator of a decoded value
   held a copy of its name, which FOM modules may make long, so that a short input could make a large value
   (4 octets announcing 32 768 empty records with a field name of 4 096 octets: 134 MB). One decoding now

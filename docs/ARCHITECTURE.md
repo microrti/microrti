@@ -354,8 +354,8 @@ link reached (or the scheme that chose its connector), the keys it applied, thos
 setting that cannot be parsed does not stop the connection (4.2): `SettingsFailedToParse`. One deliberate
 deviation from 4.2: on `tls://` and `wss://`, without trust anchors in effect (none set in code, none from a
 usable `TLS_TRUST_ANCHORS` line), a line that may be the trust anchors written wrong (a `TLS_*` key that
-cannot be used such as `TLS_TRUST_ANCHOR`, a line without `=` that starts with `TLS_`, a key or a line
-that names `TLS_TRUST`), decided on the key of the line, fails Connect with `ConnectionFailed` naming it:
+cannot be used such as `TLS_TRUST_ANCHOR`, a line without `=` that starts with `TLS_`, any line whose text
+names trust anchors, behind another key too), decided on the key and the text of the line, fails Connect with `ConnectionFailed` naming it:
 connecting would silently drop the validation of the RTI certificate (12.13.5.1). An empty
 `TLS_SERVER_NAME`, and any line next to trust anchors in effect, keep 4.2: they cannot turn the validation
 off. The engine answers for itself only: no
