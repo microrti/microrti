@@ -5,6 +5,7 @@ use crate::buffer::{ByteReader, ByteWriter, COUNT_BOUNDARY};
 use crate::element::{DataElement, DynElement};
 use crate::error::{DecoderError, EncoderError};
 use crate::extendable;
+use crate::typed::dishonest_count;
 
 fn mismatch(context: &'static str) -> EncoderError {
     EncoderError::TypeMismatch { context }
@@ -338,11 +339,12 @@ impl DataElement for HLAvariableArray {
     fn decode_from(&mut self, reader: &mut ByteReader<'_>) -> Result<(), DecoderError> {
         reader.align(self.octet_boundary())?;
         let count = reader.read_count()?;
+        let remaining = reader.remaining();
         self.elements.clear();
         for _ in 0..count {
             let mut element = self.prototype.clone();
             let start = reader.position();
-            element.decode_from(reader)?;
+            element.decode_from(reader).map_err(|error| dishonest_count(error, count, remaining))?;
             reader.count_element(start)?;
             self.elements.push(element);
         }

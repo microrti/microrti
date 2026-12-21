@@ -260,6 +260,18 @@ fn an_array_of_elements_without_octets_decodes_on_its_count_alone() {
         Err(DecoderError::TooManyEmptyElements { limit: MAX_EMPTY_ELEMENTS })
     );
 
+    // Elements that take octets and run out of them: the count was the error, as before the bound.
+    let mut input = count(MAX_EMPTY_ELEMENTS + 8).to_vec();
+    input.extend([0; 32]);
+    let dishonest = DecoderError::CountExceedsInput { count: MAX_EMPTY_ELEMENTS + 8, remaining: 32 };
+    assert_eq!(decode_from_slice::<Vec<HLAinteger32BE>>(&input), Err(dishonest.clone()));
+    assert_eq!(HLAvariableArray::new(HLAinteger32BE(0)).decode_slice(&input), Err(dishonest));
+    // A count the octets can hold is not: the input is short.
+    assert!(matches!(
+        decode_from_slice::<Vec<HLAinteger32BE>>(&[0, 0, 0, 3, 0, 0, 0, 1]),
+        Err(DecoderError::Truncated { .. })
+    ));
+
     // Nested arrays share the bound: every element of the inner fixed arrays counts, and each of these
     // arrays as an element of the outer one. 20 000 elements of three tokens are 80 000.
     let nested = count(20_000);

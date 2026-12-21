@@ -36,7 +36,8 @@ for what counts as a breaking change.
   nested arrays and of the alternatives of extendable variant records together, and in the codec driven by
   the FOM the fields of records that take no octets as well: more is `TooManyEmptyElements`, and a count
   larger than the octets left plus what remains of that bound is still `CountExceedsInput`, before
-  anything is allocated. A fixed array of the codec driven by the FOM was bounded alone; the bound is now
+  anything is allocated; so is, in the typed and dynamic layers, a count above the octets left whose
+  elements run out of them. A fixed array of the codec driven by the FOM was bounded alone; the bound is now
   shared with the arrays around it.
 - MOM `HLAfederateHost` (11, Table 19) of a federate of an embedded RTI (`microrti-client`, feature
   `embedded`) is the host name of its computer instead of an empty string: the federate is in the
