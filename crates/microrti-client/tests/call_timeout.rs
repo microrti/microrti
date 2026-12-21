@@ -81,10 +81,21 @@ fn without_a_call_timeout_a_service_waits_until_the_link_ends() {
         let rti = h.rti.clone();
         thread::spawn(move || rti.query_lookahead())
     };
-    assert!(wait_until(Duration::from_secs(5), || h.link.requests().len() == 2), "the request was sent");
+    // Connect and Join were sent before: the request is the third, whether or not the thread sent it before
+    // the first look.
+    let sent = || h.link.requests().iter().map(request_name).collect::<Vec<_>>();
+    assert!(
+        wait_until(Duration::from_secs(5), || sent().last() == Some(&"QueryLookaheadRequest")),
+        "the request was not sent: {:?}",
+        sent()
+    );
+    assert_eq!(sent().len(), 3, "{:?}", sent());
+    assert!(!waiting.is_finished(), "the service did not wait for a response");
     h.rti.close();
     let error = waiting.join().unwrap().unwrap_err();
     assert_eq!(error.kind, ExceptionKind::NotConnected, "{error}");
+    // Ended by the end of the link while it waited, not refused for want of a connection.
+    assert_eq!(error.message, "the link to the RTI is closed");
 }
 
 #[test]

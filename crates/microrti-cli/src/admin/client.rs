@@ -531,11 +531,21 @@ impl Resolver for Only {
     }
 }
 
+/// The *ring* provider of rustls, as before. rustls 0.23.48 deprecates its constructor, *ring* having no
+/// post-quantum key exchange. The key exchange groups, and the order of preference among them, are those
+/// of the rustls that is built: X25519 first up to 0.23.47, P-384 first from 0.23.48 (`Cargo.lock` of
+/// the repository: X25519; see `the_tls_listener_settles_on_x25519_in_one_round_trip` in
+/// `microrti-fedpro`).
+#[allow(deprecated)]
+pub(crate) fn ring_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 /// The TLS configuration of `https` URLs.
 fn tls_config(options: &ClientOptions) -> Result<TlsConfig, Failure> {
     let builder = TlsConfig::builder()
         .provider(TlsProvider::Rustls)
-        .unversioned_rustls_crypto_provider(Arc::new(rustls::crypto::ring::default_provider()));
+        .unversioned_rustls_crypto_provider(Arc::new(ring_provider()));
     if options.insecure {
         return Ok(builder.disable_verification(true).build());
     }

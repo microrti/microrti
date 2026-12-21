@@ -511,6 +511,27 @@ fn help_and_version() {
     assert_eq!(unknown.status.code(), Some(2));
 }
 
+/// The environment variables the binary reads are listed together, in the short help and the long one: the
+/// directory of the generated admin token is not left to the end of the text of `--admin-listen`.
+#[test]
+fn the_help_lists_the_environment_variables() {
+    for option in ["--help", "-h"] {
+        let help = microrti(&[option]);
+        assert!(help.status.success());
+        let text = stdout(&help);
+        let Some((_, environment)) = text.split_once("\nEnvironment:\n") else {
+            panic!("no Environment section in the help of {option}:\n{text}");
+        };
+        let named: Vec<&str> = environment
+            .lines()
+            .take_while(|line| line.starts_with("  "))
+            .filter_map(|line| line.split_whitespace().next())
+            .filter(|word| word.chars().all(|c| c.is_ascii_uppercase() || c == '_'))
+            .collect();
+        assert_eq!(named, ["MICRORTI_CONFIG", "MICRORTI_TOKEN_DIRECTORY", "RUST_LOG"], "{option}:\n{text}");
+    }
+}
+
 #[cfg(unix)]
 mod child_process {
     use std::io::{BufRead, BufReader, Read, Write};

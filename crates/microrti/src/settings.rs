@@ -2019,7 +2019,11 @@ mod tests {
         assert_eq!(settings.fom_urls, FomUrls::Directory(PathBuf::from(manifest)));
         let canonical = std::fs::canonicalize(manifest).unwrap();
         let policy = settings.fom_url_policy().unwrap();
-        assert_eq!(policy.directory_path(), Some(canonical.as_path()));
+        // The resolved directory, without the prefix `\\?\` of a resolved path on Windows.
+        let directory = policy.directory_path().unwrap();
+        assert_eq!(std::fs::canonicalize(directory).unwrap(), canonical);
+        #[cfg(not(windows))]
+        assert_eq!(directory, canonical);
         let shown = settings.to_string();
         assert!(shown.contains(&format!("\nfom_url_directory = {}\n", quoted(manifest))), "{shown}");
         assert!(!shown.contains("fom_urls"), "{shown}");

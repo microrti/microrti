@@ -87,6 +87,10 @@ jobs:
           rustup default stable
       - name: Build the server and the operator tool
         run: cargo build --locked -p microrti -p microrti-cli --bin microrti --bin microrti-cli
+      # The paths of the reader of FOM modules named by URL take another form on Windows.
+      - name: Tests of the reader of FOM modules (Windows)
+        if: runner.os == 'Windows'
+        run: cargo test --locked -p microrti-fom --features url-reader
       - name: The server starts and microrti-cli reaches it
         run: |
           bin=target/debug

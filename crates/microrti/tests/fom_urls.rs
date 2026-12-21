@@ -205,7 +205,7 @@ fn issue(
     let names = names.iter().map(|name| (*name).to_owned()).collect::<Vec<_>>();
     let leaf = rcgen::CertificateParams::new(names).unwrap().signed_by(&key, issuer).unwrap();
     let key = rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der());
-    let tls = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+    let tls = rustls::ServerConfig::builder_with_provider(Arc::new(common::ring_provider()))
         .with_safe_default_protocol_versions()
         .unwrap()
         .with_no_client_auth()

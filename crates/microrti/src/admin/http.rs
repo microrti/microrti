@@ -111,6 +111,16 @@ where
     }
 }
 
+/// The *ring* provider of rustls, as before. rustls 0.23.48 deprecates its constructor, *ring* having no
+/// post-quantum key exchange. The key exchange groups, and the order of preference among them, are those
+/// of the rustls that is built: X25519 first up to 0.23.47, P-384 first from 0.23.48 (`Cargo.lock` of
+/// the repository: X25519; see `the_tls_listener_settles_on_x25519_in_one_round_trip` in
+/// `microrti-fedpro`).
+#[allow(deprecated)]
+fn ring_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 /// The TLS configuration of an `https` listener, from the certificate of the `tls` and `wss` listeners:
 /// TLS 1.2 and 1.3, HTTP/1.1.
 pub(crate) fn tls_acceptor(tls: &microrti_fedpro::ServerTls) -> Result<TlsAcceptor, String> {
@@ -122,7 +132,7 @@ pub(crate) fn tls_acceptor(tls: &microrti_fedpro::ServerTls) -> Result<TlsAccept
     let key = rustls_pemfile::private_key(&mut key)
         .map_err(|error| format!("private key: {error}"))?
         .ok_or_else(|| "no private key".to_owned())?;
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(ring_provider());
     let mut config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|error| error.to_string())?

@@ -112,10 +112,11 @@ impl FomUrlPolicy {
     }
 
     /// The directory of [`FomUrlPolicy::directory`], every symbolic link resolved; `None` for the other
-    /// policies.
+    /// policies. On Windows it is written without the prefix `\\?\` that resolving gives, unless the path
+    /// needs it (`dunce::simplified`): `C:\foms`, as an operator writes it.
     pub fn directory_path(&self) -> Option<&Path> {
         match &self.0 {
-            Access::Directory { canonical, .. } => Some(canonical),
+            Access::Directory { canonical, .. } => Some(dunce::simplified(canonical)),
             Access::Unrestricted | Access::Refused => None,
         }
     }
@@ -145,26 +146,32 @@ impl FomUrlPolicy {
     }
 }
 
-/// How [`FomUrlPolicy`] reads in a log: `unrestricted`, `refused` or `directory <path>`.
+/// How [`FomUrlPolicy`] reads in a log: `unrestricted`, `refused` or `directory <path>`, the path as
+/// [`FomUrlPolicy::directory_path`] gives it.
 impl fmt::Display for FomUrlPolicy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.0 {
             Access::Unrestricted => f.write_str("unrestricted"),
             Access::Refused => f.write_str("refused"),
-            Access::Directory { canonical, .. } => write!(f, "directory {}", canonical.display()),
+            Access::Directory { canonical, .. } => {
+                write!(f, "directory {}", dunce::simplified(canonical).display())
+            }
         }
     }
 }
 
 /// The path a designator names inside `directory`, judged on its text alone: `None` for a path with a
-/// `..` component, an absolute path that does not begin with the directory (as resolved, or as given),
-/// and a relative path with a root or a drive. A relative path is joined to the directory.
+/// `..` component, an absolute path that does not begin with the directory (as resolved, also as
+/// [`FomUrlPolicy::directory_path`] shows it, or as given), and a relative path with a root or a drive. A
+/// relative path is joined to the directory.
 fn lexically_inside(path: &Path, canonical: &Path, given: Option<&Path>) -> Option<PathBuf> {
     if path.components().any(|part| part == Component::ParentDir) {
         return None;
     }
     if path.is_absolute() {
-        let inside = path.starts_with(canonical) || given.is_some_and(|given| path.starts_with(given));
+        let inside = path.starts_with(canonical)
+            || path.starts_with(dunce::simplified(canonical))
+            || given.is_some_and(|given| path.starts_with(given));
         return inside.then(|| path.to_path_buf());
     }
     if path.has_root() || path.components().any(|part| matches!(part, Component::Prefix(_))) {
@@ -764,6 +771,16 @@ fn tls_failure(error: &rustls::Error) -> String {
     }
 }
 
+/// The *ring* provider of rustls, as before. rustls 0.23.48 deprecates its constructor, *ring* having no
+/// post-quantum key exchange. The key exchange groups, and the order of preference among them, are those
+/// of the rustls that is built: X25519 first up to 0.23.47, P-384 first from 0.23.48 (`Cargo.lock` of
+/// the repository: X25519; see `the_tls_listener_settles_on_x25519_in_one_round_trip` in
+/// `microrti-fedpro`).
+#[allow(deprecated)]
+fn ring_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 /// The HTTP client of a reader: no proxy, no pooled connection, a bounded number of redirections, rustls
 /// with `ring` and the given roots or the system's. The time limit is given to each request.
 fn agent(roots: Option<&Arc<Vec<Certificate<'static>>>>) -> ureq::Agent {
@@ -774,7 +791,7 @@ fn agent(roots: Option<&Arc<Vec<Certificate<'static>>>>) -> ureq::Agent {
     let tls = TlsConfig::builder()
         .provider(TlsProvider::Rustls)
         .root_certs(roots)
-        .unversioned_rustls_crypto_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        .unversioned_rustls_crypto_provider(Arc::new(ring_provider()))
         .build();
     let config = ureq::Agent::config_builder()
         .tls_config(tls)
@@ -1089,8 +1106,8 @@ mod tests {
         let manifest = env!("CARGO_MANIFEST_DIR");
         let policy = FomUrlPolicy::directory(manifest).unwrap();
         let canonical = std::fs::canonicalize(manifest).unwrap();
-        assert_eq!(policy.directory_path(), Some(canonical.as_path()));
-        assert_eq!(policy.to_string(), format!("directory {}", canonical.display()));
+        assert_eq!(policy.directory_path(), Some(dunce::simplified(&canonical)));
+        assert_eq!(policy.to_string(), format!("directory {}", dunce::simplified(&canonical).display()));
         let file = FomUrlPolicy::directory(format!("{manifest}/Cargo.toml")).unwrap_err();
         assert_eq!(file.kind(), std::io::ErrorKind::NotADirectory);
         let missing = FomUrlPolicy::directory(format!("{manifest}/no-such-directory")).unwrap_err();
@@ -1100,6 +1117,31 @@ mod tests {
         let refusal = policy.file_to_open(Path::new("../Cargo.toml")).unwrap_err();
         assert_eq!(refusal, FomUrlPolicy::REFUSAL);
         assert_eq!(policy.file_to_open(Path::new("Cargo.toml")), Ok(canonical.join("Cargo.toml")));
+    }
+
+    /// Resolving a path on Windows gives `\\?\C:\...`: the directory is shown as it is written, and stays the
+    /// one the policy reads from. The policy is given the directory in another letter case, which Windows
+    /// ignores: an absolute path written from the directory as it is shown is then neither the directory as
+    /// resolved nor as given, and is read all the same.
+    #[cfg(windows)]
+    #[test]
+    fn a_directory_policy_shows_its_directory_without_the_verbatim_prefix() {
+        let manifest = env!("CARGO_MANIFEST_DIR");
+        let resolved = std::fs::canonicalize(manifest).unwrap();
+        assert!(resolved.as_os_str().to_string_lossy().starts_with(r"\\?\"), "{}", resolved.display());
+        let as_written = dunce::simplified(&resolved).to_string_lossy().into_owned();
+        let upper = manifest.to_ascii_uppercase();
+        let spelling = if upper != as_written { upper } else { manifest.to_ascii_lowercase() };
+        assert_ne!(spelling, as_written, "no other spelling of {as_written}");
+        let policy = FomUrlPolicy::directory(&spelling).unwrap();
+        let shown = policy.directory_path().unwrap();
+        assert!(!shown.as_os_str().to_string_lossy().starts_with(r"\\?\"), "{}", shown.display());
+        assert_eq!(std::fs::canonicalize(shown).unwrap(), resolved);
+        let text = policy.to_string();
+        assert!(text.starts_with("directory ") && !text.contains(r"\\?\"), "{text}");
+        // A file named by the directory as it is shown is still read.
+        let named = shown.join("Cargo.toml");
+        assert_eq!(policy.file_to_open(&named), Ok(resolved.join("Cargo.toml")));
     }
 
     #[test]

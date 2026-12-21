@@ -210,6 +210,38 @@ fn empty_arrays() {
     assert_eq!(HLAfixedRecord::new().octet_boundary(), 1);
 }
 
+hla_fixed_record! {
+    struct TokensThenOctets {
+        tokens: Vec<HLAtoken>,
+        tail: [HLAoctet; 3],
+    }
+}
+
+/// A limit of this implementation, not of the standard (1516.2 4.14.10.5 sets none): a variable array whose
+/// count is larger than the octets that follow it is refused, which only an array of elements without
+/// octets (`HLAtoken`, empty records) can be in a valid encoding. Such an array encodes as its count alone
+/// and decodes while at least as many octets follow it; at the end of a value it does not decode. The limit
+/// keeps a hostile count from costing memory.
+#[test]
+fn an_array_of_elements_without_octets_decodes_while_as_many_octets_follow_it() {
+    let tokens: Vec<HLAtoken> = vec![[]; 3];
+    let alone = encode_to_vec(&tokens);
+    assert_eq!(alone, [0, 0, 0, 3]);
+    assert_eq!(
+        decode_from_slice::<Vec<HLAtoken>>(&alone),
+        Err(DecoderError::CountExceedsInput { count: 3, remaining: 0 })
+    );
+    let mut dynamic = HLAvariableArray::new(HLAfixedArray::new(HLAbyte(0), 0));
+    assert_eq!(dynamic.decode_slice(&alone), Err(DecoderError::CountExceedsInput { count: 3, remaining: 0 }));
+
+    check(TokensThenOctets { tokens, tail: [HLAoctet(7); 3] }, &[0, 0, 0, 3, 7, 7, 7]);
+    let longer = TokensThenOctets { tokens: vec![[]; 4], tail: [HLAoctet(7); 3] };
+    assert_eq!(
+        decode_from_slice::<TokensThenOctets>(&encode_to_vec(&longer)),
+        Err(DecoderError::CountExceedsInput { count: 4, remaining: 3 })
+    );
+}
+
 #[test]
 fn encoding_markers_keep_plain_rust_fields() {
     let value = Markers {

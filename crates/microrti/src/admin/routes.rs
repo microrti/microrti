@@ -578,7 +578,7 @@ async fn page_token(
         state.access.sign_in.exchange(&request.ticket, Instant::now()).map_err(ApiError::internal)?;
     let (message, hint, reason) = match exchange {
         Exchange::Token(token) => {
-            let expires_at = api::rfc3339(SystemTime::now() + token.life);
+            let expires_at = api::rfc3339(token.expires_at);
             let data = v1::PageToken { token: token.text, role: role_message(token.role), expires_at };
             return Ok(envelope(state.stamp(), data));
         }
@@ -775,7 +775,11 @@ fn event_filter(params: &Params) -> Result<EventFilter, ApiError> {
         since: params.u64("since")?,
         level,
         kinds,
-        federation: params.get("federation")?.map(crate::text::clipped),
+        federation: params.get("federation")?.map(crate::text::clipped_name),
+        federation_shown: params
+            .get("federation")?
+            .filter(|name| name.len() <= crate::text::LONGEST && crate::text::is_marked(name))
+            .map(str::to_owned),
         federate,
         session: params.get("session")?.map(session_id).transpose()?,
         host: params.get("host")?.map(str::to_owned),

@@ -10,6 +10,7 @@ mod pending;
 mod resume;
 mod rules;
 mod session;
+mod threads;
 mod wire;
 
 /// The files of `tests/` with an executable of their own (see `Cargo.toml`).

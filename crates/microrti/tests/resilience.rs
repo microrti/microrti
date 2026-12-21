@@ -380,8 +380,17 @@ fn a_joined_federate_whose_session_is_purged_is_resigned_by_the_rti() {
 
 /// A process that has all the threads the system gives it: the call of a federate waits for one of those
 /// that are there, rather than losing its session.
+///
+/// Not part of the suite, and it cannot be made a deterministic part of it: the number of threads is a
+/// limit of the system, not of the process. macOS has one per process (4096 by default), which the other
+/// tests of this executable, running at the same time, would hit as well; Linux counts the threads of all
+/// the processes of a user against one limit, so the test would deprive the rest of the machine (and a
+/// CI runner may allow more than the 30 000 threads the test tries); Windows has none but memory.
+/// What keeps the session alive here, a thread of the runtime that stays through a quiet moment, is
+/// checked in the suite by `microrti-fedpro/tests/threads.rs`. Run this one alone, on macOS:
+/// `cargo test -p microrti --test integration resilience::a_federate_is_served -- --ignored`.
 #[test]
-#[ignore = "takes every thread the system gives a process, to be run alone"]
+#[ignore = "takes every thread the system gives a process, to be run alone (see its documentation)"]
 fn a_federate_is_served_when_the_system_has_no_thread_to_give() {
     let rti = TestRti::start();
     let federate = Federate::connect(&rti.address(TransportKind::Tcp));

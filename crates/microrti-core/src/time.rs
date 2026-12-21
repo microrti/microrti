@@ -363,6 +363,16 @@ impl LogicalTimeInterval {
     }
 
     /// `self + other`, failing with `IllegalTimeArithmetic` on overflow.
+    ///
+    /// For `HLAfloat64Time` the result is the sum rounded to the nearest value, even when that is `self`
+    /// (`1e9 + epsilon` gives `1e9`): unlike [`LogicalTime::checked_add`], no change is forced. The standard
+    /// is ambiguous here. 12.4 requires the change for a logical time moved by epsilon, and 12.4.2 can be
+    /// read as asking it of every arithmetic operation with epsilon, intervals included; the Java API of
+    /// Annex B asks it of interval arithmetic with any operand that is not zero, the C++ API of Annex C says
+    /// nothing. Rust and the Java client of MicroRTI differ on purpose: the Java client follows its annex,
+    /// this crate keeps the nearest value, since the RTI computes with intervals (the lookahead left during
+    /// a reduction, 8.20, is the lookahead less the time advanced) and a forced change would put such a
+    /// result below the exact value.
     pub fn checked_add(self, other: LogicalTimeInterval) -> RtiResult<LogicalTimeInterval> {
         match (self, other) {
             (LogicalTimeInterval::Integer64(a), LogicalTimeInterval::Integer64(b)) => a
@@ -376,7 +386,8 @@ impl LogicalTimeInterval {
         }
     }
 
-    /// `self - other`, failing with `IllegalTimeArithmetic` on overflow.
+    /// `self - other`, failing with `IllegalTimeArithmetic` on overflow. For `HLAfloat64Time`, the difference
+    /// rounded to the nearest value, as for [`LogicalTimeInterval::checked_add`].
     pub fn checked_sub(self, other: LogicalTimeInterval) -> RtiResult<LogicalTimeInterval> {
         match (self, other) {
             (LogicalTimeInterval::Integer64(a), LogicalTimeInterval::Integer64(b)) => a
@@ -443,6 +454,31 @@ mod tests {
         assert!(down < t);
         assert_eq!(LogicalTime::Integer64(5).next_after(), LogicalTime::Integer64(6));
         assert_eq!(TimeKind::Integer64.final_time().next_after(), TimeKind::Integer64.final_time());
+    }
+
+    /// Interval arithmetic keeps the nearest value, where a logical time is forced to change (see
+    /// `LogicalTimeInterval::checked_add`).
+    #[test]
+    fn interval_arithmetic_keeps_the_nearest_value() {
+        let epsilon = TimeKind::Float64.epsilon();
+        let interval = LogicalTimeInterval::Float64(1.0e9);
+        assert_eq!(interval.checked_add(epsilon), Ok(interval));
+        assert_eq!(interval.checked_sub(epsilon), Ok(interval));
+        // Less than half the distance between 1e9 and its neighbours (2^-23).
+        let small = LogicalTimeInterval::Float64(5.0e-8);
+        assert_eq!(interval.checked_sub(small), Ok(interval));
+        assert_eq!(interval.checked_add(small), Ok(interval));
+        // The same operand moves a logical time.
+        let time = LogicalTime::Float64(1.0e9);
+        assert_eq!(time.checked_add(epsilon), Ok(LogicalTime::Float64(1.0e9f64.next_up())));
+        assert_eq!(time.checked_sub(small), Ok(LogicalTime::Float64(1.0e9f64.next_down())));
+        // Nothing is absorbed: the exact sum.
+        let quarter = LogicalTimeInterval::Float64(0.25);
+        assert_eq!(quarter.checked_add(quarter), Ok(LogicalTimeInterval::Float64(0.5)));
+        assert_eq!(
+            LogicalTimeInterval::Integer64(7).checked_sub(LogicalTimeInterval::Integer64(1)),
+            Ok(6.into())
+        );
     }
 
     #[test]

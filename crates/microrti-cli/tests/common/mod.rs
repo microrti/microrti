@@ -21,6 +21,13 @@ pub const WAIT: Duration = Duration::from_secs(30);
 /// The token the tests give the tool.
 pub const TOKEN: &str = "s3cr3t-admin-token";
 
+/// The *ring* provider of rustls, whose constructor rustls 0.23.48 deprecates (no post-quantum key
+/// exchange): the one the crates use.
+#[allow(deprecated)]
+pub fn ring_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 /// The data of an answer of the API in its envelope.
 pub fn envelope(data: &str) -> String {
     format!(r#"{{"as_of":"2026-12-08T10:00:00Z","revision":42,"data":{data}}}"#)
@@ -149,7 +156,7 @@ impl ApiServer {
 
     /// A server over HTTPS with `certificate`.
     pub fn start_tls(certificate: &TestCertificate) -> ApiServer {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(ring_provider());
         let key = rustls::pki_types::PrivateKeyDer::Pkcs8(certificate.key_der.clone().into());
         let config = rustls::ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()

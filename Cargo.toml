@@ -35,6 +35,8 @@ clap = { version = "4", features = ["derive", "env"] }
 # The checksum of federation saves (CRC-32); already built for the zip archives of FOM modules.
 crc32fast = "1"
 ctrlc = { version = "3", features = ["termination"] }
+# Paths shown without the `\\?\` prefix that `std::fs::canonicalize` gives on Windows (`microrti-fom`).
+dunce = "1"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 # The connections of the administration API: HTTP/1.1 server side only (axum brings them already).
 hyper = { version = "1", default-features = false, features = ["http1", "server"] }

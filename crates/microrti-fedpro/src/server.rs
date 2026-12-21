@@ -453,7 +453,7 @@ impl Server {
         let shared = Shared {
             sessions: Mutex::new(BTreeMap::new()),
             shutdown,
-            random: rustls::crypto::ring::default_provider().secure_random,
+            random: crate::transport::crypto_provider().secure_random,
             handshake_failures: Mutex::default(),
             events: broadcast::Sender::new(EVENT_CAPACITY),
         };

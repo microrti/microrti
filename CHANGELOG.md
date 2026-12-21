@@ -7,12 +7,38 @@ for what counts as a breaking change.
 
 ## [Unreleased]
 
+### Changed
+
+- `microrti --help` and `microrti -h` end with the environment variables the server reads:
+  `MICRORTI_CONFIG`, `MICRORTI_TOKEN_DIRECTORY` (the directory of the admin token it generates) and
+  `RUST_LOG`.
+
 ### Fixed
 
 - A federate that resumed its session on a new connection before the RTI saw the previous one close left no
   `session_inactive` event, only `session_resumed`: the event log missed that the connection had been lost.
   The session layer now reports the session inactive, on the previous connection, before the resume
   (`InactiveCause::Replaced` in `microrti-fedpro`).
+- The event log of the administration API took two federation executions whose names begin with the same
+  kibibyte for one: the names were cut at 1 KiB, and the filter `federation` compared what was left. A name of
+  a federation execution or of a federate that is cut now goes on after the `…` with `#` and 32 hexadecimal
+  digits of the SHA-256 of the whole name, in the events and the lost federates; a shorter name that already
+  ends that way gets a fingerprint as well, so that no name is shown as another one. The filter finds the
+  events of a federation execution by its whole name, and those that show the name it is given: a text that
+  is the whole name of one federation execution and the name shown for another (one was named after the
+  other) finds both. The administration page tells them apart when the browser computes SHA-256 (a page over
+  HTTPS, or on the host of the server), by the start of their names otherwise.
+- `microrti-fom`, `microrti-fedpro`, `microrti` and `microrti-cli` compiled with a deprecation warning
+  against rustls 0.23.48 or later, which deprecates the constructor of its *ring* provider (*ring* has no
+  post-quantum key exchange): seen with `cargo install` without `--locked`, with dependencies by path and
+  after a `cargo update` of the repository (Cargo silences the warnings of a dependency from crates.io). The
+  crates keep the *ring* provider, with the key exchange groups and the preferences of the rustls that is
+  built: with the `Cargo.lock` of this release, X25519 in one round trip, as in 0.7.0; from rustls 0.23.48,
+  P-384 first, and a TLS client that offers X25519 first gets a HelloRetryRequest, one more round trip.
+- On Windows, `FomUrlPolicy` of `microrti-fom` wrote its directory with the prefix `\\?\` that resolving a
+  path gives there (in the log of the server, `check-config` and `FomUrlPolicy::directory_path`); it is now
+  shown as it is written, `C:\foms`, and an absolute `file:` URL that names it that way is accepted on its
+  text as well. New dependency of the feature `url-reader`: `dunce`.
 
 ## [0.7.0] - 2026-12-11
 
