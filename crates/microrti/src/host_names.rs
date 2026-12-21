@@ -21,9 +21,14 @@
 //! does no I/O. Only the session that starts a look-up waits for it, at most the time limit; at most four
 //! look-ups run at once, so at most four sessions wait. Every other session gets an answer the server
 //! already has, or its address at once: one whose address is being looked up, one that finds four
-//! look-ups running. Answers, names or none, are kept ten minutes per address, for 4096 addresses at most:
-//! beyond that the answer kept longest goes. A hostile peer can thus slow nothing but its own Connect, by
-//! the time limit at most, and the worst it obtains for the others is their address.
+//! look-ups running. Two federates of one computer that connect while its look-up runs may thus show,
+//! one the name, the other the address. Answers, names or none, are kept ten minutes per address, for
+//! 4096 addresses at most: beyond that the answer kept longest goes (found by going through the 4096). A
+//! hostile peer can thus slow nothing but its own Connect, by the time limit at most, and the worst it
+//! obtains for the others is their address.
+//!
+//! An address is shown as the socket reports it: behind a listener on `[::]`, an IPv4 peer is
+//! `::ffff:127.0.0.1`, as with MicroRTI 0.7.1; it is compared, and looked up, in its IPv4 form.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -246,11 +251,14 @@ impl HostResolver {
     /// a look-up.
     pub(crate) fn host_of(&self, peer: Option<SocketAddr>) -> String {
         let Some(peer) = peer else { return String::new() };
+        // The address is shown as the socket gives it, as MicroRTI 0.7.1 did (`::ffff:127.0.0.1` for an
+        // IPv4 peer of a listener on `[::]`); it is looked at, and looked up, in its IPv4 form.
+        let shown = peer.ip().to_string();
         let address = peer.ip().to_canonical();
         if address.is_loopback() && self.names.this_computer {
-            return this_computer().map_or_else(|| address.to_string(), str::to_owned);
+            return this_computer().map_or(shown, str::to_owned);
         }
-        self.name_of(address).unwrap_or_else(|| address.to_string())
+        self.name_of(address).unwrap_or(shown)
     }
 
     fn name_of(&self, address: IpAddr) -> Option<String> {
@@ -361,6 +369,11 @@ mod tests {
         assert_eq!(resolver.host_of(Some(SocketAddr::from((Ipv6Addr::LOCALHOST, 4000)))), "::1");
         assert_eq!(resolver.host_of(peer([192, 0, 2, 1])), "192.0.2.1");
         assert_eq!(resolver.host_of(None), "");
+        // An IPv4 peer of a listener on `[::]` is shown as the socket gives it, as by MicroRTI 0.7.1.
+        let mapped = SocketAddr::from((Ipv4Addr::LOCALHOST.to_ipv6_mapped(), 4000));
+        assert_eq!(resolver.host_of(Some(mapped)), "::ffff:127.0.0.1");
+        let mapped = SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1).to_ipv6_mapped(), 4000));
+        assert_eq!(HostResolver::new(FederateHostNames::local()).host_of(Some(mapped)), "::ffff:192.0.2.1");
         assert!(resolver.book.lock().unwrap().entries.is_empty());
     }
 
