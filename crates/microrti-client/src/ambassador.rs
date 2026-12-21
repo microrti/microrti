@@ -912,7 +912,8 @@ impl RtiAmbassador {
     ///
     /// Invoked by a callback of this ambassador, on the thread executing it, it tells the implementation
     /// of that callback, fixed when the callback was taken, whatever another thread joins meanwhile;
-    /// `None` within Connection Lost. Elsewhere it tells the implementation of the next callback.
+    /// `None` within the Connection Lost of a fault the library detected (4.4), which belongs to no
+    /// federation execution. Elsewhere it tells the implementation of the next callback.
     pub fn callback_time_implementation_name(&self) -> Option<String> {
         let state = self.shared().lock();
         let time = if state.within_callback() { &state.delivering_time } else { &state.callback_time };
