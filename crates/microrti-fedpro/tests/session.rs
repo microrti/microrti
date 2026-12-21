@@ -10,6 +10,7 @@ use common::*;
 use microrti_fedpro::frame::{
     HEADER_SIZE, Header, Message, MessageType, NO_SESSION_ID, NewSessionStatus, ResumeStatus,
 };
+use microrti_fedpro::transport::MessageStream;
 use microrti_fedpro::{
     ClientSession, CloseReason, Endpoint, FedProError, ListenerConfig, LossCause, SequenceNumber,
     ServerConfig, SessionState, TlsMode, TransportKind, TrustAnchors, blocking,
@@ -460,11 +461,11 @@ async fn tls_older_than_1_3_is_refused() {
     .await;
 }
 
-/// The key exchange of the TLS listeners, as the rustls of `Cargo.lock` makes it: X25519, in one round trip,
-/// for a client of this crate and for one that offers X25519 first and also P-384 (as browsers, OpenSSL and
-/// Java do). The groups and their order belong to the version of rustls: from 0.23.48 its *ring* provider
-/// puts P-384 first, and such a client gets a HelloRetryRequest, one more round trip. This test fails then:
-/// a change of rustls that changes the TLS of the RTI does not go unseen.
+/// The key exchange of the TLS listeners: X25519, in one round trip, for a client with the groups of this
+/// crate and for one that offers X25519 first and also P-384 (as browsers, OpenSSL and Java do). Built
+/// with rustls 0.23.49, a listener that left the choice of the group to rustls would give both P-384 after
+/// a HelloRetryRequest, one more round trip. (What the client of this crate offers:
+/// `a_federate_offers_x25519_first_with_its_key_share`.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_tls_listener_settles_on_x25519_in_one_round_trip() {
     use rustls::crypto::ring::kx_group::{SECP256R1, SECP384R1, X25519};
@@ -498,6 +499,94 @@ async fn the_tls_listener_settles_on_x25519_in_one_round_trip() {
             assert_eq!(connection.handshake_kind(), Some(rustls::HandshakeKind::Full), "{client}");
         }
         server.stop().await;
+    })
+    .await;
+}
+
+/// The group a TLS 1.3 handshake with `addr` settles on, and the kind of handshake, for a client that lists
+/// `groups` in that order and sends a key share for the first one.
+async fn key_exchange(
+    addr: std::net::SocketAddr,
+    certificate: &TestCertificate,
+    groups: &[&'static dyn rustls::crypto::SupportedKxGroup],
+) -> (Option<rustls::NamedGroup>, Option<rustls::HandshakeKind>) {
+    let mut roots = rustls::RootCertStore::empty();
+    for parsed in rustls_pemfile::certs(&mut certificate.certificate_pem.as_bytes()) {
+        roots.add(parsed.expect("certificate")).expect("trust anchor");
+    }
+    let provider = rustls::crypto::CryptoProvider { kx_groups: groups.to_vec(), ..ring_provider() };
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("protocol versions")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let name = rustls::pki_types::ServerName::try_from("localhost").expect("server name");
+    let tcp = tokio::net::TcpStream::connect(addr).await.expect("tcp");
+    let stream = tokio_rustls::TlsConnector::from(Arc::new(config))
+        .connect(name, tcp)
+        .await
+        .expect("TLS 1.3 handshake");
+    let (_, connection) = stream.get_ref();
+    (connection.negotiated_key_exchange_group().map(|group| group.name()), connection.handshake_kind())
+}
+
+/// The `tls` and `wss` listeners take the first group the client lists among X25519, P-256 and P-384, in one
+/// round trip, whatever the version of rustls: P-256 and P-384 alone are accepted, and a client that puts
+/// one of them first gets it. Built with rustls 0.23.49, a listener that left the choice to rustls would
+/// give P-384 to every client that lists it: `P-256, X25519, P-384` would get P-384 after a
+/// HelloRetryRequest. A listener that preferred its own order would answer `P-384, X25519, P-256` with
+/// X25519 after a HelloRetryRequest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_tls_listeners_take_the_first_group_the_client_lists() {
+    use rustls::NamedGroup::{X25519 as X, secp256r1, secp384r1};
+    use rustls::crypto::ring::kx_group::{SECP256R1, SECP384R1, X25519};
+    bounded(async {
+        let certificate = TestCertificate::generate();
+        let listeners = vec![
+            ListenerConfig::tls(loopback(), certificate.server_tls()),
+            ListenerConfig::wss(loopback(), certificate.server_tls()),
+        ];
+        let server = TestServer::start(ServerConfig::new(listeners)).await;
+        let cases: [(&[&'static dyn rustls::crypto::SupportedKxGroup], rustls::NamedGroup); 7] = [
+            (&OUR_GROUPS, X),
+            (&[X25519, SECP384R1, SECP256R1], X),
+            (&[SECP384R1, X25519, SECP256R1], secp384r1),
+            (&[SECP256R1, X25519, SECP384R1], secp256r1),
+            (&[SECP256R1, SECP384R1], secp256r1),
+            (&[SECP384R1], secp384r1),
+            (&[SECP256R1], secp256r1),
+        ];
+        for (&addr, kind) in server.addrs.iter().zip(["tls", "wss"]) {
+            for (groups, expected) in cases {
+                let names: Vec<_> = groups.iter().map(|group| group.name()).collect();
+                assert_eq!(
+                    key_exchange(addr, &certificate, groups).await,
+                    (Some(expected), Some(rustls::HandshakeKind::Full)),
+                    "{kind} listener, client listing {names:?}"
+                );
+            }
+        }
+        server.stop().await;
+    })
+    .await;
+}
+
+/// A federate lists X25519, P-256 and P-384, in that order, and sends a key share for X25519, whatever the
+/// version of rustls (from 0.23.48 the *ring* provider of rustls puts P-384 first), in both TLS modes
+/// (12.13.5.1). The server has X25519 only: a federate that sent another key share would get a
+/// HelloRetryRequest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_federate_offers_x25519_first_with_its_key_share() {
+    bounded(async {
+        let certificate = TestCertificate::generate();
+        for mode in [TlsMode::EncryptionOnly, certificate.trusted()] {
+            let server = X25519OnlyServer::start(&certificate);
+            let endpoint = Endpoint::tls("127.0.0.1", server.addr.port(), mode.clone());
+            let stream = MessageStream::connect(&endpoint, 1 << 20).await;
+            assert!(stream.is_ok(), "{mode:?}: {:?}", stream.err());
+            let offer = tokio::task::spawn_blocking(move || server.offer()).await.expect("the offer");
+            assert_eq!(offer, KeyExchangeOffer::ours(), "{mode:?}");
+        }
     })
     .await;
 }

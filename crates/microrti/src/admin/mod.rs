@@ -287,7 +287,7 @@ pub(crate) struct Prepared {
     token_file: Option<TokenFile>,
     listener: std::net::TcpListener,
     listen: AdminListen,
-    tls: Option<tokio_rustls::TlsAcceptor>,
+    tls: Option<http::TlsAcceptor>,
     access: Access,
     events: Arc<EventLog>,
     taps: Arc<Taps>,

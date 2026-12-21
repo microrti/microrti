@@ -8,7 +8,9 @@
 //!   is ever sent.
 //! * TLS is restricted to version 1.3. The federate either validates the RTI certificate against
 //!   configured trust anchors or uses encryption only (12.13.5.1); the RTI presents a certificate chain
-//!   and proves possession of its private key in both cases.
+//!   and proves possession of its private key in both cases. The key exchange group is X25519, P-256 or
+//!   P-384: the federate lists them in that order, the RTI takes the first one the federate lists, whatever
+//!   the version of rustls.
 
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -16,10 +18,11 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
+use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio_rustls::{TlsAcceptor, TlsConnector};
+use tokio_rustls::{LazyConfigAcceptor, TlsConnector};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Error as WsError;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
@@ -321,14 +324,78 @@ async fn tls_connect(
         .map_err(|error| FedProError::Transport(format!("TLS handshake with {endpoint} failed: {error}")))
 }
 
-/// The *ring* provider of rustls, as before. rustls 0.23.48 deprecates its constructor, *ring* having no
-/// post-quantum key exchange. The key exchange groups, and the order of preference among them, are those
-/// of the rustls that is built: X25519 first up to 0.23.47, P-384 first from 0.23.48 (`Cargo.lock` of
-/// the repository: X25519; see `the_tls_listener_settles_on_x25519_in_one_round_trip` in
-/// `microrti-fedpro`).
+/// The *ring* provider of rustls, whose constructor rustls 0.23.48 deprecates (*ring* has no post-quantum
+/// key exchange), with the key exchange groups X25519, P-256 and P-384 in that order: the federate side
+/// sends a key share for X25519 and lists the other two. That is the order of *ring* up to rustls 0.23.47;
+/// from 0.23.48 *ring* puts P-384 first, hence the groups set here, so that the TLS of the crate does not
+/// depend on the rustls that is built. The RTI side chooses among them with [`TlsAcceptor`].
 #[allow(deprecated)]
-pub(crate) fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+pub(crate) fn crypto_provider() -> Arc<CryptoProvider> {
+    use rustls::crypto::ring::kx_group::{SECP256R1, SECP384R1, X25519};
+    Arc::new(CryptoProvider {
+        kx_groups: vec![X25519, SECP256R1, SECP384R1],
+        ..rustls::crypto::ring::default_provider()
+    })
+}
+
+/// The TLS handshakes of a listener of the RTI side. The key exchange group is the first group the client
+/// lists (its `supported_groups`) among those of [`crypto_provider`]; the handshake goes on with a
+/// configuration that has that group only. rustls up to 0.23.48 chooses that way itself, the rustls of the
+/// `Cargo.lock` of the repository among them; from 0.23.49 it takes P-384 whenever the client lists it,
+/// whatever the order of the groups of the client or of the provider, and a client that sent an X25519 key
+/// share, as most clients do, gets a HelloRetryRequest, one more round trip. Here the choice is the same
+/// whatever the version.
+#[derive(Clone)]
+pub(crate) struct TlsAcceptor {
+    /// One configuration per group of [`crypto_provider`], in its order, with that group only.
+    by_group: Arc<[(rustls::NamedGroup, Arc<rustls::ServerConfig>)]>,
+    /// The configuration with every group, for a client that lists none of them: rustls refuses it.
+    every_group: Arc<rustls::ServerConfig>,
+}
+
+impl TlsAcceptor {
+    /// The configurations `config` builds for the provider of every group and for that of each group. One
+    /// store of sessions serves them all.
+    pub(crate) fn new<E>(
+        config: impl Fn(Arc<CryptoProvider>) -> Result<rustls::ServerConfig, E>,
+    ) -> Result<TlsAcceptor, E> {
+        let provider = crypto_provider();
+        let every_group = config(Arc::clone(&provider))?;
+        let mut by_group = Vec::with_capacity(provider.kx_groups.len());
+        for group in &provider.kx_groups {
+            let one = CryptoProvider { kx_groups: vec![*group], ..CryptoProvider::clone(&provider) };
+            let mut one = config(Arc::new(one))?;
+            one.session_storage = Arc::clone(&every_group.session_storage);
+            by_group.push((group.name(), Arc::new(one)));
+        }
+        Ok(TlsAcceptor { by_group: by_group.into(), every_group: Arc::new(every_group) })
+    }
+
+    /// The configuration for a client that lists `groups`.
+    fn config_for(&self, groups: &[rustls::NamedGroup]) -> Arc<rustls::ServerConfig> {
+        let chosen = groups.iter().find_map(|listed| self.by_group.iter().find(|(group, _)| group == listed));
+        Arc::clone(chosen.map_or(&self.every_group, |(_, config)| config))
+    }
+
+    /// The TLS handshake of the RTI side over `tcp`. Not bounded in time.
+    ///
+    /// Only a connection whose first record is a handshake record is read for its ClientHello first.
+    /// Anything else (a peer that leaves at once, an alert, bytes that are not TLS) goes to rustls as it
+    /// comes, with every group, and is answered and reported as before: reading for the ClientHello would
+    /// fail on a warning alert that rustls otherwise lets pass.
+    pub(crate) async fn accept(
+        &self,
+        tcp: TcpStream,
+    ) -> std::io::Result<tokio_rustls::server::TlsStream<TcpStream>> {
+        let mut first = [0; 1];
+        let peeked = matches!(tcp.peek(&mut first).await, Ok(1));
+        if !peeked || rustls::ContentType::from(first[0]) != rustls::ContentType::Handshake {
+            return tokio_rustls::TlsAcceptor::from(Arc::clone(&self.every_group)).accept(tcp).await;
+        }
+        let hello = LazyConfigAcceptor::new(rustls::server::Acceptor::default(), tcp).await?;
+        let config = self.config_for(hello.client_hello().named_groups().unwrap_or_default());
+        hello.into_stream(config).await
+    }
 }
 
 fn parse_certificates(pem: &[u8], what: &str) -> Result<Vec<CertificateDer<'static>>, FedProError> {
@@ -475,11 +542,18 @@ fn client_tls_config(mode: &TlsMode) -> Result<rustls::ClientConfig, FedProError
     }
 }
 
-/// Builds the TLS 1.3 configuration of the RTI side.
-pub(crate) fn server_tls_config(tls: &ServerTls) -> Result<rustls::ServerConfig, FedProError> {
+/// The TLS handshakes of the RTI side with `tls`: TLS 1.3 (see [`TlsAcceptor`]).
+pub(crate) fn server_tls(tls: &ServerTls) -> Result<TlsAcceptor, FedProError> {
+    TlsAcceptor::new(|provider| server_tls_config(tls, provider))
+}
+
+/// Builds the TLS 1.3 configuration of the RTI side with `provider`.
+fn server_tls_config(
+    tls: &ServerTls,
+    provider: Arc<CryptoProvider>,
+) -> Result<rustls::ServerConfig, FedProError> {
     let certificates = parse_certificates(&tls.certificate_chain_pem, "certificate chain")?;
     let key = parse_private_key(&tls.private_key_pem)?;
-    let provider = crypto_provider();
     if let Err(error) = provider.key_provider.load_private_key(key.clone_key()) {
         return Err(FedProError::Config(unusable_key(&key, &error)));
     }
@@ -564,7 +638,7 @@ impl Listener {
                     config.kind, config.addr
                 ))
             })?;
-            Some(TlsAcceptor::from(Arc::new(server_tls_config(material)?)))
+            Some(server_tls(material)?)
         } else {
             None
         };
@@ -933,6 +1007,38 @@ mod tests {
         })
         .await;
         assert!(trusted.is_none(), "{trusted:?}");
+    }
+
+    /// A warning alert `user_canceled` before the ClientHello, as some clients send before they close, is let
+    /// pass, as rustls does: the peer that then leaves did not fail a handshake, and a handshake that
+    /// follows the alert succeeds. Reading the ClientHello first, to choose the key exchange group, would
+    /// fail on the alert.
+    #[tokio::test]
+    async fn a_warning_alert_before_the_client_hello_is_let_pass() {
+        const USER_CANCELED: [u8; 7] = [21, 3, 3, 0, 2, 1, 90];
+        let (certificate, key) = self_signed();
+        let tls = ServerTls::from_pem(certificate, key);
+        let listener = Listener::bind(&ListenerConfig::tls(([127, 0, 0, 1], 0).into(), tls)).await.unwrap();
+        let addr = listener.local_addr();
+
+        let left = accepted(&listener, async {
+            TcpStream::connect(addr).await.unwrap().write_all(&USER_CANCELED).await.unwrap();
+        })
+        .await;
+        assert!(matches!(left, Some(HandshakeError::Other(_))), "{left:?}");
+
+        let served = accepted(&listener, async {
+            let mut tcp = TcpStream::connect(addr).await.unwrap();
+            tcp.write_all(&USER_CANCELED).await.unwrap();
+            let config = client_tls_config(&TlsMode::EncryptionOnly).unwrap();
+            let name = ServerName::try_from("127.0.0.1").unwrap();
+            TlsConnector::from(Arc::new(config))
+                .connect(name, tcp)
+                .await
+                .expect("the handshake after the alert");
+        })
+        .await;
+        assert!(served.is_none(), "{served:?}");
     }
 
     #[test]
