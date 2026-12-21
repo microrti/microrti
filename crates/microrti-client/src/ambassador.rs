@@ -496,14 +496,15 @@ impl Shared {
 
     fn deliver_request(&self, federate: &mut Option<BoxedFederate>, delivery: LinkCallback) {
         let LinkCallback { id, request } = delivery;
-        let raw = matches!(federate, Some(BoxedFederate::Raw(_)));
         let (link, cx) = {
             let mut state = self.lock();
-            // A join in flight decides how logical times are decoded: wait for its outcome (bounded, so
-            // that an RTI holding back the join response cannot block delivery for good). A raw federate
-            // ambassador decodes them itself.
+            // A join in flight decides how logical times are decoded, and its success starts the
+            // membership afresh: a callback the RTI sent after its response (Initiate Federate Save,
+            // Federation Restore Begun) must be noted after it, for a raw federate ambassador too. Wait for
+            // its outcome (bounded, so that an RTI holding back the join response cannot block delivery for
+            // good).
             let deadline = Instant::now() + JOIN_WAIT;
-            while state.joining > 0 && !raw {
+            while state.joining > 0 {
                 let now = Instant::now();
                 if now >= deadline {
                     break;
@@ -1094,7 +1095,14 @@ impl RtiAmbassador {
         let mut federate_slot = shared.lock_federate();
         let mut state = shared.lock();
         state.connecting = false;
-        let (link, result) = opened?;
+        let (link, result) = match opened {
+            Ok(opened) => opened,
+            Err(error) => {
+                // An Evoke waiting for this Connect stops waiting for it.
+                shared.changed.notify_all();
+                return Err(error);
+            }
+        };
         state.generation += 1;
         state.model = model;
         state.callbacks_enabled = true;
@@ -1391,10 +1399,12 @@ impl RtiAmbassador {
     /// was delivered.
     ///
     /// Without a connection it waits all the same (10.57 has no precondition), and delivers the Connection
-    /// Lost of a fault not reported yet; a Connect invoked on another thread ends that wait, since it needs
-    /// what the waiting thread holds to install its federate ambassador (the standard does not say how the
-    /// two meet). Invocations on several threads at once are served one after the other: callbacks are
-    /// never concurrent (12.8).
+    /// Lost of a fault not reported yet. The standard does not say how it meets a Connect invoked on
+    /// another thread, which needs what a waiting Evoke holds to install its federate ambassador: a Connect
+    /// ends the wait of an Evoke already waiting without a connection, and an Evoke invoked while a Connect
+    /// is in progress waits for it, no longer than its minimum time, then serves the new connection.
+    /// Invocations on several threads at once are served one after the other: callbacks are never
+    /// concurrent (12.8).
     pub fn evoke_callback(&self, approximate_minimum_time: Duration) -> RtiResult<bool> {
         self.evoke(approximate_minimum_time, None).map(|outcome| outcome.pending)
     }
@@ -1459,25 +1469,45 @@ impl RtiAmbassador {
     /// A duration too long to be added to the current instant waits without end.
     fn evoke(&self, minimum: Duration, maximum: Option<Duration>) -> RtiResult<EvokeOutcome> {
         let shared = self.shared();
+        let start = Instant::now();
+        let minimum_deadline = start.checked_add(minimum);
         let generation = {
-            let state = shared.lock();
+            let mut state = shared.lock();
             if state.within_callback() {
                 return Err(not_allowed("Evoke Callback"));
+            }
+            // A Connect in progress needs the delivery lock to install its federate ambassador: wait for it
+            // without that lock, no longer than the minimum time (10.57), then serve its connection.
+            while state.link.is_none() && state.connecting {
+                state = match minimum_deadline {
+                    Some(deadline) => {
+                        let now = Instant::now();
+                        if now >= deadline {
+                            break;
+                        }
+                        shared
+                            .changed
+                            .wait_timeout(state, deadline - now)
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .0
+                    }
+                    None => shared.changed.wait(state).unwrap_or_else(PoisonError::into_inner),
+                };
             }
             if state.link.is_some() && state.model == CallbackModel::Immediate {
                 return Ok(EvokeOutcome::default());
             }
             state.generation
         };
-        let start = Instant::now();
-        let minimum_deadline = start.checked_add(minimum);
         let passed = |deadline: Option<Instant>| deadline.is_some_and(|deadline| Instant::now() >= deadline);
         let mut delivered = 0;
         let mut retired = None;
         let mut federate = shared.lock_federate();
         match maximum {
             None => {
-                if let Some(item) = shared.take_deliverable(generation, minimum) {
+                let wait = minimum_deadline
+                    .map_or(Duration::MAX, |deadline| deadline.saturating_duration_since(Instant::now()));
+                if let Some(item) = shared.take_deliverable(generation, wait) {
                     retired = shared.deliver(&mut federate, item, generation);
                     delivered += 1;
                 }

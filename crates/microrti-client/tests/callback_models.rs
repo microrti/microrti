@@ -1068,19 +1068,77 @@ fn connect_beside(rti: &RtiAmbassador, evoke: mpsc::Receiver<RtiResult<bool>>) {
 
 #[test]
 fn connect_does_not_wait_for_an_evoke_that_waits_without_a_connection() {
+    // Before any connection. Whether the Evoke begins its wait before the Connect or during it, the
+    // Connect must return: each order goes through a path of its own.
     for multiple in [false, true] {
         let (rti, _) = reconnectable();
         let evoke = evoke_without_end(&rti, multiple);
         connect_beside(&rti, evoke);
     }
-    // After a lost connection, inside the Evoke Multiple Callbacks that delivered its Connection Lost.
+    // After a lost connection, the order forced: the Evoke Multiple Callbacks delivered Connection Lost,
+    // so it holds the delivery lock and goes on waiting without a connection when the Connect begins.
     let (rti, links) = reconnectable();
-    rti.connect(NullFederateAmbassador, CallbackModel::Evoked).unwrap();
+    let (lost, told) = mpsc::channel();
+    let federate = CallbackFn::new(move |callback: Callback| {
+        if let Callback::ConnectionLost { .. } = callback {
+            let _ = lost.send(());
+        }
+        Ok(())
+    });
+    rti.connect(federate, CallbackModel::Evoked).unwrap();
     let evoke = evoke_without_end(&rti, true);
     links.lock().unwrap()[0].lose_connection("cable cut");
-    assert!(wait_until(LONG, || !rti.is_connected()));
+    told.recv_timeout(LONG).expect("Connection Lost delivered by the Evoke");
+    assert!(evoke.try_recv().is_err(), "the Evoke still waits");
     connect_beside(&rti, evoke);
     assert_eq!(links.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn an_evoke_invoked_during_a_connect_waits_its_time_then_serves_the_connection() {
+    let (opening, opened) = mpsc::channel();
+    let (release, released) = mpsc::channel::<()>();
+    let released = Mutex::new(released);
+    let link = MockLink::new();
+    let given = link.clone();
+    // A connector that tells when it begins to open, then waits to be let go.
+    let rti =
+        RtiAmbassador::with_connector(move |_: &RtiConfiguration| -> Result<Arc<dyn RtiLink>, LinkError> {
+            let _ = opening.send(());
+            let _ = released.lock().unwrap().recv_timeout(2 * LONG);
+            let link: Arc<dyn RtiLink> = given.clone();
+            Ok(link)
+        });
+    let (seen, federate) = collector();
+    let connecting = rti.clone();
+    let connect = thread::spawn(move || connecting.connect(federate, CallbackModel::Evoked).map(|_| ()));
+    opened.recv_timeout(LONG).expect("the Connect began");
+
+    // While the Connect is in progress, each Evoke waits about its minimum time instead of returning at once.
+    for multiple in [false, true] {
+        let start = Instant::now();
+        let pending = if multiple {
+            rti.evoke_multiple_callbacks(Duration::from_millis(100), Duration::from_millis(200))
+        } else {
+            rti.evoke_callback(Duration::from_millis(100))
+        };
+        assert_eq!(pending, Ok(false));
+        assert!(start.elapsed() >= Duration::from_millis(100), "multiple: {multiple}, {:?}", start.elapsed());
+    }
+
+    // An Evoke that waits for the Connect delivers the callbacks of the connection it makes.
+    let (started, start) = mpsc::channel();
+    let evoker = rti.clone();
+    let evoke = thread::spawn(move || {
+        started.send(()).unwrap();
+        evoker.evoke_callback_counted(2 * LONG)
+    });
+    start.recv().unwrap();
+    release.send(()).unwrap();
+    assert_eq!(connect.join().unwrap(), Ok(()));
+    link.push_callback(discover(1));
+    assert_eq!(evoke.join().unwrap().map(|outcome| outcome.delivered), Ok(1));
+    assert_eq!(seen.lock().unwrap().len(), 1);
 }
 
 #[test]

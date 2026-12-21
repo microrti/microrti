@@ -653,3 +653,52 @@ fn connect_raw_sends_the_alternative_its_arguments_ask_for() {
         assert_eq!(refused.kind, ExceptionKind::AlreadyConnected);
     }
 }
+
+// ---- A Join in flight ----
+
+/// The RTI sends Initiate Federate Save (4.20) right after its answer to Join Federation Execution, and
+/// that answer is slow to come back: the delivery thread of the IMMEDIATE model holds the callback while the
+/// join is still in flight. What Enable Callbacks then says (10.59).
+fn save_begun_while_joining(raw: bool) -> Option<ExceptionKind> {
+    let link = MockLink::new();
+    let rti = RtiAmbassador::with_link(link.clone());
+    let (seen, saw) = std::sync::mpsc::channel::<()>();
+    let saw = Mutex::new(saw);
+    let pusher = Arc::downgrade(&link);
+    link.set_responder(move |call: &Call| match call {
+        Call::JoinFederationExecutionRequest(_) => {
+            let begun = proto::InitiateFederateSave { label: "noon".to_owned() };
+            pusher.upgrade().expect("the link").push_callback(WireCallback::InitiateFederateSave(begun));
+            // The answer leaves once the federate ambassador saw the callback, or after half a second.
+            let _ = saw.lock().unwrap().recv_timeout(Duration::from_millis(500));
+            Some(join_reply("HLAinteger64Time"))
+        }
+        _ => None,
+    });
+    let connected = if raw {
+        let federate = move |_: proto::CallbackRequest| -> CallbackResult {
+            let _ = seen.send(());
+            Ok(())
+        };
+        rti.connect_raw(federate, CallbackModel::Immediate, None, None)
+    } else {
+        let federate = CallbackFn::new(move |_: Callback| {
+            let _ = seen.send(());
+            Ok(())
+        });
+        rti.connect(federate, CallbackModel::Immediate)
+    };
+    connected.unwrap();
+    rti.join_federation_execution("Federate", "Federation").unwrap();
+    assert!(link.wait_for_callback_responses(1, Duration::from_secs(10)));
+    let refused = rti.enable_callbacks().err().map(|error| error.kind);
+    rti.close();
+    refused
+}
+
+#[test]
+fn a_save_begun_while_the_join_is_in_flight_outlives_the_join() {
+    for raw in [false, true] {
+        assert_eq!(save_begun_while_joining(raw), Some(ExceptionKind::SaveInProgress), "raw: {raw}");
+    }
+}
