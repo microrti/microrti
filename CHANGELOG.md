@@ -7,12 +7,32 @@ for what counts as a breaking change.
 
 ## [Unreleased]
 
+### Changed
+
+- `microrti --help` and `microrti -h` end with the environment variables the server reads:
+  `MICRORTI_CONFIG`, `MICRORTI_TOKEN_DIRECTORY` (the directory of the admin token it generates) and
+  `RUST_LOG`.
+
 ### Fixed
 
 - A federate that resumed its session on a new connection before the RTI saw the previous one close left no
   `session_inactive` event, only `session_resumed`: the event log missed that the connection had been lost.
   The session layer now reports the session inactive, on the previous connection, before the resume
   (`InactiveCause::Replaced` in `microrti-fedpro`).
+- The event log of the administration API took two federation executions whose names begin with the same
+  kibibyte for one: the names were cut at 1 KiB, and the filter `federation` compared what was left. A name of
+  a federation execution or of a federate that is cut now goes on after the `…` with `#` and 32 hexadecimal
+  digits of the SHA-256 of the whole name, in the events and the lost federates; the filter finds the events
+  of a federation execution by its whole name or by the name the events show, and no longer those of another
+  one.
+- A project that resolves rustls 0.23.48 or later no longer sees `microrti-fom`, `microrti-fedpro`,
+  `microrti` and `microrti-cli` compile with a warning: rustls deprecates the constructor of its *ring*
+  provider (*ring* has no post-quantum key exchange). The crates use the same provider as before, and speak
+  the same TLS.
+- On Windows, `FomUrlPolicy` of `microrti-fom` wrote its directory with the prefix `\\?\` that resolving a
+  path gives there (in the log of the server, `check-config` and `FomUrlPolicy::directory_path`); it is now
+  shown as it is written, `C:\foms`, and an absolute `file:` URL that names it that way is accepted on its
+  text as well. New dependency of the feature `url-reader`: `dunce`.
 
 ## [0.7.0] - 2026-12-11
 
