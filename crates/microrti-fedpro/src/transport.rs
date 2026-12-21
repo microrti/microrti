@@ -10,7 +10,8 @@
 //!   configured trust anchors or uses encryption only (12.13.5.1); the RTI presents a certificate chain
 //!   and proves possession of its private key in both cases. The key exchange group is X25519, P-256 or
 //!   P-384: the federate lists them in that order, the RTI takes the first one the federate lists, whatever
-//!   the version of rustls.
+//!   the version of rustls ([`TlsAcceptor`]). A listener carries out at most [`MAX_TLS_HANDSHAKES`] TLS
+//!   handshakes at once.
 
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -22,7 +23,8 @@ use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio_rustls::{LazyConfigAcceptor, TlsConnector};
+use tokio::sync::Semaphore;
+use tokio_rustls::TlsConnector;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Error as WsError;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
@@ -338,25 +340,31 @@ pub(crate) fn crypto_provider() -> Arc<CryptoProvider> {
     })
 }
 
-/// The TLS handshakes of a listener of the RTI side. The key exchange group is the first group the client
-/// lists (its `supported_groups`) among those of [`crypto_provider`]; the handshake goes on with a
-/// configuration that has that group only. rustls up to 0.23.48 chooses that way itself, the rustls of the
-/// `Cargo.lock` of the repository among them; from 0.23.49 it takes P-384 whenever the client lists it,
-/// whatever the order of the groups of the client or of the provider, and a client that sent an X25519 key
-/// share, as most clients do, gets a HelloRetryRequest, one more round trip. Here the choice is the same
-/// whatever the version.
+/// The TLS handshakes of a server: the `tls` and `wss` listeners, and the `https` listener of the
+/// administration API of `microrti`, which builds its own configurations. Not a stable part of the API of
+/// this crate (its signatures carry types of rustls).
+///
+/// The key exchange group is the first group the client lists (its `supported_groups`) among those of
+/// [`crypto_provider`]: X25519, P-256, P-384. The handshake goes on with a configuration that has that
+/// group only, so that rustls has no choice left. rustls up to 0.23.48 chooses that way itself, the rustls
+/// of the `Cargo.lock` of the repository among them. From 0.23.49 it prefers P-384 whenever the client
+/// lists it, whatever the order of the groups of the client or of the provider; that preference is refused
+/// on purpose: a client that sent an X25519 key share, as most clients do, would get a HelloRetryRequest,
+/// one more round trip, and the slower P-384, against its own order and that of 0.7.0 and 0.7.1.
+#[doc(hidden)]
 #[derive(Clone)]
-pub(crate) struct TlsAcceptor {
+pub struct TlsAcceptor {
     /// One configuration per group of [`crypto_provider`], in its order, with that group only.
     by_group: Arc<[(rustls::NamedGroup, Arc<rustls::ServerConfig>)]>,
-    /// The configuration with every group, for a client that lists none of them: rustls refuses it.
+    /// The configuration with every group, for a connection that does not start with a ClientHello that
+    /// lists one of them (see [`TlsAcceptor::accept`]).
     every_group: Arc<rustls::ServerConfig>,
 }
 
 impl TlsAcceptor {
     /// The configurations `config` builds for the provider of every group and for that of each group. One
-    /// store of sessions serves them all.
-    pub(crate) fn new<E>(
+    /// store of sessions serves them all, so that a session resumes whatever the group of its connection.
+    pub fn new<E>(
         config: impl Fn(Arc<CryptoProvider>) -> Result<rustls::ServerConfig, E>,
     ) -> Result<TlsAcceptor, E> {
         let provider = crypto_provider();
@@ -371,30 +379,184 @@ impl TlsAcceptor {
         Ok(TlsAcceptor { by_group: by_group.into(), every_group: Arc::new(every_group) })
     }
 
-    /// The configuration for a client that lists `groups`.
-    fn config_for(&self, groups: &[rustls::NamedGroup]) -> Arc<rustls::ServerConfig> {
+    /// The configuration for a client that lists `groups`: the one of the first group listed that the
+    /// server has, the one of every group when there is none.
+    pub fn config_for(&self, groups: &[rustls::NamedGroup]) -> Arc<rustls::ServerConfig> {
         let chosen = groups.iter().find_map(|listed| self.by_group.iter().find(|(group, _)| group == listed));
         Arc::clone(chosen.map_or(&self.every_group, |(_, config)| config))
     }
 
-    /// The TLS handshake of the RTI side over `tcp`. Not bounded in time.
+    /// The TLS handshake over `tcp`. Not bounded in time.
     ///
-    /// Only a connection whose first record is a handshake record is read for its ClientHello first.
-    /// Anything else (a peer that leaves at once, an alert, bytes that are not TLS) goes to rustls as it
-    /// comes, with every group, and is answered and reported as before: reading for the ClientHello would
-    /// fail on a warning alert that rustls otherwise lets pass.
-    pub(crate) async fn accept(
+    /// The start of the connection is read until it holds a whole ClientHello, to learn the groups of the
+    /// client; then rustls is given every byte read and the rest of the connection, with the configuration
+    /// of the chosen group. rustls thus handles the connection as if nothing had been read: what came with
+    /// the ClientHello is answered at once, and errors, alerts and reports are those of a plain handshake.
+    /// Alerts before the ClientHello (some clients send `user_canceled` before they close) go at once to
+    /// rustls on a connection of their own, which lets warnings pass (up to four) and answers anything else
+    /// as it would; the connection of the handshake then starts at the ClientHello, so that a peer may send
+    /// up to four more warnings in the handshake. A connection that starts any other way (a peer that
+    /// leaves, bytes that are not TLS, a ClientHello rustls cannot read) gets the configuration of every
+    /// group: rustls refuses such a start anyway.
+    pub async fn accept(
         &self,
-        tcp: TcpStream,
-    ) -> std::io::Result<tokio_rustls::server::TlsStream<TcpStream>> {
-        let mut first = [0; 1];
-        let peeked = matches!(tcp.peek(&mut first).await, Ok(1));
-        if !peeked || rustls::ContentType::from(first[0]) != rustls::ContentType::Handshake {
-            return tokio_rustls::TlsAcceptor::from(Arc::clone(&self.every_group)).accept(tcp).await;
+        mut tcp: TcpStream,
+    ) -> std::io::Result<tokio_rustls::server::TlsStream<Prefixed<TcpStream>>> {
+        let mut read = Vec::new();
+        let (config, error) = match read_start(&mut tcp, &mut read, &self.every_group).await {
+            Start::Hello(groups) => (self.config_for(&groups), None),
+            Start::Other(error) => (Arc::clone(&self.every_group), error),
+            Start::Refused(error) => return Err(error),
+        };
+        let tcp = Prefixed { read, at: 0, error, inner: tcp };
+        tokio_rustls::TlsAcceptor::from(config).accept(tcp).await
+    }
+}
+
+/// How a connection starts.
+enum Start {
+    /// With a ClientHello that lists these groups.
+    Hello(Vec<rustls::NamedGroup>),
+    /// Any other way: for rustls to handle with every group, from what was read, then the error that
+    /// ended the reading if any.
+    Other(Option<std::io::Error>),
+    /// With alerts that rustls refused; its alert went to the peer.
+    Refused(std::io::Error),
+}
+
+/// Reads the start of a connection into `read` until it holds a whole ClientHello, and gives the groups it
+/// lists. Alert records before it go to rustls at once, on a connection with `every_group` (see
+/// [`TlsAcceptor::accept`]), and leave `read`. Any other start is told as soon as it shows. rustls bounds
+/// what is read: it refuses a handshake message larger than it accepts.
+async fn read_start(
+    tcp: &mut TcpStream,
+    read: &mut Vec<u8>,
+    every_group: &Arc<rustls::ServerConfig>,
+) -> Start {
+    // An alert record holds one alert (RFC 8446, 5.1 and 6): type, version, length 2, level, description.
+    const ALERT_RECORD: usize = 7;
+    const READ_SIZE: usize = 4096;
+    let mut acceptor = rustls::server::Acceptor::default();
+    let mut alerts: Option<rustls::ServerConnection> = None;
+    // `read[..taken]` went to the acceptor; the alerts before the ClientHello left `read`.
+    let (mut taken, mut in_hello) = (0, false);
+    loop {
+        while !in_hello && let Some(&kind) = read.first() {
+            if rustls::ContentType::from(kind) != rustls::ContentType::Alert {
+                in_hello = true;
+            } else if let Some(record) = read.get(..ALERT_RECORD) {
+                if record[3..5] != [0, 2] {
+                    // An alert record rustls refuses: it gets it first, with what follows.
+                    return Start::Other(None);
+                }
+                if alerts.is_none() {
+                    alerts = rustls::ServerConnection::new(Arc::clone(every_group)).ok();
+                }
+                let Some(connection) = alerts.as_mut() else { return Start::Other(None) };
+                if connection.read_tls(&mut &record[..]).is_err() {
+                    return Start::Other(None);
+                }
+                if let Err(error) = connection.process_new_packets() {
+                    let mut alert = Vec::new();
+                    let _ = connection.write_tls(&mut alert);
+                    let _ = tcp.write_all(&alert).await;
+                    return Start::Refused(std::io::Error::new(std::io::ErrorKind::InvalidData, error));
+                }
+                read.drain(..ALERT_RECORD);
+            } else {
+                break;
+            }
         }
-        let hello = LazyConfigAcceptor::new(rustls::server::Acceptor::default(), tcp).await?;
-        let config = self.config_for(hello.client_hello().named_groups().unwrap_or_default());
-        hello.into_stream(config).await
+        // Given to the acceptor a record or so at a time: what follows a whole ClientHello stays for rustls.
+        while in_hello && let Some(rest) = read.get(taken..).filter(|rest| !rest.is_empty()) {
+            match acceptor.read_tls(&mut &rest[..]) {
+                Ok(count) if count > 0 => taken += count,
+                _ => return Start::Other(None),
+            }
+            match acceptor.accept() {
+                Ok(Some(accepted)) => {
+                    return Start::Hello(accepted.client_hello().named_groups().unwrap_or_default().to_vec());
+                }
+                Ok(None) => {}
+                Err(_) => return Start::Other(None),
+            }
+        }
+        read.reserve(READ_SIZE);
+        match tcp.read_buf(read).await {
+            Ok(0) => return Start::Other(None),
+            Ok(_) => {}
+            Err(error) => return Start::Other(Some(error)),
+        }
+    }
+}
+
+/// A connection whose first bytes were read already: they are read again first, then the error that ended
+/// that reading if any, then the rest of the connection.
+#[doc(hidden)]
+pub struct Prefixed<S> {
+    read: Vec<u8>,
+    at: usize,
+    error: Option<std::io::Error>,
+    inner: S,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Prefixed<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = &mut *self;
+        if let Some(rest) = this.read.get(this.at..).filter(|rest| !rest.is_empty()) {
+            let count = rest.len().min(buf.remaining());
+            buf.put_slice(&rest[..count]);
+            this.at += count;
+            if this.at == this.read.len() {
+                this.read = Vec::new();
+                this.at = 0;
+            }
+            return std::task::Poll::Ready(Ok(()));
+        }
+        if let Some(error) = this.error.take() {
+            return std::task::Poll::Ready(Err(error));
+        }
+        Pin::new(&mut this.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Prefixed<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_flush(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
 
@@ -620,7 +782,15 @@ pub struct Listener {
     tls: Option<TlsAcceptor>,
     local_addr: SocketAddr,
     allowed_origins: Arc<[String]>,
+    /// The places of [`MAX_TLS_HANDSHAKES`].
+    handshakes: Arc<Semaphore>,
 }
+
+/// TLS handshakes a `tls` or `wss` listener carries out at once, each with the WebSocket handshake that
+/// follows it on `wss`. A connection beyond them waits for a place, within the time limit of its
+/// handshakes (`ServerConfig::handshake_timeout`): a crowd of peers that start a handshake and stall holds
+/// at most that many of them in memory (a ClientHello may take up to 64 KiB).
+pub const MAX_TLS_HANDSHAKES: usize = 256;
 
 impl std::fmt::Debug for Listener {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -653,6 +823,7 @@ impl Listener {
             tls,
             local_addr,
             allowed_origins: config.allowed_origins.clone().into(),
+            handshakes: Arc::new(Semaphore::new(MAX_TLS_HANDSHAKES)),
         })
     }
 
@@ -680,6 +851,7 @@ impl Listener {
             kind: self.kind,
             tls: self.tls.clone(),
             allowed_origins: Arc::clone(&self.allowed_origins),
+            handshakes: Arc::clone(&self.handshakes),
         })
     }
 }
@@ -751,6 +923,7 @@ pub struct Incoming {
     kind: TransportKind,
     tls: Option<TlsAcceptor>,
     allowed_origins: Arc<[String]>,
+    handshakes: Arc<Semaphore>,
 }
 
 impl Incoming {
@@ -781,13 +954,22 @@ impl Incoming {
         self,
         max_message_size: usize,
     ) -> Result<MessageStream, HandshakeError> {
-        let Incoming { tcp, peer_addr, local_addr, kind, tls, allowed_origins } = self;
+        let Incoming { tcp, peer_addr, local_addr, kind, tls, allowed_origins, handshakes } = self;
         let (reader, writer) = match (kind, tls) {
             (TransportKind::Tcp, _) => split_bytes(tcp),
             (TransportKind::WebSocket, _) => ws_accept(tcp, max_message_size, &allowed_origins).await?,
-            (TransportKind::Tls, Some(acceptor)) => split_bytes(tls_accept(&acceptor, tcp).await?),
-            (TransportKind::WebSocketSecure, Some(acceptor)) => {
-                ws_accept(tls_accept(&acceptor, tcp).await?, max_message_size, &allowed_origins).await?
+            (TransportKind::Tls | TransportKind::WebSocketSecure, Some(acceptor)) => {
+                // A place among the handshakes of the listener, kept until they are over.
+                let _place = handshakes
+                    .acquire()
+                    .await
+                    .map_err(|_| FedProError::Transport("the listener is closed".to_owned()))?;
+                let stream = tls_accept(&acceptor, tcp).await?;
+                if kind == TransportKind::Tls {
+                    split_bytes(stream)
+                } else {
+                    ws_accept(stream, max_message_size, &allowed_origins).await?
+                }
             }
             (TransportKind::Tls | TransportKind::WebSocketSecure, None) => {
                 return Err(FedProError::Config("secure listener without TLS material".to_owned()).into());
@@ -831,7 +1013,7 @@ impl From<FedProError> for HandshakeError {
 async fn tls_accept(
     acceptor: &TlsAcceptor,
     tcp: TcpStream,
-) -> Result<tokio_rustls::server::TlsStream<TcpStream>, HandshakeError> {
+) -> Result<tokio_rustls::server::TlsStream<Prefixed<TcpStream>>, HandshakeError> {
     acceptor.accept(tcp).await.map_err(|error| {
         let peer_left = matches!(
             error.kind(),
@@ -1009,13 +1191,15 @@ mod tests {
         assert!(trusted.is_none(), "{trusted:?}");
     }
 
+    /// The warning alert `user_canceled` as a record.
+    const USER_CANCELED: [u8; 7] = [21, 3, 3, 0, 2, 1, 90];
+
     /// A warning alert `user_canceled` before the ClientHello, as some clients send before they close, is let
     /// pass, as rustls does: the peer that then leaves did not fail a handshake, and a handshake that
-    /// follows the alert succeeds. Reading the ClientHello first, to choose the key exchange group, would
-    /// fail on the alert.
+    /// follows the alert succeeds. The reading of the ClientHello, to choose the key exchange group, skips
+    /// such alerts.
     #[tokio::test]
     async fn a_warning_alert_before_the_client_hello_is_let_pass() {
-        const USER_CANCELED: [u8; 7] = [21, 3, 3, 0, 2, 1, 90];
         let (certificate, key) = self_signed();
         let tls = ServerTls::from_pem(certificate, key);
         let listener = Listener::bind(&ListenerConfig::tls(([127, 0, 0, 1], 0).into(), tls)).await.unwrap();
@@ -1039,6 +1223,162 @@ mod tests {
         })
         .await;
         assert!(served.is_none(), "{served:?}");
+    }
+
+    /// The ClientHello of a federate of this crate (the first flight of its handshake).
+    fn client_hello() -> Vec<u8> {
+        let config = client_tls_config(&TlsMode::EncryptionOnly).unwrap();
+        let name = ServerName::try_from("127.0.0.1").unwrap();
+        let mut client = rustls::ClientConnection::new(Arc::new(config), name).unwrap();
+        let mut hello = Vec::new();
+        client.write_tls(&mut hello).unwrap();
+        hello
+    }
+
+    /// A ClientHello followed, in the same write, by a record rustls refuses: the RTI answers at once, as
+    /// it does without reading the ClientHello first, and the failure is a failed TLS handshake (reported to
+    /// the operator), not a wait until the time limit of the handshake.
+    #[tokio::test]
+    async fn what_comes_with_the_client_hello_is_handled_at_once() {
+        let (certificate, key) = self_signed();
+        let tls = ServerTls::from_pem(certificate, key);
+        let listener = Listener::bind(&ListenerConfig::tls(([127, 0, 0, 1], 0).into(), tls)).await.unwrap();
+        let addr = listener.local_addr();
+        let failed = accepted(&listener, async {
+            let mut tcp = TcpStream::connect(addr).await.unwrap();
+            let mut bytes = client_hello();
+            // A record of a content type that does not exist.
+            bytes.extend_from_slice(&[0xff, 3, 3, 0, 1, 0]);
+            tcp.write_all(&bytes).await.unwrap();
+            let mut answer = Vec::new();
+            let closed = tokio::time::timeout(Duration::from_secs(10), tcp.read_to_end(&mut answer)).await;
+            assert!(closed.is_ok(), "the RTI still holds the connection");
+        })
+        .await;
+        assert!(matches!(failed, Some(HandshakeError::Tls(_))), "{failed:?}");
+    }
+
+    /// How a connection starts when the peer sends `chunks`, one write each, then closes its side, and the
+    /// bytes read that go to rustls with the configuration chosen.
+    async fn start_read(chunks: Vec<Vec<u8>>) -> (Start, Vec<u8>) {
+        let (certificate, key) = self_signed();
+        let acceptor = server_tls(&ServerTls::from_pem(certificate, key)).unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let peer = tokio::spawn(async move {
+            let mut tcp = TcpStream::connect(addr).await.unwrap();
+            for chunk in chunks {
+                tcp.write_all(&chunk).await.unwrap();
+                tcp.flush().await.unwrap();
+            }
+            tcp.shutdown().await.unwrap();
+            // Kept open until the other side is done.
+            let _ = tcp.read_to_end(&mut Vec::new()).await;
+        });
+        let (mut tcp, _) = listener.accept().await.unwrap();
+        let mut read = Vec::new();
+        let start = read_start(&mut tcp, &mut read, &acceptor.every_group).await;
+        drop(tcp);
+        peer.await.unwrap();
+        (start, read)
+    }
+
+    /// The groups a ClientHello lists are read after warning alerts, whatever the cut of the bytes; the
+    /// alerts go to rustls at once, which lets four of them pass and refuses a fifth, or a fatal one, as it
+    /// would on the connection; any other start gives no groups, and every byte read is kept for rustls.
+    #[tokio::test]
+    async fn the_groups_of_the_client_hello_are_read_after_warning_alerts() {
+        use rustls::NamedGroup::{X25519, secp256r1, secp384r1};
+        let ours = vec![X25519, secp256r1, secp384r1];
+        let hello = client_hello();
+        let alerts = |count: usize| USER_CANCELED.repeat(count);
+
+        let (start, read) = start_read(vec![hello.clone()]).await;
+        assert!(matches!(&start, Start::Hello(groups) if *groups == ours) && read == hello);
+        let (start, read) = start_read(vec![[alerts(4), hello.clone()].concat()]).await;
+        assert!(matches!(&start, Start::Hello(groups) if *groups == ours) && read == hello);
+        // One byte per write: the reading waits for the rest of each record.
+        let bytes = [alerts(2), hello.clone()].concat();
+        let (start, read) = start_read(bytes.iter().map(|byte| vec![*byte]).collect()).await;
+        assert!(matches!(&start, Start::Hello(groups) if *groups == ours) && read == hello);
+
+        // A fifth warning, a fatal alert: refused by rustls, with its own words.
+        for (bytes, words) in [
+            ([alerts(5), hello.clone()].concat(), "TooManyWarningAlertsReceived"),
+            ([vec![21, 3, 3, 0, 2, 2, 40], hello.clone()].concat(), "received fatal alert"),
+        ] {
+            let (start, _) = start_read(vec![bytes]).await;
+            assert!(matches!(&start, Start::Refused(error) if error.to_string().contains(words)), "{words}");
+        }
+        // Bytes that are not TLS, an alert record of the wrong length, a peer that leaves before its
+        // ClientHello is whole: for rustls, from the first byte not given to rustls already.
+        for bytes in [
+            [vec![0; 24], hello.clone()].concat(),
+            [vec![21, 3, 3, 0, 3, 1, 90, 0], hello.clone()].concat(),
+            hello[..hello.len() - 1].to_vec(),
+        ] {
+            let (start, read) = start_read(vec![bytes.clone()]).await;
+            assert!(matches!(start, Start::Other(None)), "{bytes:?}");
+            assert!(bytes.starts_with(&read) && !read.is_empty(), "{read:?}");
+        }
+    }
+
+    #[test]
+    fn the_configuration_is_the_one_of_the_first_group_the_client_lists() {
+        use rustls::NamedGroup::{X448, X25519, secp256r1, secp384r1, secp521r1};
+        let (certificate, key) = self_signed();
+        let acceptor = server_tls(&ServerTls::from_pem(certificate, key)).unwrap();
+        let groups = |listed: &[rustls::NamedGroup]| -> Vec<rustls::NamedGroup> {
+            acceptor.config_for(listed).crypto_provider().kx_groups.iter().map(|group| group.name()).collect()
+        };
+        assert_eq!(groups(&[X25519, secp256r1, secp384r1]), [X25519]);
+        assert_eq!(groups(&[secp256r1, X25519, secp384r1]), [secp256r1]);
+        assert_eq!(groups(&[X448, secp384r1, X25519]), [secp384r1]);
+        assert_eq!(groups(&[secp256r1]), [secp256r1]);
+        // None of ours: every group, and rustls refuses the client.
+        assert_eq!(groups(&[]), [X25519, secp256r1, secp384r1]);
+        assert_eq!(groups(&[X448, secp521r1]), [X25519, secp256r1, secp384r1]);
+        // One store of sessions: a session resumes whatever the group of its connection.
+        let store = |listed: &[rustls::NamedGroup]| Arc::clone(&acceptor.config_for(listed).session_storage);
+        for listed in [&[secp256r1][..], &[secp384r1], &[]] {
+            assert!(Arc::ptr_eq(&store(&[X25519]), &store(listed)), "{listed:?}");
+        }
+    }
+
+    /// A `tls` listener carries out at most so many TLS handshakes at once; a connection beyond them waits
+    /// for a place, and gets through once one is free.
+    #[tokio::test]
+    async fn a_listener_carries_out_a_bounded_number_of_handshakes_at_once() {
+        let (certificate, key) = self_signed();
+        let tls = ServerTls::from_pem(certificate, key);
+        let mut listener =
+            Listener::bind(&ListenerConfig::tls(([127, 0, 0, 1], 0).into(), tls)).await.unwrap();
+        assert_eq!(listener.handshakes.available_permits(), MAX_TLS_HANDSHAKES);
+        listener.handshakes = Arc::new(Semaphore::new(1));
+        let addr = listener.local_addr();
+        let endpoint = Endpoint::tls("127.0.0.1", addr.port(), TlsMode::EncryptionOnly);
+
+        // A peer that opens a connection and sends nothing holds the only place.
+        let stalled = TcpStream::connect(addr).await.unwrap();
+        let first = tokio::spawn(listener.accept().await.unwrap().accept_transport(MAX));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while listener.handshakes.available_permits() > 0 {
+            assert!(tokio::time::Instant::now() < deadline, "the first handshake took no place");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        let mut federate =
+            tokio::spawn(async move { MessageStream::connect(&endpoint, MAX).await.map(|_| ()) });
+        let second = tokio::spawn(listener.accept().await.unwrap().accept_transport(MAX));
+        let waited = tokio::time::timeout(Duration::from_millis(300), &mut federate).await;
+        assert!(waited.is_err(), "the handshake went on without a place: {waited:?}");
+
+        drop(stalled);
+        assert!(matches!(first.await.unwrap(), Err(HandshakeError::Other(_))));
+        let connected = tokio::time::timeout(Duration::from_secs(10), federate).await;
+        assert!(matches!(connected, Ok(Ok(Ok(())))), "{connected:?}");
+        assert!(second.await.unwrap().is_ok());
+        assert_eq!(listener.handshakes.available_permits(), 1);
     }
 
     #[test]

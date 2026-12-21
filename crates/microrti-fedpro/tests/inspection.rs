@@ -533,6 +533,48 @@ async fn a_failed_tls_handshake_is_reported() {
     .await;
 }
 
+/// A ClientHello followed, in the same segment, by a record rustls refuses is a failed handshake, reported
+/// at once: the RTI does not wait for more bytes until the time limit of the handshake.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bad_record_after_the_client_hello_is_reported_at_once() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    bounded(async {
+        let certificate = TestCertificate::generate();
+        let mut config = ServerConfig::new(vec![ListenerConfig::tls(loopback(), certificate.server_tls())]);
+        // Longer than the wait for the event, and than the bound of the test.
+        config.handshake_timeout = Duration::from_secs(60);
+        let server = TestServer::start(config).await;
+        let mut events = server.handle.subscribe_events();
+
+        let client = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(ring_provider()))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .expect("protocol versions")
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth();
+        let name = rustls::pki_types::ServerName::try_from("localhost").expect("server name");
+        let mut hello = Vec::new();
+        rustls::ClientConnection::new(std::sync::Arc::new(client), name)
+            .expect("client")
+            .write_tls(&mut hello)
+            .expect("ClientHello");
+        // A record of a content type that does not exist.
+        hello.extend_from_slice(&[0xff, 3, 3, 0, 1, 0]);
+        let mut stream = tokio::net::TcpStream::connect(server.addr()).await.expect("connect");
+        stream.write_all(&hello).await.expect("send");
+
+        let event = next_event(&mut events).await;
+        assert_eq!(event.peer, stream.local_addr().ok());
+        assert!(
+            matches!(&event.kind, SessionEventKind::TlsHandshakeFailed { error } if !error.is_empty()),
+            "{event:?}"
+        );
+        let closed = tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut Vec::new())).await;
+        assert!(closed.is_ok(), "the RTI still holds the connection");
+        server.stop().await;
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn protocol_errors_are_reported_with_and_without_a_session() {
     bounded(async {
