@@ -325,6 +325,26 @@ offers `call(CallRequest) -> CallResponse` plus a stream of `CallbackRequest`.
   Over WebSocket this holds up to 1 MiB above the limit: the WebSocket layer refuses a larger message
   before reading it, the stream cannot be followed past it, and the receiving side ends the session as
   for a bad message (the RTI deletes it, so the federate cannot resume it).
+* TLS (rustls with *ring*): the federate side lists X25519, P-256 and P-384 in that order, with an X25519
+  key share. The `tls` and `wss` listeners, and the `https` listener of the administration API of
+  `microrti` (`transport::TlsAcceptor`, shared), read the ClientHello first (after up to four warning
+  alerts) and finish the handshake with a configuration that holds the first of those groups the client
+  lists, then give rustls every byte read: what rustls does with the connection is unchanged. rustls itself
+  chose that way up to 0.23.48; 0.23.49 prefers P-384 whenever the client lists it, which would cost the
+  usual clients a HelloRetryRequest and a slower key exchange against their own order, for no protection
+  against a quantum computer (*ring* has no post-quantum group): that preference is refused on purpose,
+  and the choice does not depend on the version of rustls. The configurations of the groups share one
+  store of sessions. Warning alerts before the ClientHello go to rustls at once, on a connection of their
+  own; the handshake that follows may have four more (rustls alone allows four in all).
+* Known limit of the `tls` and `wss` listeners: the number of connections in their handshakes is not
+  bounded. A peer that opens connections and stalls holds each one until `handshake_timeout` (10 s by
+  default), and while a ClientHello is read it is held twice (the copy read first, that of rustls): about
+  130 KiB per connection that sent 60 KB of a ClientHello (rustls accepts up to 64 KiB), against about
+  75 KiB before 0.7.2 (measured with 1000 such connections on macOS). Tried and withdrawn: a bound of 256
+  handshakes with a wait for a place, since a few dozen empty connections a second then made honest
+  federates wait up to the time limit. For 0.8.0: a setting for that bound, a cap per peer address, and at
+  the bound the oldest handshake dropped rather than the new connection made to wait; a ClientHello held
+  once (counting its records before handing them to the parser of rustls).
 
 ## 7. Client (`microrti-client`)
 

@@ -9,11 +9,11 @@ use axum::Router;
 use axum::extract::ConnectInfo;
 use hyper::body::Incoming;
 use hyper_util::rt::{TokioIo, TokioTimer};
+use microrti_fedpro::transport::TlsAcceptor;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
-use tokio_rustls::TlsAcceptor;
 use tracing::debug;
 
 /// Connections served at once; others are closed at once.
@@ -111,18 +111,9 @@ where
     }
 }
 
-/// The *ring* provider of rustls, as before. rustls 0.23.48 deprecates its constructor, *ring* having no
-/// post-quantum key exchange. The key exchange groups, and the order of preference among them, are those
-/// of the rustls that is built: X25519 first up to 0.23.47, P-384 first from 0.23.48 (`Cargo.lock` of
-/// the repository: X25519; see `the_tls_listener_settles_on_x25519_in_one_round_trip` in
-/// `microrti-fedpro`).
-#[allow(deprecated)]
-fn ring_provider() -> rustls::crypto::CryptoProvider {
-    rustls::crypto::ring::default_provider()
-}
-
-/// The TLS configuration of an `https` listener, from the certificate of the `tls` and `wss` listeners:
-/// TLS 1.2 and 1.3, HTTP/1.1.
+/// The TLS of an `https` listener, from the certificate of the `tls` and `wss` listeners: TLS 1.2 and 1.3,
+/// HTTP/1.1, and the key exchange of those listeners (`TlsAcceptor` of `microrti-fedpro`: the first group
+/// the client lists among X25519, P-256 and P-384, whatever the version of rustls).
 pub(crate) fn tls_acceptor(tls: &microrti_fedpro::ServerTls) -> Result<TlsAcceptor, String> {
     let mut chain: &[u8] = &tls.certificate_chain_pem;
     let certificates = rustls_pemfile::certs(&mut chain)
@@ -132,13 +123,45 @@ pub(crate) fn tls_acceptor(tls: &microrti_fedpro::ServerTls) -> Result<TlsAccept
     let key = rustls_pemfile::private_key(&mut key)
         .map_err(|error| format!("private key: {error}"))?
         .ok_or_else(|| "no private key".to_owned())?;
-    let provider = Arc::new(ring_provider());
-    let mut config = rustls::ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|error| error.to_string())?
-        .with_no_client_auth()
-        .with_single_cert(certificates, key)
-        .map_err(|error| error.to_string())?;
-    config.alpn_protocols = vec![b"http/1.1".to_vec()];
-    Ok(TlsAcceptor::from(Arc::new(config)))
+    TlsAcceptor::new(|provider| {
+        let mut config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|error| error.to_string())?
+            .with_no_client_auth()
+            .with_single_cert(certificates.clone(), key.clone_key())
+            .map_err(|error| error.to_string())?;
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        Ok(config)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use rustls::NamedGroup::{X448, X25519, secp256r1, secp384r1};
+
+    use super::*;
+
+    /// Each configuration of the `https` listener is one of the API (HTTP/1.1, the certificate of the
+    /// listeners) with the group the client lists first, or every group, and all keep one store of sessions.
+    #[test]
+    fn the_https_listener_has_one_configuration_per_group() {
+        let generated = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+        let tls =
+            microrti_fedpro::ServerTls::from_pem(generated.cert.pem(), generated.signing_key.serialize_pem());
+        let acceptor = tls_acceptor(&tls).unwrap();
+        let every = acceptor.config_for(&[]);
+        for (listed, chosen) in [
+            (&[X25519, secp256r1][..], &[X25519][..]),
+            (&[secp256r1, X25519], &[secp256r1]),
+            (&[X448, secp384r1], &[secp384r1]),
+            (&[X448], &[X25519, secp256r1, secp384r1]),
+        ] {
+            let config = acceptor.config_for(listed);
+            let groups: Vec<_> =
+                config.crypto_provider().kx_groups.iter().map(|group| group.name()).collect();
+            assert_eq!(groups, chosen, "{listed:?}");
+            assert_eq!(config.alpn_protocols, [b"http/1.1".to_vec()], "{listed:?}");
+            assert!(Arc::ptr_eq(&config.session_storage, &every.session_storage), "{listed:?}");
+        }
+    }
 }

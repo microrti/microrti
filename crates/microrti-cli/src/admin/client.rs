@@ -531,14 +531,18 @@ impl Resolver for Only {
     }
 }
 
-/// The *ring* provider of rustls, as before. rustls 0.23.48 deprecates its constructor, *ring* having no
-/// post-quantum key exchange. The key exchange groups, and the order of preference among them, are those
-/// of the rustls that is built: X25519 first up to 0.23.47, P-384 first from 0.23.48 (`Cargo.lock` of
-/// the repository: X25519; see `the_tls_listener_settles_on_x25519_in_one_round_trip` in
-/// `microrti-fedpro`).
+/// The *ring* provider of rustls, whose constructor rustls 0.23.48 deprecates (*ring* has no post-quantum
+/// key exchange), with the key exchange groups X25519, P-256 and P-384 in that order: the tool sends a key
+/// share for X25519 and lists the other two, to the administration API and for the update check. That is
+/// the order of *ring* up to rustls 0.23.47; from 0.23.48 *ring* puts P-384 first, hence the groups set
+/// here, so that the TLS of the tool does not depend on the rustls that is built.
 #[allow(deprecated)]
 pub(crate) fn ring_provider() -> rustls::crypto::CryptoProvider {
-    rustls::crypto::ring::default_provider()
+    use rustls::crypto::ring::kx_group::{SECP256R1, SECP384R1, X25519};
+    rustls::crypto::CryptoProvider {
+        kx_groups: vec![X25519, SECP256R1, SECP384R1],
+        ..rustls::crypto::ring::default_provider()
+    }
 }
 
 /// The TLS configuration of `https` URLs.

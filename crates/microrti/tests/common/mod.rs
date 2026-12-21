@@ -33,6 +33,7 @@ use microrti_client::{
     Callback, CallbackFn, CallbackModel, Credentials, ExceptionKind, NullFederateAmbassador, ResignAction,
     RtiAmbassador, RtiConfiguration, RtiResult, ServiceGroup,
 };
+use rustls::crypto::ring::kx_group::{SECP256R1, SECP384R1, X25519};
 
 /// The checksum that ends a federation save (snapshot format 8 of the engine: the CRC-32 of every byte
 /// before it, little-endian) computed again over `body`, a save without its last four bytes, as a
@@ -44,10 +45,85 @@ pub fn resealed_save(body: &[u8]) -> Vec<u8> {
 }
 
 /// The *ring* provider of rustls, whose constructor rustls 0.23.48 deprecates (no post-quantum key
-/// exchange): the one the crates use.
+/// exchange), with the key exchange groups of the crates: X25519, P-256, P-384, in that order.
 #[allow(deprecated)]
 pub fn ring_provider() -> rustls::crypto::CryptoProvider {
-    rustls::crypto::ring::default_provider()
+    rustls::crypto::CryptoProvider {
+        kx_groups: OUR_GROUPS.to_vec(),
+        ..rustls::crypto::ring::default_provider()
+    }
+}
+
+/// The key exchange groups of the crates, in their order.
+pub const OUR_GROUPS: [&dyn rustls::crypto::SupportedKxGroup; 3] = [X25519, SECP256R1, SECP384R1];
+
+/// What a TLS client offers for the key exchange, as a server that has the X25519 group only sees it: the
+/// groups the client lists, in its order, and the kind of handshake, `Full` when its first ClientHello
+/// carried an X25519 key share, `FullWithHelloRetryRequest` when the server had to ask for one.
+#[derive(Debug, PartialEq)]
+pub struct KeyExchangeOffer {
+    pub groups: Vec<rustls::NamedGroup>,
+    pub handshake: Option<rustls::HandshakeKind>,
+}
+
+impl KeyExchangeOffer {
+    /// The offer of the crates: their groups, and an X25519 key share.
+    pub fn ours() -> KeyExchangeOffer {
+        KeyExchangeOffer {
+            groups: OUR_GROUPS.iter().map(|group| group.name()).collect(),
+            handshake: Some(rustls::HandshakeKind::Full),
+        }
+    }
+}
+
+/// A TLS server on the loopback interface with `certificate` and the X25519 group only, for the
+/// [`KeyExchangeOffer`] of the first client that completes a handshake with it.
+pub struct X25519OnlyServer {
+    pub address: SocketAddr,
+    offer: JoinHandle<KeyExchangeOffer>,
+}
+
+impl X25519OnlyServer {
+    pub fn start(certificate: &TestCertificate) -> X25519OnlyServer {
+        let chain = rustls_pemfile::certs(&mut certificate.certificate_pem.as_bytes())
+            .collect::<Result<Vec<_>, _>>()
+            .expect("certificate");
+        let key =
+            rustls_pemfile::private_key(&mut certificate.key_pem.as_bytes()).expect("key").expect("a key");
+        let provider = rustls::crypto::CryptoProvider { kx_groups: vec![X25519], ..ring_provider() };
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .expect("protocol versions")
+            .with_no_client_auth()
+            .with_single_cert(chain, key)
+            .expect("certificate and key");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("address");
+        let offer = std::thread::spawn(move || {
+            let (mut tcp, _) = listener.accept().expect("a client");
+            tcp.set_read_timeout(Some(WAIT)).expect("timeout");
+            let mut acceptor = rustls::server::Acceptor::default();
+            let accepted = loop {
+                assert_ne!(acceptor.read_tls(&mut tcp).expect("ClientHello"), 0, "the client left");
+                if let Some(accepted) = acceptor.accept().map_err(|(error, _)| error).expect("ClientHello") {
+                    break accepted;
+                }
+            };
+            let groups = accepted.client_hello().named_groups().unwrap_or_default().to_vec();
+            let mut connection =
+                accepted.into_connection(Arc::new(config)).map_err(|(error, _)| error).unwrap();
+            while connection.is_handshaking() {
+                connection.complete_io(&mut tcp).expect("the TLS handshake");
+            }
+            KeyExchangeOffer { groups, handshake: connection.handshake_kind() }
+        });
+        X25519OnlyServer { address, offer }
+    }
+
+    /// The offer of the client, once its handshake is over.
+    pub fn offer(self) -> KeyExchangeOffer {
+        self.offer.join().expect("the handshake of the client")
+    }
 }
 
 /// Upper bound of every wait in the suites. Generous: it only matters when something is broken.

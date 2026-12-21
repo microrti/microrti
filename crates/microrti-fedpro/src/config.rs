@@ -371,7 +371,7 @@ impl ServerTls {
     /// when OpenSSL or LibreSSL wrote it that way by default; it starts with `private key:` when the key
     /// alone is at fault.
     pub fn check(&self) -> Result<(), FedProError> {
-        crate::transport::server_tls_config(self).map(|_| ())
+        crate::transport::server_tls(self).map(|_| ())
     }
 
     /// `true` when the private key is encrypted (which [`ServerTls::check`] refuses).

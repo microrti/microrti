@@ -41,6 +41,29 @@ for what counts as a breaking change.
   Protocol does not allow, is read as `HLAfloat64Time`, the default of 4.5.1 d (the name the standard Java
   API gives it too), instead of being refused.
 
+### Fixed
+
+- The TLS key exchange no longer depends on the version of rustls the crates are built with (`cargo
+  install` without `--locked`, a project that depends on the crates). Built with rustls 0.23.49, the `tls`
+  and `wss` listeners and the `https` listener of the administration API took P-384 whenever the client
+  listed it: a client that sent an X25519 key share, as OpenSSL, LibreSSL, the JDK and browsers do, got a
+  HelloRetryRequest, one more round trip. From rustls 0.23.48, the federates of `microrti-fedpro` and
+  `microrti-client`, the reader of FOM modules named by URL and `microrti-cli` offered P-384 first. The
+  listeners now take the first group the client lists among X25519, P-256 and P-384, as rustls did up to
+  0.23.48 (the `Cargo.lock` of 0.7.0 and 0.7.1), and the clients list X25519, P-256 and P-384 in that order
+  with an X25519 key share, whatever the rustls. P-256 and P-384 alone are still accepted. The preference
+  of rustls 0.23.49 for P-384 is refused on purpose: it costs the usual clients a round trip and a slower
+  key exchange, against their own order, and P-384, like X25519, gives no protection against a quantum
+  computer (only a post-quantum group would, which *ring* does not have); a client that puts P-384 first
+  still gets it. To choose, a listener reads the ClientHello before rustls handles the connection with
+  every byte read: what comes with the ClientHello is answered at once, and errors, alerts and reports
+  are those of a plain handshake. Warning alerts before the ClientHello go to rustls at once; rustls then
+  lets four more pass in the handshake (four in all before). While it reads the ClientHello, a listener
+  holds it twice (see the known limit in `docs/ARCHITECTURE.md`, section 6). The crates now need rustls
+  0.23.28 or later (the groups a client lists).
+- `serde_json` 1.0.157 in `Cargo.lock` (RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659 for
+  1.0.154).
+
 ## [0.7.1] - 2026-12-21
 
 ### Added
