@@ -1,9 +1,10 @@
 name: Interoperability
 
 # The two interoperability harnesses, interop/pitch-fedpro (Java) and interop/pitch-fedpro-cpp (C++): a
-# third-party Federate Protocol client against a fresh microrti server built from this commit. Every
-# week and by hand, never on pull requests: the harnesses download and run third-party code. Each run
-# is one call of interop/ci.sh, which does the same on a workstation.
+# third-party Federate Protocol client against a fresh microrti server built from this commit, and the
+# scenario of the Java one with MicroRTI for Java, the newest release on Maven Central. Every week and by
+# hand, never on pull requests: the harnesses download and run third-party code. Each run is one call of
+# interop/ci.sh, which does the same on a workstation.
 on:
   schedule:
     - cron: "17 4 * * 1" # Mondays, 04:17 UTC
@@ -104,6 +105,47 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: interop-logs-java-${{ matrix.transport }}
+          path: ${{ runner.temp }}/interop-logs
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # MicroRTI for Java (org.microrti:microrti), the project's own Java client, through the scenario of the
+  # Java harness: the newest release on Maven Central, checked against the SHA-256 published with it.
+  # tls-auth gives the client the certificate of the server as its trust anchor.
+  microrti-java:
+    name: MicroRTI for Java, ${{ matrix.transport }}
+    needs: server
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        transport: [tcp, ws, tls, wss, tls-auth]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: microrti-server
+          path: target/debug
+      - name: Prepare the server and the log directory
+        run: |
+          chmod +x target/debug/microrti
+          echo "MICRORTI_INTEROP_LOGS=$RUNNER_TEMP/interop-logs" >> "$GITHUB_ENV"
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "11"
+      - name: single
+        id: single
+        run: interop/ci.sh microrti-java ${{ matrix.transport }} single
+      - name: pair
+        if: ${{ !cancelled() && steps.single.outcome != 'skipped' }}
+        run: interop/ci.sh microrti-java ${{ matrix.transport }} pair
+      - name: Keep the logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: interop-logs-microrti-java-${{ matrix.transport }}
           path: ${{ runner.temp }}/interop-logs
           if-no-files-found: ignore
           retention-days: 14

@@ -7,6 +7,16 @@ for what counts as a breaking change.
 
 ## [Unreleased]
 
+### Added
+
+- The interoperability scenario of `interop/pitch-fedpro` also runs with MicroRTI for Java
+  (`org.microrti:microrti`, the project's Java client): its option `--address-scheme` gives the RTI address
+  and the additional settings in the form that client takes, `run-microrti-java.sh` compiles the scenario
+  against a jar given or fetched from Maven Central, and `interop/ci.sh microrti-java <transport>
+  <single|pair>` makes the runs of the third-party Java client (99 and 247 steps), plus `tls-auth` and
+  `wss-auth`, where the client checks the certificate of the server against a trust anchor. The weekly
+  `Interoperability` workflow runs the newest release on five transports.
+
 ## [0.7.1] - 2026-12-21
 
 ### Added
