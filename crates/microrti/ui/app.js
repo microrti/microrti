@@ -830,13 +830,16 @@ function icon(tone, shape = tone, label = null) {
 
 /**
  * Whether an event is about the federation execution `name`. The server cuts the long names of its events,
- * and marks the cut: such a name is the start of the one it stands for.
+ * and marks the cut: such a name is the start of the one it stands for, then `…`, `#` and a fingerprint of
+ * the whole name. The page compares the start only (the browser may offer no SHA-256 to a page served over
+ * HTTP); the events that the API selects by name are told apart by the fingerprint.
  */
 function about(told, name) {
   if (told === name) return true;
   if (typeof told !== "string" || told.length < SHORT) return false;
   const [start, whole] = [real(told), real(name)];
-  return start.endsWith("…") && start.length < whole.length && whole.startsWith(start.slice(0, -1));
+  const cut = /…(#[0-9a-f]{32})?$/.exec(start);
+  return cut !== null && cut.index < whole.length && whole.startsWith(start.slice(0, cut.index));
 }
 
 /** The events of a filter of the API, newest first: those kept, and those that came since. */

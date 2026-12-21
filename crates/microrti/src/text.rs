@@ -57,6 +57,33 @@ pub(crate) fn clip(text: &mut String) {
     }
 }
 
+/// Octets of the SHA-256 of a name that end its cut form, in hexadecimal.
+const FINGERPRINT: usize = 16;
+
+/// A name that federates choose (of a federation execution, of a federate) in [`LONGEST`] octets at most.
+/// A longer one is cut, ends with `…`, a `#` and a fingerprint of the whole name: two names that begin with
+/// the same kibibyte stay apart, and the whole name, given to a filter, finds what it names. The cut form of
+/// a name is itself, so the name an event shows finds it as well.
+pub(crate) fn clipped_name(name: &str) -> String {
+    if name.len() <= LONGEST {
+        return name.to_owned();
+    }
+    let digest = ring::digest::digest(&ring::digest::SHA256, name.as_bytes());
+    let fingerprint: String =
+        digest.as_ref()[..FINGERPRINT].iter().map(|octet| format!("{octet:02x}")).collect();
+    let mut cut = written(format_args!("{name}"), LONGEST - 1 - fingerprint.len());
+    cut.push('#');
+    cut.push_str(&fingerprint);
+    cut
+}
+
+/// Cuts the name `name` to [`LONGEST`] octets, as [`clipped_name`] does.
+pub(crate) fn clip_name(name: &mut String) {
+    if name.len() > LONGEST {
+        *name = clipped_name(name);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -83,5 +110,29 @@ mod tests {
         let mut short = "short".to_owned();
         clip(&mut short);
         assert_eq!((short.as_str(), clipped(&short).as_str()), ("short", "short"));
+    }
+
+    #[test]
+    fn names_that_begin_alike_stay_apart_when_cut() {
+        let first = format!("{}a", "é".repeat(LONGEST));
+        let second = format!("{}b", "é".repeat(LONGEST));
+        let (first_cut, second_cut) = (clipped_name(&first), clipped_name(&second));
+        assert_ne!(first_cut, second_cut);
+        for cut in [&first_cut, &second_cut] {
+            assert!(cut.len() <= LONGEST, "{}", cut.len());
+            let (head, fingerprint) = cut.rsplit_once("…#").expect("cut and fingerprinted");
+            assert!(head.starts_with("éé"), "{head}");
+            assert_eq!(fingerprint.len(), 2 * FINGERPRINT);
+            assert!(fingerprint.bytes().all(|octet| octet.is_ascii_hexdigit()), "{fingerprint}");
+            // The name an event shows finds the same events as the whole name.
+            assert_eq!(&clipped_name(cut), cut);
+        }
+        // Same name, same cut; a name that fits is kept whole.
+        assert_eq!(clipped_name(&first), first_cut);
+        let fits = "ü".repeat(LONGEST / 2);
+        assert_eq!(clipped_name(&fits), fits);
+        let mut name = second.clone();
+        clip_name(&mut name);
+        assert_eq!(name, second_cut);
     }
 }

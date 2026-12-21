@@ -374,16 +374,80 @@ fn the_texts_of_an_event_are_bounded() {
     let mut all = Vec::new();
     texts(&events, &mut all);
     assert!(all.iter().all(|text| text.len() <= LONGEST), "a longer text");
-    assert!(all.iter().any(|text| text.starts_with("Lunchéé") && text.ends_with('…')), "{events}");
+    // A name cut ends with `…`, then `#` and 32 hexadecimal digits that tell it from names that begin alike.
+    let cut_name = |text: &&str| {
+        text.starts_with("Lunchéé")
+            && text.rsplit_once("…#").is_some_and(|(_, fingerprint)| {
+                fingerprint.len() == 32 && fingerprint.bytes().all(|octet| octet.is_ascii_hexdigit())
+            })
+    };
+    assert!(all.iter().any(cut_name), "{events}");
+    assert!(all.iter().any(|text| text.starts_with("federation execution Lunchéé") && text.ends_with('…')));
     let kinds: Vec<&str> =
         events["items"].as_array().unwrap().iter().map(|e| e["kind"].as_str().unwrap()).collect();
     for kind in ["federation_created", "federate_joined", "sync_point_registered", "service_exception"] {
         assert!(kinds.contains(&kind), "{kind}: {kinds:?}");
     }
-    // The events of a federation execution are found by a name as long, as by the one they show.
-    let name: String = federation.chars().take(2_000).collect();
-    let found = api.get(&format!("/v1/events?federation={}", utf8_percent(&name))).data();
-    assert!(found["total"].as_u64().unwrap() >= 3, "{}", found["total"]);
+    // The events of a federation execution are found by the name they show (by the whole name too, see the
+    // next test: this one is too long for an address); another name as long, which begins with the same
+    // kibibyte, finds none of them.
+    let found = |name: &str| {
+        let page = api.get(&format!("/v1/events?federation={}", utf8_percent(name))).data();
+        page["total"].as_u64().unwrap()
+    };
+    let shown = events["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|event| event["federation"].as_str().filter(|name| name.starts_with("Lunchéé")))
+        .unwrap();
+    let total = found(shown);
+    assert!(total >= 3, "{total}");
+    let other: String = federation.chars().take(2_000).collect();
+    assert_eq!(found(&other), 0);
+    rti.shutdown();
+}
+
+/// Two federation executions whose names have the same first kibibyte, more than an event keeps of a name:
+/// their events name them apart, and a filter on the name of one finds its events only.
+#[test]
+fn federations_whose_names_begin_alike_are_told_apart_in_the_event_log() {
+    let (rti, api) = admin::start(|_| {});
+    let common = "Lunch".to_owned() + &"é".repeat(600);
+    let names = [format!("{common} at noon"), format!("{common} at night")];
+    let federate = Federate::connect(&rti.address(TransportKind::Tcp));
+    for name in &names {
+        federate.rti.create_federation_execution(name, &restaurant()).unwrap();
+        federate.rti.join_federation_execution_with_name("Waiter", "Waiter", name).unwrap();
+        federate.rti.resign_federation_execution(ResignAction::NoAction).unwrap();
+        federate.rti.destroy_federation_execution(name).unwrap();
+    }
+    federate.disconnect();
+    wait_for_event(&api, "kind=session_closed", |_| true);
+
+    let mut shown = Vec::new();
+    for name in &names {
+        let (events, total) = all_events(&api, &format!("federation={}", utf8_percent(name)), 50);
+        let kinds: BTreeSet<&str> = events.iter().map(|event| event["kind"].as_str().unwrap()).collect();
+        assert_eq!(
+            kinds,
+            BTreeSet::from([
+                "federate_joined",
+                "federate_resigned",
+                "federation_created",
+                "federation_destroyed"
+            ]),
+            "{name:.20}: {events:?}"
+        );
+        assert_eq!(total, 4, "{name:.20}: {events:?}");
+        let named: BTreeSet<&str> =
+            events.iter().map(|event| event["federation"].as_str().unwrap()).collect();
+        assert_eq!(named.len(), 1, "{named:?}");
+        let name_shown = named.first().unwrap().to_string();
+        assert!(name_shown.len() <= 1024 && name_shown.starts_with("Lunchéé"), "{name_shown}");
+        shown.push(name_shown);
+    }
+    assert_ne!(shown[0], shown[1], "two federation executions shown under one name");
     rti.shutdown();
 }
 

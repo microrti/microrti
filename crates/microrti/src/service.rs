@@ -42,7 +42,7 @@ use tracing::{debug, info, warn};
 use crate::admin::{EventDraft, EventKind, EventLog, FederateRef, Hint, Joined, Taps, exception_hint};
 use crate::outbox::Outbox;
 use crate::session_ids::{PublicSession, SessionIds};
-use crate::text::clipped;
+use crate::text::{clipped, clipped_name};
 
 /// What a request means for the books, extracted before the engine consumes the request.
 enum Observed {
@@ -1056,7 +1056,7 @@ impl Registry {
         }
         book.lost.push_back(LostFederate {
             handle: member.handle,
-            name: clipped(&member.federate),
+            name: clipped_name(&member.federate),
             federate_type: clipped(&member.federate_type),
             host: peer.map(|peer| peer.ip()),
             lost_at: SystemTime::now(),

@@ -231,13 +231,18 @@ impl EventDraft {
     }
 
     /// The event as the log keeps it: none of its texts is longer than [`text::LONGEST`], and its lists of
-    /// texts have [`LIST`] of them at most. Federates choose names of any length.
+    /// texts have [`LIST`] of them at most. Federates choose names of any length: a long name of a
+    /// federation execution or of a federate is cut by [`text::clipped_name`], which keeps it apart from the
+    /// others.
     fn bounded(mut self) -> EventDraft {
         text::clip(&mut self.message);
-        let names = [&mut self.federation, &mut self.host, &mut self.session, &mut self.hint];
-        names.into_iter().flatten().for_each(text::clip);
+        let texts = [&mut self.host, &mut self.session, &mut self.hint];
+        texts.into_iter().flatten().for_each(text::clip);
+        if let Some(federation) = &mut self.federation {
+            text::clip_name(federation);
+        }
         if let Some(federate) = &mut self.federate {
-            text::clip(&mut federate.name);
+            text::clip_name(&mut federate.name);
         }
         self.details.values_mut().for_each(bound);
         self
@@ -377,7 +382,7 @@ pub(crate) struct EventFilter {
     pub(crate) since: Option<u64>,
     pub(crate) level: Option<Level>,
     pub(crate) kinds: Vec<EventKind>,
-    /// As events name it: [`text::clipped`].
+    /// As events name it: [`text::clipped_name`].
     pub(crate) federation: Option<String>,
     pub(crate) federate: Option<u32>,
     pub(crate) session: Option<String>,
@@ -759,9 +764,12 @@ mod tests {
         draft.message.clone_from(&long);
         draft.federate = Some(FederateRef { handle: Some(1), name: long.clone() });
         let bounded = draft.bounded();
-        for text in [&bounded.message, bounded.federation.as_ref().unwrap(), &bounded.federate.unwrap().name]
-        {
-            assert!(text.len() <= text::LONGEST && text.ends_with('…'), "{}", text.len());
+        assert!(bounded.message.len() <= text::LONGEST && bounded.message.ends_with('…'));
+        // A name cut goes on with the fingerprint of the whole name.
+        let fingerprinted = text::clipped_name(&long);
+        for name in [bounded.federation.as_ref().unwrap(), &bounded.federate.unwrap().name] {
+            assert!(name.len() <= text::LONGEST && name.contains("…#"), "{}", name.len());
+            assert_eq!(name, &fingerprinted);
         }
         let urls = bounded.details["urls"].as_array().unwrap();
         assert_eq!(

@@ -202,8 +202,10 @@ Command-line overrides: `--admin-listen`, `--admin-token-file`, `--admin-reader-
   takes them whole. What the server keeps for an administrator has one: every text of an event, and of a lost
   federate or a raised exception, is cut at 1 KiB, ending with `…`; a list of texts in the details of an event
   keeps 64 of them and says how many more there were; the `debug` of a trace record and the message of its
-  exception are cut at 4 KiB; each field of a line of the log at 1 KiB. A filter of the event log on a name
-  finds the events by the name they show.
+  exception are cut at 4 KiB; each field of a line of the log at 1 KiB. The name of a federation execution or
+  of a federate cut that way goes on after the `…` with `#` and 32 hexadecimal digits of the SHA-256 of the
+  whole name: two names that begin with the same kibibyte stay apart. A filter of the event log on a name
+  finds the events by the whole name, or by the name they show.
 - **Streams.**
   - Server-Sent Events by default: `id: <seq>`, `event: <kind>`, `data: <json>`.
   - With `Accept: application/x-ndjson`: one JSON object per line, each with `seq` and `kind`.
