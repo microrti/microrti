@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 
 use microrti_fom::{AttributeId, Fdd, InteractionClassId, ObjectClassId, ParameterId};
 
+use super::decode::Names;
 use super::error::{CodecError, Fail, Reason};
 use super::resolved::ResolvedType;
 use super::types::{self, Kind, TypeTable};
@@ -400,7 +401,7 @@ impl FomCodec {
         let mut reader = ByteReader::new(bytes);
         let value = self
             .table
-            .decode(node, &mut reader)
+            .decode(node, &mut reader, &mut Names::for_input(bytes.len()))
             .map_err(|fail| CodecError::Decode(fail.into_failure(root)))?;
         if strict && let Err(error) = reader.expect_end() {
             let fail = Fail::decoder(reader.position(), error);

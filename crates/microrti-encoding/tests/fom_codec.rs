@@ -2138,6 +2138,61 @@ fn hostile_input_never_panics() {
     assert!(matches!(error.reason(), Some(Reason::Alternative { .. })), "{error}");
 }
 
+/// Every field, alternative and enumerator of a decoded value holds its name, and the names come from FOM
+/// modules that federates supply: a short input repeating a long name must not make a large value. What a
+/// decoding copies of names is bounded by `MAX_NAME_OCTETS` plus `MAX_NAME_OCTETS_PER_OCTET` per octet of
+/// input; past it, `NamesTooLong`.
+#[test]
+fn the_names_a_value_holds_are_bounded_by_its_input() {
+    use microrti_encoding::fom::{MAX_NAME_OCTETS, MAX_NAME_OCTETS_PER_OCTET};
+    let long = "N".repeat(4096);
+    let enumerators: Vec<(&str, i64)> = vec![(&long, 1)];
+    let codec = Tables::default()
+        .enumerated("Long", "HLAoctet", &enumerators)
+        .array("Wides", "Wide", "Dynamic", "HLAvariableArray")
+        .array("Fulls", "Full", "Dynamic", "HLAvariableArray")
+        .array("Longs", "Long", "Dynamic", "HLAvariableArray")
+        .array("Choices", "Choice", "Dynamic", "HLAvariableArray")
+        .record("Wide", "HLAfixedRecord", &[(&long, "HLAtoken")])
+        .record("Full", "HLAfixedRecord", &[(&long, "HLAoctet")])
+        .variant("Choice", "HLAvariantRecord", ("Kind", "Long"), &[(&long, "Data", "HLAoctet")])
+        .codec();
+    let count = |count: u32| count.to_be_bytes().to_vec();
+    let limit = |input: usize| MAX_NAME_OCTETS + MAX_NAME_OCTETS_PER_OCTET * input;
+    let too_long = |input: usize| Some(Reason::NamesTooLong { limit: limit(input) });
+
+    // Empty records with a field of 4 096 octets of name, from 4 octets: 256 fit the bound, 257 do not.
+    let Ok(Value::Array(wides)) = codec.decode("Wides", &count(256)) else { panic!("256 records") };
+    assert_eq!(wides.len(), 256);
+    let error = codec.decode("Wides", &count(257)).unwrap_err();
+    assert_eq!(error.reason().cloned(), too_long(4), "{error}");
+
+    // Records of one octet: the bound grows with the input, 64 octets of names per octet, so that 4 096
+    // records of 4 096 octets of name (16 MiB) are refused, and a value whose names are short is not.
+    let mut fulls = count(4096);
+    fulls.extend([7; 4096]);
+    let error = codec.decode("Fulls", &fulls).unwrap_err();
+    assert_eq!(error.reason().cloned(), too_long(fulls.len()), "{error}");
+    let mut fewer = count(260);
+    fewer.extend([7; 260]);
+    let Ok(Value::Array(decoded)) = codec.decode("Fulls", &fewer) else { panic!("260 records") };
+    assert_eq!(decoded.len(), 260, "1 064 960 octets of names, within 1 048 576 + 64 x 264");
+
+    // The names of enumerators and of alternatives count as well.
+    let mut longs = count(4096);
+    longs.extend([1; 4096]);
+    let error = codec.decode("Longs", &longs).unwrap_err();
+    assert_eq!(error.reason().cloned(), too_long(longs.len()), "{error}");
+    let mut choices = count(2048);
+    choices.extend([1, 7].repeat(2048));
+    let error = codec.decode("Choices", &choices).unwrap_err();
+    assert_eq!(error.reason().cloned(), too_long(choices.len()), "{error}");
+    let mut short = count(64);
+    short.extend([1, 7].repeat(64));
+    let Ok(Value::Array(decoded)) = codec.decode("Choices", &short) else { panic!("64 choices") };
+    assert_eq!(decoded.len(), 64);
+}
+
 #[test]
 fn memory_is_bounded_by_the_input() {
     let codec = Tables::default()

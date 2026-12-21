@@ -241,6 +241,62 @@ fn fom_empty_element_decoders() -> Vec<Decoder> {
     Vec::new()
 }
 
+/// Decoders of the codec driven by the FOM whose fields, alternatives and enumerators have names of
+/// 4 096 octets: every one of them in a decoded value holds a copy of its name.
+#[cfg(feature = "fom")]
+fn long_name_decoders() -> Vec<Decoder> {
+    use microrti_encoding::fom::FomCodec;
+    use microrti_fom::{Fdd, parse_module};
+    let long = "N".repeat(4096);
+    let module = format!(
+        concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><objectModel xmlns="http://standards.ieee.org/IEEE1516-2025">"#,
+            "<dataTypes><enumeratedDataTypes><enumeratedData><name>Long</name>",
+            "<representation>HLAoctet</representation><enumerator><name>{long}</name><value>1</value></enumerator>",
+            "</enumeratedData></enumeratedDataTypes><arrayDataTypes>",
+            "<arrayData><name>Wides</name><dataType>Wide</dataType><cardinality>Dynamic</cardinality>",
+            "<encoding>HLAvariableArray</encoding></arrayData>",
+            "<arrayData><name>Fulls</name><dataType>Full</dataType><cardinality>Dynamic</cardinality>",
+            "<encoding>HLAvariableArray</encoding></arrayData>",
+            "<arrayData><name>Longs</name><dataType>Long</dataType><cardinality>Dynamic</cardinality>",
+            "<encoding>HLAvariableArray</encoding></arrayData>",
+            "<arrayData><name>Choices</name><dataType>Choice</dataType><cardinality>Dynamic</cardinality>",
+            "<encoding>HLAvariableArray</encoding></arrayData>",
+            "</arrayDataTypes><fixedRecordDataTypes>",
+            "<fixedRecordData><name>Wide</name><encoding>HLAfixedRecord</encoding>",
+            "<field><name>{long}</name><dataType>HLAtoken</dataType></field></fixedRecordData>",
+            "<fixedRecordData><name>Full</name><encoding>HLAfixedRecord</encoding>",
+            "<field><name>{long}</name><dataType>HLAoctet</dataType></field></fixedRecordData>",
+            "</fixedRecordDataTypes><variantRecordDataTypes><variantRecordData><name>Choice</name>",
+            "<discriminant>Kind</discriminant><dataType>Long</dataType><alternative><enumerator>{long}</enumerator>",
+            "<name>{long}</name><dataType>HLAoctet</dataType></alternative><encoding>HLAvariantRecord</encoding>",
+            "</variantRecordData></variantRecordDataTypes></dataTypes></objectModel>"
+        ),
+        long = long
+    );
+    let mut fdd = Fdd::with_standard_mim();
+    fdd.merge(&[parse_module("Long.xml", module.as_bytes()).expect("parses")]).expect("merges");
+    let codec = std::sync::Arc::new(FomCodec::new(&fdd).expect("a codec"));
+    ["Wides", "Fulls", "Longs", "Choices"]
+        .into_iter()
+        .map(|name| {
+            let codec = codec.clone();
+            let decode: Decode = Box::new(move |bytes: &[u8]| {
+                let _ = codec.decode_prefix(name, bytes);
+                let _ = codec.decode(name, bytes);
+            });
+            (name, decode)
+        })
+        .collect()
+}
+
+/// What the names copied into a value may cost on top of the rest, for the two decodings of each
+/// decoder here: `MAX_NAME_OCTETS` plus `MAX_NAME_OCTETS_PER_OCTET` per octet of input, each.
+#[cfg(feature = "fom")]
+fn names_allowance(len: usize) -> usize {
+    2 * (microrti_encoding::fom::MAX_NAME_OCTETS + microrti_encoding::fom::MAX_NAME_OCTETS_PER_OCTET * len)
+}
+
 /// Hostile counts: the largest count, counts just above what follows, a negative count, at the start
 /// and after a few octets, followed by little.
 fn hostile_counts() -> Vec<Vec<u8>> {
@@ -333,6 +389,28 @@ fn decoding_allocates_in_proportion_to_the_input_not_to_its_counts() {
         }
     }
     eprintln!("encoding-allocation: elements without octets cost at most {most} octets");
+
+    // Long names: a constant and a share of the input more, whatever the counts announce. Without the
+    // bound on names, 4 octets announcing 32 768 empty records of a 4 096-octet field name cost 134 MB.
+    #[cfg(feature = "fom")]
+    {
+        let long_decoders = long_name_decoders();
+        let mut inputs = hostile_counts();
+        let mut ones = 4096u32.to_be_bytes().to_vec();
+        ones.extend([1; 8192]);
+        inputs.push(ones);
+        inputs.push(32_768u32.to_be_bytes().to_vec());
+        let mut most = 0;
+        for input in &inputs {
+            for (name, decode) in &long_decoders {
+                let used = allocated(|| decode(input));
+                let bound = allowance(input.len()) + EMPTY_ELEMENTS_ALLOWANCE + names_allowance(input.len());
+                assert!(used <= bound, "{name}: {used} octets for {} octets of input", input.len());
+                most = most.max(used);
+            }
+        }
+        eprintln!("encoding-allocation: long names cost at most {most} octets");
+    }
 
     // Random and mutated octets: counts are small often enough for decoding to get far. The inputs to
     // mutate are drawn before the campaign, so that every case depends on its number alone.

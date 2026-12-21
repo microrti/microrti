@@ -86,10 +86,15 @@
 //!
 //! # Robustness
 //!
-//! Decoding never panics. Errors are [`DecoderError`] values, element counts are checked against the
-//! octets that are left before anything is allocated, and memory use is bounded by a small multiple of
-//! the input size plus a constant: one decoding produces at most [`MAX_EMPTY_ELEMENTS`] elements that
-//! take no octets, which the count of an `HLAvariableArray` alone may announce (IEEE 1516.2 4.14.10.5).
+//! Decoding never panics. Errors are [`DecoderError`] values, and element counts are checked against
+//! the octets that are left before anything is allocated. What one decoding of the data types of this
+//! crate or of a FOM allocates stays within 64 KiB plus 128 octets per octet of input, plus 64 octets per
+//! element that takes no octets, of which one decoding produces at most [`MAX_EMPTY_ELEMENTS`] (the count
+//! of an `HLAvariableArray` alone may announce them, IEEE 1516.2 4.14.10.5). The codec driven by the FOM
+//! also copies into the value the names of its fields, alternatives and enumerators, which FOM modules
+//! may make long: at most `fom::MAX_NAME_OCTETS` (1 MiB) plus `fom::MAX_NAME_OCTETS_PER_OCTET` (64)
+//! octets per octet of input, past which decoding fails. `tests/allocation.rs` checks these bounds by
+//! counting the allocations, on hostile counts, long names and random input.
 //!
 //! # FOM-driven codec
 //!

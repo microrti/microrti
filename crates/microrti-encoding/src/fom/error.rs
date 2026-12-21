@@ -56,6 +56,16 @@ pub enum Reason {
         /// Human readable explanation.
         detail: String,
     },
+    /// The names of the fields, alternatives and enumerators of the decoded value would take more than
+    /// the decoding allows for them ([`MAX_NAME_OCTETS`](super::MAX_NAME_OCTETS) plus
+    /// [`MAX_NAME_OCTETS_PER_OCTET`](super::MAX_NAME_OCTETS_PER_OCTET) per octet of input).
+    #[error(
+        "the names of the fields, alternatives and enumerators of the value take more than {limit} octets"
+    )]
+    NamesTooLong {
+        /// The octets of names this decoding allowed.
+        limit: usize,
+    },
 }
 
 /// Where and why encoding or decoding a value failed.

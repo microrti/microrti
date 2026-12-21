@@ -10,6 +10,47 @@ use crate::buffer::{ByteReader, MAX_EMPTY_ELEMENTS};
 use crate::error::DecoderError;
 use crate::extendable;
 
+/// Octets of names (of fields, alternatives and enumerators) that any decoded value may hold.
+pub const MAX_NAME_OCTETS: usize = 1 << 20;
+
+/// Octets of names a decoded value may hold in addition, per octet of its input.
+pub const MAX_NAME_OCTETS_PER_OCTET: usize = 64;
+
+/// The octets of names a decoding may still copy into its value. Every field of a record, every
+/// alternative and every enumerator of the value holds a copy of its name, and the names come from FOM
+/// modules that federates supply: without this bound a short input could make a value of long names
+/// repeated (a 4 096-octet field name in 32 768 empty records, 134 MB from 4 octets).
+#[derive(Debug)]
+pub(crate) struct Names {
+    left: usize,
+    limit: usize,
+}
+
+impl Names {
+    /// The names of a decoding of `input` octets: [`MAX_NAME_OCTETS`] plus [`MAX_NAME_OCTETS_PER_OCTET`]
+    /// per octet.
+    pub(crate) fn for_input(input: usize) -> Self {
+        let limit = MAX_NAME_OCTETS.saturating_add(input.saturating_mul(MAX_NAME_OCTETS_PER_OCTET));
+        Names { left: limit, limit }
+    }
+
+    /// [`Names::copy`] of a name that may be absent.
+    fn copy_optional(&mut self, name: Option<&str>, at: usize) -> Result<Option<String>, Fail> {
+        name.map(|name| self.copy(name, at)).transpose()
+    }
+
+    /// A copy of `name` for the value, decoded at offset `at`.
+    fn copy(&mut self, name: &str, at: usize) -> Result<String, Fail> {
+        match self.left.checked_sub(name.len()) {
+            Some(left) => {
+                self.left = left;
+                Ok(name.to_owned())
+            }
+            None => Err(Fail::new(at, Reason::NamesTooLong { limit: self.limit })),
+        }
+    }
+}
+
 /// Upper bound, in octets of memory, for what is reserved before the elements have been seen.
 const PREALLOCATION_LIMIT: usize = 64 * 1024;
 
@@ -91,17 +132,29 @@ fn decode_scalar(scalar: Scalar, reader: &mut ByteReader<'_>) -> Result<Value, F
     }
 }
 
-/// Reads an enumerator; the second part is the position of its entry in the enumerated data type.
-/// A number that is no enumerator is not an error: it comes back without name.
-fn decode_enumerator(
+/// Reads the number of an enumerator; the second part is the position of its entry in the enumerated
+/// data type, the third where the number starts. A number that is no enumerator is not an error: it has
+/// no entry.
+fn decode_enumerator_number(
     info: &EnumInfo,
     reader: &mut ByteReader<'_>,
-) -> Result<(Enumerator, Option<usize>), Fail> {
-    let (_, bits) = take_bits(info.repr, reader)?;
+) -> Result<(i128, Option<usize>, usize), Fail> {
+    let (at, bits) = take_bits(info.repr, reader)?;
     let number = integer_of(info.repr, bits);
-    let entry = info.by_value.get(&number).copied();
-    let name = entry.and_then(|entry| info.entries.get(entry)).map(|entry| entry.name.clone());
-    Ok((Enumerator { name, value: Some(number) }, entry))
+    Ok((number, info.by_value.get(&number).copied(), at))
+}
+
+/// The enumerator of a number read by [`decode_enumerator_number`], with a copy of its name.
+fn enumerator(
+    info: &EnumInfo,
+    (number, entry, at): (i128, Option<usize>, usize),
+    names: &mut Names,
+) -> Result<Enumerator, Fail> {
+    let name = match entry.and_then(|entry| info.entries.get(entry)) {
+        Some(entry) => Some(names.copy(&entry.name, at)?),
+        None => None,
+    };
+    Ok(Enumerator { name, value: Some(number) })
 }
 
 /// Aligns for an array and returns its element count: the cardinality of a fixed array, the decoded
@@ -146,9 +199,14 @@ fn begin_elements(
 
 /// Decodes the element or field of node `index` and counts it among the elements without octets of the
 /// decoding when it took none.
-fn decode_counted(table: &TypeTable, index: usize, reader: &mut ByteReader<'_>) -> Result<Value, Fail> {
+fn decode_counted(
+    table: &TypeTable,
+    index: usize,
+    reader: &mut ByteReader<'_>,
+    names: &mut Names,
+) -> Result<Value, Fail> {
     let start = reader.position();
-    let value = table.decode(index, reader)?;
+    let value = table.decode(index, reader, names)?;
     reader.count_element(start).map_err(|error| Fail::decoder(start, error))?;
     Ok(value)
 }
@@ -189,17 +247,23 @@ fn decode_text(
 }
 
 impl TypeTable {
-    /// Decodes one value of the data type of node `index`.
-    pub(crate) fn decode(&self, index: usize, reader: &mut ByteReader<'_>) -> Result<Value, Fail> {
+    /// Decodes one value of the data type of node `index`; the names it copies into the value come out of
+    /// `names`.
+    pub(crate) fn decode(
+        &self,
+        index: usize,
+        reader: &mut ByteReader<'_>,
+        names: &mut Names,
+    ) -> Result<Value, Fail> {
         let node = &self.nodes[index];
         match &node.kind {
             Kind::Scalar(scalar) => decode_scalar(*scalar, reader),
             Kind::Enumerated(info) => {
-                let (enumerator, _) = decode_enumerator(info, reader)?;
-                Ok(match (info.boolean, enumerator.value) {
-                    (Some((no, _)), Some(number)) if number == no => Value::Bool(false),
-                    (Some((_, yes)), Some(number)) if number == yes => Value::Bool(true),
-                    _ => Value::Enum(Box::new(enumerator)),
+                let read = decode_enumerator_number(info, reader)?;
+                Ok(match (info.boolean, read.0) {
+                    (Some((no, _)), number) if number == no => Value::Bool(false),
+                    (Some((_, yes)), number) if number == yes => Value::Bool(true),
+                    _ => Value::Enum(Box::new(enumerator(info, read, names)?)),
                 })
             }
             Kind::Text { unit, length } => decode_text(node, *unit, *length, reader),
@@ -215,7 +279,7 @@ impl TypeTable {
                     count.min(reader.remaining()).min(PREALLOCATION_LIMIT / std::mem::size_of::<Value>());
                 let mut items = Vec::with_capacity(reserved);
                 for position in 0..count {
-                    let item = decode_counted(self, *element, reader)
+                    let item = decode_counted(self, *element, reader, names)
                         .map_err(|fail| fail.inside(format!("[{position}]")))?;
                     items.push(item);
                 }
@@ -225,13 +289,14 @@ impl TypeTable {
                 align(reader, node.boundary)?;
                 let mut values = Vec::with_capacity(fields.len());
                 for (name, field_node) in fields {
-                    let value = decode_counted(self, *field_node, reader)
+                    let at = reader.position();
+                    let value = decode_counted(self, *field_node, reader, names)
                         .map_err(|fail| fail.inside(format!(".{name}")))?;
-                    values.push((name.clone(), value));
+                    values.push((names.copy(name, at)?, value));
                 }
                 Ok(Value::Record(values))
             }
-            Kind::Variant(info) => self.decode_variant(node, info, reader),
+            Kind::Variant(info) => self.decode_variant(node, info, reader, names),
             Kind::Raw { .. } => {
                 let rest = reader.remaining();
                 Ok(Value::Raw(take(reader, rest)?.to_vec()))
@@ -244,6 +309,7 @@ impl TypeTable {
         node: &Node,
         info: &VariantInfo,
         reader: &mut ByteReader<'_>,
+        names: &mut Names,
     ) -> Result<Value, Fail> {
         let Kind::Enumerated(enumeration) = &self.nodes[info.discriminant].kind else {
             let detail = format!("the discriminant of {} is not an enumerated data type", node.name);
@@ -255,8 +321,12 @@ impl TypeTable {
         } else {
             align(reader, node.boundary)?;
         }
-        let (discriminant, entry) = decode_enumerator(enumeration, reader)
+        let read = decode_enumerator_number(enumeration, reader)
             .map_err(|fail| fail.inside(format!(".{}", info.discriminant_name)))?;
+        let (entry, at) = (read.1, read.2);
+        let discriminant = enumerator(enumeration, read, names)
+            .map_err(|fail| fail.inside(format!(".{}", info.discriminant_name)))?;
+
         let alternative = entry
             .and_then(|entry| info.by_entry.get(entry).copied().flatten())
             .or(info.other)
@@ -271,7 +341,7 @@ impl TypeTable {
                     let value = match alternative.node {
                         Some(alternative_node) => {
                             let value = self
-                                .decode(alternative_node, window.reader())
+                                .decode(alternative_node, window.reader(), names)
                                 .map_err(|fail| fail.inside(alternative.segment()))?;
                             reader.rejoin(window.reader());
                             let end = window.reader().position();
@@ -288,7 +358,7 @@ impl TypeTable {
                             (!octets.is_empty()).then_some(Value::Raw(octets))
                         }
                     };
-                    (alternative.name.clone(), value)
+                    (names.copy_optional(alternative.name.as_deref(), at)?, value)
                 }
                 // An alternative this FDD does not define: its octets are kept as they are.
                 None => {
@@ -315,7 +385,7 @@ impl TypeTable {
             Some(alternative_node) => {
                 align(reader, info.alternative_boundary)?;
                 Some(
-                    self.decode(alternative_node, reader)
+                    self.decode(alternative_node, reader, names)
                         .map_err(|fail| fail.inside(alternative.segment()))?,
                 )
             }
@@ -323,7 +393,7 @@ impl TypeTable {
         };
         Ok(Value::Variant(Box::new(VariantValue {
             discriminant,
-            alternative: alternative.name.clone(),
+            alternative: names.copy_optional(alternative.name.as_deref(), at)?,
             value,
         })))
     }

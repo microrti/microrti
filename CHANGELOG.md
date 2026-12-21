@@ -51,6 +51,11 @@ for what counts as a breaking change.
   line without `=` that starts with `TLS_` or names `TLS_TRUST`, and now also a key the RTI would get that
   contains `TLS_TRUST` (`export TLS_TRUST_ANCHORS=...`). A server name with a blank, `=`, `;` or `,`
   cannot be used.
+- `microrti-encoding`, codec driven by the FOM: every field, alternative and enumerator of a decoded value
+  held a copy of its name, which FOM modules may make long, so that a short input could make a large value
+  (4 octets announcing 32 768 empty records with a field name of 4 096 octets: 134 MB). One decoding now
+  copies at most 1 MiB of names plus 64 octets per octet of input (`fom::MAX_NAME_OCTETS`,
+  `fom::MAX_NAME_OCTETS_PER_OCTET`); past it the decoding fails with the new `Reason::NamesTooLong`.
 - `microrti-core`: a byte order mark at the start of an additional settings text is no part of the first
   key (`settings::entries`), on both sides of Connect.
 - Delete Region (9.4) no longer refuses a region that only update region associations waiting for
