@@ -31,7 +31,7 @@ the standards leave room and its known deviations are in [CONFORMANCE.md](CONFOR
 | Clause | Service | Kind | Alternative | Engine | Client | Engine tests | End-to-end | Exceptions |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | 4.2 | Connect | service | `ConnectRequest`<br>`ConnectWithCredentialsRequest`<br>`ConnectWithConfigurationRequest`<br>`ConnectWithConfigurationAndCredentialsRequest` | implemented<br>implemented<br>implemented<br>implemented | method<br>method<br>method<br>method | 11 / 29<br>7 / 15<br>5 / 8<br>4 / 5 | 14 / 26<br>1 / 1<br>4 / 2<br>3 / 2 | 4/5<br>5/6<br>4/5<br>5/6 |
-| 4.3 | Disconnect | service | `DisconnectRequest` | implemented | method | 8 / 12 | 27 / 79 | 2/2 |
+| 4.3 | Disconnect | service | `DisconnectRequest` | implemented | method | 8 / 12 | 27 / 80 | 2/2 |
 | 4.4 | Connection Lost | callback † | `ConnectionLost` | emitted | handled | 6 / 8 | 7 / 6 | - |
 | 4.5 | Create Federation Execution | service | `CreateFederationExecutionRequest`<br>`CreateFederationExecutionWithTimeRequest`<br>`CreateFederationExecutionWithModulesRequest`<br>`CreateFederationExecutionWithModulesAndTimeRequest`<br>`CreateFederationExecutionWithMIMRequest`<br>`CreateFederationExecutionWithMIMAndTimeRequest` | implemented<br>implemented<br>implemented<br>implemented<br>implemented<br>implemented | method<br>method<br>method<br>method<br>method<br>method | 4 / 8<br>5 / 7<br>7 / 4<br>8 / 5<br>4 / 4<br>4 / 3 | 20 / 50<br>5 / 4<br>5 / 9<br>1 / 1<br>2 / 7<br>1 / 1 | 6/6<br>7/7<br>6/6<br>7/7<br>10/10<br>11/11 |
 | 4.6 | Destroy Federation Execution | service | `DestroyFederationExecutionRequest` | implemented | method | 7 / 13 | 20 / 40 | 3/3 |
@@ -75,7 +75,7 @@ the standards leave room and its known deviations are in [CONFORMANCE.md](CONFOR
 | 5.5 | Unpublish Interaction Class | service | `UnpublishInteractionClassRequest` | implemented | method | 6 / 8 | **none** | 1/1 |
 | 5.6 | Publish Object Class Directed Interactions | service | `PublishObjectClassDirectedInteractionsRequest` | implemented | method | 8 / 11 | 1 / 1 | 2/2 |
 | 5.7 | Unpublish Object Class Directed Interactions | service | `UnpublishObjectClassDirectedInteractionsRequest`<br>`UnpublishObjectClassDirectedInteractionsWithSetRequest` | implemented<br>implemented | method<br>method | 3 / 3<br>2 / 4 | **none**<br>**none** | 1/1<br>2/2 |
-| 5.8 | Subscribe Object Class Attributes | service | `SubscribeObjectClassAttributesRequest`<br>`SubscribeObjectClassAttributesWithRateRequest`<br>`SubscribeObjectClassAttributesPassivelyRequest`<br>`SubscribeObjectClassAttributesPassivelyWithRateRequest` | implemented<br>implemented<br>implemented<br>implemented | method<br>method<br>method<br>method | 6 / 7<br>6 / 7<br>6 / 6<br>6 / 6 | 11 / 10<br>**none**<br>**none**<br>**none** | 2/2<br>3/3<br>2/2<br>3/3 |
+| 5.8 | Subscribe Object Class Attributes | service | `SubscribeObjectClassAttributesRequest`<br>`SubscribeObjectClassAttributesWithRateRequest`<br>`SubscribeObjectClassAttributesPassivelyRequest`<br>`SubscribeObjectClassAttributesPassivelyWithRateRequest` | implemented<br>implemented<br>implemented<br>implemented | method<br>method<br>method<br>method | 6 / 7<br>6 / 7<br>6 / 6<br>6 / 6 | 11 / 9<br>**none**<br>**none**<br>**none** | 2/2<br>3/3<br>2/2<br>3/3 |
 | 5.9 | Unsubscribe Object Class Attributes | service | `UnsubscribeObjectClassRequest`<br>`UnsubscribeObjectClassAttributesRequest` | implemented<br>implemented | method<br>method | 10 / 9<br>7 / 7 | **none**<br>1 / 1 | 1/1<br>2/2 |
 | 5.10 | Subscribe Interaction Class | service | `SubscribeInteractionClassRequest`<br>`SubscribeInteractionClassPassivelyRequest` | implemented<br>implemented | method<br>method | 6 / 8<br>6 / 7 | 7 / 7<br>**none** | 2/2<br>2/2 |
 | 5.11 | Unsubscribe Interaction Class | service | `UnsubscribeInteractionClassRequest` | implemented | method | 8 / 12 | **none** | 1/1 |
@@ -99,7 +99,7 @@ the standards leave room and its known deviations are in [CONFORMANCE.md](CONFOR
 | 6.8 | Register Object Instance | service | `RegisterObjectInstanceRequest`<br>`RegisterObjectInstanceWithNameRequest` | implemented<br>implemented | method<br>method | 8 / 8<br>4 / 3 | 10 / 13<br>3 / 1 | 2/2<br>4/4 |
 | 6.9 | Discover Object Instance | callback † | `DiscoverObjectInstance` | emitted | handled | 38 / 82 | 11 / 8 | - |
 | 6.10 | Update Attribute Values | service | `UpdateAttributeValuesRequest`<br>`UpdateAttributeValuesWithTimeRequest` | implemented<br>implemented | method<br>method | 10 / 14<br>9 / 6 | 9 / 11<br>3 / 3 | 3/3<br>4/4 |
-| 6.11 | Reflect Attribute Values | callback † | `ReflectAttributeValues`<br>`ReflectAttributeValuesWithTime` | emitted<br>emitted | handled<br>handled | 26 / 40<br>12 / 14 | 5 / 4<br>2 / 2 | -<br>- |
+| 6.11 | Reflect Attribute Values | callback † | `ReflectAttributeValues`<br>`ReflectAttributeValuesWithTime` | emitted<br>emitted | handled<br>handled | 26 / 40<br>12 / 14 | 5 / 3<br>2 / 2 | -<br>- |
 | 6.12 | Send Interaction | service | `SendInteractionRequest`<br>`SendInteractionWithTimeRequest` | implemented<br>implemented | method<br>method | 8 / 17<br>8 / 11 | 8 / 8<br>3 / 3 | 3/3<br>4/4 |
 | 6.13 | Receive Interaction | callback † | `ReceiveInteraction`<br>`ReceiveInteractionWithTime` | emitted<br>emitted | handled<br>handled | 23 / 48<br>10 / 13 | 7 / 4<br>4 / 3 | -<br>- |
 | 6.14 | Send Directed Interaction | service | `SendDirectedInteractionRequest`<br>`SendDirectedInteractionWithTimeRequest` | implemented<br>implemented | method<br>method | 6 / 6<br>3 / 6 | 1 / 1<br>**none** | 4/4<br>5/5 |
@@ -109,7 +109,7 @@ the standards leave room and its known deviations are in [CONFORMANCE.md](CONFOR
 | 6.18 | Local Delete Object Instance | service | `LocalDeleteObjectInstanceRequest` | implemented | method | 6 / 5 | 1 / 1 | 3/3 |
 | 6.19 | Attributes In Scope | callback † | `AttributesInScope` | emitted | handled | 6 / 2 | **none** | - |
 | 6.20 | Attributes Out Of Scope | callback † | `AttributesOutOfScope` | emitted | handled | 6 / 2 | **none** | - |
-| 6.21 | Request Attribute Value Update | service | `RequestInstanceAttributeValueUpdateRequest`<br>`RequestClassAttributeValueUpdateRequest` | implemented<br>implemented | method<br>method | 8 / 12<br>4 / 5 | 1 / 1<br>1 / 1 | 2/2<br>2/2 |
+| 6.21 | Request Attribute Value Update | service | `RequestInstanceAttributeValueUpdateRequest`<br>`RequestClassAttributeValueUpdateRequest` | implemented<br>implemented | method<br>method | 8 / 12<br>4 / 5 | 1 / 1<br>1 / 0 | 2/2<br>2/2 |
 | 6.22 | Provide Attribute Value Update | callback † | `ProvideAttributeValueUpdate` | emitted | handled | 7 / 3 | 2 / 2 | - |
 | 6.23 | Turn Updates On For Object Instance | callback † | `TurnUpdatesOnForObjectInstance`<br>`TurnUpdatesOnForObjectInstanceWithRate` | emitted<br>emitted | handled<br>handled | 6 / 2<br>5 / 1 | **none**<br>**none** | -<br>- |
 | 6.24 | Turn Updates Off For Object Instance | callback † | `TurnUpdatesOffForObjectInstance` | emitted | handled | 4 / 0 | **none** | - |
@@ -127,14 +127,14 @@ the standards leave room and its known deviations are in [CONFORMANCE.md](CONFOR
 
 | Clause | Service | Kind | Alternative | Engine | Client | Engine tests | End-to-end | Exceptions |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| 7.2 | Unconditional Attribute Ownership Divestiture | service | `UnconditionalAttributeOwnershipDivestitureRequest` | implemented | method | 5 / 17 | 2 / 2 | 3/3 |
+| 7.2 | Unconditional Attribute Ownership Divestiture | service | `UnconditionalAttributeOwnershipDivestitureRequest` | implemented | method | 6 / 18 | 2 / 2 | 3/3 |
 | 7.3 | Negotiated Attribute Ownership Divestiture | service | `NegotiatedAttributeOwnershipDivestitureRequest` | implemented | method | 4 / 23 | 2 / 2 | 4/4 |
 | 7.4 | Request Attribute Ownership Assumption | callback † | `RequestAttributeOwnershipAssumption` | emitted | handled | 9 / 35 | 1 / 1 | - |
 | 7.5 | Request Divestiture Confirmation | callback † | `RequestDivestitureConfirmation` | emitted | handled | 7 / 13 | 1 / 1 | - |
 | 7.6 | Confirm Divestiture | service | `ConfirmDivestitureRequest` | implemented | method | 3 / 8 | 2 / 2 | 5/5 |
-| 7.7 | Attribute Ownership Acquisition Notification | callback † | `AttributeOwnershipAcquisitionNotification` | emitted | handled | 13 / 41 | 3 / 3 | - |
+| 7.7 | Attribute Ownership Acquisition Notification | callback † | `AttributeOwnershipAcquisitionNotification` | emitted | handled | 14 / 42 | 3 / 3 | - |
 | 7.8 | Attribute Ownership Acquisition | service | `AttributeOwnershipAcquisitionRequest` | implemented | method | 8 / 47 | 3 / 3 | 5/5 |
-| 7.9 | Attribute Ownership Acquisition If Available | service | `AttributeOwnershipAcquisitionIfAvailableRequest` | implemented | method | 8 / 19 | 2 / 2 | 6/6 |
+| 7.9 | Attribute Ownership Acquisition If Available | service | `AttributeOwnershipAcquisitionIfAvailableRequest` | implemented | method | 9 / 20 | 2 / 2 | 6/6 |
 | 7.10 | Attribute Ownership Unavailable | callback † | `AttributeOwnershipUnavailable` | emitted | handled | 7 / 8 | 2 / 2 | - |
 | 7.11 | Request Attribute Ownership Release | callback † | `RequestAttributeOwnershipRelease` | emitted | handled | 13 / 39 | 2 / 2 | - |
 | 7.12 | Attribute Ownership Release Denied | service | `AttributeOwnershipReleaseDeniedRequest` | implemented | method | 3 / 4 | 1 / 1 | 3/3 |
@@ -204,7 +204,7 @@ the standards leave room and its known deviations are in [CONFORMANCE.md](CONFOR
 | 10.6 | Get Known Object Class Handle | service | `GetKnownObjectClassHandleRequest` | implemented | method | 12 / 10 | 1 / 1 | 1/1 |
 | 10.7 | Get Object Instance Handle | service | `GetObjectInstanceHandleRequest` | implemented | method | 6 / 9 | 3 / 3 | 1/1 |
 | 10.8 | Get Object Instance Name | service | `GetObjectInstanceNameRequest` | implemented | method | 10 / 19 | 3 / 5 | 1/1 |
-| 10.9 | Get Attribute Handle | service | `GetAttributeHandleRequest` | implemented | method | 3 / 3 | 13 / 15 | 2/2 |
+| 10.9 | Get Attribute Handle | service | `GetAttributeHandleRequest` | implemented | method | 3 / 3 | 13 / 14 | 2/2 |
 | 10.10 | Get Attribute Name | service | `GetAttributeNameRequest` | implemented | method | 3 / 4 | 1 / 1 | 3/3 |
 | 10.11 | Get Update Rate Value | service | `GetUpdateRateValueRequest` | implemented | method | 3 / 3 | 1 / 1 | 1/1 |
 | 10.12 | Get Update Rate Value For Attribute | service | `GetUpdateRateValueForAttributeRequest` | implemented | method | 6 / 6 | 1 / 2 | 2/2 |
