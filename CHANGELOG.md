@@ -40,7 +40,11 @@ for what counts as a breaking change.
 - `microrti-encoding`: `MAX_EMPTY_ELEMENTS`, `ByteReader::empty_elements_left`,
   `ByteReader::count_element`, `ByteReader::rejoin` and `DecoderError::TooManyEmptyElements`, for
   decoders of their own that follow the bound below; `fom::DecodeBudget`,
-  `FomCodec::decode_attribute_within`, `FomCodec::decode_parameter_within` and `fom::Reason::TooLarge`.
+  `FomCodec::decode_attribute_within`, `FomCodec::decode_parameter_within`, `FomCodec::decode_within` and
+  `fom::Reason::TooLarge`. `ByteReader::read_count` accepts a count up to the octets left plus the
+  elements without octets the decoding may still produce (65 536 at most): a `Decode` of one's own that
+  reserves `with_capacity(count)` for elements of several octets may reserve up to 65 536 elements more than
+  the input holds; reserve at most what the octets left can hold, as the decoders of the crate do.
 - `microrti`: `RunningServer::set_federate_host_names` and `FederateHostNames`, where `HLAfederateHost`
   comes from (11, Table 19): the address of the peer (the default, unchanged), the name of this computer
   for a session from the loopback interface (`FederateHostNames::local`, no look-up), the same and the DNS
@@ -99,7 +103,9 @@ for what counts as a breaking change.
   `fom::MAX_VALUE_OCTETS_PER_OCTET`); past it the decoding fails with the new `Reason::TooLarge`. The
   attributes or parameters of one call of `FomCodec::decode_attributes` / `decode_parameters` share one
   budget, and `FomCodec::decode_attribute_within` / `decode_parameter_within` (new) decode within a budget
-  the caller shares among values. An array is reserved at its count once that count fits the budget.
+  the caller shares among values. An array is reserved at its count once that count fits the budget, a
+  text at its length, and numbers of more than 64 bits are counted: what a decoding allocates for its
+  value is what its budget counts, which `tests/allocation.rs` checks octet for octet.
 - `microrti`, administration API: the decoded values of one response share one budget of 4 MiB of
   memory: those of an object, those of every object of `GET /v1/server/dump`, those of one record of
   traffic or of a trace. Each value was decoded within its own bound, so that 320 attributes of 4 octets

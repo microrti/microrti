@@ -247,6 +247,23 @@ impl FomCodec {
         self.decode_root(self.node(data_type)?, data_type, bytes, false)
     }
 
+    /// [`FomCodec::decode`] within a budget that several values share: the value may take what is left of
+    /// `budget`, and no more than one value alone ([`DecodeBudget::for_input`]); what it takes, also when
+    /// it fails, is taken from `budget`.
+    pub fn decode_within(
+        &self,
+        data_type: &str,
+        bytes: &[u8],
+        budget: &mut DecodeBudget,
+    ) -> Result<Value, CodecError> {
+        let node = self.node(data_type)?;
+        let mut own = DecodeBudget::for_input(bytes.len()).within(budget);
+        let start = own.clone();
+        let decoded = self.decode_root_within(node, data_type, bytes, true, &mut own);
+        budget.charge_spent(&start, &own);
+        decoded.map(|(value, _)| value)
+    }
+
     /// Encodes the value of an attribute as the data type the FDD gives it. An attribute without a
     /// usable data type takes [`Value::Raw`] (or bytes) as it is.
     pub fn encode_attribute(&self, attribute: AttributeId, value: &Value) -> Result<Vec<u8>, CodecError> {

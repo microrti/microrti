@@ -141,9 +141,14 @@ fn take_bits(scalar: Scalar, reader: &mut ByteReader<'_>) -> Result<(usize, u64)
 }
 
 /// Reads the octets of a scalar of more than 64 bits as they travel, with its padding bits cleared.
-fn take_opaque(scalar: Scalar, reader: &mut ByteReader<'_>) -> Result<Vec<u8>, Fail> {
+fn take_opaque(
+    scalar: Scalar,
+    reader: &mut ByteReader<'_>,
+    budget: &mut DecodeBudget,
+) -> Result<Vec<u8>, Fail> {
     align(reader, scalar.boundary)?;
-    let mut octets = take(reader, scalar.size)?.to_vec();
+    let at = reader.position();
+    let mut octets = budget.copy_octets(take(reader, scalar.size)?, at)?;
     let most_significant = if scalar.little { octets.last_mut() } else { octets.first_mut() };
     if let Some(octet) = most_significant {
         *octet &= 0xff >> scalar.padding_bits();
@@ -161,9 +166,13 @@ fn integer_of(scalar: Scalar, bits: u64) -> i128 {
     }
 }
 
-fn decode_scalar(scalar: Scalar, reader: &mut ByteReader<'_>) -> Result<Value, Fail> {
+fn decode_scalar(
+    scalar: Scalar,
+    reader: &mut ByteReader<'_>,
+    budget: &mut DecodeBudget,
+) -> Result<Value, Fail> {
     let (at, bits) = match scalar.kind {
-        ScalarKind::Opaque => return take_opaque(scalar, reader).map(Value::Bytes),
+        ScalarKind::Opaque => return take_opaque(scalar, reader, budget).map(Value::Bytes),
         _ => take_bits(scalar, reader)?,
     };
     match scalar.kind {
@@ -280,7 +289,10 @@ fn decode_text(
                 return Err(invalid(at + position, detail));
             }
             budget.take(octets.len(), at)?;
-            Ok(Value::String(octets.iter().map(|&octet| char::from(octet)).collect()))
+            // Allocated at its length: what is counted.
+            let mut text = String::with_capacity(octets.len());
+            text.extend(octets.iter().map(|&octet| char::from(octet)));
+            Ok(Value::String(text))
         }
         TextUnit::Utf16 { little } => {
             let count = begin_elements(node, length, 2, reader)?;
@@ -320,7 +332,7 @@ impl TypeTable {
     ) -> Result<Value, Fail> {
         let node = &self.nodes[index];
         match &node.kind {
-            Kind::Scalar(scalar) => decode_scalar(*scalar, reader),
+            Kind::Scalar(scalar) => decode_scalar(*scalar, reader, budget),
             Kind::Enumerated(info) => {
                 let read = decode_enumerator_number(info, reader)?;
                 Ok(match (info.boolean, read.0) {

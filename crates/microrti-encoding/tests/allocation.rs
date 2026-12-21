@@ -33,6 +33,42 @@ type Decode = Box<dyn Fn(&[u8])>;
 /// A decoder under test: its name and its function.
 type Decoder = (&'static str, Decode);
 
+/// A decoding of the codec driven by the FOM that tells what it allocated, what its budget counted, and
+/// whether it failed.
+#[cfg(feature = "fom")]
+type Exact = Box<dyn Fn(&[u8]) -> (usize, usize, bool)>;
+
+#[cfg(feature = "fom")]
+thread_local! {
+    /// The data types of every codec the decoders below are built on, each with its exact check.
+    static EXACT: std::cell::RefCell<Vec<(String, Exact)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Registers the data types `names` of `codec` for the exact check: one decoding within a budget, which
+/// must allocate for its value no octet that the budget did not count.
+#[cfg(feature = "fom")]
+fn exact(codec: &std::sync::Arc<microrti_encoding::fom::FomCodec>, names: &[&str]) {
+    use microrti_encoding::fom::DecodeBudget;
+    EXACT.with(|exact| {
+        for name in names {
+            let (codec, data_type) = (codec.clone(), (*name).to_owned());
+            let check: Exact = Box::new(move |bytes: &[u8]| {
+                let mut budget = DecodeBudget::for_input(bytes.len());
+                let start = budget.left();
+                let mut failed = false;
+                let used =
+                    allocated(|| failed = codec.decode_within(&data_type, bytes, &mut budget).is_err());
+                (used, start - budget.left(), failed)
+            });
+            exact.borrow_mut().push(((*name).to_owned(), check));
+        }
+    });
+}
+
+/// The description of a failure: 32 KiB at most, the only allocation a budget does not count.
+#[cfg(feature = "fom")]
+const FAILURE: usize = 32 * 1024;
+
 macro_rules! typed {
     ($($t:ty),+ $(,)?) => {
         vec![$((stringify!($t), Box::new(|bytes: &[u8]| {
@@ -147,6 +183,7 @@ fn fom_decoders() -> Vec<Decoder> {
     fdd.merge(&[parse_module("Restaurant.xml", &restaurant).expect("parses")]).expect("merges");
     let codec = std::sync::Arc::new(FomCodec::new(&fdd).expect("a codec"));
     let names: Vec<String> = codec.data_type_names().map(str::to_owned).collect();
+    exact(&codec, &names.iter().map(String::as_str).collect::<Vec<_>>());
     names
         .into_iter()
         .map(|name| {
@@ -223,6 +260,7 @@ fn fom_empty_element_decoders() -> Vec<Decoder> {
     let mut fdd = Fdd::with_standard_mim();
     fdd.merge(&[parse_module("Empty.xml", module.as_bytes()).expect("parses")]).expect("merges");
     let codec = std::sync::Arc::new(FomCodec::new(&fdd).expect("a codec"));
+    exact(&codec, &["Tokens", "TokenTriples", "Bundles", "Bags"]);
     ["Tokens", "TokenTriples", "Bundles", "Bags"]
         .into_iter()
         .map(|name| {
@@ -277,6 +315,7 @@ fn long_name_decoders() -> Vec<Decoder> {
     let mut fdd = Fdd::with_standard_mim();
     fdd.merge(&[parse_module("Long.xml", module.as_bytes()).expect("parses")]).expect("merges");
     let codec = std::sync::Arc::new(FomCodec::new(&fdd).expect("a codec"));
+    exact(&codec, &["Wides", "Fulls", "Longs", "Choices"]);
     ["Wides", "Fulls", "Longs", "Choices"]
         .into_iter()
         .map(|name| {
@@ -309,7 +348,9 @@ fn dense_decoders() -> Vec<Decoder> {
     let module = format!(
         concat!(
             r#"<?xml version="1.0" encoding="UTF-8"?><objectModel xmlns="http://standards.ieee.org/IEEE1516-2025">"#,
-            "<dataTypes><enumeratedDataTypes>",
+            "<dataTypes><basicDataRepresentations><basicData><name>W128</name><size>128</size>",
+            "<interpretation>A wide number</interpretation><endian>Big</endian></basicData>",
+            "</basicDataRepresentations><enumeratedDataTypes>",
             "<enumeratedData><name>K</name><representation>HLAoctet</representation>",
             "<enumerator><name>e</name><value>1</value></enumerator></enumeratedData>",
             "<enumeratedData><name>Status</name><representation>HLAoctet</representation>",
@@ -321,7 +362,13 @@ fn dense_decoders() -> Vec<Decoder> {
             "<encoding>HLAvariableArray</encoding></arrayData>",
             "<arrayData><name>Statuses</name><dataType>Named</dataType><cardinality>Dynamic</cardinality>",
             "<encoding>HLAvariableArray</encoding></arrayData>",
+            "<arrayData><name>Wides128</name><dataType>W128</dataType><cardinality>Dynamic</cardinality>",
+            "<encoding>HLAvariableArray</encoding></arrayData>",
+            "<arrayData><name>Notes</name><dataType>Note</dataType><cardinality>Dynamic</cardinality>",
+            "<encoding>HLAvariableArray</encoding></arrayData>",
             "</arrayDataTypes><fixedRecordDataTypes>",
+            "<fixedRecordData><name>Note</name><encoding>HLAfixedRecord</encoding>",
+            "<field><name>t</name><dataType>HLAASCIIstring</dataType></field></fixedRecordData>",
             "<fixedRecordData><name>Holder</name><encoding>HLAfixedRecord</encoding>",
             "<field><name>f</name><dataType>K</dataType></field></fixedRecordData>",
             "<fixedRecordData><name>Named</name><encoding>HLAfixedRecord</encoding>",
@@ -335,7 +382,8 @@ fn dense_decoders() -> Vec<Decoder> {
     let mut fdd = Fdd::with_standard_mim();
     fdd.merge(&[parse_module("Dense.xml", module.as_bytes()).expect("parses")]).expect("merges");
     let codec = std::sync::Arc::new(FomCodec::new(&fdd).expect("a codec"));
-    ["Holders", "Deeps", "Statuses"]
+    exact(&codec, &["Holders", "Deeps", "Statuses", "Wides128", "Notes"]);
+    ["Holders", "Deeps", "Statuses", "Wides128", "Notes"]
         .into_iter()
         .map(|name| {
             let codec = codec.clone();
@@ -476,6 +524,15 @@ fn decoding_allocates_in_proportion_to_the_input_not_to_its_counts() {
         let mut ones = 100_000u32.to_be_bytes().to_vec();
         ones.extend([1; 100_000]);
         inputs.push(ones);
+        // 20 000 numbers of 128 bits; 20 000 records of a text of one character (count, character, padding).
+        let mut wides = 20_000u32.to_be_bytes().to_vec();
+        wides.extend([7; 20_000 * 16]);
+        inputs.push(wides);
+        let mut notes = 20_000u32.to_be_bytes().to_vec();
+        for _ in 0..20_000 {
+            notes.extend([0, 0, 0, 1, b'a', 0, 0, 0]);
+        }
+        inputs.push(notes);
         let mut most = (0, 0);
         for input in &inputs {
             for (name, decode) in &dense {
@@ -486,6 +543,26 @@ fn decoding_allocates_in_proportion_to_the_input_not_to_its_counts() {
             }
         }
         eprintln!("encoding-allocation: dense shapes cost at most {} octets for {} octets", most.0, most.1);
+
+        // Exactly what the budget counts: every data type of every codec above, on all these inputs. A
+        // part allocated and not counted (a wide number, a short text reserved larger than it is) shows.
+        let mut all = hostile_counts();
+        all.extend(inputs);
+        let mut checked = 0;
+        EXACT.with(|exact| {
+            for (name, check) in exact.borrow().iter() {
+                for input in &all {
+                    let (used, counted, failed) = check(input);
+                    let allowed = counted + if failed { FAILURE } else { 0 };
+                    assert!(
+                        used <= allowed,
+                        "{name}: {used} octets allocated, {counted} counted, failed: {failed}"
+                    );
+                    checked += 1;
+                }
+            }
+        });
+        eprintln!("encoding-allocation: {checked} decodings allocate what their budget counts");
     }
 
     // Random and mutated octets: counts are small often enough for decoding to get far. The inputs to
@@ -511,6 +588,15 @@ fn decoding_allocates_in_proportion_to_the_input_not_to_its_counts() {
         if used > worst.0 {
             worst = (used, input.len(), name);
         }
+        // The same input for a data type of the codec driven by the FOM: what it allocates is counted.
+        #[cfg(feature = "fom")]
+        EXACT.with(|exact| {
+            let exact = exact.borrow();
+            let (name, check) = &exact[rng.below(exact.len())];
+            let (used, counted, failed) = check(&input);
+            let allowed = counted + if failed { FAILURE } else { 0 };
+            assert!(used <= allowed, "{name}: {used} octets allocated, {counted} counted, failed: {failed}");
+        });
     });
     eprintln!(
         "encoding-allocation: {} inputs over {} decoders; most allocated: {} octets for {} octets ({})",

@@ -104,7 +104,9 @@
 //!   most 32 KiB (the names it quotes are cut to 64 octets).
 //!
 //! `tests/allocation.rs` checks these bounds by counting the allocations: hostile counts, elements
-//! without octets, long names, dense shapes (records nested eight deep around one octet) and random input.
+//! without octets, long names, dense shapes (records nested eight deep around one octet, numbers of 128
+//! bits, texts of one character) and random input; for the codec driven by the FOM, that every decoding
+//! allocates for its value no octet its budget did not count.
 //!
 //! # FOM-driven codec
 //!
