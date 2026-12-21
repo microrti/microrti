@@ -189,6 +189,17 @@ Command-line overrides: `--admin-listen`, `--admin-token-file`, `--admin-reader-
     The number of an enumerator follows the representation of its data type the same way:
     `{"enumerator": {"name": "Cola", "int32": 101}}`;
   - `error`: why it is not decoded; absent when it is.
+
+  The decoded values of one response (one object, one record of traffic or of a trace) share one budget
+  of 4 MiB of memory in the server: the FOM modules, which federates supply, decide what a value decodes
+  into, and a few octets per attribute could otherwise make a response of hundreds of megabytes. Each
+  value is decoded in turn, in the order of the response, and counted before it is allocated; a value
+  that would go past what is left is not decoded and says `not decoded: the decoded values of one
+  response take 4194304 octets of memory at most, and this one would go past what is left (its octets are
+  in raw)` in `error`, as every value after the budget is spent does; `raw` is always there. The decoded
+  part of a response is then at most about 24 MiB of JSON (six octets per octet of memory, for texts made
+  of control characters), plus `raw`, twice the octets of the values. One value alone also stays within
+  what the codec allows it (4 MiB plus 512 octets per octet of the value).
 - **Rate limit.** At most 50 requests per second per client address and kind of request; above that,
   `429 rate_limited`. Three kinds are counted apart:
   - those for the administration page (its files and `POST /v1/page/token`), unless the browser says that a

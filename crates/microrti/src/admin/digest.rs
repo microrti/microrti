@@ -8,11 +8,48 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use microrti_admin_proto::convert::hla_value;
 use microrti_admin_proto::v1;
-use microrti_encoding::fom::FomCodec;
+use microrti_encoding::fom::{CodecError, DecodeBudget, FomCodec, Reason};
 use microrti_engine::inspect::TimeValue;
 use microrti_fom::{AttributeId, Fdd, ParameterId};
 
 use crate::service::EngineService;
+
+/// Octets of memory the decoded values of one response of the administration API (one object, one record
+/// of traffic or of a trace) may take together: 4 MiB. The FOM modules, which federates supply, decide the
+/// shape of a decoded value, and a response decodes one value per attribute or parameter: each of them
+/// within its own bound ([`DecodeBudget::for_input`]) could still make a response of hundreds of
+/// megabytes from a few octets per value.
+pub(crate) const RESPONSE_DECODED_OCTETS: usize = 4 << 20;
+
+/// What a value that goes past [`RESPONSE_DECODED_OCTETS`] says instead of its decoded form.
+pub(crate) const NOT_DECODED: &str = "not decoded: the decoded values of one response take 4194304 octets of \
+     memory at most, and this one would go past what is left (its octets are in raw)";
+
+/// The memory the decoded values of one response share.
+pub(crate) struct ResponseBudget(DecodeBudget);
+
+impl ResponseBudget {
+    pub(crate) fn new() -> Self {
+        ResponseBudget(DecodeBudget::new(RESPONSE_DECODED_OCTETS))
+    }
+
+    /// Decodes with `decode` within what is left, and says so when what is left was not enough.
+    fn decode<T>(
+        &mut self,
+        bytes: &[u8],
+        decode: impl FnOnce(&mut DecodeBudget) -> Result<T, CodecError>,
+    ) -> Result<T, String> {
+        // The response, not the value alone, sets the bound when less is left than the value may take.
+        let bound_by_response = self.0.left() < DecodeBudget::for_input(bytes.len()).limit();
+        if self.0.left() == 0 {
+            return Err(NOT_DECODED.to_owned());
+        }
+        decode(&mut self.0).map_err(|error| match error.reason() {
+            Some(Reason::TooLarge { .. }) if bound_by_response => NOT_DECODED.to_owned(),
+            _ => error.to_string(),
+        })
+    }
+}
 
 /// The digest of the FDD of one federation execution.
 pub(crate) struct Digest {
@@ -26,7 +63,7 @@ pub(crate) struct Digest {
 }
 
 impl Digest {
-    fn build(fdd: &Fdd, time_representation: &str) -> Digest {
+    pub(crate) fn build(fdd: &Fdd, time_representation: &str) -> Digest {
         Digest {
             object_classes: fdd.object_classes().iter().map(|class| class.qualified_name.clone()).collect(),
             interaction_classes: fdd
@@ -73,19 +110,23 @@ impl Digest {
         })
     }
 
-    /// The value of an attribute: its octets, decoded by the data type the FOM gives the attribute.
-    pub(crate) fn attribute_value(&self, id: u32, bytes: &[u8]) -> v1::Value {
+    /// The value of an attribute: its octets, decoded by the data type the FOM gives the attribute, within
+    /// the budget of the response.
+    pub(crate) fn attribute_value(&self, id: u32, bytes: &[u8], budget: &mut ResponseBudget) -> v1::Value {
         let decoded = self.codec.as_ref().map(|codec| {
-            let decoded = codec.decode_attribute(AttributeId(id), bytes);
+            let decoded =
+                budget.decode(bytes, |budget| codec.decode_attribute_within(AttributeId(id), bytes, budget));
             decoded.map(|value| hla_value(&value, codec.resolved_attribute(AttributeId(id))))
         });
         value(bytes, decoded)
     }
 
-    /// The value of a parameter: its octets, decoded by the data type the FOM gives the parameter.
-    pub(crate) fn parameter_value(&self, id: u32, bytes: &[u8]) -> v1::Value {
+    /// The value of a parameter: its octets, decoded by the data type the FOM gives the parameter, within
+    /// the budget of the response.
+    pub(crate) fn parameter_value(&self, id: u32, bytes: &[u8], budget: &mut ResponseBudget) -> v1::Value {
         let decoded = self.codec.as_ref().map(|codec| {
-            let decoded = codec.decode_parameter(ParameterId(id), bytes);
+            let decoded =
+                budget.decode(bytes, |budget| codec.decode_parameter_within(ParameterId(id), bytes, budget));
             decoded.map(|value| hla_value(&value, codec.resolved_parameter(ParameterId(id))))
         });
         value(bytes, decoded)

@@ -63,6 +63,10 @@ for what counts as a breaking change.
   attributes or parameters of one call of `FomCodec::decode_attributes` / `decode_parameters` share one
   budget, and `FomCodec::decode_attribute_within` / `decode_parameter_within` (new) decode within a budget
   the caller shares among values. An array is reserved at its count once that count fits the budget.
+- `microrti`, administration API: the decoded values of one response (an object, a record of traffic or
+  of a trace) share one budget of 4 MiB of memory. Each value was decoded within its own bound, so that
+  320 attributes of 4 octets made a response of 306 MB; the values past the budget are now not decoded,
+  say so in `error` and keep `raw` (`docs/ADMIN-API.md`, "Values").
 - `microrti-core`: a byte order mark at the start of an additional settings text is no part of the first
   key (`settings::entries`), on both sides of Connect.
 - Delete Region (9.4) no longer refuses a region that only update region associations waiting for
