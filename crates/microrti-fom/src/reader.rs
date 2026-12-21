@@ -1196,7 +1196,9 @@ mod tests {
         fn file(&self, name: &str, size: u64) -> String {
             let path = self.0.join(name);
             std::fs::File::create(&path).unwrap().set_len(size).unwrap();
-            format!("file://{}", path.display())
+            // `file:///tmp/...` on Unix, `file:///C:/Users/...` on Windows (RFC 8089, Appendix E.2).
+            let text = path.display().to_string().replace('\\', "/");
+            if text.starts_with('/') { format!("file://{text}") } else { format!("file:///{text}") }
         }
     }
 
