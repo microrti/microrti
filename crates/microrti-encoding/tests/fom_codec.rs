@@ -2138,59 +2138,130 @@ fn hostile_input_never_panics() {
     assert!(matches!(error.reason(), Some(Reason::Alternative { .. })), "{error}");
 }
 
-/// Every field, alternative and enumerator of a decoded value holds its name, and the names come from FOM
-/// modules that federates supply: a short input repeating a long name must not make a large value. What a
-/// decoding copies of names is bounded by `MAX_NAME_OCTETS` plus `MAX_NAME_OCTETS_PER_OCTET` per octet of
-/// input; past it, `NamesTooLong`.
+/// A decoded value holds its elements, a copy of the name of every field, alternative and enumerator, its
+/// texts and octets, and FOM modules, which federates supply, decide the shapes and the names: a short
+/// input repeating a long name must not make a large value. Each part is counted at its size in memory
+/// before it is allocated: one value takes at most `MAX_VALUE_OCTETS` plus `MAX_VALUE_OCTETS_PER_OCTET`
+/// per octet of input; past it, `TooLarge`. Values with names of some dozens of octets on one-octet
+/// fields decode.
 #[test]
-fn the_names_a_value_holds_are_bounded_by_its_input() {
-    use microrti_encoding::fom::{MAX_NAME_OCTETS, MAX_NAME_OCTETS_PER_OCTET};
+fn the_memory_a_value_takes_is_bounded_by_its_input() {
+    use microrti_encoding::fom::{DecodeBudget, MAX_VALUE_OCTETS, MAX_VALUE_OCTETS_PER_OCTET};
+    use std::mem::size_of;
     let long = "N".repeat(4096);
     let enumerators: Vec<(&str, i64)> = vec![(&long, 1)];
+    let (field, status) = ("f".repeat(30), "E".repeat(40));
+    let statuses: Vec<(&str, i64)> = vec![(&status, 1)];
     let codec = Tables::default()
         .enumerated("Long", "HLAoctet", &enumerators)
+        .enumerated("Status", "HLAoctet", &statuses)
         .array("Wides", "Wide", "Dynamic", "HLAvariableArray")
         .array("Fulls", "Full", "Dynamic", "HLAvariableArray")
         .array("Longs", "Long", "Dynamic", "HLAvariableArray")
         .array("Choices", "Choice", "Dynamic", "HLAvariableArray")
+        .array("Named", "Holder", "Dynamic", "HLAvariableArray")
         .record("Wide", "HLAfixedRecord", &[(&long, "HLAtoken")])
         .record("Full", "HLAfixedRecord", &[(&long, "HLAoctet")])
+        .record("Holder", "HLAfixedRecord", &[(&field, "Status")])
         .variant("Choice", "HLAvariantRecord", ("Kind", "Long"), &[(&long, "Data", "HLAoctet")])
         .codec();
     let count = |count: u32| count.to_be_bytes().to_vec();
-    let limit = |input: usize| MAX_NAME_OCTETS + MAX_NAME_OCTETS_PER_OCTET * input;
-    let too_long = |input: usize| Some(Reason::NamesTooLong { limit: limit(input) });
+    let limit = |input: usize| MAX_VALUE_OCTETS + MAX_VALUE_OCTETS_PER_OCTET * input;
+    assert_eq!(DecodeBudget::for_input(4).limit(), limit(4));
+    let too_large = |input: usize| Some(Reason::TooLarge { limit: limit(input) });
 
-    // Empty records with a field of 4 096 octets of name, from 4 octets: 256 fit the bound, 257 do not.
-    let Ok(Value::Array(wides)) = codec.decode("Wides", &count(256)) else { panic!("256 records") };
-    assert_eq!(wides.len(), 256);
-    let error = codec.decode("Wides", &count(257)).unwrap_err();
-    assert_eq!(error.reason().cloned(), too_long(4), "{error}");
+    // Empty records with a field of 4 096 octets of name, from 4 octets: an element of the array, a
+    // field and its name each. As many as fit, and one more.
+    let each = size_of::<Value>() + size_of::<(String, Value)>() + 4096;
+    let fit = u32::try_from(limit(4) / each).unwrap();
+    let Ok(Value::Array(wides)) = codec.decode("Wides", &count(fit)) else { panic!("{fit} records") };
+    assert_eq!(wides.len(), fit as usize);
+    let error = codec.decode("Wides", &count(fit + 1)).unwrap_err();
+    assert_eq!(error.reason().cloned(), too_large(4), "{error}");
+    // An array whose elements alone cannot fit is refused before anything is reserved.
+    let error = codec.decode("Wides", &count(65_536)).unwrap_err();
+    assert_eq!(error.reason().cloned(), too_large(4), "{error}");
+    assert_eq!(error.offset(), Some(4), "{error}");
 
-    // Records of one octet: the bound grows with the input, 64 octets of names per octet, so that 4 096
-    // records of 4 096 octets of name (16 MiB) are refused, and a value whose names are short is not.
+    // Records of one octet with a long field name: the budget grows with the input, 512 octets per
+    // octet, far less than 4 096 records of 4 096 octets of name (16 MiB).
     let mut fulls = count(4096);
     fulls.extend([7; 4096]);
     let error = codec.decode("Fulls", &fulls).unwrap_err();
-    assert_eq!(error.reason().cloned(), too_long(fulls.len()), "{error}");
-    let mut fewer = count(260);
-    fewer.extend([7; 260]);
-    let Ok(Value::Array(decoded)) = codec.decode("Fulls", &fewer) else { panic!("260 records") };
-    assert_eq!(decoded.len(), 260, "1 064 960 octets of names, within 1 048 576 + 64 x 264");
+    assert_eq!(error.reason().cloned(), too_large(fulls.len()), "{error}");
 
     // The names of enumerators and of alternatives count as well.
     let mut longs = count(4096);
     longs.extend([1; 4096]);
     let error = codec.decode("Longs", &longs).unwrap_err();
-    assert_eq!(error.reason().cloned(), too_long(longs.len()), "{error}");
+    assert_eq!(error.reason().cloned(), too_large(longs.len()), "{error}");
     let mut choices = count(2048);
     choices.extend([1, 7].repeat(2048));
     let error = codec.decode("Choices", &choices).unwrap_err();
-    assert_eq!(error.reason().cloned(), too_long(choices.len()), "{error}");
+    assert_eq!(error.reason().cloned(), too_large(choices.len()), "{error}");
     let mut short = count(64);
     short.extend([1, 7].repeat(64));
     let Ok(Value::Array(decoded)) = codec.decode("Choices", &short) else { panic!("64 choices") };
     assert_eq!(decoded.len(), 64);
+
+    // A legal value of names of 30 and 40 octets on one-octet fields: 70 octets of names per octet of
+    // input, which a bound on names of 64 per octet refused; it decodes, however many elements it has.
+    let mut named = count(200_000);
+    named.extend(std::iter::repeat_n(1u8, 200_000));
+    let Ok(Value::Array(decoded)) = codec.decode("Named", &named) else { panic!("200 000 records") };
+    assert_eq!(decoded.len(), 200_000);
+}
+
+/// Several values share one budget when they belong together: the values of one update
+/// (`decode_attributes`), or those a caller decodes for one response (`decode_attribute_within`). Each
+/// value still takes no more than it alone may.
+#[test]
+fn values_decoded_together_share_one_budget() {
+    use microrti_encoding::fom::{DecodeBudget, MAX_VALUE_OCTETS};
+    let long = "N".repeat(4096);
+    let declare = |name: &str| {
+        format!(
+            "<attribute><name>{name}</name><dataType>Wides</dataType><updateType>Static</updateType>\
+             <updateCondition>NA</updateCondition><ownership>NoTransfer</ownership>\
+             <sharing>PublishSubscribe</sharing><transportation>HLAreliable</transportation>\
+             <order>Receive</order></attribute>"
+        )
+    };
+    let objects = format!(
+        "<objects><objectClass><name>HLAobjectRoot</name><objectClass><name>Bag</name>\
+         <sharing>PublishSubscribe</sharing>{}{}</objectClass></objectClass></objects>",
+        declare("A"),
+        declare("B"),
+    );
+    let tables = Tables::default().array("Wides", "Wide", "Dynamic", "HLAvariableArray").record(
+        "Wide",
+        "HLAfixedRecord",
+        &[(&long, "HLAtoken")],
+    );
+    let fdd = fdd_with(&format!("{objects}{}", tables.xml()));
+    let codec = FomCodec::new(&fdd).unwrap();
+    let a = attribute(&fdd, "Bag", "A");
+    let b = attribute(&fdd, "Bag", "B");
+    // 600 empty records of a 4 096-octet field name: 2.5 MB, within what one value may take.
+    let value = 600u32.to_be_bytes();
+    assert!(codec.decode_attribute(a, &value).is_ok());
+    assert!(codec.decode_attribute(b, &value).is_ok());
+    // Both in one update: 5 MB, more than the 8 octets of the update allow.
+    let class = fdd.object_class_by_name("Bag").unwrap();
+    let error = codec.decode_attributes(class, [(a, value), (b, value)]).unwrap_err();
+    assert!(matches!(error.reason(), Some(Reason::TooLarge { .. })), "{error}");
+    // One budget for a response: the first value takes its part, the second finds too little left.
+    let mut budget = DecodeBudget::new(MAX_VALUE_OCTETS);
+    assert!(codec.decode_attribute_within(a, &value, &mut budget).is_ok());
+    let taken = MAX_VALUE_OCTETS - budget.left();
+    assert!(taken > 2_400_000, "{taken}");
+    let error = codec.decode_attribute_within(b, &value, &mut budget).unwrap_err();
+    assert_eq!(error.reason(), Some(&Reason::TooLarge { limit: MAX_VALUE_OCTETS - taken }), "{error}");
+    assert!(budget.left() < MAX_VALUE_OCTETS - taken, "what the failed value took is taken too");
+    // A budget larger than one value may take: the value still takes no more than its own.
+    let mut large = DecodeBudget::new(1 << 30);
+    let error = codec.decode_attribute_within(a, &2000u32.to_be_bytes(), &mut large).unwrap_err();
+    assert!(matches!(error.reason(), Some(Reason::TooLarge { limit }) if *limit < 5 << 20), "{error}");
 }
 
 #[test]

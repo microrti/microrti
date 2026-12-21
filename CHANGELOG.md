@@ -16,7 +16,8 @@ for what counts as a breaking change.
   the page cites a test that no longer exists. The README and `docs/COMPLIANCE.md` link to it.
 - `microrti-encoding`: `MAX_EMPTY_ELEMENTS`, `ByteReader::empty_elements_left`,
   `ByteReader::count_element`, `ByteReader::rejoin` and `DecoderError::TooManyEmptyElements`, for
-  decoders of their own that follow the bound below.
+  decoders of their own that follow the bound below; `fom::DecodeBudget`,
+  `FomCodec::decode_attribute_within`, `FomCodec::decode_parameter_within` and `fom::Reason::TooLarge`.
 - `microrti`: `RunningServer::set_federate_host_names` and `FederateHostNames`, where `HLAfederateHost`
   comes from (11, Table 19): the address of the peer (the default, unchanged), the name of this computer
   for a session from the loopback interface (`FederateHostNames::local`, no look-up), the same and the DNS
@@ -52,11 +53,16 @@ for what counts as a breaking change.
   anchors, behind another key too (its letters, all marks set aside, contain `TLSTRUST` or `TRUSTANCHOR`:
   `export TLS_TRUST_ANCHORS=...`, `FED_INT_HEART=5;TLS_TRUST_ANCHORS=...`, `TRUST_ANCHORS=...`). A server
   name with a blank, `=`, `;` or `,` cannot be used.
-- `microrti-encoding`, codec driven by the FOM: every field, alternative and enumerator of a decoded value
-  held a copy of its name, which FOM modules may make long, so that a short input could make a large value
-  (4 octets announcing 32 768 empty records with a field name of 4 096 octets: 134 MB). One decoding now
-  copies at most 1 MiB of names plus 64 octets per octet of input (`fom::MAX_NAME_OCTETS`,
-  `fom::MAX_NAME_OCTETS_PER_OCTET`); past it the decoding fails with the new `Reason::NamesTooLong`.
+- `microrti-encoding`, codec driven by the FOM: FOM modules, which federates supply, decide the shapes and
+  the names of a decoded value, and every field, alternative and enumerator holds a copy of its name, so
+  that a short input could make a large value (4 octets announcing 32 768 empty records with a field name
+  of 4 096 octets: 134 MB). Every part of a value (elements, fields and their names, enumerators,
+  alternatives, texts, octets) is now counted at its size in memory before it is allocated: one value
+  takes at most 4 MiB plus 512 octets per octet of input (`fom::DecodeBudget`, `fom::MAX_VALUE_OCTETS`,
+  `fom::MAX_VALUE_OCTETS_PER_OCTET`); past it the decoding fails with the new `Reason::TooLarge`. The
+  attributes or parameters of one call of `FomCodec::decode_attributes` / `decode_parameters` share one
+  budget, and `FomCodec::decode_attribute_within` / `decode_parameter_within` (new) decode within a budget
+  the caller shares among values. An array is reserved at its count once that count fits the budget.
 - `microrti-core`: a byte order mark at the start of an additional settings text is no part of the first
   key (`settings::entries`), on both sides of Connect.
 - Delete Region (9.4) no longer refuses a region that only update region associations waiting for

@@ -87,14 +87,23 @@
 //! # Robustness
 //!
 //! Decoding never panics. Errors are [`DecoderError`] values, and element counts are checked against
-//! the octets that are left before anything is allocated. What one decoding of the data types of this
-//! crate or of a FOM allocates stays within 64 KiB plus 128 octets per octet of input, plus 64 octets per
-//! element that takes no octets, of which one decoding produces at most [`MAX_EMPTY_ELEMENTS`] (the count
-//! of an `HLAvariableArray` alone may announce them, IEEE 1516.2 4.14.10.5). The codec driven by the FOM
-//! also copies into the value the names of its fields, alternatives and enumerators, which FOM modules
-//! may make long: at most `fom::MAX_NAME_OCTETS` (1 MiB) plus `fom::MAX_NAME_OCTETS_PER_OCTET` (64)
-//! octets per octet of input, past which decoding fails. `tests/allocation.rs` checks these bounds by
-//! counting the allocations, on hostile counts, long names and random input.
+//! the octets that are left before anything is allocated: one decoding produces at most as many elements
+//! as octets of input, plus [`MAX_EMPTY_ELEMENTS`] elements that take no octets (the count of an
+//! `HLAvariableArray` alone may announce them, IEEE 1516.2 4.14.10.5).
+//!
+//! * The typed and dynamic layers allocate for an element what its Rust type or its prototype holds, a
+//!   size the program fixes, not the input. For the data types of this crate (those of the MIM) one
+//!   decoding allocates at most 64 KiB plus 128 octets per octet of input, plus 64 octets per element
+//!   without octets.
+//! * In the codec driven by the FOM the shapes and the names come from FOM modules that federates
+//!   supply, so every part of a value (elements, fields with a copy of their name, enumerators,
+//!   alternatives, texts, octets) is counted at its size in memory before it is allocated, against a
+//!   `fom::DecodeBudget`: at most `fom::MAX_VALUE_OCTETS` (4 MiB) plus `fom::MAX_VALUE_OCTETS_PER_OCTET`
+//!   (512) octets per octet of input, past which the decoding fails. What a decoding allocates for its
+//!   value is what it counts; a failure adds the description of where it failed.
+//!
+//! `tests/allocation.rs` checks these bounds by counting the allocations: hostile counts, elements
+//! without octets, long names, dense shapes (records nested eight deep around one octet) and random input.
 //!
 //! # FOM-driven codec
 //!

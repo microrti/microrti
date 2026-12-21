@@ -290,11 +290,69 @@ fn long_name_decoders() -> Vec<Decoder> {
         .collect()
 }
 
-/// What the names copied into a value may cost on top of the rest, for the two decodings of each
-/// decoder here: `MAX_NAME_OCTETS` plus `MAX_NAME_OCTETS_PER_OCTET` per octet of input, each.
+/// Decoders of the codec driven by the FOM for shapes that hold much per octet of input: records of a
+/// one-octet enumerator, records nested eight deep around one octet, names of 20 and 30 octets on
+/// one-octet values (the worst cases of the second review, beyond 128 octets per octet).
 #[cfg(feature = "fom")]
-fn names_allowance(len: usize) -> usize {
-    2 * (microrti_encoding::fom::MAX_NAME_OCTETS + microrti_encoding::fom::MAX_NAME_OCTETS_PER_OCTET * len)
+fn dense_decoders() -> Vec<Decoder> {
+    use microrti_encoding::fom::FomCodec;
+    use microrti_fom::{Fdd, parse_module};
+    let (field, enumerator) = ("f".repeat(20), "E".repeat(30));
+    let mut records = String::new();
+    for depth in 1..=8 {
+        let inner = if depth == 1 { "HLAoctet".to_owned() } else { format!("D{}", depth - 1) };
+        records.push_str(&format!(
+            "<fixedRecordData><name>D{depth}</name><encoding>HLAfixedRecord</encoding>\
+             <field><name>x</name><dataType>{inner}</dataType></field></fixedRecordData>"
+        ));
+    }
+    let module = format!(
+        concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><objectModel xmlns="http://standards.ieee.org/IEEE1516-2025">"#,
+            "<dataTypes><enumeratedDataTypes>",
+            "<enumeratedData><name>K</name><representation>HLAoctet</representation>",
+            "<enumerator><name>e</name><value>1</value></enumerator></enumeratedData>",
+            "<enumeratedData><name>Status</name><representation>HLAoctet</representation>",
+            "<enumerator><name>{enumerator}</name><value>1</value></enumerator></enumeratedData>",
+            "</enumeratedDataTypes><arrayDataTypes>",
+            "<arrayData><name>Holders</name><dataType>Holder</dataType><cardinality>Dynamic</cardinality>",
+            "<encoding>HLAvariableArray</encoding></arrayData>",
+            "<arrayData><name>Deeps</name><dataType>D8</dataType><cardinality>Dynamic</cardinality>",
+            "<encoding>HLAvariableArray</encoding></arrayData>",
+            "<arrayData><name>Statuses</name><dataType>Named</dataType><cardinality>Dynamic</cardinality>",
+            "<encoding>HLAvariableArray</encoding></arrayData>",
+            "</arrayDataTypes><fixedRecordDataTypes>",
+            "<fixedRecordData><name>Holder</name><encoding>HLAfixedRecord</encoding>",
+            "<field><name>f</name><dataType>K</dataType></field></fixedRecordData>",
+            "<fixedRecordData><name>Named</name><encoding>HLAfixedRecord</encoding>",
+            "<field><name>{field}</name><dataType>Status</dataType></field></fixedRecordData>",
+            "{records}</fixedRecordDataTypes></dataTypes></objectModel>"
+        ),
+        enumerator = enumerator,
+        field = field,
+        records = records
+    );
+    let mut fdd = Fdd::with_standard_mim();
+    fdd.merge(&[parse_module("Dense.xml", module.as_bytes()).expect("parses")]).expect("merges");
+    let codec = std::sync::Arc::new(FomCodec::new(&fdd).expect("a codec"));
+    ["Holders", "Deeps", "Statuses"]
+        .into_iter()
+        .map(|name| {
+            let codec = codec.clone();
+            let decode: Decode = Box::new(move |bytes: &[u8]| {
+                let _ = codec.decode_prefix(name, bytes);
+                let _ = codec.decode(name, bytes);
+            });
+            (name, decode)
+        })
+        .collect()
+}
+
+/// What a value of the codec driven by the FOM may take, for the two decodings of each decoder here:
+/// its `DecodeBudget` (`MAX_VALUE_OCTETS` plus `MAX_VALUE_OCTETS_PER_OCTET` per octet of input) each.
+#[cfg(feature = "fom")]
+fn value_budget(len: usize) -> usize {
+    2 * microrti_encoding::fom::DecodeBudget::for_input(len).limit()
 }
 
 /// Hostile counts: the largest count, counts just above what follows, a negative count, at the start
@@ -404,12 +462,29 @@ fn decoding_allocates_in_proportion_to_the_input_not_to_its_counts() {
         for input in &inputs {
             for (name, decode) in &long_decoders {
                 let used = allocated(|| decode(input));
-                let bound = allowance(input.len()) + EMPTY_ELEMENTS_ALLOWANCE + names_allowance(input.len());
+                let bound = value_budget(input.len());
                 assert!(used <= bound, "{name}: {used} octets for {} octets of input", input.len());
                 most = most.max(used);
             }
         }
         eprintln!("encoding-allocation: long names cost at most {most} octets");
+
+        // Dense shapes: 100 000 elements of one octet each, and hostile counts.
+        let dense = dense_decoders();
+        let mut inputs = hostile_counts();
+        let mut ones = 100_000u32.to_be_bytes().to_vec();
+        ones.extend([1; 100_000]);
+        inputs.push(ones);
+        let mut most = (0, 0);
+        for input in &inputs {
+            for (name, decode) in &dense {
+                let used = allocated(|| decode(input));
+                let bound = value_budget(input.len());
+                assert!(used <= bound, "{name}: {used} octets for {} octets of input", input.len());
+                most = most.max((used, input.len()));
+            }
+        }
+        eprintln!("encoding-allocation: dense shapes cost at most {} octets for {} octets", most.0, most.1);
     }
 
     // Random and mutated octets: counts are small often enough for decoding to get far. The inputs to

@@ -1,7 +1,9 @@
-//! Decoding octets as a resolved data type into a [`Value`]. Never panics; allocations are bounded by
-//! the octets that are left and by the elements without octets one decoding may produce
-//! ([`MAX_EMPTY_ELEMENTS`]): array elements and record fields that take no octets count, since the shape
-//! of a value comes from FOM modules that federates supply.
+//! Decoding octets as a resolved data type into a [`Value`]. Never panics. The shape of a value comes
+//! from FOM modules that federates supply, so what one decoding may produce is counted before it is
+//! allocated: the elements without octets ([`MAX_EMPTY_ELEMENTS`], array elements and record fields
+//! alike) and the memory of the value ([`DecodeBudget`]).
+
+use std::mem::size_of;
 
 use super::error::{Fail, Reason};
 use super::types::{EnumInfo, Kind, Length, Node, Scalar, ScalarKind, TextUnit, TypeTable, VariantInfo};
@@ -10,49 +12,97 @@ use crate::buffer::{ByteReader, MAX_EMPTY_ELEMENTS};
 use crate::error::DecoderError;
 use crate::extendable;
 
-/// Octets of names (of fields, alternatives and enumerators) that any decoded value may hold.
-pub const MAX_NAME_OCTETS: usize = 1 << 20;
+/// Octets of memory any value decoded by the codec driven by the FOM may take: 4 MiB.
+pub const MAX_VALUE_OCTETS: usize = 4 << 20;
 
-/// Octets of names a decoded value may hold in addition, per octet of its input.
-pub const MAX_NAME_OCTETS_PER_OCTET: usize = 64;
+/// Octets of memory a decoded value may take in addition, per octet of its input: 512.
+pub const MAX_VALUE_OCTETS_PER_OCTET: usize = 512;
 
-/// The octets of names a decoding may still copy into its value. Every field of a record, every
-/// alternative and every enumerator of the value holds a copy of its name, and the names come from FOM
-/// modules that federates supply: without this bound a short input could make a value of long names
-/// repeated (a 4 096-octet field name in 32 768 empty records, 134 MB from 4 octets).
-#[derive(Debug)]
-pub(crate) struct Names {
+/// The memory decodings of the codec driven by the FOM may still give the values they make.
+///
+/// A decoded value holds every element of its arrays, every field of its records with a copy of its
+/// name, every enumerator and alternative with a copy of its name, its texts and its octets; FOM modules,
+/// which federates supply, decide those shapes and names, so that a short input could otherwise make a
+/// large value (4 octets announcing 32 768 empty records with a 4 096-octet field name: 134 MB). Each
+/// part is counted at its size in memory before it is allocated, and a decoding that would go past what
+/// is left fails with [`Reason::TooLarge`]. What one decoding allocates for its value is what it counts.
+///
+/// [`FomCodec::decode`](super::FomCodec::decode) and the other decodings give each value
+/// [`DecodeBudget::for_input`]; [`FomCodec::decode_attribute_within`](super::FomCodec::decode_attribute_within)
+/// and [`FomCodec::decode_parameter_within`](super::FomCodec::decode_parameter_within) share one budget
+/// among several values, those of one response for example.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodeBudget {
     left: usize,
     limit: usize,
 }
 
-impl Names {
-    /// The names of a decoding of `input` octets: [`MAX_NAME_OCTETS`] plus [`MAX_NAME_OCTETS_PER_OCTET`]
-    /// per octet.
-    pub(crate) fn for_input(input: usize) -> Self {
-        let limit = MAX_NAME_OCTETS.saturating_add(input.saturating_mul(MAX_NAME_OCTETS_PER_OCTET));
-        Names { left: limit, limit }
+impl DecodeBudget {
+    /// A budget of `octets` of memory.
+    pub fn new(octets: usize) -> Self {
+        DecodeBudget { left: octets, limit: octets }
     }
 
-    /// [`Names::copy`] of a name that may be absent.
-    fn copy_optional(&mut self, name: Option<&str>, at: usize) -> Result<Option<String>, Fail> {
-        name.map(|name| self.copy(name, at)).transpose()
+    /// What one decoding of `input` octets may give its value: [`MAX_VALUE_OCTETS`] plus
+    /// [`MAX_VALUE_OCTETS_PER_OCTET`] per octet of input (all the octets given, those after the value
+    /// included for [`FomCodec::decode_prefix`](super::FomCodec::decode_prefix)).
+    pub fn for_input(input: usize) -> Self {
+        DecodeBudget::new(MAX_VALUE_OCTETS.saturating_add(input.saturating_mul(MAX_VALUE_OCTETS_PER_OCTET)))
+    }
+
+    /// Octets of memory left.
+    pub fn left(&self) -> usize {
+        self.left
+    }
+
+    /// Octets of memory the budget started with.
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
+
+    /// The smaller of what is left of `self` and of `other`, as one budget for a decoding.
+    pub(crate) fn within(&self, other: &DecodeBudget) -> DecodeBudget {
+        DecodeBudget::new(self.left.min(other.left))
+    }
+
+    /// What a decoding that started from `start` took, taken from `self` too.
+    pub(crate) fn charge_spent(&mut self, start: &DecodeBudget, end: &DecodeBudget) {
+        self.left = self.left.saturating_sub(start.left.saturating_sub(end.left));
+    }
+
+    /// Takes `octets` for a part of the value decoded at offset `at`.
+    fn take(&mut self, octets: usize, at: usize) -> Result<(), Fail> {
+        match self.left.checked_sub(octets) {
+            Some(left) => {
+                self.left = left;
+                Ok(())
+            }
+            None => Err(Fail::new(at, Reason::TooLarge { limit: self.limit })),
+        }
+    }
+
+    /// `count` parts of `size` octets each.
+    fn take_many(&mut self, count: usize, size: usize, at: usize) -> Result<(), Fail> {
+        self.take(count.saturating_mul(size), at)
     }
 
     /// A copy of `name` for the value, decoded at offset `at`.
     fn copy(&mut self, name: &str, at: usize) -> Result<String, Fail> {
-        match self.left.checked_sub(name.len()) {
-            Some(left) => {
-                self.left = left;
-                Ok(name.to_owned())
-            }
-            None => Err(Fail::new(at, Reason::NamesTooLong { limit: self.limit })),
-        }
+        self.take(name.len(), at)?;
+        Ok(name.to_owned())
+    }
+
+    /// [`DecodeBudget::copy`] of a name that may be absent.
+    fn copy_optional(&mut self, name: Option<&str>, at: usize) -> Result<Option<String>, Fail> {
+        name.map(|name| self.copy(name, at)).transpose()
+    }
+
+    /// A copy of `octets` for the value, decoded at offset `at`.
+    fn copy_octets(&mut self, octets: &[u8], at: usize) -> Result<Vec<u8>, Fail> {
+        self.take(octets.len(), at)?;
+        Ok(octets.to_vec())
     }
 }
-
-/// Upper bound, in octets of memory, for what is reserved before the elements have been seen.
-const PREALLOCATION_LIMIT: usize = 64 * 1024;
 
 fn align(reader: &mut ByteReader<'_>, boundary: usize) -> Result<(), Fail> {
     let at = reader.position();
@@ -148,10 +198,10 @@ fn decode_enumerator_number(
 fn enumerator(
     info: &EnumInfo,
     (number, entry, at): (i128, Option<usize>, usize),
-    names: &mut Names,
+    budget: &mut DecodeBudget,
 ) -> Result<Enumerator, Fail> {
     let name = match entry.and_then(|entry| info.entries.get(entry)) {
-        Some(entry) => Some(names.copy(&entry.name, at)?),
+        Some(entry) => Some(budget.copy(&entry.name, at)?),
         None => None,
     };
     Ok(Enumerator { name, value: Some(number) })
@@ -203,10 +253,10 @@ fn decode_counted(
     table: &TypeTable,
     index: usize,
     reader: &mut ByteReader<'_>,
-    names: &mut Names,
+    budget: &mut DecodeBudget,
 ) -> Result<Value, Fail> {
     let start = reader.position();
-    let value = table.decode(index, reader, names)?;
+    let value = table.decode(index, reader, budget)?;
     reader.count_element(start).map_err(|error| Fail::decoder(start, error))?;
     Ok(value)
 }
@@ -216,44 +266,55 @@ fn decode_text(
     unit: TextUnit,
     length: Length,
     reader: &mut ByteReader<'_>,
+    budget: &mut DecodeBudget,
 ) -> Result<Value, Fail> {
     match unit {
         TextUnit::Ascii => {
             let count = begin_elements(node, length, 1, reader)?;
             let at = reader.position();
             let octets = take(reader, count)?;
-            match octets.iter().position(|octet| !octet.is_ascii()) {
-                None => Ok(Value::String(octets.iter().map(|&octet| char::from(octet)).collect())),
-                Some(position) => {
-                    let detail = format!("octet {:#04x} is not an ASCII character", octets[position]);
-                    Err(invalid(at + position, detail))
-                }
+            if let Some(position) = octets.iter().position(|octet| !octet.is_ascii()) {
+                let detail = format!("octet {:#04x} is not an ASCII character", octets[position]);
+                return Err(invalid(at + position, detail));
             }
+            budget.take(octets.len(), at)?;
+            Ok(Value::String(octets.iter().map(|&octet| char::from(octet)).collect()))
         }
         TextUnit::Utf16 { little } => {
             let count = begin_elements(node, length, 2, reader)?;
             let at = reader.position();
             let octets = take(reader, count.saturating_mul(2))?;
-            let units = octets
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|pair| if little { u16::from_le_bytes(*pair) } else { u16::from_be_bytes(*pair) });
-            char::decode_utf16(units).collect::<Result<String, _>>().map(Value::String).map_err(|error| {
-                invalid(at, format!("unpaired surrogate {:#06x}", error.unpaired_surrogate()))
-            })
+            let units = || {
+                octets.as_chunks::<2>().0.iter().map(move |pair| {
+                    if little { u16::from_le_bytes(*pair) } else { u16::from_be_bytes(*pair) }
+                })
+            };
+            // The length of the text first, so that it is counted and allocated once, as it is.
+            let mut len = 0usize;
+            for character in char::decode_utf16(units()) {
+                let character = character.map_err(|error| {
+                    invalid(at, format!("unpaired surrogate {:#06x}", error.unpaired_surrogate()))
+                })?;
+                len += character.len_utf8();
+            }
+            budget.take(len, at)?;
+            let mut text = String::with_capacity(len);
+            text.extend(
+                char::decode_utf16(units()).map(|character| character.unwrap_or(char::REPLACEMENT_CHARACTER)),
+            );
+            Ok(Value::String(text))
         }
     }
 }
 
 impl TypeTable {
-    /// Decodes one value of the data type of node `index`; the names it copies into the value come out of
-    /// `names`.
+    /// Decodes one value of the data type of node `index`. Its parts other than the value itself (which
+    /// the caller holds) are counted in `budget` before they are allocated.
     pub(crate) fn decode(
         &self,
         index: usize,
         reader: &mut ByteReader<'_>,
-        names: &mut Names,
+        budget: &mut DecodeBudget,
     ) -> Result<Value, Fail> {
         let node = &self.nodes[index];
         match &node.kind {
@@ -263,23 +324,27 @@ impl TypeTable {
                 Ok(match (info.boolean, read.0) {
                     (Some((no, _)), number) if number == no => Value::Bool(false),
                     (Some((_, yes)), number) if number == yes => Value::Bool(true),
-                    _ => Value::Enum(Box::new(enumerator(info, read, names)?)),
+                    _ => {
+                        budget.take(size_of::<Enumerator>(), read.2)?;
+                        Value::Enum(Box::new(enumerator(info, read, budget)?))
+                    }
                 })
             }
-            Kind::Text { unit, length } => decode_text(node, *unit, *length, reader),
+            Kind::Text { unit, length } => decode_text(node, *unit, *length, reader, budget),
             Kind::Octets { handle, length } => {
                 let count = begin_elements(node, *length, 1, reader)?;
-                let octets = take(reader, count)?.to_vec();
+                let at = reader.position();
+                let octets = budget.copy_octets(take(reader, count)?, at)?;
                 Ok(if *handle { Value::Handle(octets) } else { Value::Bytes(octets) })
             }
             Kind::Array { element, length } => {
                 let count = begin_elements(node, *length, self.nodes[*element].min_size, reader)?;
-                // Past the octets left, only elements without octets can follow: they are not reserved for.
-                let reserved =
-                    count.min(reader.remaining()).min(PREALLOCATION_LIMIT / std::mem::size_of::<Value>());
-                let mut items = Vec::with_capacity(reserved);
+                // Every element is a value of the array: counted, then reserved at once, as many as the
+                // count says (an element that takes octets, or one without, is checked by then).
+                budget.take_many(count, size_of::<Value>(), reader.position())?;
+                let mut items = Vec::with_capacity(count);
                 for position in 0..count {
-                    let item = decode_counted(self, *element, reader, names)
+                    let item = decode_counted(self, *element, reader, budget)
                         .map_err(|fail| fail.inside(format!("[{position}]")))?;
                     items.push(item);
                 }
@@ -287,19 +352,24 @@ impl TypeTable {
             }
             Kind::Record { fields } => {
                 align(reader, node.boundary)?;
+                budget.take_many(fields.len(), size_of::<(String, Value)>(), reader.position())?;
                 let mut values = Vec::with_capacity(fields.len());
                 for (name, field_node) in fields {
                     let at = reader.position();
-                    let value = decode_counted(self, *field_node, reader, names)
+                    let value = decode_counted(self, *field_node, reader, budget)
                         .map_err(|fail| fail.inside(format!(".{name}")))?;
-                    values.push((names.copy(name, at)?, value));
+                    values.push((budget.copy(name, at)?, value));
                 }
                 Ok(Value::Record(values))
             }
-            Kind::Variant(info) => self.decode_variant(node, info, reader, names),
+            Kind::Variant(info) => {
+                budget.take(size_of::<VariantValue>(), reader.position())?;
+                self.decode_variant(node, info, reader, budget)
+            }
             Kind::Raw { .. } => {
+                let at = reader.position();
                 let rest = reader.remaining();
-                Ok(Value::Raw(take(reader, rest)?.to_vec()))
+                Ok(Value::Raw(budget.copy_octets(take(reader, rest)?, at)?))
             }
         }
     }
@@ -309,7 +379,7 @@ impl TypeTable {
         node: &Node,
         info: &VariantInfo,
         reader: &mut ByteReader<'_>,
-        names: &mut Names,
+        budget: &mut DecodeBudget,
     ) -> Result<Value, Fail> {
         let Kind::Enumerated(enumeration) = &self.nodes[info.discriminant].kind else {
             let detail = format!("the discriminant of {} is not an enumerated data type", node.name);
@@ -324,7 +394,7 @@ impl TypeTable {
         let read = decode_enumerator_number(enumeration, reader)
             .map_err(|fail| fail.inside(format!(".{}", info.discriminant_name)))?;
         let (entry, at) = (read.1, read.2);
-        let discriminant = enumerator(enumeration, read, names)
+        let discriminant = enumerator(enumeration, read, budget)
             .map_err(|fail| fail.inside(format!(".{}", info.discriminant_name)))?;
 
         let alternative = entry
@@ -341,7 +411,7 @@ impl TypeTable {
                     let value = match alternative.node {
                         Some(alternative_node) => {
                             let value = self
-                                .decode(alternative_node, window.reader(), names)
+                                .decode(alternative_node, window.reader(), budget)
                                 .map_err(|fail| fail.inside(alternative.segment()))?;
                             reader.rejoin(window.reader());
                             let end = window.reader().position();
@@ -354,14 +424,16 @@ impl TypeTable {
                         // alternative (annex C merges them). They are kept as they are, as by the typed
                         // layer and the dynamic container.
                         None => {
+                            budget.take(window.len(), length_at)?;
                             let octets = window.into_bytes();
                             (!octets.is_empty()).then_some(Value::Raw(octets))
                         }
                     };
-                    (names.copy_optional(alternative.name.as_deref(), at)?, value)
+                    (budget.copy_optional(alternative.name.as_deref(), at)?, value)
                 }
                 // An alternative this FDD does not define: its octets are kept as they are.
                 None => {
+                    budget.take(window.len(), length_at)?;
                     let octets = window.into_bytes();
                     (None, (!octets.is_empty()).then_some(Value::Raw(octets)))
                 }
@@ -385,7 +457,7 @@ impl TypeTable {
             Some(alternative_node) => {
                 align(reader, info.alternative_boundary)?;
                 Some(
-                    self.decode(alternative_node, reader, names)
+                    self.decode(alternative_node, reader, budget)
                         .map_err(|fail| fail.inside(alternative.segment()))?,
                 )
             }
@@ -393,7 +465,7 @@ impl TypeTable {
         };
         Ok(Value::Variant(Box::new(VariantValue {
             discriminant,
-            alternative: names.copy_optional(alternative.name.as_deref(), at)?,
+            alternative: budget.copy_optional(alternative.name.as_deref(), at)?,
             value,
         })))
     }
