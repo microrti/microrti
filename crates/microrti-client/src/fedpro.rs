@@ -301,18 +301,22 @@ impl FedProOptions {
 ///   an empty value: a name alone cannot turn the validation of a certificate off;
 /// * a line without `=` that starts with `TLS_` (`TLS_SERVER_NAME rti.example`);
 /// * any other line that names trust anchors in its text, behind another key too: once blanks,
-///   punctuation and every other mark are set aside, its letters contain `TLSTRUST` or `TRUSTANCHOR`
-///   (`export TLS_TRUST_ANCHORS=...`, `FED_INT_HEART=5;TLS_TRUST_ANCHORS=...`, `TLS-TRUST-ANCHORS=...`,
-///   `TRUST_ANCHORS=...`, a carriage return or U+2028 between two keys).
+///   punctuation and every other mark are set aside, the letters of its key, or of a part of its value
+///   between `.`, `/` and `\\`, contain `TLSTRUST` or `TRUSTANCHOR` (`export TLS_TRUST_ANCHORS=...`,
+///   `FED_INT_HEART=5;TLS_TRUST_ANCHORS=...`, `TLS-TRUST-ANCHORS=...`, `TRUST_ANCHORS=...`, a carriage
+///   return or U+2028 between two keys, fullwidth letters). A usable `TLS_SERVER_NAME` line is not read
+///   so: its value is one host name, with no blank, `=`, `;` or `,` to hide another key behind
+///   (`TLS_SERVER_NAME=trust-anchor.example.com` connects).
+///
+/// Lines that name trust anchors for another reason are refused too, without trust anchors in effect
+/// only: an RTI-side line `description=under the TLS trust policy`. Other spellings of a key of trust
+/// anchors pass, as any line the link does not know goes to the RTI: letters of another script that look
+/// alike, words of other tools (`CA_FILE`, `SSL_CA_FILE`), `ANCHORS`, letters swapped (`TRUST_ANCHROS`).
 ///
 /// Called only when no trust anchors are in effect: a usable `TLS_TRUST_ANCHORS` line puts them in effect.
 fn unusable_tls_lines(settings: &str, errors: &[SettingsError]) -> Vec<String> {
     let mut lines: Vec<SettingsError> = Vec::new();
     for setting in entries(settings) {
-        let text = match setting.key {
-            Some(key) => format!("{key}={}", setting.value),
-            None => setting.value.to_owned(),
-        };
         let label = match setting.key {
             Some(key) => key.to_owned(),
             None => {
@@ -327,6 +331,8 @@ fn unusable_tls_lines(settings: &str, errors: &[SettingsError]) -> Vec<String> {
                 && !(key.eq_ignore_ascii_case("TLS_SERVER_NAME") && setting.value.is_empty())
         });
         let error = errors.iter().find(|error| error.line == setting.line);
+        let usable_server_name =
+            setting.key.is_some_and(|key| key.eq_ignore_ascii_case("TLS_SERVER_NAME")) && error.is_none();
         if let (true, Some(error)) = (unusable_tls_key, error) {
             lines.push(error.clone());
         } else if setting.key.is_none() && starts_with_tls_key(setting.value) {
@@ -334,7 +340,7 @@ fn unusable_tls_lines(settings: &str, errors: &[SettingsError]) -> Vec<String> {
                 line: setting.line,
                 message: format!("{label}: a KEY=VALUE line is expected"),
             });
-        } else if names_trust_anchors(&text) {
+        } else if !usable_server_name && names_trust_anchors(setting.key, setting.value) {
             lines.push(SettingsError {
                 line: setting.line,
                 message: format!(
@@ -346,12 +352,24 @@ fn unusable_tls_lines(settings: &str, errors: &[SettingsError]) -> Vec<String> {
     lines.iter().map(ToString::to_string).collect()
 }
 
-/// True for a text whose letters and digits, in upper case and with everything else set aside, contain
-/// `TLSTRUST` or `TRUSTANCHOR`.
-fn names_trust_anchors(text: &str) -> bool {
-    let letters: String =
-        text.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_uppercase()).collect();
-    letters.contains("TLSTRUST") || letters.contains("TRUSTANCHOR")
+/// True when the key, or a part of the value between `.`, `/` and `\\` (a host name, a path), has letters
+/// and digits that contain `TLSTRUST` or `TRUSTANCHOR`, in upper case, fullwidth letters taken as the
+/// letters they show, every other mark set aside. A line without key is read as a value.
+fn names_trust_anchors(key: Option<&str>, value: &str) -> bool {
+    let names = |text: &str| {
+        let letters: String = text
+            .chars()
+            .map(|c| match c {
+                // Fullwidth forms of the ASCII characters (U+FF01 to U+FF5E).
+                '\u{ff01}'..='\u{ff5e}' => char::from_u32(u32::from(c) - 0xfee0).unwrap_or(c),
+                _ => c,
+            })
+            .filter(char::is_ascii_alphanumeric)
+            .map(|c| c.to_ascii_uppercase())
+            .collect();
+        letters.contains("TLSTRUST") || letters.contains("TRUSTANCHOR")
+    };
+    key.is_some_and(names) || value.split(['.', '/', '\\']).any(names)
 }
 
 /// True for a text that starts with `TLS_`, in any case.
@@ -873,6 +891,11 @@ mod tests {
                     "additional settings, line 1: TLS TRUST ANCHORS: the line names",
                 ),
                 ("TRUST_ANCHORS=/ca.pem", "additional settings, line 1: TRUST_ANCHORS: the line names"),
+                // Fullwidth letters read as the letters they show.
+                (
+                    "\u{ff34}\u{ff2c}\u{ff33}\u{ff3f}\u{ff34}\u{ff32}\u{ff35}\u{ff33}\u{ff34}=/ca.pem",
+                    "additional settings, line 1: \u{ff34}\u{ff2c}\u{ff33}\u{ff3f}\u{ff34}\u{ff32}\u{ff35}\u{ff33}\u{ff34}: the line names",
+                ),
             ] {
                 let configuration =
                     RtiConfiguration::new().with_rti_address(address).with_additional_settings(settings);
@@ -907,6 +930,12 @@ mod tests {
             for settings in [
                 "TLS_SERVER_NAME=",
                 "\u{feff}TLS_SERVER_NAME=",
+                // Lines whose letters name trust anchors without being anchors: a usable server name, one
+                // host name with nothing hidden behind it; the parts of a path.
+                "TLS_SERVER_NAME=trust-anchor.example.com",
+                "TLS_SERVER_NAME=rti.atlstrust.bank",
+                "caPath=/etc/pki/trust/anchors/rti.pem",
+                "logFile=C:\\pki\\tls\\trust\\anchors.log",
                 "TLS_TRUST_ANCHORS=/ca.pem\nTLS_TRUST_ANCHOR=/other.pem",
                 "TLS_TRUST_ANCHORS=/ca.pem\nTLS_VERIFY=strict\nTLS_SERVER_NAME=",
             ] {

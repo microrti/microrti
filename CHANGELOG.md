@@ -91,9 +91,14 @@ for what counts as a breaking change.
   asks. Without trust anchors in effect, a line that may be the trust anchors written wrong still fails
   Connect with `ConnectionFailed`, decided on the key and the text of the line: a `TLS_*` key that cannot
   be used, a line without `=` that starts with `TLS_`, and now also any line whose text names trust
-  anchors, behind another key too (its letters, all marks set aside, contain `TLSTRUST` or `TRUSTANCHOR`:
-  `export TLS_TRUST_ANCHORS=...`, `FED_INT_HEART=5;TLS_TRUST_ANCHORS=...`, `TRUST_ANCHORS=...`). A server
-  name with a blank, `=`, `;` or `,` cannot be used.
+  anchors, behind another key too (the letters of its key, or of a part of its value between `.`, `/` and
+  `\`, all marks set aside and fullwidth letters read as the letters they show, contain `TLSTRUST` or
+  `TRUSTANCHOR`: `export TLS_TRUST_ANCHORS=...`, `FED_INT_HEART=5;TLS_TRUST_ANCHORS=...`,
+  `TRUST_ANCHORS=...`). A server name with a blank, `=`, `;` or `,` cannot be used; a usable one is not
+  read for trust anchors (`TLS_SERVER_NAME=trust-anchor.example.com` connects). Without trust anchors in
+  effect, a line that names them for another reason is refused as well (`description=under the TLS trust
+  policy`); other spellings pass, like any line the link does not know: letters of another script that
+  look alike, words of other tools (`CA_FILE`, `SSL_CA_FILE`), `ANCHORS`, letters swapped.
 - `microrti-encoding`, codec driven by the FOM: FOM modules, which federates supply, decide the shapes and
   the names of a decoded value, and every field, alternative and enumerator holds a copy of its name, so
   that a short input could make a large value (4 octets announcing 32 768 empty records with a field name
