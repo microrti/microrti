@@ -7,6 +7,8 @@ for what counts as a breaking change.
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-21
+
 ### Added
 
 - `microrti-client`, for bindings to other languages that encode the Federate Protocol messages
