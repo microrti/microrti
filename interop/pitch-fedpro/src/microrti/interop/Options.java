@@ -30,10 +30,16 @@ final class Options {
          "  --protocol P          tcp (default), tls, websocket or websocketsecure",
          "  --settings K=V,...    more client settings, passed as RtiConfiguration additional settings",
          "                        (FedProClient settings carry the prefix 'FedPro.')",
+         "  --address-scheme      for a client library that takes the transport from the scheme of the RTI",
+         "                        address and its settings as KEY=VALUE lines (MicroRTI for Java): the",
+         "                        address becomes tcp://, tls://, ws:// or wss://<host>:<port> after",
+         "                        --protocol, the settings FED_TIMEOUT_CONNECT=<--connect-timeout> and",
+         "                        those of --settings, one per line",
          "  --evoke-seconds S     how long to evoke callbacks in the evokeCallbacks step (default 2)",
          "  --wait-seconds S      how long to wait for an expected callback (default 10)",
          "  --step-timeout S      time limit of one step before the run is aborted (default 30)",
-         "  --connect-timeout S   FedProClient connect.timeout in whole seconds (default 10)",
+         "  --connect-timeout S   FedProClient connect.timeout in whole seconds (default 10); with",
+         "                        --address-scheme, FED_TIMEOUT_CONNECT",
          "  --trace               log every Federate Protocol message of the client to standard error");
 
    String address;
@@ -56,6 +62,7 @@ final class Options {
    String logicalTime;
    String protocol;
    String settings;
+   boolean addressScheme;
    double evokeSeconds = 2;
    double waitSeconds = 10;
    double stepTimeout = 30;
@@ -140,6 +147,9 @@ final class Options {
             case "--settings":
                options.settings = argument(args, ++i, option);
                break;
+            case "--address-scheme":
+               options.addressScheme = true;
+               break;
             case "--evoke-seconds":
                options.evokeSeconds = number(option, argument(args, ++i, option), 0);
                break;
@@ -162,7 +172,29 @@ final class Options {
       if (options.waitSeconds >= options.stepTimeout || options.connectTimeout >= options.stepTimeout) {
          throw new IllegalArgumentException("--step-timeout must exceed --wait-seconds and --connect-timeout");
       }
+      if (options.addressScheme) {
+         options.scheme(); // an unknown --protocol is a usage error here, not a failed connect step
+      }
       return options;
+   }
+
+   /** With --address-scheme: the scheme of the RTI address for the transport named by --protocol. */
+   String scheme() {
+      if (protocol == null) {
+         return "tcp";
+      }
+      switch (protocol) {
+         case "tcp":
+            return "tcp";
+         case "tls":
+            return "tls";
+         case "websocket":
+            return "ws";
+         case "websocketsecure":
+            return "wss";
+         default:
+            throw new IllegalArgumentException("--protocol: unknown transport '" + protocol + "'");
+      }
    }
 
    private static boolean isPort(String text) {

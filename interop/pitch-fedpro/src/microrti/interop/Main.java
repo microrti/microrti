@@ -4,8 +4,9 @@ import hla.rti1516_2025.RtiFactory;
 import hla.rti1516_2025.RtiFactoryFactory;
 
 /**
- * Test federate that drives a third-party HLA 4 client library (the Pitch FedProClient, found through the
- * standard {@link RtiFactoryFactory}) against an RTI that speaks the Federate Protocol.
+ * Test federate that drives an HLA 4 client library found through the standard {@link RtiFactoryFactory} (the
+ * third-party Pitch FedProClient, or MicroRTI for Java with {@code --address-scheme}) against an RTI that
+ * speaks the Federate Protocol.
  *
  * <p>Exit status: 0 all steps passed, 1 at least one step failed or was skipped, 2 usage or set-up error,
  * 3 a step did not complete within its time limit and the run was aborted.

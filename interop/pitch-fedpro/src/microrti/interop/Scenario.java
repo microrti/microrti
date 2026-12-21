@@ -572,15 +572,29 @@ final class Scenario {
 
    private void connect(Federate f) {
       steps.step(f.prefix + "connect", () -> {
-         StringBuilder settings = new StringBuilder("FedPro.connect.timeout=").append(options.connectTimeout);
-         if (options.protocol != null) {
-            settings.append(",FedPro.connect.protocol=").append(options.protocol);
-         }
-         if (options.settings != null) {
-            settings.append(',').append(options.settings);
+         // The form of the RTI address and of the additional settings belongs to each client library
+         // (1516.1 4.2 leaves both to the implementation).
+         String address;
+         StringBuilder settings;
+         if (options.addressScheme) {
+            // The transport is the scheme of the address; the settings are KEY=VALUE lines.
+            address = options.scheme() + "://" + options.address;
+            settings = new StringBuilder("FED_TIMEOUT_CONNECT=").append(options.connectTimeout);
+            if (options.settings != null) {
+               settings.append('\n').append(options.settings.replace(',', '\n'));
+            }
+         } else {
+            address = options.address;
+            settings = new StringBuilder("FedPro.connect.timeout=").append(options.connectTimeout);
+            if (options.protocol != null) {
+               settings.append(",FedPro.connect.protocol=").append(options.protocol);
+            }
+            if (options.settings != null) {
+               settings.append(',').append(options.settings);
+            }
          }
          RtiConfiguration configuration = RtiConfiguration.createConfiguration()
-               .withRtiAddress(options.address)
+               .withRtiAddress(address)
                .withAdditionalSettings(settings.toString());
          CallbackModel model = options.immediate ? CallbackModel.HLA_IMMEDIATE : CallbackModel.HLA_EVOKED;
          f.sessionPossible = true;
