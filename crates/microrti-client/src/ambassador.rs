@@ -369,6 +369,11 @@ impl Shared {
                             break link;
                         }
                     }
+                    // Without a connection, a Connect in progress needs the delivery lock this thread
+                    // holds: give up the wait, nothing can be delivered before that Connect is done.
+                    if state.link.is_none() && state.connecting {
+                        return None;
+                    }
                     // Callbacks are disabled or there is no connection: wait for that to change.
                     state = match deadline {
                         Some(deadline) => {
@@ -404,6 +409,13 @@ impl Shared {
                 Err(error) => self.mark_lost(&link, error.to_string()),
             }
         }
+    }
+
+    /// An Evoke Multiple Callbacks with nothing to deliver stops early: its connection is gone, or there is
+    /// none and a Connect in progress waits for the delivery lock.
+    fn evoke_over(&self, generation: u64) -> bool {
+        let state = self.lock();
+        state.generation != generation || (state.link.is_none() && state.connecting)
     }
 
     /// The pending callback indicator of 10.57 and 10.58. Must be called with the delivery lock held.
@@ -1070,6 +1082,8 @@ impl RtiAmbassador {
             }
             state.connecting = true;
             state.lost = None;
+            // An Evoke waiting without a connection holds the delivery lock this Connect needs: wake it.
+            shared.changed.notify_all();
             state.thread.take()
         };
         // The delivery thread of a connection that was lost earlier has nothing left to do.
@@ -1375,6 +1389,12 @@ impl RtiAmbassador {
     /// `approximate_minimum_time`. Returns whether more callbacks are pending. Has no effect in the
     /// IMMEDIATE callback model. [`RtiAmbassador::evoke_callback_counted`] also tells whether a callback
     /// was delivered.
+    ///
+    /// Without a connection it waits all the same (10.57 has no precondition), and delivers the Connection
+    /// Lost of a fault not reported yet; a Connect invoked on another thread ends that wait, since it needs
+    /// what the waiting thread holds to install its federate ambassador (the standard does not say how the
+    /// two meet). Invocations on several threads at once are served one after the other: callbacks are
+    /// never concurrent (12.8).
     pub fn evoke_callback(&self, approximate_minimum_time: Duration) -> RtiResult<bool> {
         self.evoke(approximate_minimum_time, None).map(|outcome| outcome.pending)
     }
@@ -1385,7 +1405,8 @@ impl RtiAmbassador {
     /// `approximate_minimum_time` has passed, then goes on only while callbacks are immediately available
     /// and `approximate_maximum_time` has not passed. Returns whether more callbacks are pending. Has no
     /// effect in the IMMEDIATE callback model. [`RtiAmbassador::evoke_multiple_callbacks_counted`] also
-    /// tells how many callbacks were delivered.
+    /// tells how many callbacks were delivered. Without a connection, and on several threads at once, it
+    /// behaves as [`RtiAmbassador::evoke_callback`] does.
     pub fn evoke_multiple_callbacks(
         &self,
         approximate_minimum_time: Duration,
@@ -1472,7 +1493,7 @@ impl RtiAmbassador {
                             delivered += 1;
                         }
                         None => {
-                            if passed(minimum_deadline) || shared.lock().generation != generation {
+                            if passed(minimum_deadline) || shared.evoke_over(generation) {
                                 break;
                             }
                         }

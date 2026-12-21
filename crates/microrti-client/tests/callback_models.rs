@@ -1019,3 +1019,78 @@ fn dropping_the_last_clone_inside_a_callback_does_not_deadlock() {
         "the delivery thread ended and released the link"
     );
 }
+
+/// An ambassador whose every Connect opens a new mock link, and the links it opened.
+fn reconnectable() -> (RtiAmbassador, Arc<Mutex<Vec<Arc<MockLink>>>>) {
+    let links: Arc<Mutex<Vec<Arc<MockLink>>>> = Arc::default();
+    let opened = links.clone();
+    let rti =
+        RtiAmbassador::with_connector(move |_: &RtiConfiguration| -> Result<Arc<dyn RtiLink>, LinkError> {
+            let link = MockLink::new();
+            opened.lock().unwrap().push(link.clone());
+            Ok(link)
+        });
+    (rti, links)
+}
+
+/// Starts an Evoke without end on another thread; returns what it gives back once it ends.
+fn evoke_without_end(rti: &RtiAmbassador, multiple: bool) -> mpsc::Receiver<RtiResult<bool>> {
+    let (started, start) = mpsc::channel();
+    let (ended, end) = mpsc::channel();
+    let evoker = rti.clone();
+    thread::spawn(move || {
+        started.send(()).unwrap();
+        let outcome = if multiple {
+            evoker.evoke_multiple_callbacks(Duration::MAX, Duration::MAX)
+        } else {
+            evoker.evoke_callback(Duration::MAX)
+        };
+        let _ = ended.send(outcome);
+    });
+    start.recv().unwrap();
+    // Lets the Evoke begin its wait; the outcome does not depend on it.
+    thread::sleep(Duration::from_millis(50));
+    end
+}
+
+/// Connect on another thread must return while the Evoke waits; `close` then ends any Evoke still waiting.
+fn connect_beside(rti: &RtiAmbassador, evoke: mpsc::Receiver<RtiResult<bool>>) {
+    let (connected, connect) = mpsc::channel();
+    let connecting = rti.clone();
+    thread::spawn(move || {
+        let _ = connected.send(connecting.connect(NullFederateAmbassador, CallbackModel::Evoked).map(|_| ()));
+    });
+    assert_eq!(connect.recv_timeout(LONG), Ok(Ok(())), "Connect waited for the Evoke");
+    assert!(rti.is_connected());
+    rti.close();
+    assert!(evoke.recv_timeout(LONG).is_ok(), "the Evoke ended");
+}
+
+#[test]
+fn connect_does_not_wait_for_an_evoke_that_waits_without_a_connection() {
+    for multiple in [false, true] {
+        let (rti, _) = reconnectable();
+        let evoke = evoke_without_end(&rti, multiple);
+        connect_beside(&rti, evoke);
+    }
+    // After a lost connection, inside the Evoke Multiple Callbacks that delivered its Connection Lost.
+    let (rti, links) = reconnectable();
+    rti.connect(NullFederateAmbassador, CallbackModel::Evoked).unwrap();
+    let evoke = evoke_without_end(&rti, true);
+    links.lock().unwrap()[0].lose_connection("cable cut");
+    assert!(wait_until(LONG, || !rti.is_connected()));
+    connect_beside(&rti, evoke);
+    assert_eq!(links.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn without_a_connection_an_evoke_still_waits_its_time() {
+    let (rti, _) = unconnected();
+    let start = Instant::now();
+    assert_eq!(rti.evoke_callback(Duration::from_millis(100)), Ok(false));
+    assert!(start.elapsed() >= Duration::from_millis(100), "{:?}", start.elapsed());
+    let start = Instant::now();
+    let pending = rti.evoke_multiple_callbacks(Duration::from_millis(100), Duration::from_millis(200));
+    assert_eq!(pending, Ok(false));
+    assert!(start.elapsed() >= Duration::from_millis(100), "{:?}", start.elapsed());
+}

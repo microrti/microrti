@@ -37,6 +37,11 @@ for what counts as a breaking change.
 
 ### Fixed
 
+- `microrti-client`: an Evoke Callback or Evoke Multiple Callbacks waiting on an ambassador without a
+  connection held back a Connect invoked on another thread until the Evoke ended (for ever with a wait
+  without end): the Connect needs what the waiting thread holds to install its federate ambassador. A
+  Connect now ends that wait. Without a Connect, an Evoke without a connection still waits its time
+  (10.57).
 - A federate that resumed its session on a new connection before the RTI saw the previous one close left no
   `session_inactive` event, only `session_resumed`: the event log missed that the connection had been lost.
   The session layer now reports the session inactive, on the previous connection, before the resume
