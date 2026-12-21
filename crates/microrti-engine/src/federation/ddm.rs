@@ -784,6 +784,34 @@ impl Federation {
         Ok(())
     }
 
+    /// Delete Region (9.4). The region is in use while it is used for subscription, or for update of an
+    /// instance attribute that its creator owns (9.1.3.2 a): an association with an attribute the
+    /// federate does not own waits for ownership, has no effect, and does not keep the region. The
+    /// standard does not say what becomes of such an association when its region is deleted: it goes with
+    /// the region, so that acquiring the attribute later brings the other regions of the association
+    /// into effect, or the default region when there are none.
+    pub(crate) fn delete_region(&mut self, federate: FederateHandle, region: RegionHandle) -> RtiResult<()> {
+        let objects = &self.objects;
+        let owned = |object: ObjectInstanceHandle, attribute: AttributeHandle| {
+            objects
+                .get(object)
+                .and_then(|instance| instance.attributes.get(&attribute))
+                .is_some_and(|state| state.ownership.is_owned_by(federate))
+        };
+        let released = self.ddm.regions.delete_region_unless(federate, region, |usage| match usage {
+            RegionUsage::Update { object, attribute } => owned(object, attribute),
+            RegionUsage::AttributeSubscription { .. } | RegionUsage::InteractionSubscription { .. } => true,
+        })?;
+        let deleted = BTreeSet::from([region]);
+        for usage in released {
+            if let RegionUsage::Update { object, attribute } = usage {
+                // Not owned: no update region set in effect changes, nothing to evaluate.
+                self.ddm.unassociate(federate, object, attribute, Some(&deleted));
+            }
+        }
+        Ok(())
+    }
+
     fn ddm_after_commit(&mut self, federate: FederateHandle, report: &CommitReport) {
         let mut updates: BTreeMap<ObjectInstanceHandle, BTreeSet<AttributeHandle>> = BTreeMap::new();
         let mut subscriptions: BTreeMap<ObjectClassHandle, BTreeSet<AttributeHandle>> = BTreeMap::new();
@@ -1089,7 +1117,8 @@ impl Federation {
     /// documentation): the evaluation after a commit finds no change. [`DdmChange::UpdateRegions`]
     /// needs none, because no subscription changed. The subscriptions of a federate that resigns or is
     /// lost are evaluated by [`resign`](super::resign::resign) for all classes and all object instances,
-    /// after [`Federation::ddm_federate_resigned`]. Delete Region (9.4) only takes regions nothing uses.
+    /// after [`Federation::ddm_federate_resigned`]. Delete Region (9.4) only takes regions no subscription
+    /// and no association in effect uses.
     pub(crate) fn reevaluate_after_ddm_change(&mut self, change: &DdmChange) {
         match change {
             DdmChange::AttributeSubscription { class, .. } => {

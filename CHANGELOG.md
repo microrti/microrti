@@ -15,6 +15,12 @@ for what counts as a breaking change.
   text and the inconsistencies of the standards noticed so far. A test of `microrti-examples` fails when
   the page cites a test that no longer exists. The README and `docs/COMPLIANCE.md` link to it.
 
+### Changed
+
+- Delete Region (9.4) no longer refuses a region that only update region associations waiting for
+  ownership use: such an association has no effect (9.1.3.2 a), so the region is not in use. It loses the
+  region; when the federate acquires the attribute, its other regions take effect, or the default region.
+
 ## [0.7.1] - 2026-12-21
 
 ### Added

@@ -327,7 +327,7 @@ and sends a callback per difference; too many calls are harmless. Which call aft
 | Auto-Provide Switch, Advisories Use Known Class Switch (MOM `HLAsetSwitches`) | `set_auto_provide_switch(bool)`, `set_advisories_use_known_class_switch(bool)` |
 | update regions of instance attributes that have an owner: Commit Region Modifications (9.3), Associate / Unassociate Regions For Updates (9.6, 9.7), Register Object Instance With Regions (9.5) | `evaluate_discovery(DiscoveryScope::Instance(i))`, once per object instance: done by `ddm.rs` and `objects.rs` |
 | subscription regions of object class attributes: Commit Region Modifications (9.3), Subscribe / Unsubscribe Object Class Attributes With Regions (9.8, 9.9) | `evaluate_discovery(DiscoveryScope::Federate(f))`, once: done by `ddm.rs` |
-| Delete Region (9.4), the interaction services with regions (9.10 to 9.12), Request Attribute Value Update With Regions (9.13) | nothing: a region in use cannot be deleted, and the others change nothing about object instances |
+| Delete Region (9.4), the interaction services with regions (9.10 to 9.12), Request Attribute Value Update With Regions (9.13) | nothing: a region in use cannot be deleted (the associations it leaves wait for ownership and have no effect), and the others change nothing about object instances |
 
 Nothing is to be called for the per-federate advisory switches (10.37, 10.39): a switch only decides
 whether a change is told. Regions: `scope::subscriptions_in_effect` is the one place that says which

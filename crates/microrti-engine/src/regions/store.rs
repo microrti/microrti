@@ -368,22 +368,38 @@ impl RegionStore {
         Ok(report)
     }
 
-    /// Delete Region (9.4), for a template or a specification.
+    /// Delete Region (9.4), for a template or a specification, where every registered usage puts the
+    /// region in use.
+    #[cfg(test)]
+    pub(crate) fn delete_region(&mut self, federate: FederateHandle, region: RegionHandle) -> RtiResult<()> {
+        self.delete_region_unless(federate, region, |_| true).map(|_| ())
+    }
+
+    /// Delete Region (9.4), for a template or a specification. `in_use` tells which registered usages put
+    /// the region in use: the store does not know who owns an instance attribute, and an update
+    /// association in effect only while its federate owns it (9.1.3.2 a). The other usages go with the
+    /// region; they are returned, so that the caller drops the associations it keeps for them.
     ///
     /// Exceptions, first match wins: `InvalidRegion` (no such region), `RegionNotCreatedByThisFederate`,
-    /// `RegionInUseForUpdateOrSubscription` (a usage is registered).
-    pub(crate) fn delete_region(&mut self, federate: FederateHandle, region: RegionHandle) -> RtiResult<()> {
+    /// `RegionInUseForUpdateOrSubscription` (a usage that `in_use` accepts is registered).
+    pub(crate) fn delete_region_unless(
+        &mut self,
+        federate: FederateHandle,
+        region: RegionHandle,
+        in_use: impl Fn(RegionUsage) -> bool,
+    ) -> RtiResult<Vec<RegionUsage>> {
         let Some(entry) = self.regions.get(&region) else {
             return Err(invalid_region(region, "does not exist"));
         };
         if entry.creator != federate {
             return Err(not_created_by(region, federate));
         }
-        if let Some(usage) = entry.usages.first() {
-            let message =
-                format!("region {region} is used for {usage} ({} usages in total)", entry.usages.len());
+        let used: Vec<RegionUsage> = entry.usages.iter().copied().filter(|usage| in_use(*usage)).collect();
+        if let Some(usage) = used.first() {
+            let message = format!("region {region} is used for {usage} ({} usages in total)", used.len());
             return Err(RtiError::new(ExceptionKind::RegionInUseForUpdateOrSubscription, message));
         }
+        let released = entry.usages.iter().copied().collect();
         self.regions.remove(&region);
         if let Some(created) = self.by_creator.get_mut(&federate) {
             created.remove(&region);
@@ -391,7 +407,7 @@ impl RegionStore {
                 self.by_creator.remove(&federate);
             }
         }
-        Ok(())
+        Ok(released)
     }
 
     // -----------------------------------------------------------------------------------------------
@@ -615,7 +631,7 @@ impl RegionStore {
         removed
     }
 
-    /// True when a usage is registered for the region: Delete Region would be refused.
+    /// True when a usage is registered for the region, in effect or waiting for ownership.
     pub(crate) fn is_in_use(&self, region: RegionHandle) -> bool {
         self.regions.get(&region).is_some_and(|entry| !entry.usages.is_empty())
     }

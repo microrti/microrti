@@ -1525,20 +1525,19 @@ fn update_region_associations_follow_ownership_9_1_3_2() {
         c.callbacks();
     };
 
-    // B associates a region with an attribute A owns: the association waits.
+    // B associates two regions with an attribute A owns: the association waits.
     let near = spec(&b, &[("X", 0, 10)]);
+    let spare = spec(&b, &[("X", 55, 56)]);
     b.call_ok(proto::AssociateRegionsForUpdatesRequest {
         object_instance: Some(instance.to_proto()),
-        attributes_and_regions: pairs(&[(&[position], &[near])]),
+        attributes_and_regions: pairs(&[(&[position], &[near, spare])]),
     });
     a.update(instance, &[(position, "of A")], "");
     assert_eq!(reflected(&c), values(&[(position, "of A")]));
     b.callbacks();
-    // The region is in use all the same (9.4).
-    b.expect_exception(
-        proto::DeleteRegionRequest { region: Some(near.to_proto()) },
-        ExceptionKind::RegionInUseForUpdateOrSubscription,
-    );
+    // A waiting association does not use its regions (9.4): one of them can be deleted, the association
+    // keeps the other.
+    b.call_ok(proto::DeleteRegionRequest { region: Some(spare.to_proto()) });
 
     // B acquires the attribute: its association is in effect at once.
     hand_over(&a, &b);

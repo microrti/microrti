@@ -140,12 +140,13 @@ pub(crate) fn commit_region_modifications(
 ///
 /// Checks in the precedence of 9.4.5: the region exists (`InvalidRegion`), the federate created it
 /// (`RegionNotCreatedByThisFederate`), it is not used for update or subscription
-/// (`RegionInUseForUpdateOrSubscription`), also not by an association that waits for ownership.
+/// (`RegionInUseForUpdateOrSubscription`). An update association with an attribute the federate does not
+/// own waits for ownership and does not count (9.1.3.2 a): it is dropped with the region.
 pub(crate) fn delete_region(ctx: &mut Ctx<'_>, req: DeleteRegionRequest) -> RtiResult<DeleteRegionResponse> {
     let federate = ctx.federate_handle()?;
     let federation = ctx.federation_mut()?;
     let region: h::RegionHandle = convert::decode_handle(req.region.as_ref(), ExceptionKind::InvalidRegion)?;
-    federation.ddm.regions.delete_region(federate, region)?;
+    federation.delete_region(federate, region)?;
     Ok(DeleteRegionResponse {})
 }
 
