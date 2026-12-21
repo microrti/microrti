@@ -10,8 +10,7 @@
 //!   configured trust anchors or uses encryption only (12.13.5.1); the RTI presents a certificate chain
 //!   and proves possession of its private key in both cases. The key exchange group is X25519, P-256 or
 //!   P-384: the federate lists them in that order, the RTI takes the first one the federate lists, whatever
-//!   the version of rustls ([`TlsAcceptor`]). A listener carries out at most [`MAX_TLS_HANDSHAKES`] TLS
-//!   handshakes at once.
+//!   the version of rustls.
 
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -23,7 +22,6 @@ use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Semaphore;
 use tokio_rustls::TlsConnector;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Error as WsError;
@@ -782,15 +780,7 @@ pub struct Listener {
     tls: Option<TlsAcceptor>,
     local_addr: SocketAddr,
     allowed_origins: Arc<[String]>,
-    /// The places of [`MAX_TLS_HANDSHAKES`].
-    handshakes: Arc<Semaphore>,
 }
-
-/// TLS handshakes a `tls` or `wss` listener carries out at once, each with the WebSocket handshake that
-/// follows it on `wss`. A connection beyond them waits for a place, within the time limit of its
-/// handshakes (`ServerConfig::handshake_timeout`): a crowd of peers that start a handshake and stall holds
-/// at most that many of them in memory (a ClientHello may take up to 64 KiB).
-pub const MAX_TLS_HANDSHAKES: usize = 256;
 
 impl std::fmt::Debug for Listener {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -823,7 +813,6 @@ impl Listener {
             tls,
             local_addr,
             allowed_origins: config.allowed_origins.clone().into(),
-            handshakes: Arc::new(Semaphore::new(MAX_TLS_HANDSHAKES)),
         })
     }
 
@@ -851,7 +840,6 @@ impl Listener {
             kind: self.kind,
             tls: self.tls.clone(),
             allowed_origins: Arc::clone(&self.allowed_origins),
-            handshakes: Arc::clone(&self.handshakes),
         })
     }
 }
@@ -923,7 +911,6 @@ pub struct Incoming {
     kind: TransportKind,
     tls: Option<TlsAcceptor>,
     allowed_origins: Arc<[String]>,
-    handshakes: Arc<Semaphore>,
 }
 
 impl Incoming {
@@ -954,22 +941,13 @@ impl Incoming {
         self,
         max_message_size: usize,
     ) -> Result<MessageStream, HandshakeError> {
-        let Incoming { tcp, peer_addr, local_addr, kind, tls, allowed_origins, handshakes } = self;
+        let Incoming { tcp, peer_addr, local_addr, kind, tls, allowed_origins } = self;
         let (reader, writer) = match (kind, tls) {
             (TransportKind::Tcp, _) => split_bytes(tcp),
             (TransportKind::WebSocket, _) => ws_accept(tcp, max_message_size, &allowed_origins).await?,
-            (TransportKind::Tls | TransportKind::WebSocketSecure, Some(acceptor)) => {
-                // A place among the handshakes of the listener, kept until they are over.
-                let _place = handshakes
-                    .acquire()
-                    .await
-                    .map_err(|_| FedProError::Transport("the listener is closed".to_owned()))?;
-                let stream = tls_accept(&acceptor, tcp).await?;
-                if kind == TransportKind::Tls {
-                    split_bytes(stream)
-                } else {
-                    ws_accept(stream, max_message_size, &allowed_origins).await?
-                }
+            (TransportKind::Tls, Some(acceptor)) => split_bytes(tls_accept(&acceptor, tcp).await?),
+            (TransportKind::WebSocketSecure, Some(acceptor)) => {
+                ws_accept(tls_accept(&acceptor, tcp).await?, max_message_size, &allowed_origins).await?
             }
             (TransportKind::Tls | TransportKind::WebSocketSecure, None) => {
                 return Err(FedProError::Config("secure listener without TLS material".to_owned()).into());
@@ -1343,42 +1321,6 @@ mod tests {
         for listed in [&[secp256r1][..], &[secp384r1], &[]] {
             assert!(Arc::ptr_eq(&store(&[X25519]), &store(listed)), "{listed:?}");
         }
-    }
-
-    /// A `tls` listener carries out at most so many TLS handshakes at once; a connection beyond them waits
-    /// for a place, and gets through once one is free.
-    #[tokio::test]
-    async fn a_listener_carries_out_a_bounded_number_of_handshakes_at_once() {
-        let (certificate, key) = self_signed();
-        let tls = ServerTls::from_pem(certificate, key);
-        let mut listener =
-            Listener::bind(&ListenerConfig::tls(([127, 0, 0, 1], 0).into(), tls)).await.unwrap();
-        assert_eq!(listener.handshakes.available_permits(), MAX_TLS_HANDSHAKES);
-        listener.handshakes = Arc::new(Semaphore::new(1));
-        let addr = listener.local_addr();
-        let endpoint = Endpoint::tls("127.0.0.1", addr.port(), TlsMode::EncryptionOnly);
-
-        // A peer that opens a connection and sends nothing holds the only place.
-        let stalled = TcpStream::connect(addr).await.unwrap();
-        let first = tokio::spawn(listener.accept().await.unwrap().accept_transport(MAX));
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        while listener.handshakes.available_permits() > 0 {
-            assert!(tokio::time::Instant::now() < deadline, "the first handshake took no place");
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-
-        let mut federate =
-            tokio::spawn(async move { MessageStream::connect(&endpoint, MAX).await.map(|_| ()) });
-        let second = tokio::spawn(listener.accept().await.unwrap().accept_transport(MAX));
-        let waited = tokio::time::timeout(Duration::from_millis(300), &mut federate).await;
-        assert!(waited.is_err(), "the handshake went on without a place: {waited:?}");
-
-        drop(stalled);
-        assert!(matches!(first.await.unwrap(), Err(HandshakeError::Other(_))));
-        let connected = tokio::time::timeout(Duration::from_secs(10), federate).await;
-        assert!(matches!(connected, Ok(Ok(Ok(())))), "{connected:?}");
-        assert!(second.await.unwrap().is_ok());
-        assert_eq!(listener.handshakes.available_permits(), 1);
     }
 
     #[test]

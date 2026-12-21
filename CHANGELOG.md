@@ -21,19 +21,14 @@ for what counts as a breaking change.
   of rustls 0.23.49 for P-384 is refused on purpose: it costs the usual clients a round trip and a slower
   key exchange, against their own order, and P-384, like X25519, gives no protection against a quantum
   computer (only a post-quantum group would, which *ring* does not have); a client that puts P-384 first
-  still gets it. To choose, a listener reads the ClientHello
-  (after up to four warning alerts, as many as rustls lets pass) before rustls handles the connection with
-  every byte read: errors, alerts and reports are those of a plain handshake. The crates now need rustls
+  still gets it. To choose, a listener reads the ClientHello before rustls handles the connection with
+  every byte read: what comes with the ClientHello is answered at once, and errors, alerts and reports
+  are those of a plain handshake. Warning alerts before the ClientHello go to rustls at once; rustls then
+  lets four more pass in the handshake (four in all before). While it reads the ClientHello, a listener
+  holds it twice (see the known limit in `docs/ARCHITECTURE.md`, section 6). The crates now need rustls
   0.23.28 or later (the groups a client lists).
 - `serde_json` 1.0.157 in `Cargo.lock` (RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659 for
   1.0.154).
-
-### Changed
-
-- The `tls` and `wss` listeners of `microrti-fedpro` carry out at most 256 TLS handshakes at once each
-  (`transport::MAX_TLS_HANDSHAKES`); a connection beyond them waits for a place within the time limit of
-  its handshakes (`ServerConfig::handshake_timeout`). Peers that start a handshake and stall no longer hold
-  memory without bound (a ClientHello may take up to 64 KiB).
 
 ## [0.7.1] - 2026-12-21
 
