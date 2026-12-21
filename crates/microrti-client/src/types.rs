@@ -507,7 +507,8 @@ pub struct SupplementalReceiveInfo {
 pub struct JoinResult {
     /// Handle of the joined federate.
     pub federate_handle: FederateHandle,
-    /// Name of the logical time implementation of the federation execution.
+    /// Name of the logical time implementation of the federation execution (`HLAfloat64Time` when the RTI
+    /// gives the empty name, see [`RawJoinResult::logical_time_implementation_name`]).
     pub logical_time_implementation_name: String,
     /// The same information as a [`TimeKind`]; the RTI ambassador uses it to encode and decode times.
     pub time_kind: TimeKind,
@@ -521,7 +522,9 @@ pub struct JoinResult {
 pub struct RawJoinResult {
     /// Handle of the joined federate.
     pub federate_handle: FederateHandle,
-    /// Name of the logical time implementation of the federation execution, as the RTI gave it.
+    /// Name of the logical time implementation of the federation execution, as the RTI gave it;
+    /// `HLAfloat64Time` for the empty name, which the Federate Protocol does not allow (12.13.3.3 b) and
+    /// which is read as the default of 4.5.1 d.
     pub logical_time_implementation_name: String,
     /// The implementation as a [`TimeKind`] when it is one of the two standardized ones, which the RTI
     /// ambassador encodes and decodes; `None` for another one, whose logical times are bytes for the

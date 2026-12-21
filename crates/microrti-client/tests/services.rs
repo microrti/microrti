@@ -625,28 +625,58 @@ fn join_fixes_the_time_representation() {
     );
     assert_eq!(lookahead, LogicalTimeInterval::Integer64(5));
 
-    // A value of the other representation is rejected before anything is sent.
-    let sent = h.link.requests().len();
+    // A value of the other representation is sent without bytes, which no time representation reads as a
+    // time: the RTI raises Invalid Logical Time or Invalid Lookahead, or an exception that has precedence
+    // over them (1.6), such as Save In Progress during a save (8.8.5).
     let float_time = LogicalTime::Float64(1.0);
     let float_interval = LogicalTimeInterval::Float64(1.0);
     let object = t_object_instance_handle(1);
-    let errors = [
-        (h.rti.time_advance_request(float_time).unwrap_err(), ExceptionKind::InvalidLogicalTime),
+    let no_time = || Some(proto::LogicalTime { data: Bytes::new() });
+    let no_interval = || Some(proto::LogicalTimeInterval { data: Bytes::new() });
+    type Service<'a> = Box<dyn Fn(&RtiAmbassador) -> RtiResult<()> + 'a>;
+    let cases: Vec<(&str, Service, Call)> = vec![
         (
-            h.rti.request_federation_save_with_time("save", float_time).unwrap_err(),
-            ExceptionKind::InvalidLogicalTime,
+            "InvalidLogicalTime",
+            Box::new(|rti| rti.time_advance_request(float_time)),
+            Call::TimeAdvanceRequestRequest(proto::TimeAdvanceRequestRequest { time: no_time() }),
         ),
         (
-            h.rti.delete_object_instance_with_time(&object, b"", float_time).unwrap_err(),
-            ExceptionKind::InvalidLogicalTime,
+            "SaveInProgress",
+            Box::new(|rti| rti.request_federation_save_with_time("save", float_time)),
+            Call::RequestFederationSaveWithTimeRequest(proto::RequestFederationSaveWithTimeRequest {
+                label: "save".to_owned(),
+                time: no_time(),
+            }),
         ),
-        (h.rti.enable_time_regulation(float_interval).unwrap_err(), ExceptionKind::InvalidLookahead),
-        (h.rti.modify_lookahead(float_interval).unwrap_err(), ExceptionKind::InvalidLookahead),
+        (
+            "InvalidLogicalTime",
+            Box::new(|rti| rti.delete_object_instance_with_time(&object, b"", float_time).map(|_| ())),
+            Call::DeleteObjectInstanceWithTimeRequest(proto::DeleteObjectInstanceWithTimeRequest {
+                object_instance: p_object_instance_handle(1),
+                user_supplied_tag: Bytes::new(),
+                time: no_time(),
+            }),
+        ),
+        (
+            "InvalidLookahead",
+            Box::new(|rti| rti.enable_time_regulation(float_interval)),
+            Call::EnableTimeRegulationRequest(proto::EnableTimeRegulationRequest {
+                lookahead: no_interval(),
+            }),
+        ),
+        (
+            "InvalidLookahead",
+            Box::new(|rti| rti.modify_lookahead(float_interval)),
+            Call::ModifyLookaheadRequest(proto::ModifyLookaheadRequest { lookahead: no_interval() }),
+        ),
     ];
-    for (error, kind) in errors {
-        assert_eq!(error.kind, kind);
+    for (raised, invoke, request) in cases {
+        let name = request_name(&request);
+        h.link.push_exception(raised, "the RTI cannot read that time");
+        let error = invoke(&h.rti).unwrap_err();
+        assert_eq!(error.kind.name(), raised, "{name}");
+        assert_eq!(h.link.last_request(), Some(request), "{name}");
     }
-    assert_eq!(h.link.requests().len(), sent);
 
     // Resigning forgets the representation.
     h.rti.resign_federation_execution(ResignAction::NoAction).unwrap();

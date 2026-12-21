@@ -96,7 +96,8 @@ fn undo() -> Call {
 /// An RTI of the tests behind a real Federate Protocol server: every federation execution uses the logical
 /// time implementation `TIME`, which the RTI does not read. It records the requests of each session, grants
 /// a Time Advance Request at the time requested, and reflects an update with time to every other session,
-/// the time unchanged.
+/// the time unchanged. A time or a lookahead without bytes is no time of `TIME`: it raises
+/// `InvalidLogicalTime` or `InvalidLookahead`.
 #[derive(Default)]
 struct ForeignTimeRti {
     sessions: Mutex<BTreeMap<SessionId, CallbackSender>>,
@@ -147,6 +148,22 @@ impl microrti_fedpro::RtiService for ForeignTimeRti {
         let sessions = self.sessions.lock().unwrap();
         let reply = match &request {
             join if is_join(join) => join_response(join, 1, TIME),
+            Call::TimeAdvanceRequestRequest(advance)
+                if advance.time.as_ref().is_some_and(|t| t.data.is_empty()) =>
+            {
+                Reply::ExceptionData(proto::ExceptionData {
+                    exception_name: "InvalidLogicalTime".to_owned(),
+                    details: "no time of TestDecimal96Time".to_owned(),
+                })
+            }
+            Call::EnableTimeRegulationRequest(regulation)
+                if regulation.lookahead.as_ref().is_some_and(|step| step.data.is_empty()) =>
+            {
+                Reply::ExceptionData(proto::ExceptionData {
+                    exception_name: "InvalidLookahead".to_owned(),
+                    details: "no lookahead of TestDecimal96Time".to_owned(),
+                })
+            }
             Call::TimeAdvanceRequestRequest(advance) => {
                 let grant = proto::TimeAdvanceGrant { time: advance.time.clone() };
                 sessions[&session].send(message(WireCallback::TimeAdvanceGrant(grant))).unwrap();
@@ -299,19 +316,23 @@ fn a_raw_federate_joins_another_rti_with_its_own_time_implementation_and_its_tim
     assert_eq!(reflected.attribute_values.map(|map| map.attribute_handle_value), Some(values));
     assert_eq!(implementation.as_deref(), Some(TIME));
 
-    // The typed services: those without a time work; a typed time is refused before anything is sent; a
-    // time the RTI returns cannot be decoded.
+    // The typed services: those without a time work; a typed time is sent without bytes, for the RTI to
+    // refuse; a time the RTI returns cannot be decoded.
     assert_eq!(
         alpha.get_object_class_handle("HLAobjectRoot"),
         Ok(ObjectClassHandle::from_encoded(vec![0, 0, 0, 1]))
     );
-    let sent = served.rti.requests_of("alpha").len();
     let refused = alpha.time_advance_request(LogicalTime::Integer64(7)).unwrap_err();
     assert_eq!(refused.kind, ExceptionKind::InvalidLogicalTime);
-    assert!(refused.message.contains(TIME), "{refused}");
+    let no_time = proto::LogicalTime { data: Bytes::new() };
+    let advance = Call::TimeAdvanceRequestRequest(proto::TimeAdvanceRequestRequest { time: Some(no_time) });
+    assert_eq!(served.rti.requests_of("alpha").last(), Some(&advance));
     let refused = alpha.enable_time_regulation(LogicalTimeInterval::Float64(1.0)).unwrap_err();
     assert_eq!(refused.kind, ExceptionKind::InvalidLookahead);
-    assert_eq!(served.rti.requests_of("alpha").len(), sent);
+    let no_step = proto::LogicalTimeInterval { data: Bytes::new() };
+    let regulation =
+        Call::EnableTimeRegulationRequest(proto::EnableTimeRegulationRequest { lookahead: Some(no_step) });
+    assert_eq!(served.rti.requests_of("alpha").last(), Some(&regulation));
     let undecoded = alpha.query_logical_time().unwrap_err();
     assert_eq!(undecoded.kind, ExceptionKind::RTIinternalError);
     assert!(undecoded.message.contains(TIME), "{undecoded}");
@@ -512,60 +533,134 @@ fn join_raw_follows_the_rules_of_join() {
     assert_eq!(h.rti.time_kind(), Ok(TimeKind::Float64));
 }
 
-#[test]
-fn the_typed_services_refuse_the_times_of_an_implementation_of_the_federate() {
-    let (rti, link, _) = raw_joined(TIME);
+/// The logical time or the lookahead a request carries, as bytes.
+fn time_sent(call: &Call) -> Option<Bytes> {
+    let time = |time: &Option<proto::LogicalTime>| time.as_ref().map(|time| time.data.clone());
+    match call {
+        Call::RequestFederationSaveWithTimeRequest(request) => time(&request.time),
+        Call::UpdateAttributeValuesWithTimeRequest(request) => time(&request.time),
+        Call::SendInteractionWithTimeRequest(request) => time(&request.time),
+        Call::SendDirectedInteractionWithTimeRequest(request) => time(&request.time),
+        Call::DeleteObjectInstanceWithTimeRequest(request) => time(&request.time),
+        Call::SendInteractionWithRegionsAndTimeRequest(request) => time(&request.time),
+        Call::TimeAdvanceRequestRequest(request) => time(&request.time),
+        Call::TimeAdvanceRequestAvailableRequest(request) => time(&request.time),
+        Call::NextMessageRequestRequest(request) => time(&request.time),
+        Call::NextMessageRequestAvailableRequest(request) => time(&request.time),
+        Call::FlushQueueRequestRequest(request) => time(&request.time),
+        Call::EnableTimeRegulationRequest(request) => {
+            request.lookahead.as_ref().map(|step| step.data.clone())
+        }
+        Call::ModifyLookaheadRequest(request) => request.lookahead.as_ref().map(|step| step.data.clone()),
+        _ => None,
+    }
+}
+
+/// Every typed service that takes a logical time or a lookahead, invoked with `at` or `step`, each after
+/// the RTI is scripted to raise the exception it raises for a time it cannot read: the exceptions returned,
+/// and the time each request carried.
+fn typed_timed_services(
+    rti: &RtiAmbassador,
+    link: &MockLink,
+    at: LogicalTime,
+    step: LogicalTimeInterval,
+) -> Vec<(&'static str, ExceptionKind, Option<Bytes>)> {
     let object = t_object_instance_handle(1);
     let interaction = t_interaction_class_handle(1);
     let values = t_attribute_handle_value_map(1);
     let parameters = t_parameter_handle_value_map(1);
     let regions = t_region_handle_set(1);
-    let at = LogicalTime::Integer64(1);
-    let step = LogicalTimeInterval::Integer64(1);
-    let sent = link.requests().len();
-    let refusals: Vec<(&str, RtiResult<()>, ExceptionKind)> = vec![
-        ("save", rti.request_federation_save_with_time("noon", at), ExceptionKind::InvalidLogicalTime),
+    type Service<'a> = Box<dyn Fn(&RtiAmbassador) -> RtiResult<()> + 'a>;
+    let services: Vec<(&str, &str, Service)> = vec![
+        ("save", "InvalidLogicalTime", Box::new(|rti| rti.request_federation_save_with_time("noon", at))),
         (
             "update",
-            rti.update_attribute_values_with_time(&object, &values, b"", at).map(|_| ()),
-            ExceptionKind::InvalidLogicalTime,
+            "InvalidLogicalTime",
+            Box::new(|rti| rti.update_attribute_values_with_time(&object, &values, b"", at).map(|_| ())),
         ),
         (
             "interaction",
-            rti.send_interaction_with_time(&interaction, &parameters, b"", at).map(|_| ()),
-            ExceptionKind::InvalidLogicalTime,
+            "InvalidLogicalTime",
+            Box::new(|rti| rti.send_interaction_with_time(&interaction, &parameters, b"", at).map(|_| ())),
         ),
         (
             "directed",
-            rti.send_directed_interaction_with_time(&interaction, &object, &parameters, b"", at).map(|_| ()),
-            ExceptionKind::InvalidLogicalTime,
+            "InvalidLogicalTime",
+            Box::new(|rti| {
+                rti.send_directed_interaction_with_time(&interaction, &object, &parameters, b"", at)
+                    .map(|_| ())
+            }),
         ),
         (
             "delete",
-            rti.delete_object_instance_with_time(&object, b"", at).map(|_| ()),
-            ExceptionKind::InvalidLogicalTime,
+            "InvalidLogicalTime",
+            Box::new(|rti| rti.delete_object_instance_with_time(&object, b"", at).map(|_| ())),
         ),
         (
             "regions",
-            rti.send_interaction_with_regions_and_time(&interaction, &parameters, &regions, b"", at)
-                .map(|_| ()),
-            ExceptionKind::InvalidLogicalTime,
+            "InvalidLogicalTime",
+            Box::new(|rti| {
+                rti.send_interaction_with_regions_and_time(&interaction, &parameters, &regions, b"", at)
+                    .map(|_| ())
+            }),
         ),
-        ("advance", rti.time_advance_request(at), ExceptionKind::InvalidLogicalTime),
-        ("advance available", rti.time_advance_request_available(at), ExceptionKind::InvalidLogicalTime),
-        ("next message", rti.next_message_request(at), ExceptionKind::InvalidLogicalTime),
-        ("next available", rti.next_message_request_available(at), ExceptionKind::InvalidLogicalTime),
-        ("flush", rti.flush_queue_request(at), ExceptionKind::InvalidLogicalTime),
-        ("regulation", rti.enable_time_regulation(step), ExceptionKind::InvalidLookahead),
-        ("lookahead", rti.modify_lookahead(step), ExceptionKind::InvalidLookahead),
+        ("advance", "InvalidLogicalTime", Box::new(|rti| rti.time_advance_request(at))),
+        ("advance available", "InvalidLogicalTime", Box::new(|rti| rti.time_advance_request_available(at))),
+        ("next message", "InvalidLogicalTime", Box::new(|rti| rti.next_message_request(at))),
+        ("next available", "InvalidLogicalTime", Box::new(|rti| rti.next_message_request_available(at))),
+        ("flush", "InvalidLogicalTime", Box::new(|rti| rti.flush_queue_request(at))),
+        ("regulation", "InvalidLookahead", Box::new(|rti| rti.enable_time_regulation(step))),
+        ("lookahead", "InvalidLookahead", Box::new(|rti| rti.modify_lookahead(step))),
     ];
-    for (service, outcome, kind) in refusals {
-        let error = outcome.unwrap_err();
-        assert_eq!(error.kind, kind, "{service}: {error}");
-        assert!(error.message.contains(TIME), "{service}: {error}");
-    }
-    assert_eq!(link.requests().len(), sent, "nothing is sent");
+    services
+        .into_iter()
+        .map(|(service, raised, invoke)| {
+            let before = link.requests().len();
+            link.push_exception(raised, "the RTI cannot read that time");
+            let kind = invoke(rti).map_or_else(|error| error.kind, |()| panic!("{service} succeeded"));
+            let requests = link.requests();
+            assert_eq!(requests.len(), before + 1, "{service} sends one request");
+            (service, kind, time_sent(&requests[before]))
+        })
+        .collect()
+}
 
+/// A typed time in a federation execution of an implementation of the federate's own is sent without bytes,
+/// which no implementation reads as a time: the RTI raises the exception, with the precedence of 1.6, as the
+/// Java client does for any time it cannot send.
+#[test]
+fn the_typed_services_send_no_time_in_a_federation_execution_of_the_federate_s_own_time() {
+    let (rti, link, _) = raw_joined(TIME);
+    let sent =
+        typed_timed_services(&rti, &link, LogicalTime::Integer64(1), LogicalTimeInterval::Integer64(1));
+    assert_eq!(sent.len(), 13);
+    for (service, kind, time) in sent {
+        let expected = if service == "regulation" || service == "lookahead" {
+            ExceptionKind::InvalidLookahead
+        } else {
+            ExceptionKind::InvalidLogicalTime
+        };
+        assert_eq!(kind, expected, "{service}");
+        assert_eq!(time, Some(Bytes::new()), "{service}: the time sent");
+    }
+
+    // During a save the RTI ranks Save In Progress above Invalid Logical Time (8.8.5, 1.6): the library does
+    // not decide for it.
+    link.push_callback(WireCallback::InitiateFederateSave(proto::InitiateFederateSave {
+        label: "noon".to_owned(),
+    }));
+    rti.evoke_callback(Duration::from_secs(10)).unwrap();
+    link.push_exception("SaveInProgress", "a save is in progress");
+    let error = rti.time_advance_request(LogicalTime::Integer64(1)).unwrap_err();
+    assert_eq!(error.kind, ExceptionKind::SaveInProgress);
+    assert_eq!(link.last_request().as_ref().and_then(time_sent), Some(Bytes::new()));
+}
+
+#[test]
+fn the_typed_queries_cannot_decode_the_times_of_an_implementation_of_the_federate() {
+    let (rti, link, _) = raw_joined(TIME);
+    let sent = link.requests().len();
+    let at = LogicalTime::Integer64(1);
     // The queries are answered, but their time cannot be decoded.
     let foreign = Some(time(3));
     let valid = |time: Option<proto::LogicalTime>| {
@@ -734,4 +829,113 @@ fn a_callback_taken_while_a_join_is_in_flight_is_in_the_time_of_that_join() {
     let grant = message(WireCallback::TimeAdvanceGrant(proto::TimeAdvanceGrant { time: Some(time(6)) }));
     assert_eq!((request, time_name), (grant, Some(TIME.to_owned())));
     rti.close();
+}
+
+// ---- The membership of a callback ----
+
+/// A callback the RTI sent before the federate resigned, still waiting in the link (EVOKED, nobody evoking)
+/// when the federate joins a federation execution of another implementation: it belongs to the first one,
+/// and keeps its implementation, raw or typed.
+#[test]
+fn a_callback_waiting_when_the_federate_joins_again_keeps_the_time_of_its_membership() {
+    let (rti, link, received) = raw_connected(CallbackModel::Evoked);
+    link.push_reply(join_reply("FirstTime"));
+    rti.join_raw(None, "Clock", "First", None).unwrap();
+    link.push_callback(WireCallback::TimeAdvanceGrant(proto::TimeAdvanceGrant { time: Some(time(1)) }));
+    rti.resign_federation_execution(ResignAction::NoAction).unwrap();
+    link.push_reply(join_reply("SecondTime"));
+    rti.join_raw(None, "Clock", "Second", None).unwrap();
+    rti.evoke_callback(Duration::from_secs(10)).unwrap();
+    let grant = message(WireCallback::TimeAdvanceGrant(proto::TimeAdvanceGrant { time: Some(time(1)) }));
+    assert_eq!(*received.lock().unwrap(), [(grant, Some("FirstTime".to_owned()))]);
+    // The next callback is in the second one.
+    link.push_callback(WireCallback::TimeAdvanceGrant(proto::TimeAdvanceGrant { time: Some(time(2)) }));
+    rti.evoke_callback(Duration::from_secs(10)).unwrap();
+    assert_eq!(received.lock().unwrap()[1].1.as_deref(), Some("SecondTime"));
+
+    // Typed: a time of HLAinteger64Time is not read as one of HLAfloat64Time.
+    let (seen, federate) = collector();
+    let (rti, link) = unconnected();
+    rti.connect(federate, CallbackModel::Evoked).unwrap();
+    link.push_reply(join_reply("HLAinteger64Time"));
+    rti.join_federation_execution("Clock", "First").unwrap();
+    let forty_two = proto::LogicalTime { data: Bytes::copy_from_slice(&42i64.to_be_bytes()) };
+    link.push_callback(WireCallback::TimeAdvanceGrant(proto::TimeAdvanceGrant { time: Some(forty_two) }));
+    rti.resign_federation_execution(ResignAction::NoAction).unwrap();
+    link.push_reply(join_reply("HLAfloat64Time"));
+    rti.join_federation_execution("Clock", "Second").unwrap();
+    rti.evoke_callback(Duration::from_secs(10)).unwrap();
+    assert_eq!(*seen.lock().unwrap(), [Callback::TimeAdvanceGrant { time: LogicalTime::Integer64(42) }]);
+    assert_eq!(rti.time_kind(), Ok(TimeKind::Float64));
+}
+
+// ---- Names ----
+
+/// An RTI that names no implementation at Join (a name the Federate Protocol does not allow, 12.13.3.3 b)
+/// gets the default of 4.5.1 d, `HLAfloat64Time`, the one the standard Java API gives the empty name too.
+/// Other names are compared as they are.
+#[test]
+fn an_empty_time_implementation_name_is_hla_float64_time() {
+    let h = Harness::connected();
+    h.link.push_reply(join_reply(""));
+    let joined = h.rti.join_federation_execution("Clock", "Calendar").unwrap();
+    assert_eq!(joined.time_kind, TimeKind::Float64);
+    assert_eq!(joined.logical_time_implementation_name, "HLAfloat64Time");
+    assert_eq!(h.rti.time_kind(), Ok(TimeKind::Float64));
+
+    let (rti, link, _) = raw_connected(CallbackModel::Evoked);
+    link.push_reply(join_reply(""));
+    let joined = rti.join_raw(None, "Clock", "Calendar", None).unwrap();
+    assert_eq!(
+        (joined.logical_time_implementation_name.as_str(), joined.time_kind),
+        ("HLAfloat64Time", Some(TimeKind::Float64))
+    );
+    assert_eq!(rti.callback_time_implementation_name().as_deref(), Some("HLAfloat64Time"));
+    assert_eq!(rti.time_kind(), Ok(TimeKind::Float64));
+
+    for name in ["hlafloat64time", "HLAfloat64Time ", " "] {
+        let (rti, link, _) = raw_connected(CallbackModel::Evoked);
+        link.push_reply(join_reply(name));
+        let joined = rti.join_raw(None, "Clock", "Calendar", None).unwrap();
+        assert_eq!(
+            (joined.logical_time_implementation_name.as_str(), joined.time_kind),
+            (name, None),
+            "{name:?}"
+        );
+        let h = Harness::connected();
+        h.link.push_reply(join_reply(name));
+        let error = h.rti.join_federation_execution("Clock", "Calendar").unwrap_err();
+        assert_eq!(error.kind, ExceptionKind::CouldNotCreateLogicalTimeFactory, "{name:?}");
+    }
+}
+
+/// A Join answer naming an implementation this API does not provide, and no federate handle: refused for
+/// the implementation, as in 0.7.1, and resigned once.
+#[test]
+fn a_join_answer_of_an_unknown_time_without_a_federate_handle_is_refused_for_its_time() {
+    let h = Harness::connected();
+    h.link.push_reply(Reply::JoinFederationExecutionResponse(proto::JoinFederationExecutionResponse {
+        result: Some(proto::JoinResult {
+            federate_handle: None,
+            logical_time_implementation_name: TIME.to_owned(),
+        }),
+    }));
+    let error = h.rti.join_federation_execution("Clock", "Calendar").unwrap_err();
+    assert_eq!(error.kind, ExceptionKind::CouldNotCreateLogicalTimeFactory, "{error}");
+    let sent: Vec<&str> = h.link.requests().iter().map(request_name).collect();
+    assert_eq!(
+        sent,
+        ["ConnectRequest", "JoinFederationExecutionRequest", "ResignFederationExecutionRequest"]
+    );
+}
+
+/// The debug form names the time representation as in 0.7.1 (`time_kind`), and the implementation.
+#[test]
+fn the_debug_form_names_the_time_representation_and_the_implementation() {
+    let h = Harness::joined_with(NullFederateAmbassador, CallbackModel::Evoked, TimeKind::Integer64);
+    let debug = format!("{:?}", h.rti);
+    assert!(debug.contains("time_kind: Some(Integer64)"), "{debug}");
+    let (rti, _, _) = raw_joined(TIME);
+    let debug = format!("{rti:?}");
+    assert!(debug.contains("time_kind: None") && debug.contains(TIME), "{debug}");
 }

@@ -35,7 +35,13 @@ pub(crate) enum JoinedTime {
 }
 
 impl JoinedTime {
+    /// The implementation the RTI names in the result of Join. The empty name, which the Federate Protocol
+    /// does not allow there (12.13.3.3 b), is the default of 4.5.1 d, `HLAfloat64Time`, as for the standard
+    /// Java API (`LogicalTimeFactoryFactory`). Any other name is compared as it is.
     pub(crate) fn from_name(name: &str) -> Self {
+        if name.is_empty() {
+            return JoinedTime::Known(TimeKind::Float64);
+        }
         match TimeKind::from_name(name) {
             Some(kind) => JoinedTime::Known(kind),
             None => JoinedTime::Foreign(Arc::from(name)),
@@ -64,7 +70,7 @@ pub(crate) struct WireCx {
     /// whose logical time implementation this library does not provide.
     pub(crate) time: Option<TimeKind>,
     /// The name of that other implementation, while joined to such a federation execution: a typed logical
-    /// time is neither sent nor decoded then.
+    /// time is sent without bytes and cannot be decoded then.
     pub(crate) foreign_time: Option<Arc<str>>,
 }
 
@@ -77,19 +83,21 @@ impl WireCx {
             Some(JoinedTime::Foreign(name)) => WireCx { time: None, foreign_time: Some(Arc::clone(name)) },
         }
     }
+
+    /// True when a typed time or interval of representation `kind` is one of the federation execution, or
+    /// when the federate is not joined (the RTI then raises `FederateNotExecutionMember`).
+    fn sends(&self, kind: TimeKind) -> bool {
+        self.foreign_time.is_none() && self.time.is_none_or(|time| time == kind)
+    }
 }
 
-/// The error for a typed logical time while joined to a federation execution whose logical time
+/// The error for a logical time received while joined to a federation execution whose logical time
 /// implementation this library does not provide.
-fn foreign_time(name: &str, kind: ExceptionKind, what: &str) -> RtiError {
-    let action = if kind == ExceptionKind::RTIinternalError { "decode" } else { "encode" };
-    RtiError::new(
-        kind,
-        format!(
-            "the federation execution uses logical time implementation {name:?}, whose {what} this API \
-             cannot {action}: they travel as bytes with RtiAmbassador::call_raw and a raw federate ambassador"
-        ),
-    )
+fn foreign_time(name: &str, what: &str) -> RtiError {
+    RtiError::internal(format!(
+        "the federation execution uses logical time implementation {name:?}, whose {what} this API cannot \
+         decode: they travel as bytes with RtiAmbassador::call_raw and a raw federate ambassador"
+    ))
 }
 
 /// Converts an API argument into the type of a request field.
@@ -224,20 +232,15 @@ impl ToWire<Option<proto::AttributeSetRegionSetPairList>> for &[AttributeSetRegi
     }
 }
 
-/// A time of the wrong representation never reaches the RTI: it would be misread there. Neither does a
-/// typed time in a federation execution using a logical time implementation this library does not provide.
+/// A time of the other representation, or any typed time in a federation execution using a logical time
+/// implementation this library does not provide, would be misread by the RTI: it is sent without bytes,
+/// which no time representation reads as a time. The RTI raises `InvalidLogicalTime` for it, or an
+/// exception that has precedence (1.6), such as `SaveInProgress` (8.8.5): only the RTI knows the whole
+/// state of the federate.
 impl ToWire<Option<proto::LogicalTime>> for LogicalTime {
     fn to_wire(self, cx: &WireCx) -> RtiResult<Option<proto::LogicalTime>> {
-        if let Some(name) = &cx.foreign_time {
-            return Err(foreign_time(name, ExceptionKind::InvalidLogicalTime, "times"));
-        }
-        if let Some(kind) = cx.time.filter(|kind| *kind != self.kind()) {
-            return Err(RtiError::new(
-                ExceptionKind::InvalidLogicalTime,
-                format!("the federation execution uses {kind}, not {}", self.kind()),
-            ));
-        }
-        Ok(Some(proto::LogicalTime { data: Bytes::copy_from_slice(&self.encode()) }))
+        let data = if cx.sends(self.kind()) { Bytes::copy_from_slice(&self.encode()) } else { Bytes::new() };
+        Ok(Some(proto::LogicalTime { data }))
     }
 }
 
@@ -245,26 +248,20 @@ impl FromWire<Option<proto::LogicalTime>> for LogicalTime {
     fn from_wire(wire: Option<proto::LogicalTime>, cx: &WireCx) -> RtiResult<Self> {
         let wire = wire.ok_or_else(|| malformed("missing logical time"))?;
         if let Some(name) = &cx.foreign_time {
-            return Err(foreign_time(name, ExceptionKind::RTIinternalError, "times"));
+            return Err(foreign_time(name, "times"));
         }
         let kind = cx.time.ok_or_else(|| malformed("logical time received while not joined"))?;
         kind.decode_time(&wire.data).map_err(|error| malformed(error.message))
     }
 }
 
-/// The only services taking an interval are the two that set the lookahead (8.2, 8.20).
+/// The only services taking an interval are the two that set the lookahead (8.2, 8.20). An interval the
+/// federation execution cannot use is sent without bytes, as a time is: the RTI raises `InvalidLookahead`,
+/// or an exception that has precedence (1.6).
 impl ToWire<Option<proto::LogicalTimeInterval>> for LogicalTimeInterval {
     fn to_wire(self, cx: &WireCx) -> RtiResult<Option<proto::LogicalTimeInterval>> {
-        if let Some(name) = &cx.foreign_time {
-            return Err(foreign_time(name, ExceptionKind::InvalidLookahead, "intervals"));
-        }
-        if let Some(kind) = cx.time.filter(|kind| *kind != self.kind()) {
-            return Err(RtiError::new(
-                ExceptionKind::InvalidLookahead,
-                format!("the federation execution uses {kind}, not {}", self.kind()),
-            ));
-        }
-        Ok(Some(proto::LogicalTimeInterval { data: Bytes::copy_from_slice(&self.encode()) }))
+        let data = if cx.sends(self.kind()) { Bytes::copy_from_slice(&self.encode()) } else { Bytes::new() };
+        Ok(Some(proto::LogicalTimeInterval { data }))
     }
 }
 
@@ -272,7 +269,7 @@ impl FromWire<Option<proto::LogicalTimeInterval>> for LogicalTimeInterval {
     fn from_wire(wire: Option<proto::LogicalTimeInterval>, cx: &WireCx) -> RtiResult<Self> {
         let wire = wire.ok_or_else(|| malformed("missing logical time interval"))?;
         if let Some(name) = &cx.foreign_time {
-            return Err(foreign_time(name, ExceptionKind::RTIinternalError, "intervals"));
+            return Err(foreign_time(name, "intervals"));
         }
         let kind = cx.time.ok_or_else(|| malformed("logical time interval received while not joined"))?;
         kind.decode_interval(&wire.data).map_err(|error| malformed(error.message))

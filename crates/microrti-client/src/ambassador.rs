@@ -6,7 +6,7 @@
 
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError, Weak};
 use std::thread::{self, JoinHandle, ThreadId};
 use std::time::{Duration, Instant};
 
@@ -161,12 +161,14 @@ struct State {
     delivering_time: Option<JoinedTime>,
     /// Number of Join Federation Execution invocations in flight.
     joining: u32,
+    /// Number of Join Federation Execution invocations that have sent their request on this ambassador.
+    joins_started: u64,
     /// The thread that is executing a callback right now.
     in_callback: Option<ThreadId>,
     /// Fault description of a lost connection the federate has not been told about yet.
     lost: Option<String>,
     /// Callbacks pulled from the link and not delivered yet, oldest first.
-    pending: VecDeque<LinkCallback>,
+    pending: VecDeque<Received>,
     /// The delivery thread of the IMMEDIATE model.
     thread: Option<JoinHandle<()>>,
     save_in_progress: bool,
@@ -209,7 +211,25 @@ enum Item {
     /// The link reported a fault: Connection Lost (4.4), produced locally.
     Lost(String),
     /// A callback request from the RTI.
-    Callback(Box<LinkCallback>),
+    Callback(Box<Received>),
+}
+
+/// The federation execution membership a callback belongs to, for the logical time implementation its
+/// times are in.
+enum Membership {
+    /// The one current when the callback was taken from the link (the logical time implementation of the
+    /// latest successful Join of the connection, `None` before the first).
+    Fixed(Option<JoinedTime>),
+    /// Taken while a Join was in flight, or one began while the library waited for it: the RTI may have
+    /// sent it as the first callback of the new membership. It belongs to the outcome of that Join, known
+    /// when the callback is delivered (`Shared::deliver_request`).
+    OfJoinInFlight,
+}
+
+/// A callback taken from the link and not delivered yet.
+struct Received {
+    callback: LinkCallback,
+    membership: Membership,
 }
 
 /// What a callback tells the ambassador about the federate, read from the alternative of its message:
@@ -278,6 +298,7 @@ impl Shared {
                 callback_time: None,
                 delivering_time: None,
                 joining: 0,
+                joins_started: 0,
                 in_callback: None,
                 lost: None,
                 pending: VecDeque::new(),
@@ -359,7 +380,7 @@ impl Shared {
     fn take_deliverable(&self, generation: u64, wait: Duration) -> Option<Item> {
         let deadline = Instant::now().checked_add(wait);
         loop {
-            let link = {
+            let (link, joins) = {
                 let mut state = self.lock();
                 loop {
                     if state.generation != generation {
@@ -375,7 +396,7 @@ impl Shared {
                             return Some(Item::Callback(Box::new(callback)));
                         }
                         if let Some(link) = state.link.clone() {
-                            break link;
+                            break (link, state.joins_started);
                         }
                     }
                     // Without a connection, a Connect in progress needs the delivery lock this thread
@@ -403,12 +424,7 @@ impl Shared {
                 deadline.saturating_duration_since(Instant::now()).min(POLL_INTERVAL)
             });
             match link.next_callback(Some(slice)) {
-                Ok(Some(callback)) => {
-                    let mut state = self.lock();
-                    if state.generation == generation {
-                        state.pending.push_back(callback);
-                    }
-                }
+                Ok(Some(callback)) => self.receive(generation, joins, callback),
                 Ok(None) => {
                     if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                         return None;
@@ -427,9 +443,53 @@ impl Shared {
         state.generation != generation || (state.link.is_none() && state.connecting)
     }
 
+    /// Queues a callback just taken from the link of the connection `generation`, with its membership:
+    /// the current one, unless a Join is in flight or one began since `joins` was read, before the library
+    /// started to wait for the callback.
+    fn receive(&self, generation: u64, joins: u64, callback: LinkCallback) {
+        let mut state = self.lock();
+        if state.generation != generation {
+            return;
+        }
+        let membership = if state.joining == 0 && state.joins_started == joins {
+            Membership::Fixed(state.callback_time.clone())
+        } else {
+            Membership::OfJoinInFlight
+        };
+        state.pending.push_back(Received { callback, membership });
+    }
+
+    /// Before a Join sends its request: takes the callbacks already waiting in the link, which the RTI sent
+    /// before it saw that Join, so that they keep the membership current now. Only when no other thread
+    /// holds the delivery lock (a callback in progress, an Evoke, the thread of the IMMEDIATE model, which
+    /// take the callbacks themselves as they arrive), and for no longer than `POLL_INTERVAL`.
+    fn take_waiting_callbacks(&self) {
+        let _delivery = match self.federate.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => return,
+        };
+        let deadline = Instant::now() + POLL_INTERVAL;
+        while Instant::now() < deadline {
+            let (link, generation, joins) = {
+                let state = self.lock();
+                match state.link.clone() {
+                    Some(link) => (link, state.generation, state.joins_started),
+                    None => return,
+                }
+            };
+            match link.next_callback(Some(Duration::ZERO)) {
+                Ok(Some(callback)) => self.receive(generation, joins, callback),
+                Ok(None) => return,
+                Err(LinkError::Lost(reason)) => return self.mark_lost(&link, reason),
+                Err(error) => return self.mark_lost(&link, error.to_string()),
+            }
+        }
+    }
+
     /// The pending callback indicator of 10.57 and 10.58. Must be called with the delivery lock held.
     fn has_pending(&self, generation: u64) -> bool {
-        let link = {
+        let (link, joins) = {
             let state = self.lock();
             if state.generation != generation {
                 return false;
@@ -438,16 +498,13 @@ impl Shared {
                 return true;
             }
             match state.link.clone() {
-                Some(link) => link,
+                Some(link) => (link, state.joins_started),
                 None => return false,
             }
         };
         match link.next_callback(Some(Duration::ZERO)) {
             Ok(Some(callback)) => {
-                let mut state = self.lock();
-                if state.generation == generation {
-                    state.pending.push_back(callback);
-                }
+                self.receive(generation, joins, callback);
                 true
             }
             Ok(None) => false,
@@ -504,8 +561,8 @@ impl Shared {
         if released { federate.take() } else { None }
     }
 
-    fn deliver_request(&self, federate: &mut Option<BoxedFederate>, delivery: LinkCallback) {
-        let LinkCallback { id, request } = delivery;
+    fn deliver_request(&self, federate: &mut Option<BoxedFederate>, delivery: Received) {
+        let Received { callback: LinkCallback { id, request }, membership } = delivery;
         let (link, cx) = {
             let mut state = self.lock();
             // A join in flight decides how logical times are decoded, and its success starts the
@@ -525,8 +582,13 @@ impl Shared {
                     .unwrap_or_else(PoisonError::into_inner)
                     .0;
             }
-            state.delivering_time = state.callback_time.clone();
-            (state.link.clone(), WireCx::joined(state.callback_time.as_ref()))
+            let time = match membership {
+                Membership::Fixed(time) => time,
+                Membership::OfJoinInFlight => state.callback_time.clone(),
+            };
+            let cx = WireCx::joined(time.as_ref());
+            state.delivering_time = time;
+            (state.link.clone(), cx)
         };
         let mut after = After::Nothing;
         let outcome = match request.callback_request {
@@ -713,6 +775,7 @@ impl std::fmt::Debug for RtiAmbassador {
             .field("connected", &state.link.is_some())
             .field("callback_model", &state.model)
             .field("callbacks_enabled", &state.callbacks_enabled)
+            .field("time_kind", &state.joined_time.as_ref().and_then(JoinedTime::kind))
             .field("time_implementation", &state.joined_time.as_ref().map(JoinedTime::name))
             .field("call_timeout", &self.call_timeout)
             .finish()
@@ -899,21 +962,32 @@ impl RtiAmbassador {
         }
     }
 
-    /// The name of the logical time implementation (4.1.5) the logical times of callbacks are in. An
+    /// The name of the logical time implementation (4.1.5) the logical times of a callback are in. An
     /// extension of this library, not a service of the standard: for a federate ambassador that decodes
     /// logical times itself ([`RtiAmbassador::connect_raw`]), above all with a logical time implementation
-    /// of its own ([`RtiAmbassador::join_raw`]).
+    /// of its own ([`RtiAmbassador::join_raw`]). The typed federate ambassador gets its times decoded in
+    /// the same implementation.
     ///
-    /// Callbacks are in the implementation of the latest Join Federation Execution that succeeded on the
-    /// connection: a callback taken for delivery while a Join is in flight waits for its outcome. It
-    /// outlives Resign Federation Execution and Federate Resigned, since callbacks sent before them may
-    /// still be queued, and ends with the connection. `None` before the first successful Join of the
-    /// connection and without a connection.
+    /// A callback is in the implementation of the federation execution the federate was a member of when
+    /// the library took the callback from the link: the one of the latest Join Federation Execution that
+    /// had succeeded on the connection, also after Resign Federation Execution or Federate Resigned, since
+    /// callbacks sent before them may still be queued. The Federate Protocol does not say which membership
+    /// a callback belongs to, so two cases are decided otherwise:
+    ///
+    /// * a callback taken while a Join is in flight may be the first one the RTI sends for the new
+    ///   membership: it belongs to the outcome of that Join, which its delivery waits for, at most 5
+    ///   seconds; after that it is in the implementation known then;
+    /// * when Join is invoked, the library first takes the callbacks already waiting in the link, which
+    ///   keep the current membership. Another thread delivering callbacks at that moment (in Evoke
+    ///   Callback, Evoke Multiple Callbacks, or the thread of the IMMEDIATE model) takes them itself as
+    ///   they arrive; but one that arrives while that thread executes a callback is taken later, and is
+    ///   then decided as in the first case.
     ///
     /// Invoked by a callback of this ambassador, on the thread executing it, it tells the implementation
-    /// of that callback, fixed when the callback was taken, whatever another thread joins meanwhile;
-    /// `None` within the Connection Lost of a fault the library detected (4.4), which belongs to no
-    /// federation execution. Elsewhere it tells the implementation of the next callback.
+    /// of that callback, whatever another thread joins meanwhile: `None` for a callback taken before the
+    /// first successful Join of the connection, and within the Connection Lost of a fault the library
+    /// detected (4.4), which belongs to no federation execution. Elsewhere it tells the implementation of
+    /// the latest successful Join of the connection, `None` before the first one and without a connection.
     pub fn callback_time_implementation_name(&self) -> Option<String> {
         let state = self.shared().lock();
         let time = if state.within_callback() { &state.delivering_time } else { &state.callback_time };
@@ -1402,7 +1476,8 @@ impl RtiAmbassador {
     /// `JoinFederationExecutionWithNameRequest`, `JoinFederationExecutionWithNameAndModulesRequest`.
     /// Everything else is as with the four typed methods: refused from within a callback before a module
     /// file is read (12.8), `NotConnected` before an unreadable module file, callbacks that arrive during
-    /// the Join delivered after its outcome, the exceptions of the RTI.
+    /// the Join delivered after its outcome (waited for at most 5 seconds), the exceptions of the RTI. Which
+    /// implementation the times of a callback are in: [`RtiAmbassador::callback_time_implementation_name`].
     ///
     /// When the federate ambassador of the connection is a raw one ([`RtiAmbassador::connect_raw`]), any
     /// logical time implementation is accepted. Its name is in the result; with one of the two this API
@@ -1413,8 +1488,9 @@ impl RtiAmbassador {
     ///
     /// * [`RtiAmbassador::is_joined`] is true, [`RtiAmbassador::time_kind`] fails with
     ///   `CouldNotCreateLogicalTimeFactory`;
-    /// * the typed services that take a logical time or a lookahead refuse it before anything is sent, as
-    ///   a value of the other representation: `InvalidLogicalTime`, `InvalidLookahead` for a lookahead;
+    /// * the typed services that take a logical time or a lookahead send it without bytes, as a value of the
+    ///   other representation: the RTI raises `InvalidLogicalTime` (`InvalidLookahead` for a lookahead),
+    ///   or an exception that has precedence over it (1.6);
     /// * the typed queries that return one (Query GALT, Query Logical Time, Query LITS, Query Lookahead)
     ///   fail with `RTIinternalError` once the answer of the RTI has come;
     /// * every other typed service works as usual.
@@ -1518,8 +1594,14 @@ impl RtiAmbassador {
         self.forbid_within_callback("Join Federation Execution")?;
         let request = build(&self.connected_wire_cx()?)?;
         let shared = self.shared();
+        // The callbacks the RTI sent before this Join belong to the current membership.
+        shared.take_waiting_callbacks();
         // Callbacks pulled while the join is in flight wait for its outcome, see `deliver_request`.
-        shared.lock().joining += 1;
+        {
+            let mut state = shared.lock();
+            state.joining += 1;
+            state.joins_started += 1;
+        }
         let outcome = self.exchange_join(request, foreign);
         let mut state = shared.lock();
         state.joining -= 1;
@@ -1541,24 +1623,21 @@ impl RtiAmbassador {
             Reply::JoinFederationExecutionWithNameAndModulesResponse(response) => response.result,
             _ => return Err(unexpected_response("JoinFederationExecution")),
         };
-        decode_join_result(result)
-            .and_then(|(federate_handle, time)| {
-                if let JoinedTime::Foreign(name) = &time {
-                    let raw = self.shared().lock().raw_federate;
-                    if !(foreign && raw) {
-                        return Err(no_time_factory(name, foreign));
-                    }
-                }
-                Ok((federate_handle, time))
-            })
-            .inspect_err(|_| {
-                // The RTI considers the federate joined, but this ambassador cannot serve it: undo the join.
-                let undo =
-                    proto::ResignFederationExecutionRequest { resign_action: ResignAction::NoAction.to_i32() };
-                if let Err(resign_error) = self.invoke(Call::ResignFederationExecutionRequest(undo)) {
-                    tracing::warn!(error = %resign_error, "could not resign after a join that cannot be used");
-                }
-            })
+        // The implementation is judged before the rest of the result, as 0.7.1 did.
+        let accept = |time: &JoinedTime| match time {
+            JoinedTime::Foreign(name) if !(foreign && self.shared().lock().raw_federate) => {
+                Err(no_time_factory(name, foreign))
+            }
+            _ => Ok(()),
+        };
+        decode_join_result(result, accept).inspect_err(|_| {
+            // The RTI considers the federate joined, but this ambassador cannot serve it: undo the join.
+            let undo =
+                proto::ResignFederationExecutionRequest { resign_action: ResignAction::NoAction.to_i32() };
+            if let Err(resign_error) = self.invoke(Call::ResignFederationExecutionRequest(undo)) {
+                tracing::warn!(error = %resign_error, "could not resign after a join that cannot be used");
+            }
+        })
     }
 
     /// Resign Federation Execution service (4.12); wire message `ResignFederationExecutionRequest`.
@@ -1781,10 +1860,17 @@ fn typed_only(request: &Call) -> Option<&'static str> {
     })
 }
 
-fn decode_join_result(result: Option<proto::JoinResult>) -> RtiResult<(FederateHandle, JoinedTime)> {
+/// The result of Join; `accept` refuses an implementation the ambassador cannot serve, before the federate
+/// handle is read.
+fn decode_join_result(
+    result: Option<proto::JoinResult>,
+    accept: impl FnOnce(&JoinedTime) -> RtiResult<()>,
+) -> RtiResult<(FederateHandle, JoinedTime)> {
     let result = result.ok_or_else(|| malformed("missing join result"))?;
+    let time = JoinedTime::from_name(&result.logical_time_implementation_name);
+    accept(&time)?;
     let federate_handle = FederateHandle::from_wire(result.federate_handle, &WireCx::default())?;
-    Ok((federate_handle, JoinedTime::from_name(&result.logical_time_implementation_name)))
+    Ok((federate_handle, time))
 }
 
 /// The error of a Join whose logical time implementation is none of [`TimeKind`]: by a typed method

@@ -52,6 +52,12 @@
 //!   standard values (the model is not part of the Connect messages, 12.13.3.2). `CallbackModel::try_from`
 //!   raises it for any other value taken from outside, such as a configuration file.
 //!
+//! The library raises no exception of its own for a logical time or a lookahead the federation execution
+//! cannot use (of the other standard representation, or any typed one in a federation execution of an
+//! implementation of the federate's own): it sends it without bytes, which no implementation reads as a
+//! time, and the RTI raises `InvalidLogicalTime` or `InvalidLookahead`, or an exception that has
+//! precedence over them (1.6), such as `SaveInProgress`.
+//!
 //! A service needs a connection before its arguments are encoded: without one, `NotConnected` comes
 //! before the `CouldNotOpenFOM` or `CouldNotOpenMIM` of a module file that cannot be read (1.6). Of a
 //! MIM and a FOM module that both cannot be read, the MIM is reported (4.5.5).
@@ -94,7 +100,8 @@
 //! [`RtiAmbassador::call_raw`], with the same handling of the connection as a typed method (no
 //! connection, call timeout, lost link). The binding decodes the logical times of a callback in the
 //! implementation `callback_time_implementation_name` gives, asked from within that callback: the one of
-//! the Join the callback belongs to, even while a Join is in flight or after a resignation. Besides
+//! the membership current when the library received the callback, also after a resignation, with the
+//! limits its documentation states (a callback received during a Join is taken to belong to it). Besides
 //! those, `is_within_callback` refuses the services of 12.8 before the binding does work of its own (such
 //! as reading a FOM module file), `is_joined` answers its state queries, and a connector of the binding
 //! that prepares something before delegating to the process-wide connectors keeps the `address_used` of
