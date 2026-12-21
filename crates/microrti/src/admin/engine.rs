@@ -29,6 +29,7 @@ use super::api::{
     parse_name_cursor, rfc3339,
 };
 use super::convert::{self, count};
+use super::digest::ResponseBudget;
 use crate::service::{Books, SessionBook};
 
 /// The arguments of the path, decoded.
@@ -592,7 +593,8 @@ pub(crate) async fn object(
         }
         (true, Some(view)) => view,
     };
-    let mut last_values = state.last_values(&name, handle.0);
+    // One response: its decoded values share one budget.
+    let mut last_values = state.last_values(&name, handle.0, &mut ResponseBudget::new());
     Ok(envelope(stamp, convert::object_detail(&view, |attribute| last_values.remove(&attribute))))
 }
 

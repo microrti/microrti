@@ -188,11 +188,12 @@ impl AdminState {
     }
 
     /// The last values of the attributes of an object instance, by attribute handle, decoded now with
-    /// the FOM.
+    /// the FOM within `budget`, the budget of the whole response (several objects share it in a dump).
     pub(crate) fn last_values(
         &self,
         federation: &str,
         object: u64,
+        budget: &mut digest::ResponseBudget,
     ) -> std::collections::BTreeMap<u32, v1::LastValue> {
         let values = self.taps.last_values(federation, object);
         if values.is_empty() {
@@ -200,13 +201,11 @@ impl AdminState {
         }
         let attributes: Vec<u32> = values.iter().map(|(attribute, _)| *attribute).collect();
         let digest = self.taps.digests.get(&self.service, federation, &attributes, &[]);
-        // One response: its decoded values share one budget.
-        let mut budget = digest::ResponseBudget::new();
         values
             .into_iter()
             .map(|(attribute, last)| {
                 let value = match &digest {
-                    Some(digest) => digest.attribute_value(attribute, &last.value, &mut budget),
+                    Some(digest) => digest.attribute_value(attribute, &last.value, budget),
                     None => digest::undecoded(&last.value),
                 };
                 let timestamp = match (&digest, &last.timestamp) {

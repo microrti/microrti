@@ -524,3 +524,84 @@ fn one_response_decodes_its_values_within_one_budget() {
     federate.disconnect();
     rti.shutdown();
 }
+
+/// `GET /v1/server/dump` shows every object of every federation execution with its last values: all of
+/// them share the one budget of the response, not one budget per object (the third review: 40 objects of
+/// 4 such attributes made 128 MB). The values past it are not decoded, say so, and keep their octets.
+#[test]
+fn a_dump_decodes_the_values_of_all_its_objects_within_one_budget() {
+    use microrti_client::{AttributeHandleSet, AttributeHandleValueMap, Bytes, FomModule, ResignAction};
+    let (objects, attributes) = (40, 4);
+    let (rti, api) = admin::start(|_| {});
+    let base = rti.server().admin_endpoint().unwrap();
+    let federate = common::Federate::connect(&rti.address(TransportKind::Tcp));
+    let module = FomModule::content("Bag.xml", Bytes::from(bag_module(attributes)));
+    federate.rti.create_federation_execution_with_modules("Bags", &[module]).unwrap();
+    federate.rti.join_federation_execution_with_name("Filler", "Filler", "Bags").unwrap();
+    let class = federate.rti.get_object_class_handle("HLAobjectRoot.Bag").unwrap();
+    let handles: Vec<_> = (0..attributes)
+        .map(|n| federate.rti.get_attribute_handle(&class, &format!("a{n}")).unwrap())
+        .collect();
+    let set: AttributeHandleSet = handles.iter().cloned().collect();
+    federate.rti.publish_object_class_attributes(&class, &set).unwrap();
+    // Wides: 256 records (1 MiB of names); Tokens: 65 536 tokens. 4 octets each.
+    let values: AttributeHandleValueMap = handles
+        .iter()
+        .enumerate()
+        .map(|(n, handle)| {
+            let count: u32 = if n % 2 == 0 { 256 } else { 65_536 };
+            (handle.clone(), Bytes::copy_from_slice(&count.to_be_bytes()))
+        })
+        .collect();
+    for _ in 0..objects {
+        let instance = federate.rti.register_object_instance(&class).unwrap();
+        federate.rti.update_attribute_values(&instance, &values, b"").unwrap();
+    }
+    // The last values are cached as the updates are seen: wait for those of the last object.
+    let listed = api.get("/v1/federations/Bags/objects?class=Bag&limit=1000").data();
+    let items = listed["items"].as_array().unwrap();
+    assert_eq!(items.len(), objects);
+    let last = format!("/v1/federations/Bags/objects/{}", items[objects - 1]["handle"].as_str().unwrap());
+    common::wait_until("the last values of the last object", || {
+        let object = api.get(&last).data();
+        object["attributes"].as_array().unwrap().iter().filter(|a| a.get("last_value").is_some()).count()
+            == attributes
+    });
+
+    let size = response_size(&base, "/v1/server/dump");
+    assert!(size < 16 << 20, "a dump of {size} octets");
+    let dump = api.get("/v1/server/dump").data();
+    let bags = dump["federations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|federation| federation["federation"]["name"] == "Bags")
+        .expect("the federation execution");
+    let shown: Vec<&Value> = bags["objects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|object| object["attributes"].as_array().unwrap())
+        .filter_map(|attribute| attribute.get("last_value"))
+        .map(|last| &last["value"])
+        .collect();
+    assert_eq!(shown.len(), objects * attributes);
+    let decoded = shown.iter().filter(|value| value.get("decoded").is_some()).count();
+    let refused = shown
+        .iter()
+        .filter(|value| {
+            value["error"]
+                .as_str()
+                .is_some_and(|error| error.starts_with("not decoded: the decoded values of one"))
+        })
+        .count();
+    assert!(
+        decoded >= 2 && decoded <= 8 && decoded + refused == shown.len(),
+        "{decoded} decoded, {refused} not"
+    );
+    assert!(shown.iter().all(|value| value["raw"].as_str().is_some_and(|raw| raw.len() == 8)));
+    federate.rti.resign_federation_execution(ResignAction::DeleteObjects).unwrap();
+    federate.rti.destroy_federation_execution("Bags").unwrap();
+    federate.disconnect();
+    rti.shutdown();
+}

@@ -16,6 +16,7 @@ use tracing::warn;
 use super::access::Caller;
 use super::api::{self, ApiError, Page, Params, cursor_after, envelope, page_of, parse_cursor, rfc3339};
 use super::convert;
+use super::digest::ResponseBudget;
 use super::engine::{Args, federate_detail, federation_message, read};
 use super::events::{EventDraft, EventKind, EventLog};
 use super::{ActionSubject, AdminState};
@@ -226,6 +227,8 @@ pub(crate) async fn dump(
     .await?;
     let sessions: Vec<v1::SessionDetail> =
         all_sessions(&state, books).iter().map(|(book, info)| detail(book, info.as_ref())).collect();
+    // One response: the decoded values of every object of every federation execution share one budget.
+    let mut budget = ResponseBudget::new();
     let federations: Vec<v1::FederationDump> = engine
         .federations
         .iter()
@@ -236,7 +239,7 @@ pub(crate) async fn dump(
                 .objects
                 .iter()
                 .map(|object| {
-                    let mut last_values = state.last_values(name, object.summary.handle.0);
+                    let mut last_values = state.last_values(name, object.summary.handle.0, &mut budget);
                     convert::object_detail(object, |attribute| last_values.remove(&attribute))
                 })
                 .collect();

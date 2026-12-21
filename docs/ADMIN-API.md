@@ -190,8 +190,9 @@ Command-line overrides: `--admin-listen`, `--admin-token-file`, `--admin-reader-
     `{"enumerator": {"name": "Cola", "int32": 101}}`;
   - `error`: why it is not decoded; absent when it is.
 
-  The decoded values of one response (one object, one record of traffic or of a trace) share one budget
-  of 4 MiB of memory in the server: the FOM modules, which federates supply, decide what a value decodes
+  The decoded values of one response share one budget of 4 MiB of memory in the server: those of one
+  object (`GET …/objects/{o}`), of every object of every federation execution in `GET /v1/server/dump`, of
+  one record of traffic or of a trace (each record of a stream is a response of its own here): the FOM modules, which federates supply, decide what a value decodes
   into, and a few octets per attribute could otherwise make a response of hundreds of megabytes. Each
   value is decoded in turn, in the order of the response, and counted before it is allocated; a value
   that would go past what is left is not decoded and says `not decoded: the decoded values of one
