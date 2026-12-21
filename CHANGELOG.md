@@ -41,6 +41,13 @@ for what counts as a breaking change.
   which gives its own host name instead of `127.0.0.1`, and a federate of an embedded RTI
   (`microrti-client`, feature `embedded`) gets the host name of its computer instead of an empty string. A
   federate on another computer keeps the IP address of its peer unless the application opts in.
+- `microrti-client`, Connect over `tls://` and `wss://` (4.2): an unusable `TLS_SERVER_NAME` line, and any
+  unusable `TLS_*` line once trust anchors are in effect (set in code, or from a usable
+  `TLS_TRUST_ANCHORS` line), no longer fail Connect. They cannot turn the validation of the RTI
+  certificate off: they are reported in the `ConfigurationResult` and the connection is made, as 4.2
+  asks. Without trust anchors in effect, a line that may be the trust anchors written wrong
+  (`TLS_TRUST_ANCHORS` without a value or without `=`, a `TLS_*` key the link does not know) still fails
+  Connect with `ConnectionFailed`.
 - Delete Region (9.4) no longer refuses a region that only update region associations waiting for
   ownership use: such an association has no effect (9.1.3.2 a), so the region is not in use. It loses the
   region; when the federate acquires the attribute, its other regions take effect, or the default region.

@@ -352,10 +352,12 @@ Seen from the federate, the link is part of the RTI. The `ConfigurationResult` o
 answer of the RTI completed by the ambassador with `RtiLink::configuration_usage`: the RTI address the
 link reached (or the scheme that chose its connector), the keys it applied, those it could not parse. A
 setting that cannot be parsed does not stop the connection (4.2): `SettingsFailedToParse`. One deliberate
-deviation from 4.2: on `tls://` and `wss://`, without trust anchors set in code, a `TLS_*` line that cannot
-be used (an unknown key such as `TLS_TRUST_ANCHOR`, an empty value, a line without `=`) fails Connect with
-`ConnectionFailed` naming the line: it may be the trust anchors written wrong, and connecting would
-silently drop the validation of the RTI certificate (12.13.5.1). The engine answers for itself only: no
+deviation from 4.2: on `tls://` and `wss://`, without trust anchors in effect (none set in code, none from a
+usable `TLS_TRUST_ANCHORS` line), a line that may be the trust anchors written wrong (`TLS_TRUST_ANCHORS`
+with an empty value or without `=`, a `TLS_*` key the link does not know such as `TLS_TRUST_ANCHOR`) fails
+Connect with `ConnectionFailed` naming the line: connecting would silently drop the validation of the RTI
+certificate (12.13.5.1). An unusable `TLS_SERVER_NAME`, and any line next to trust anchors in effect, keep
+4.2: they cannot turn the validation off. The engine answers for itself only: no
 named configurations, the address unused, the keys other than `FED_*` and `TLS_*` named as ignored.
 
 Faults: an RTI that cannot be reached at Connect is `ConnectionFailed`; a resumed session is invisible;
