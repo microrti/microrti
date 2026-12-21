@@ -764,6 +764,13 @@ fn tls_failure(error: &rustls::Error) -> String {
     }
 }
 
+/// The *ring* provider of rustls, as before: rustls 0.23.48 deprecates its constructor because *ring* has no
+/// post-quantum key exchange, which the reader does not offer either; the TLS it speaks is unchanged.
+#[allow(deprecated)]
+fn ring_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 /// The HTTP client of a reader: no proxy, no pooled connection, a bounded number of redirections, rustls
 /// with `ring` and the given roots or the system's. The time limit is given to each request.
 fn agent(roots: Option<&Arc<Vec<Certificate<'static>>>>) -> ureq::Agent {
@@ -774,7 +781,7 @@ fn agent(roots: Option<&Arc<Vec<Certificate<'static>>>>) -> ureq::Agent {
     let tls = TlsConfig::builder()
         .provider(TlsProvider::Rustls)
         .root_certs(roots)
-        .unversioned_rustls_crypto_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        .unversioned_rustls_crypto_provider(Arc::new(ring_provider()))
         .build();
     let config = ureq::Agent::config_builder()
         .tls_config(tls)

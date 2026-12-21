@@ -111,6 +111,13 @@ where
     }
 }
 
+/// The *ring* provider of rustls, as before: rustls 0.23.48 deprecates its constructor because *ring* has no
+/// post-quantum key exchange, which the administration API does not offer either; the TLS it speaks is unchanged.
+#[allow(deprecated)]
+fn ring_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 /// The TLS configuration of an `https` listener, from the certificate of the `tls` and `wss` listeners:
 /// TLS 1.2 and 1.3, HTTP/1.1.
 pub(crate) fn tls_acceptor(tls: &microrti_fedpro::ServerTls) -> Result<TlsAcceptor, String> {
@@ -122,7 +129,7 @@ pub(crate) fn tls_acceptor(tls: &microrti_fedpro::ServerTls) -> Result<TlsAccept
     let key = rustls_pemfile::private_key(&mut key)
         .map_err(|error| format!("private key: {error}"))?
         .ok_or_else(|| "no private key".to_owned())?;
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(ring_provider());
     let mut config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|error| error.to_string())?

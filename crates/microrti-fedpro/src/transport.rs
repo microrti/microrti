@@ -321,7 +321,11 @@ async fn tls_connect(
         .map_err(|error| FedProError::Transport(format!("TLS handshake with {endpoint} failed: {error}")))
 }
 
-fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+/// The *ring* provider of rustls, as before: rustls 0.23.48 deprecates its constructor because *ring* has no
+/// post-quantum key exchange, which the Federate Protocol transports do not offer either; the TLS they speak
+/// is unchanged.
+#[allow(deprecated)]
+pub(crate) fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 

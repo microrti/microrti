@@ -435,7 +435,7 @@ async fn tls_older_than_1_3_is_refused() {
         for parsed in rustls_pemfile::certs(&mut certificate.certificate_pem.as_bytes()) {
             roots.add(parsed.expect("certificate")).expect("trust anchor");
         }
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(ring_provider());
         let connector = |versions: &[&'static rustls::SupportedProtocolVersion]| {
             let config = rustls::ClientConfig::builder_with_provider(provider.clone())
                 .with_protocol_versions(versions)

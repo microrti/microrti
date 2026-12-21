@@ -531,11 +531,18 @@ impl Resolver for Only {
     }
 }
 
+/// The *ring* provider of rustls, as before: rustls 0.23.48 deprecates its constructor because *ring* has no
+/// post-quantum key exchange, which the tool does not offer either; the TLS it speaks is unchanged.
+#[allow(deprecated)]
+pub(crate) fn ring_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 /// The TLS configuration of `https` URLs.
 fn tls_config(options: &ClientOptions) -> Result<TlsConfig, Failure> {
     let builder = TlsConfig::builder()
         .provider(TlsProvider::Rustls)
-        .unversioned_rustls_crypto_provider(Arc::new(rustls::crypto::ring::default_provider()));
+        .unversioned_rustls_crypto_provider(Arc::new(ring_provider()));
     if options.insecure {
         return Ok(builder.disable_verification(true).build());
     }

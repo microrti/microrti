@@ -87,7 +87,7 @@ fn agent(roots: Option<&str>) -> ureq::Agent {
         let tls = TlsConfig::builder()
             .provider(TlsProvider::Rustls)
             .root_certs(RootCerts::Specific(Arc::new(certificates)))
-            .unversioned_rustls_crypto_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .unversioned_rustls_crypto_provider(Arc::new(super::ring_provider()))
             .build();
         config = config.tls_config(tls);
     }

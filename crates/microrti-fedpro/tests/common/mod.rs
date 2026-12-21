@@ -427,6 +427,13 @@ impl RtiService for TestService {
     }
 }
 
+/// The *ring* provider of rustls, whose constructor rustls 0.23.48 deprecates (no post-quantum key
+/// exchange): the one the crates use.
+#[allow(deprecated)]
+pub fn ring_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 /// The loopback address with a port chosen by the system.
 pub fn loopback() -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], 0))
