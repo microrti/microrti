@@ -420,6 +420,26 @@ fn resign_with_no_action_requires_that_nothing_is_owned() {
     assert_eq!(members(&a, "F"), ["A"]);
 }
 
+/// 4.12 has the last federate leave with the Delete Objects directive whatever directive it supplies,
+/// while 4.12.3 ties the preconditions to the directive supplied, and the text does not say which wins.
+/// Here the preconditions of the directive supplied still hold: a last federate that owns attributes
+/// cannot resign with No Action.
+#[test]
+fn the_last_federate_is_held_to_the_preconditions_of_the_directive_it_gives() {
+    let rti = TestRti::new();
+    let ([a, b, c], instance) = owner_and_subscriber(&rti);
+    b.resign(ResignAction::NoAction);
+    c.resign(ResignAction::NoAction);
+    assert_eq!(members(&a, "F"), ["A"], "a is the last federate");
+    let e = a.expect_exception(resign(ResignAction::NoAction), ExceptionKind::FederateOwnsAttributes);
+    assert!(e.message.contains(&instance.to_string()), "{}", e.message);
+    assert_eq!(members(&a, "F"), ["A"], "a refused resignation has no effect");
+    // A directive whose preconditions hold is accepted: the last federate is gone, the federation
+    // execution can be destroyed (FederatesCurrentlyJoined otherwise).
+    a.call_ok(resign(ResignAction::UnconditionallyDivestAttributes));
+    a.call_ok(proto::DestroyFederationExecutionRequest { federation_name: "F".into() });
+}
+
 #[test]
 fn resign_with_delete_objects_removes_them_for_the_others() {
     let rti = TestRti::new();

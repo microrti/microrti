@@ -206,6 +206,9 @@ The rules of IEEE 1516-2025 that bear on an RTI were checked
 against the code; the others bind federations and federates. Federation save and restore covers the whole
 state, MOM included. [`docs/COMPLIANCE.md`](docs/COMPLIANCE.md) lists every service with its status and
 the tests that name it; it is a text search over the tree, not a certificate.
+[`docs/CONFORMANCE.md`](docs/CONFORMANCE.md) says what MicroRTI claims and the limits it declares, and
+lists, each with its clause and a test, the choices made where the standards leave room and the known
+deviations from their text.
 
 What has been checked, and how:
 

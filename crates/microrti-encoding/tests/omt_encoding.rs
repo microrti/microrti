@@ -592,6 +592,17 @@ fn table_35_in_the_typed_layer() {
     assert!(decode_from_slice::<HLAunicodeString>(&[0, 0, 0, 1, 0xd8, 0x3d]).is_err());
 }
 
+/// 4.14.4 refers to UTF-16 without saying what a byte order mark is in a value. The code units are big
+/// endian by definition: U+FEFF is an ordinary character, kept wherever it is, and a swapped mark does
+/// not turn what follows into little endian.
+#[test]
+fn a_byte_order_mark_is_an_ordinary_character() {
+    check(HLAunicodeString::new("\u{feff}a"), &[0, 0, 0, 2, 0xfe, 0xff, 0x00, 0x61]);
+    check(HLAunicodeString::new("a\u{feff}"), &[0, 0, 0, 2, 0x00, 0x61, 0xfe, 0xff]);
+    let swapped = decode_from_slice::<HLAunicodeString>(&[0, 0, 0, 2, 0xff, 0xfe, 0x61, 0x00]);
+    assert_eq!(swapped.map(HLAunicodeString::into_string), Ok("\u{fffe}\u{6100}".to_owned()));
+}
+
 /// The same through the FOM codec, with the cardinalities of 4.14.6: a fixed number, a range, Dynamic
 /// and several dimensions (one array per dimension, the first one outermost).
 #[cfg(feature = "fom")]

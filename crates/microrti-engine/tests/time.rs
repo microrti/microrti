@@ -1490,6 +1490,51 @@ fn directed_interactions_are_messages_like_the_others() {
     assert_eq!(a.events(), ["grant @15"]);
 }
 
+/// 8.26 changes the order type of the interactions sent with Send Interaction and Send Interaction With
+/// Regions, and names no other service; 6.14 speaks of the preferred order type of the class without
+/// saying whether that change reaches it. Here it does not: a directed interaction keeps the order type
+/// of the FDD, while a plain interaction of the same class follows the change.
+#[test]
+fn a_directed_interaction_keeps_the_order_type_of_the_fdd() {
+    let [a, b] = integer();
+    let (instance, _, _) = track(&a, &[&b]);
+    // Fire prefers timestamp order in the FOM, Chat receive order.
+    let (fire, chat) = (interaction("Fire", &[&b], &[]), interaction("Chat", &[&b], &[]));
+    let class = Some(b.object_class("Track").to_proto());
+    let both = Some(convert::encode_handle_set([fire, chat]));
+    b.call_ok(proto::PublishObjectClassDirectedInteractionsRequest {
+        object_class: class.clone(),
+        interaction_classes: both.clone(),
+    });
+    // a owns the attributes of the instance and is not constrained: it receives at once.
+    a.call_ok(proto::SubscribeObjectClassDirectedInteractionsRequest {
+        object_class: class,
+        interaction_classes: both,
+    });
+    b.regulate(1);
+    assert_eq!(b.events(), ["regulating @0"]);
+    for (class, order) in [(fire, RO), (chat, TSO)] {
+        b.call_ok(proto::ChangeInteractionOrderTypeRequest {
+            interaction_class: Some(class.to_proto()),
+            order_type: order,
+        });
+    }
+    // Send Interaction follows the change: no retraction handle in receive order.
+    assert_eq!(b.send_at(fire, "plain fire", 5), None);
+    assert!(b.send_at(chat, "plain chat", 5).is_some());
+    // Send Directed Interaction keeps the order types of the FOM.
+    let send = |class: InteractionClassHandle, tag: &str| proto::SendDirectedInteractionWithTimeRequest {
+        interaction_class: Some(class.to_proto()),
+        object_instance: Some(instance.to_proto()),
+        parameter_values: Some(parameter_values::<&str>([])),
+        user_supplied_tag: bytes(tag),
+        time: Some(b.time(5)),
+    };
+    assert!(retraction_of(b.call_ok(send(fire, "fire")).result).is_some(), "timestamp order");
+    assert_eq!(retraction_of(b.call_ok(send(chat, "chat")).result), None, "receive order");
+    assert_eq!(a.events(), ["directed fire @5 TSO>RO", "directed chat @5 RO>RO"]);
+}
+
 // ---------------------------------------------------------------------------------------------------
 // federation save and restore with time management (4.19, 4.20, 4.1.1)
 

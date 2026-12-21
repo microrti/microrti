@@ -4,7 +4,8 @@
 
 A mechanical view of the tree, not a certificate: every cell is a text search, the rules are at the
 end. A service with optional arguments has one line per alternative (12.13.3.3). Bold marks what is
-missing, † marks the RTI-initiated services.
+missing, † marks the RTI-initiated services. What MicroRTI claims, its limits, the choices it made where
+the standards leave room and its known deviations are in [CONFORMANCE.md](CONFORMANCE.md).
 
 ## Summary
 
@@ -33,7 +34,7 @@ missing, † marks the RTI-initiated services.
 | 4.3 | Disconnect | service | `DisconnectRequest` | implemented | method | 8 / 12 | 27 / 79 | 2/2 |
 | 4.4 | Connection Lost | callback † | `ConnectionLost` | emitted | handled | 6 / 8 | 7 / 6 | - |
 | 4.5 | Create Federation Execution | service | `CreateFederationExecutionRequest`<br>`CreateFederationExecutionWithTimeRequest`<br>`CreateFederationExecutionWithModulesRequest`<br>`CreateFederationExecutionWithModulesAndTimeRequest`<br>`CreateFederationExecutionWithMIMRequest`<br>`CreateFederationExecutionWithMIMAndTimeRequest` | implemented<br>implemented<br>implemented<br>implemented<br>implemented<br>implemented | method<br>method<br>method<br>method<br>method<br>method | 4 / 8<br>5 / 7<br>7 / 4<br>8 / 5<br>4 / 4<br>4 / 3 | 20 / 50<br>5 / 4<br>5 / 9<br>1 / 1<br>2 / 7<br>1 / 1 | 6/6<br>7/7<br>6/6<br>7/7<br>10/10<br>11/11 |
-| 4.6 | Destroy Federation Execution | service | `DestroyFederationExecutionRequest` | implemented | method | 7 / 12 | 20 / 40 | 3/3 |
+| 4.6 | Destroy Federation Execution | service | `DestroyFederationExecutionRequest` | implemented | method | 7 / 13 | 20 / 40 | 3/3 |
 | 4.7 | List Federation Executions | service | `ListFederationExecutionsRequest` | implemented | method | 5 / 8 | 3 / 5 | - |
 | 4.8 | Report Federation Executions | callback † | `ReportFederationExecutions` | emitted | handled | 6 / 1 | 1 / 3 | - |
 | 4.9 | List Federation Execution Members | service | `ListFederationExecutionMembersRequest` | implemented | method | 3 / 4 | 1 / 1 | - |
@@ -72,13 +73,13 @@ missing, † marks the RTI-initiated services.
 | 5.3 | Unpublish Object Class Attributes | service | `UnpublishObjectClassRequest`<br>`UnpublishObjectClassAttributesRequest` | implemented<br>implemented | method<br>method | 8 / 12<br>9 / 14 | **none**<br>1 / 1 | 2/2<br>3/3 |
 | 5.4 | Publish Interaction Class | service | `PublishInteractionClassRequest` | implemented | method | 5 / 8 | 9 / 10 | 1/1 |
 | 5.5 | Unpublish Interaction Class | service | `UnpublishInteractionClassRequest` | implemented | method | 6 / 8 | **none** | 1/1 |
-| 5.6 | Publish Object Class Directed Interactions | service | `PublishObjectClassDirectedInteractionsRequest` | implemented | method | 8 / 10 | 1 / 1 | 2/2 |
+| 5.6 | Publish Object Class Directed Interactions | service | `PublishObjectClassDirectedInteractionsRequest` | implemented | method | 8 / 11 | 1 / 1 | 2/2 |
 | 5.7 | Unpublish Object Class Directed Interactions | service | `UnpublishObjectClassDirectedInteractionsRequest`<br>`UnpublishObjectClassDirectedInteractionsWithSetRequest` | implemented<br>implemented | method<br>method | 3 / 3<br>2 / 4 | **none**<br>**none** | 1/1<br>2/2 |
 | 5.8 | Subscribe Object Class Attributes | service | `SubscribeObjectClassAttributesRequest`<br>`SubscribeObjectClassAttributesWithRateRequest`<br>`SubscribeObjectClassAttributesPassivelyRequest`<br>`SubscribeObjectClassAttributesPassivelyWithRateRequest` | implemented<br>implemented<br>implemented<br>implemented | method<br>method<br>method<br>method | 6 / 7<br>6 / 7<br>6 / 6<br>6 / 6 | 11 / 10<br>**none**<br>**none**<br>**none** | 2/2<br>3/3<br>2/2<br>3/3 |
 | 5.9 | Unsubscribe Object Class Attributes | service | `UnsubscribeObjectClassRequest`<br>`UnsubscribeObjectClassAttributesRequest` | implemented<br>implemented | method<br>method | 10 / 9<br>7 / 7 | **none**<br>1 / 1 | 1/1<br>2/2 |
 | 5.10 | Subscribe Interaction Class | service | `SubscribeInteractionClassRequest`<br>`SubscribeInteractionClassPassivelyRequest` | implemented<br>implemented | method<br>method | 6 / 8<br>6 / 7 | 7 / 7<br>**none** | 2/2<br>2/2 |
 | 5.11 | Unsubscribe Interaction Class | service | `UnsubscribeInteractionClassRequest` | implemented | method | 8 / 12 | **none** | 1/1 |
-| 5.12 | Subscribe Object Class Directed Interactions | service | `SubscribeObjectClassDirectedInteractionsRequest`<br>`SubscribeObjectClassDirectedInteractionsUniversallyRequest` | implemented<br>implemented | method<br>method | 6 / 6<br>6 / 7 | 1 / 1<br>**none** | 2/2<br>2/2 |
+| 5.12 | Subscribe Object Class Directed Interactions | service | `SubscribeObjectClassDirectedInteractionsRequest`<br>`SubscribeObjectClassDirectedInteractionsUniversallyRequest` | implemented<br>implemented | method<br>method | 6 / 7<br>6 / 7 | 1 / 1<br>**none** | 2/2<br>2/2 |
 | 5.13 | Unsubscribe Object Class Directed Interactions | service | `UnsubscribeObjectClassDirectedInteractionsRequest`<br>`UnsubscribeObjectClassDirectedInteractionsWithSetRequest` | implemented<br>implemented | method<br>method | 5 / 5<br>2 / 4 | **none**<br>**none** | 1/1<br>2/2 |
 | 5.14 | Start Registration For Object Class | callback † | `StartRegistrationForObjectClass` | emitted | handled | 10 / 4 | **none** | - |
 | 5.15 | Stop Registration For Object Class | callback † | `StopRegistrationForObjectClass` | emitted | handled | 8 / 3 | **none** | - |
@@ -101,7 +102,7 @@ missing, † marks the RTI-initiated services.
 | 6.11 | Reflect Attribute Values | callback † | `ReflectAttributeValues`<br>`ReflectAttributeValuesWithTime` | emitted<br>emitted | handled<br>handled | 26 / 40<br>12 / 14 | 5 / 4<br>2 / 2 | -<br>- |
 | 6.12 | Send Interaction | service | `SendInteractionRequest`<br>`SendInteractionWithTimeRequest` | implemented<br>implemented | method<br>method | 8 / 17<br>8 / 11 | 8 / 8<br>3 / 3 | 3/3<br>4/4 |
 | 6.13 | Receive Interaction | callback † | `ReceiveInteraction`<br>`ReceiveInteractionWithTime` | emitted<br>emitted | handled<br>handled | 23 / 48<br>10 / 13 | 7 / 4<br>4 / 3 | -<br>- |
-| 6.14 | Send Directed Interaction | service | `SendDirectedInteractionRequest`<br>`SendDirectedInteractionWithTimeRequest` | implemented<br>implemented | method<br>method | 6 / 6<br>3 / 5 | 1 / 1<br>**none** | 4/4<br>5/5 |
+| 6.14 | Send Directed Interaction | service | `SendDirectedInteractionRequest`<br>`SendDirectedInteractionWithTimeRequest` | implemented<br>implemented | method<br>method | 6 / 6<br>3 / 6 | 1 / 1<br>**none** | 4/4<br>5/5 |
 | 6.15 | Receive Directed Interaction | callback † | `ReceiveDirectedInteraction`<br>`ReceiveDirectedInteractionWithTime` | emitted<br>emitted | handled<br>handled | 8 / 8<br>6 / 5 | 1 / 1<br>**none** | -<br>- |
 | 6.16 | Delete Object Instance | service | `DeleteObjectInstanceRequest`<br>`DeleteObjectInstanceWithTimeRequest` | implemented<br>implemented | method<br>method | 6 / 6<br>7 / 3 | 4 / 6<br>1 / 0 | 2/2<br>3/3 |
 | 6.17 | Remove Object Instance | callback † | `RemoveObjectInstance`<br>`RemoveObjectInstanceWithTime` | emitted<br>emitted | handled<br>handled | 24 / 27<br>11 / 12 | 6 / 4<br>1 / 0 | -<br>- |
@@ -173,7 +174,7 @@ missing, † marks the RTI-initiated services.
 | 8.23 | Request Retraction | callback † | `RequestRetraction` | emitted | handled | 9 / 10 | 1 / 1 | - |
 | 8.24 | Change Attribute Order Type | service | `ChangeAttributeOrderTypeRequest` | implemented | method | 2 / 2 | 1 / 1 | 3/3 |
 | 8.25 | Change Default Attribute Order Type | service | `ChangeDefaultAttributeOrderTypeRequest` | implemented | method | 4 / 4 | 1 / 1 | 2/2 |
-| 8.26 | Change Interaction Order Type | service | `ChangeInteractionOrderTypeRequest` | implemented | method | 5 / 5 | 1 / 1 | 2/2 |
+| 8.26 | Change Interaction Order Type | service | `ChangeInteractionOrderTypeRequest` | implemented | method | 5 / 6 | 1 / 1 | 2/2 |
 
 ## Clause 9: Data distribution management
 
