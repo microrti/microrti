@@ -861,7 +861,9 @@ federates and the names of trace files keep the handle of their time.
   closed.
 - One thread of the server renders and writes every trace. At most 64 traces are written to files at the same
   time: one more is `409 conflict`. What waits for that thread is bounded (8192 captures, 64 MiB), as are the
-  records kept for `since` (1024, 64 MiB).
+  records kept for `since` (1024, 64 MiB). A trace stream reads only what is kept: a reader that falls more
+  than that behind, or stops reading, loses the records the trace has let go, told as `Dropped`, and holds
+  nothing more in the server.
 - A federate can be traced before it joins: 3.6.
 
 **`GET …/{h}/trace/stream` [R]** — `TraceRecord`

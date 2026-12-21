@@ -5,11 +5,13 @@
 //! A stream never holds a producer back. Each one reads a bounded live feed (`tokio::sync::broadcast`):
 //! when its reader is slower than the producers, the feed overwrites what the stream has not taken, and the
 //! stream reports how many records it lost as `{"kind": "dropped", "count": "n"}` (the message `Dropped`). The events of the server,
-//! and later the traces and the traffic, all go through here.
+//! and later the traces and the traffic, all go through here. A feed may carry records it does not keep
+//! alive ([`Feed`] for `Weak`): those that their producer has let go before a stream takes them are lost to
+//! it the same way, so that a reader that stops reading holds back no more octets than the producer keeps.
 
 use std::collections::VecDeque;
 use std::convert::Infallible;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use axum::body::{Body, Bytes};
@@ -35,16 +37,35 @@ pub(crate) trait StreamRecord: Send + Sync + 'static {
     fn kind(&self) -> &str;
 }
 
-/// Where a stream reads: the records still kept after its starting point, how many after that point are
-/// no longer kept, then the live feed.
-pub(crate) struct Subscription<T> {
-    backlog: VecDeque<Arc<T>>,
-    missed: u64,
-    live: broadcast::Receiver<Arc<T>>,
+/// What a live feed carries for a record: the record itself (`Arc`), or a reference that does not keep it
+/// alive (`Weak`), the record being gone when its producer let it go before the stream took it.
+pub(crate) trait Feed<T>: Clone + Send + Sync + 'static {
+    /// The record, when it is still there.
+    fn record(self) -> Option<Arc<T>>;
 }
 
-impl<T> Subscription<T> {
-    pub(crate) fn new(backlog: VecDeque<Arc<T>>, missed: u64, live: broadcast::Receiver<Arc<T>>) -> Self {
+impl<T: Send + Sync + 'static> Feed<T> for Arc<T> {
+    fn record(self) -> Option<Arc<T>> {
+        Some(self)
+    }
+}
+
+impl<T: Send + Sync + 'static> Feed<T> for Weak<T> {
+    fn record(self) -> Option<Arc<T>> {
+        self.upgrade()
+    }
+}
+
+/// Where a stream reads: the records still kept after its starting point, how many after that point are
+/// no longer kept, then the live feed.
+pub(crate) struct Subscription<T, L = Arc<T>> {
+    backlog: VecDeque<Arc<T>>,
+    missed: u64,
+    live: broadcast::Receiver<L>,
+}
+
+impl<T, L> Subscription<T, L> {
+    pub(crate) fn new(backlog: VecDeque<Arc<T>>, missed: u64, live: broadcast::Receiver<L>) -> Self {
         Subscription { backlog, missed, live }
     }
 
@@ -55,7 +76,7 @@ impl<T> Subscription<T> {
 }
 
 #[cfg(test)]
-impl<T: StreamRecord> Subscription<T> {
+impl<T: StreamRecord, L> Subscription<T, L> {
     pub(crate) fn backlog_seqs(&self) -> Vec<u64> {
         self.backlog.iter().map(|record| record.seq()).collect()
     }
@@ -160,8 +181,8 @@ impl End {
 
 /// The response of a stream: the records of `subscription` that `select` keeps, as it renders them, in
 /// `format`, until a limit, its `end` or the departure of the reader.
-pub(crate) fn respond<T: StreamRecord>(
-    subscription: Subscription<T>,
+pub(crate) fn respond<T: StreamRecord, L: Feed<T>>(
+    subscription: Subscription<T, L>,
     select: impl Fn(&T) -> Option<String> + Send + Sync + 'static,
     format: Format,
     limits: Limits,
@@ -184,8 +205,8 @@ pub(crate) fn serialized<T: StreamRecord + Serialize>(
     move |record| filter(record).then(|| serde_json::to_string(record).unwrap_or_else(|_| "{}".to_owned()))
 }
 
-struct State<T, F> {
-    subscription: Subscription<T>,
+struct State<T, F, L> {
+    subscription: Subscription<T, L>,
     select: F,
     format: Format,
     deadline: Option<tokio::time::Instant>,
@@ -196,8 +217,8 @@ struct State<T, F> {
 }
 
 /// The frames of a stream, as bytes to send.
-fn frames<T: StreamRecord>(
-    subscription: Subscription<T>,
+pub(crate) fn frames<T: StreamRecord, L: Feed<T>>(
+    subscription: Subscription<T, L>,
     select: impl Fn(&T) -> Option<String> + Send + Sync + 'static,
     format: Format,
     limits: Limits,
@@ -220,7 +241,9 @@ fn frames<T: StreamRecord>(
     })
 }
 
-async fn next_frame<T: StreamRecord, F: Fn(&T) -> Option<String>>(state: &mut State<T, F>) -> Option<String> {
+async fn next_frame<T: StreamRecord, F: Fn(&T) -> Option<String>, L: Feed<T>>(
+    state: &mut State<T, F, L>,
+) -> Option<String> {
     loop {
         if state.finished || (&mut state.end.other).now_or_never().is_some() {
             state.finished = true;
@@ -251,7 +274,8 @@ async fn next_frame<T: StreamRecord, F: Fn(&T) -> Option<String>>(state: &mut St
                 () = &mut end.other => Woke::End,
                 () = sleep_until(deadline) => Woke::End,
                 received = subscription.live.recv() => match received {
-                    Ok(record) => Woke::Record(record),
+                    // Gone: its producer let it go before the stream took it.
+                    Ok(record) => record.record().map_or(Woke::Lost(1), Woke::Record),
                     Err(broadcast::error::RecvError::Lagged(count)) => Woke::Lost(count),
                     Err(broadcast::error::RecvError::Closed) => Woke::End,
                 },
@@ -268,7 +292,26 @@ async fn next_frame<T: StreamRecord, F: Fn(&T) -> Option<String>>(state: &mut St
                     return Some(record_frame(state, &record, &json));
                 }
             }
-            Woke::Lost(count) => state.subscription.missed += count,
+            Woke::Lost(count) => {
+                state.subscription.missed += count;
+                // Count the losses that follow at once (records gone one after the other), so that one
+                // `dropped` tells them all; the first record still there comes next.
+                loop {
+                    match state.subscription.live.try_recv() {
+                        Ok(item) => match item.record() {
+                            Some(record) => {
+                                state.subscription.backlog.push_front(record);
+                                break;
+                            }
+                            None => state.subscription.missed += 1,
+                        },
+                        Err(broadcast::error::TryRecvError::Lagged(count)) => {
+                            state.subscription.missed += count
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
             Woke::Quiet => return Some(": keep-alive\n\n".to_owned()),
         }
     }
@@ -289,7 +332,7 @@ async fn sleep_until(deadline: Option<tokio::time::Instant>) {
     }
 }
 
-fn record_frame<T: StreamRecord, F>(state: &mut State<T, F>, record: &T, json: &str) -> String {
+fn record_frame<T: StreamRecord, F, L>(state: &mut State<T, F, L>, record: &T, json: &str) -> String {
     if let Some(remaining) = &mut state.remaining {
         *remaining = remaining.saturating_sub(1);
         if *remaining == 0 {

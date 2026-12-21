@@ -105,6 +105,11 @@ for what counts as a breaking change.
   traffic or of a trace. Each value was decoded within its own bound, so that 320 attributes of 4 octets
   made a response of 306 MB, and a dump of 40 objects of 4 such attributes 128 MB; the values past the
   budget are now not decoded, say so in `error` and keep `raw` (`docs/ADMIN-API.md`, "Values").
+- `microrti`, administration API: a trace stream whose reader falls behind or stops reading held up to
+  1024 rendered records in the server, whatever their size (994 MB in a test of the third review). The
+  live feed of the traces no longer keeps records alive: a stream reads what the trace keeps for `since`
+  (1024 records, 64 MiB), and the records the trace has let go are lost to it and told as `Dropped`, in one
+  message for those that follow each other.
 - `microrti-core`: a byte order mark at the start of an additional settings text is no part of the first
   key (`settings::entries`), on both sides of Connect.
 - Delete Region (9.4) no longer refuses a region that only update region associations waiting for

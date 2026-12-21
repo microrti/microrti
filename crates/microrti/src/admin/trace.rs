@@ -12,7 +12,7 @@ use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -41,7 +41,9 @@ use crate::service::{EngineService, SessionBook};
 const KEPT: usize = 1024;
 const KEPT_OCTETS: usize = 64 * 1024 * 1024;
 
-/// Trace records a stream may fall behind before it loses some.
+/// Trace records a stream may fall behind before it loses some. The live feed does not keep them alive
+/// (`Weak`): a record the trace no longer keeps for `since` is lost to a stream that has not taken it yet,
+/// so that a stream that stops reading holds back no more than [`KEPT_OCTETS`].
 const LIVE: usize = 1024;
 
 /// How often the trace thread looks for the federates that left, when nothing is traced.
@@ -230,20 +232,28 @@ impl TraceConfig {
 /// when a federation restore gives the federate another handle.
 type Join = u64;
 
-/// The last records, for `since`.
-#[derive(Default)]
+/// The last records, for `since`, and for the streams that have not taken them yet: the only place a
+/// record is kept alive once written.
 struct Kept {
     records: VecDeque<Arc<TraceRecord>>,
     octets: usize,
+    /// At most this many octets of records, the last record always kept.
+    max_octets: usize,
     /// The number of the last one.
     last: u64,
+}
+
+impl Default for Kept {
+    fn default() -> Self {
+        Kept { records: VecDeque::new(), octets: 0, max_octets: KEPT_OCTETS, last: 0 }
+    }
 }
 
 impl Kept {
     fn push(&mut self, record: Arc<TraceRecord>) {
         self.octets += record.json.len();
         self.records.push_back(record);
-        while self.records.len() > KEPT || (self.octets > KEPT_OCTETS && self.records.len() > 1) {
+        while self.records.len() > KEPT || (self.octets > self.max_octets && self.records.len() > 1) {
             let Some(oldest) = self.records.pop_front() else { return };
             self.octets -= oldest.json.len();
         }
@@ -272,7 +282,7 @@ struct Writing {
 pub(crate) struct Traces {
     files: Mutex<BTreeMap<FilesOf, Writing>>,
     kept: Mutex<Kept>,
-    live: broadcast::Sender<Arc<TraceRecord>>,
+    live: broadcast::Sender<Weak<TraceRecord>>,
     /// The `trace_directory` of the settings, the only one traces are written in.
     default_directory: PathBuf,
     started: SystemTime,
@@ -410,25 +420,36 @@ impl Traces {
         let Some((destination, files)) = configured else { return };
         let (attributes, parameters) = render::handles_of(capture);
         let digest = taps.digests.get(service, federation, &attributes, &parameters);
-        let record = {
-            let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
-            kept.last += 1;
-            let seq = kept.last;
-            let direction = if matches!(capture, TraceCapture::Call { .. }) { "call" } else { "callback" };
-            let json = serde_json::to_string(&render::trace(seq, capture, digest.as_deref()));
-            let record = Arc::new(TraceRecord { seq, join, direction, json: json.unwrap_or_default() });
-            kept.push(Arc::clone(&record));
-            if destination != Destination::File {
-                let _ = self.live.send(Arc::clone(&record));
-            }
-            record
-        };
+        let direction = if matches!(capture, TraceCapture::Call { .. }) { "call" } else { "callback" };
+        let record = self.offer(join, direction, destination != Destination::File, |seq| {
+            serde_json::to_string(&render::trace(seq, capture, digest.as_deref())).unwrap_or_default()
+        });
         if let Some(files) = files {
             self.write(files, &record, taps);
         }
     }
 
-    fn subscribe(&self, since: Option<u64>) -> Subscription<TraceRecord> {
+    /// Numbers a record, renders it with `json`, keeps it for `since` and, when `live`, offers it to the
+    /// streams, which it does not keep alive for them.
+    fn offer(
+        &self,
+        join: Join,
+        direction: &'static str,
+        live: bool,
+        json: impl FnOnce(u64) -> String,
+    ) -> Arc<TraceRecord> {
+        let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
+        kept.last += 1;
+        let seq = kept.last;
+        let record = Arc::new(TraceRecord { seq, join, direction, json: json(seq) });
+        kept.push(Arc::clone(&record));
+        if live {
+            let _ = self.live.send(Arc::downgrade(&record));
+        }
+        record
+    }
+
+    fn subscribe(&self, since: Option<u64>) -> Subscription<TraceRecord, Weak<TraceRecord>> {
         let kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
         let live = self.live.subscribe();
         let Some(since) = since else { return Subscription::new(VecDeque::new(), 0, live) };
@@ -762,6 +783,50 @@ pub(crate) async fn traffic_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stream that stops reading holds back no more than the trace keeps: the live feed does not keep
+    /// records alive, those the trace let go are gone for it and counted as lost, the others arrive.
+    #[tokio::test]
+    async fn a_stream_that_stops_reading_holds_back_only_what_the_trace_keeps() {
+        use futures_util::StreamExt;
+        let directory = Directory::new();
+        let traces = traces_in(&directory, 10);
+        // The trace keeps 10 KiB: the last two records of 4 KiB.
+        traces.kept.lock().unwrap().max_octets = 10 * 1024;
+        let subscription = traces.subscribe(None);
+        let sent: Vec<Weak<TraceRecord>> = (1..=10)
+            .map(|_| {
+                let record = traces.offer(1, "call", true, |seq| {
+                    format!("{{\"seq\":{seq},\"pad\":\"{}\"}}", "x".repeat(4096))
+                });
+                Arc::downgrade(&record)
+            })
+            .collect();
+        // What the trace let go is freed, though the stream has not read it.
+        let alive: Vec<u64> = sent.iter().filter_map(Weak::upgrade).map(|record| record.seq).collect();
+        assert_eq!(alive, [9, 10]);
+
+        let (_stop, shutdown) = tokio::sync::watch::channel(false);
+        let limits = stream::Limits { max_records: Some(2), ..stream::Limits::default() };
+        let frames = stream::frames(
+            subscription,
+            |record: &TraceRecord| Some(record.json.clone()),
+            Format::Ndjson,
+            limits,
+            stream::End::with(shutdown),
+            stream::KEEP_ALIVE,
+        );
+        let chunks: Vec<_> = frames.collect().await;
+        let text: String =
+            chunks.into_iter().map(|chunk| String::from_utf8(chunk.unwrap().to_vec()).unwrap()).collect();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], r#"{"kind":"dropped","count":"8"}"#, "one record of the losses");
+        let seqs: Vec<u64> = lines[1..]
+            .iter()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap()["seq"].as_u64().unwrap())
+            .collect();
+        assert_eq!(seqs, [9, 10], "every record is either delivered or counted");
+    }
 
     #[test]
     fn class_filters_take_subclasses_with_or_without_the_root() {
