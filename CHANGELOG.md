@@ -7,6 +7,14 @@ for what counts as a breaking change.
 
 ## [Unreleased]
 
+### Added
+
+- `docs/CONFORMANCE.md`: what MicroRTI claims and the limits it declares, then, each with its clause, the
+  question, the answer, the reason and a test, the choices made where IEEE 1516.1 and 1516.2 are silent
+  or contradict themselves, the exceptions and states that cannot occur, the known deviations from the
+  text and the inconsistencies of the standards noticed so far. A test of `microrti-examples` fails when
+  the page cites a test that no longer exists. The README and `docs/COMPLIANCE.md` link to it.
+
 ## [0.7.1] - 2026-12-21
 
 ### Added
