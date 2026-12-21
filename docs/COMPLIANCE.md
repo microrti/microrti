@@ -31,16 +31,16 @@ the standards leave room and its known deviations are in [CONFORMANCE.md](CONFOR
 | Clause | Service | Kind | Alternative | Engine | Client | Engine tests | End-to-end | Exceptions |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | 4.2 | Connect | service | `ConnectRequest`<br>`ConnectWithCredentialsRequest`<br>`ConnectWithConfigurationRequest`<br>`ConnectWithConfigurationAndCredentialsRequest` | implemented<br>implemented<br>implemented<br>implemented | method<br>method<br>method<br>method | 11 / 29<br>7 / 15<br>5 / 8<br>4 / 5 | 14 / 26<br>1 / 1<br>4 / 2<br>3 / 2 | 4/5<br>5/6<br>4/5<br>5/6 |
-| 4.3 | Disconnect | service | `DisconnectRequest` | implemented | method | 8 / 12 | 27 / 80 | 2/2 |
+| 4.3 | Disconnect | service | `DisconnectRequest` | implemented | method | 8 / 12 | 28 / 82 | 2/2 |
 | 4.4 | Connection Lost | callback † | `ConnectionLost` | emitted | handled | 6 / 8 | 7 / 6 | - |
-| 4.5 | Create Federation Execution | service | `CreateFederationExecutionRequest`<br>`CreateFederationExecutionWithTimeRequest`<br>`CreateFederationExecutionWithModulesRequest`<br>`CreateFederationExecutionWithModulesAndTimeRequest`<br>`CreateFederationExecutionWithMIMRequest`<br>`CreateFederationExecutionWithMIMAndTimeRequest` | implemented<br>implemented<br>implemented<br>implemented<br>implemented<br>implemented | method<br>method<br>method<br>method<br>method<br>method | 4 / 8<br>5 / 7<br>7 / 4<br>8 / 5<br>4 / 4<br>4 / 3 | 20 / 50<br>5 / 4<br>5 / 9<br>1 / 1<br>2 / 7<br>1 / 1 | 6/6<br>7/7<br>6/6<br>7/7<br>10/10<br>11/11 |
-| 4.6 | Destroy Federation Execution | service | `DestroyFederationExecutionRequest` | implemented | method | 7 / 13 | 20 / 40 | 3/3 |
+| 4.5 | Create Federation Execution | service | `CreateFederationExecutionRequest`<br>`CreateFederationExecutionWithTimeRequest`<br>`CreateFederationExecutionWithModulesRequest`<br>`CreateFederationExecutionWithModulesAndTimeRequest`<br>`CreateFederationExecutionWithMIMRequest`<br>`CreateFederationExecutionWithMIMAndTimeRequest` | implemented<br>implemented<br>implemented<br>implemented<br>implemented<br>implemented | method<br>method<br>method<br>method<br>method<br>method | 4 / 8<br>5 / 7<br>7 / 4<br>8 / 5<br>4 / 4<br>4 / 3 | 20 / 50<br>5 / 4<br>6 / 10<br>1 / 1<br>2 / 7<br>1 / 1 | 6/6<br>7/7<br>6/6<br>7/7<br>10/10<br>11/11 |
+| 4.6 | Destroy Federation Execution | service | `DestroyFederationExecutionRequest` | implemented | method | 7 / 13 | 21 / 41 | 3/3 |
 | 4.7 | List Federation Executions | service | `ListFederationExecutionsRequest` | implemented | method | 5 / 8 | 3 / 5 | - |
 | 4.8 | Report Federation Executions | callback † | `ReportFederationExecutions` | emitted | handled | 6 / 1 | 1 / 3 | - |
 | 4.9 | List Federation Execution Members | service | `ListFederationExecutionMembersRequest` | implemented | method | 3 / 4 | 1 / 1 | - |
 | 4.10 | Report Federation Execution Members | callback † | `ReportFederationExecutionMembers`<br>`ReportFederationExecutionDoesNotExist` | emitted<br>emitted | handled<br>handled | 5 / 2<br>4 / 2 | 1 / 1<br>1 / 1 | -<br>- |
-| 4.11 | Join Federation Execution | service | `JoinFederationExecutionRequest`<br>`JoinFederationExecutionWithModulesRequest`<br>`JoinFederationExecutionWithNameRequest`<br>`JoinFederationExecutionWithNameAndModulesRequest` | implemented<br>implemented<br>implemented<br>implemented | method<br>method<br>method<br>method | 6 / 10<br>5 / 3<br>8 / 8<br>9 / 12 | 4 / 7<br>2 / 7<br>25 / 39<br>3 / 4 | 5/5<br>9/9<br>6/6<br>10/10 |
-| 4.12 | Resign Federation Execution | service | `ResignFederationExecutionRequest` | implemented | method | 11 / 12 | 23 / 41 | 4/4 |
+| 4.11 | Join Federation Execution | service | `JoinFederationExecutionRequest`<br>`JoinFederationExecutionWithModulesRequest`<br>`JoinFederationExecutionWithNameRequest`<br>`JoinFederationExecutionWithNameAndModulesRequest` | implemented<br>implemented<br>implemented<br>implemented | method<br>method<br>method<br>method | 6 / 10<br>5 / 3<br>8 / 8<br>9 / 12 | 4 / 7<br>2 / 7<br>25 / 40<br>3 / 4 | 5/5<br>9/9<br>6/6<br>10/10 |
+| 4.12 | Resign Federation Execution | service | `ResignFederationExecutionRequest` | implemented | method | 11 / 12 | 24 / 42 | 4/4 |
 | 4.13 | Federate Resigned | callback † | `FederateResigned` | emitted | handled | 4 / 8 | 2 / 3 | - |
 | 4.14 | Register Federation Synchronization Point | service | `RegisterFederationSynchronizationPointRequest`<br>`RegisterFederationSynchronizationPointWithSetRequest` | implemented<br>implemented | method<br>method | 8 / 11<br>3 / 2 | 5 / 6<br>1 / 1 | -<br>1/1 |
 | 4.15 | Confirm Synchronization Point Registration | callback † | `SynchronizationPointRegistrationSucceeded`<br>`SynchronizationPointRegistrationFailed` | emitted<br>emitted | handled<br>handled | 9 / 6<br>6 / 3 | 1 / 1<br>1 / 1 | -<br>- |
@@ -69,7 +69,7 @@ the standards leave room and its known deviations are in [CONFORMANCE.md](CONFOR
 
 | Clause | Service | Kind | Alternative | Engine | Client | Engine tests | End-to-end | Exceptions |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| 5.2 | Publish Object Class Attributes | service | `PublishObjectClassAttributesRequest` | implemented | method | 5 / 7 | 13 / 14 | 2/2 |
+| 5.2 | Publish Object Class Attributes | service | `PublishObjectClassAttributesRequest` | implemented | method | 5 / 7 | 14 / 15 | 2/2 |
 | 5.3 | Unpublish Object Class Attributes | service | `UnpublishObjectClassRequest`<br>`UnpublishObjectClassAttributesRequest` | implemented<br>implemented | method<br>method | 8 / 12<br>9 / 14 | **none**<br>1 / 1 | 2/2<br>3/3 |
 | 5.4 | Publish Interaction Class | service | `PublishInteractionClassRequest` | implemented | method | 5 / 8 | 9 / 10 | 1/1 |
 | 5.5 | Unpublish Interaction Class | service | `UnpublishInteractionClassRequest` | implemented | method | 6 / 8 | **none** | 1/1 |
@@ -96,9 +96,9 @@ the standards leave room and its known deviations are in [CONFORMANCE.md](CONFOR
 | 6.5 | Reserve Multiple Object Instance Names | service | `ReserveMultipleObjectInstanceNamesRequest` | implemented | method | 3 / 3 | **none** | 2/2 |
 | 6.6 | Multiple Object Instance Names Reserved | callback † | `MultipleObjectInstanceNameReservationSucceeded`<br>`MultipleObjectInstanceNameReservationFailed` | emitted<br>emitted | handled<br>handled | 4 / 8<br>4 / 4 | **none**<br>**none** | -<br>- |
 | 6.7 | Release Multiple Object Instance Names | service | `ReleaseMultipleObjectInstanceNamesRequest` | implemented | method | 2 / 1 | **none** | 1/1 |
-| 6.8 | Register Object Instance | service | `RegisterObjectInstanceRequest`<br>`RegisterObjectInstanceWithNameRequest` | implemented<br>implemented | method<br>method | 8 / 8<br>4 / 3 | 10 / 13<br>3 / 1 | 2/2<br>4/4 |
+| 6.8 | Register Object Instance | service | `RegisterObjectInstanceRequest`<br>`RegisterObjectInstanceWithNameRequest` | implemented<br>implemented | method<br>method | 8 / 8<br>4 / 3 | 11 / 14<br>3 / 1 | 2/2<br>4/4 |
 | 6.9 | Discover Object Instance | callback † | `DiscoverObjectInstance` | emitted | handled | 38 / 82 | 11 / 8 | - |
-| 6.10 | Update Attribute Values | service | `UpdateAttributeValuesRequest`<br>`UpdateAttributeValuesWithTimeRequest` | implemented<br>implemented | method<br>method | 10 / 14<br>9 / 6 | 9 / 11<br>3 / 3 | 3/3<br>4/4 |
+| 6.10 | Update Attribute Values | service | `UpdateAttributeValuesRequest`<br>`UpdateAttributeValuesWithTimeRequest` | implemented<br>implemented | method<br>method | 10 / 14<br>9 / 6 | 9 / 12<br>3 / 3 | 3/3<br>4/4 |
 | 6.11 | Reflect Attribute Values | callback † | `ReflectAttributeValues`<br>`ReflectAttributeValuesWithTime` | emitted<br>emitted | handled<br>handled | 26 / 40<br>12 / 14 | 5 / 3<br>2 / 2 | -<br>- |
 | 6.12 | Send Interaction | service | `SendInteractionRequest`<br>`SendInteractionWithTimeRequest` | implemented<br>implemented | method<br>method | 8 / 17<br>8 / 11 | 8 / 8<br>3 / 3 | 3/3<br>4/4 |
 | 6.13 | Receive Interaction | callback † | `ReceiveInteraction`<br>`ReceiveInteractionWithTime` | emitted<br>emitted | handled<br>handled | 23 / 48<br>10 / 13 | 7 / 4<br>4 / 3 | -<br>- |
@@ -199,12 +199,12 @@ the standards leave room and its known deviations are in [CONFORMANCE.md](CONFOR
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | 10.2 | Get Federate Handle | service | `GetFederateHandleRequest` | implemented | method | 6 / 9 | 4 / 5 | 1/1 |
 | 10.3 | Get Federate Name | service | `GetFederateNameRequest` | implemented | method | 6 / 7 | 3 / 2 | 2/2 |
-| 10.4 | Get Object Class Handle | service | `GetObjectClassHandleRequest` | implemented | method | 7 / 7 | 16 / 23 | 1/1 |
+| 10.4 | Get Object Class Handle | service | `GetObjectClassHandleRequest` | implemented | method | 7 / 7 | 17 / 24 | 1/1 |
 | 10.5 | Get Object Class Name | service | `GetObjectClassNameRequest` | implemented | method | 2 / 2 | 1 / 1 | 1/1 |
 | 10.6 | Get Known Object Class Handle | service | `GetKnownObjectClassHandleRequest` | implemented | method | 12 / 10 | 1 / 1 | 1/1 |
 | 10.7 | Get Object Instance Handle | service | `GetObjectInstanceHandleRequest` | implemented | method | 6 / 9 | 3 / 3 | 1/1 |
 | 10.8 | Get Object Instance Name | service | `GetObjectInstanceNameRequest` | implemented | method | 10 / 19 | 3 / 5 | 1/1 |
-| 10.9 | Get Attribute Handle | service | `GetAttributeHandleRequest` | implemented | method | 3 / 3 | 13 / 14 | 2/2 |
+| 10.9 | Get Attribute Handle | service | `GetAttributeHandleRequest` | implemented | method | 3 / 3 | 14 / 15 | 2/2 |
 | 10.10 | Get Attribute Name | service | `GetAttributeNameRequest` | implemented | method | 3 / 4 | 1 / 1 | 3/3 |
 | 10.11 | Get Update Rate Value | service | `GetUpdateRateValueRequest` | implemented | method | 3 / 3 | 1 / 1 | 1/1 |
 | 10.12 | Get Update Rate Value For Attribute | service | `GetUpdateRateValueForAttributeRequest` | implemented | method | 6 / 6 | 1 / 2 | 2/2 |
