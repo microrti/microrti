@@ -43,7 +43,6 @@ pub fn resealed_save(body: &[u8]) -> Vec<u8> {
     bytes
 }
 
-/// Upper bound of every wait in the suites. Generous: it only matters when something is broken.
 /// The *ring* provider of rustls, whose constructor rustls 0.23.48 deprecates (no post-quantum key
 /// exchange): the one the crates use.
 #[allow(deprecated)]
@@ -51,6 +50,7 @@ pub fn ring_provider() -> rustls::crypto::CryptoProvider {
     rustls::crypto::ring::default_provider()
 }
 
+/// Upper bound of every wait in the suites. Generous: it only matters when something is broken.
 pub const WAIT: Duration = Duration::from_secs(20);
 
 /// The four transports of 12.13.5.

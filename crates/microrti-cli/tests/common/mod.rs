@@ -21,7 +21,6 @@ pub const WAIT: Duration = Duration::from_secs(30);
 /// The token the tests give the tool.
 pub const TOKEN: &str = "s3cr3t-admin-token";
 
-/// The data of an answer of the API in its envelope.
 /// The *ring* provider of rustls, whose constructor rustls 0.23.48 deprecates (no post-quantum key
 /// exchange): the one the crates use.
 #[allow(deprecated)]
@@ -29,6 +28,7 @@ pub fn ring_provider() -> rustls::crypto::CryptoProvider {
     rustls::crypto::ring::default_provider()
 }
 
+/// The data of an answer of the API in its envelope.
 pub fn envelope(data: &str) -> String {
     format!(r#"{{"as_of":"2026-12-08T10:00:00Z","revision":42,"data":{data}}}"#)
 }
