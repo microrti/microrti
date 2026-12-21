@@ -367,7 +367,17 @@ connection without Disconnect (the RTI resigns a federate still joined as a lost
 inside a callback; `RtiAmbassador::with_call_timeout` gives a handle whose services wait at most a given
 time for the RTI (`RtiLink::call_timeout`; the RTI may still carry out a service given up);
 `evoke_callback_counted` and `evoke_multiple_callbacks_counted` tell how many callbacks they delivered. `EmbeddedRti` is built on `local::LocalRtiHub` and is
-itself a connector (`EmbeddedRti::ambassador()`, `EmbeddedRti::register(scheme)`).
+itself a connector (`EmbeddedRti::ambassador()`, `EmbeddedRti::register(scheme)`, `unregister(scheme)`).
+
+For bindings to other languages that encode the Federate Protocol messages themselves (the Java client
+over JNI), the ambassador still keeps the state of the connection: Connect, Disconnect, Join, Resign and
+the callback services go through its typed methods, `connect_raw` hands each `CallbackRequest` to a
+`RawFederateAmbassador` as the RTI sent it (the ambassador reads only the alternative, for its
+save/restore, resignation and connection bookkeeping), and `call_raw` exchanges every other
+`CallRequest` with the handling of a typed service (no connection, call timeout, lost link); it refuses
+the services whose outcome the ambassador must know. `is_joined`, `is_within_callback`,
+`Callback::encode` and `LinkFactory::open_selected` (a connector that delegates tells that the address
+chose the link) complete it.
 
 With `embedded`, the federates of one process share one RTI without a network. Each `RtiAmbassador` has a
 link of its own to the same engine, a service invocation is a function call under the lock of the hub, and
