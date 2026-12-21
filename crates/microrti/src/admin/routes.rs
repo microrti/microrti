@@ -578,7 +578,7 @@ async fn page_token(
         state.access.sign_in.exchange(&request.ticket, Instant::now()).map_err(ApiError::internal)?;
     let (message, hint, reason) = match exchange {
         Exchange::Token(token) => {
-            let expires_at = api::rfc3339(SystemTime::now() + token.life);
+            let expires_at = api::rfc3339(token.expires_at);
             let data = v1::PageToken { token: token.text, role: role_message(token.role), expires_at };
             return Ok(envelope(state.stamp(), data));
         }

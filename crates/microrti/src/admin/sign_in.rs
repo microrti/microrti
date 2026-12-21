@@ -13,7 +13,7 @@
 //! by its HMAC tells nothing of those that are kept, whatever the time it takes.
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use ring::hmac;
 use tokio::sync::watch;
@@ -44,6 +44,9 @@ pub(crate) struct SignedIn {
     id: u64,
     /// When it ends.
     pub(crate) until: Instant,
+    /// When it ends, by the clock of the system, as the page is told: never later for a token of a ticket
+    /// that this one asked for, whichever moments the two clocks were read at.
+    until_wall: SystemTime,
     family: Family,
 }
 
@@ -148,6 +151,8 @@ pub(crate) struct Secret {
     pub(crate) text: String,
     pub(crate) role: Role,
     pub(crate) life: Duration,
+    /// The end of `life`, by the clock of the system.
+    pub(crate) expires_at: SystemTime,
 }
 
 /// What a ticket is worth.
@@ -189,7 +194,7 @@ impl SignIn {
             return Ok(None);
         }
         keep(&mut book.tickets, ticket, TICKETS, now);
-        Ok(Some(Secret { text, role, life: TICKET_LIFE }))
+        Ok(Some(Secret { text, role, life: TICKET_LIFE, expires_at: SystemTime::now() + TICKET_LIFE }))
     }
 
     /// The page token for a ticket, which is good no more. One that was exchanged before withdraws what it
@@ -214,14 +219,14 @@ impl SignIn {
         if ticket.until <= now {
             return Ok(Exchange::Unknown);
         }
-        let longest = now + TOKEN_LIFE;
+        let (longest, longest_wall) = (now + TOKEN_LIFE, SystemTime::now() + TOKEN_LIFE);
         let id = book.last + 1;
-        let (family, first, until) = match ticket.of {
-            None => (Family(id), ticket.tag, longest),
+        let (family, first, until, until_wall) = match ticket.of {
+            None => (Family(id), ticket.tag, longest, longest_wall),
             Some(of) => {
                 // Its family has a member that is good, or the ticket is worth nothing either.
                 let Some(member) = book.good_member(of.family, now) else { return Ok(Exchange::Unknown) };
-                (of.family, member.tickets[1], longest.min(of.until))
+                (of.family, member.tickets[1], longest.min(of.until), longest_wall.min(of.until_wall))
             }
         };
         let life = until.saturating_duration_since(now);
@@ -232,7 +237,7 @@ impl SignIn {
         let token = Token {
             tag: self.tag(&text),
             role: ticket.role,
-            page: SignedIn { id, until, family },
+            page: SignedIn { id, until, until_wall, family },
             tickets: [ticket.tag, first],
             ticket_until: ticket.until,
             withdrawn: false,
@@ -242,7 +247,7 @@ impl SignIn {
         if made_room {
             self.tell();
         }
-        Ok(Exchange::Token(Secret { text, role: ticket.role, life }))
+        Ok(Exchange::Token(Secret { text, role: ticket.role, life, expires_at: until_wall }))
     }
 
     /// The role of a page token, and what else it gives.
@@ -348,6 +353,22 @@ mod tests {
 
     fn is_reused(exchange: Result<Exchange, String>) -> bool {
         matches!(exchange, Ok(Exchange::Reused))
+    }
+
+    /// The end that a page is told for a token of a ticket it asked for is never later than its own, even
+    /// when the clock of the system is read later than the one that times the tokens (a loaded host).
+    #[test]
+    fn a_token_of_a_page_is_never_told_to_end_later_than_the_page() {
+        let (sign_in, now) = (sign_in(), Instant::now());
+        let first = sign_in.ticket(Role::Admin, None, now).unwrap().expect("a ticket");
+        let parent = token(sign_in.exchange(&first.text, now));
+        let (_, page) = sign_in.role_of(&parent.text, now).expect("a good token");
+        // The next exchange is timed a little earlier than the clock of the system says.
+        std::thread::sleep(Duration::from_millis(5));
+        let second = sign_in.ticket(Role::Admin, Some(page), now).unwrap().expect("a ticket");
+        let child = token(sign_in.exchange(&second.text, now));
+        assert!(child.expires_at <= parent.expires_at, "{:?} {:?}", child.expires_at, parent.expires_at);
+        assert_eq!(child.life, parent.life);
     }
 
     #[test]
