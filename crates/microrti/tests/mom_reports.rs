@@ -111,16 +111,21 @@ fn host_over(server: &TestRti, transport: TransportKind, federation: &str) -> St
     host
 }
 
-/// HLAfederateHost is the host name of the computer of the federate (Table 19). A federate on the computer
-/// of the RTI comes from the loopback interface: the RTI names its own computer, without any network
-/// request, over every transport; an RTI embedded in the federate does the same.
+/// HLAfederateHost (Table 19) by default: the address of the peer for every session, the loopback address
+/// included, as every federate may read it and the binary has no setting yet to show names. A server
+/// whose application opts in names this computer for a federate on it, over every transport, without any
+/// look-up; an RTI embedded in the federate always does, its federates being in its process.
 #[test]
-fn the_host_of_a_federate_on_this_computer_is_the_name_of_the_computer() {
+fn the_host_of_a_federate_is_its_address_unless_the_application_names_computers() {
     let name = microrti::local_host_name().expect("the system names this computer");
     assert_ne!(name, "127.0.0.1");
     let server = TestRti::start();
     for transport in [TransportKind::Tcp, TransportKind::WebSocket] {
-        assert_eq!(host_over(&server, transport, &format!("Host over {transport:?}")), name);
+        assert_eq!(host_over(&server, transport, &format!("Address over {transport:?}")), "127.0.0.1");
+    }
+    server.server().set_federate_host_names(FederateHostNames::local());
+    for transport in [TransportKind::Tcp, TransportKind::WebSocket] {
+        assert_eq!(host_over(&server, transport, &format!("Name over {transport:?}")), name);
     }
     server.shutdown();
 
@@ -134,7 +139,7 @@ fn the_host_of_a_federate_on_this_computer_is_the_name_of_the_computer() {
 #[derive(Debug)]
 struct Directory {
     name: &'static str,
-    /// Holds every answer back until the test ends.
+    /// Holds every answer back until the test lets it go.
     gate: Option<Mutex<std::sync::mpsc::Receiver<()>>>,
 }
 
@@ -147,9 +152,9 @@ impl HostNames for Directory {
     }
 }
 
-/// The server asks its source of host names when a session opens, outside the engine, and waits for the
-/// answer a bounded time: a name in time is HLAfederateHost, none in time leaves the address, and a source
-/// may be turned off for the address alone.
+/// The server asks its source of host names when a session opens, outside the engine, and the session
+/// that starts the look-up waits for the answer a bounded time: a name in time is HLAfederateHost, none in
+/// time leaves the address, and a source may be turned off for the address alone.
 #[test]
 fn the_host_of_a_federate_comes_from_the_source_of_host_names_in_time() {
     let server = TestRti::start();
@@ -170,6 +175,66 @@ fn the_host_of_a_federate_comes_from_the_source_of_host_names_in_time() {
     assert_eq!(host_over(&server, TransportKind::Tcp, "Silent source"), "127.0.0.1");
     assert!(started.elapsed() >= limit, "the session waited for the source");
     drop(release);
+    server.shutdown();
+}
+
+/// A NEW_SESSION message (12.13.4.6 a): a session opens, nothing more.
+fn new_session() -> Vec<u8> {
+    use microrti_fedpro::SequenceNumber;
+    use microrti_fedpro::frame::{Frame, Message};
+    let frame = Frame {
+        sequence_number: Some(SequenceNumber::ZERO),
+        session_id: 0,
+        last_received: None,
+        message: Message::NewSession { protocol_version: 1 },
+    };
+    frame.encode().expect("encodes").to_vec()
+}
+
+/// A peer whose look-up never ends opens hundreds of sessions from one address, more than the threads the
+/// server has for its sessions (512). Only the session that started the look-up waits for it; the others
+/// get the address at once and hold no thread, so a federate already connected is served as fast as
+/// before. Were every session of the address waiting, its calls would wait for them: the time limit of
+/// the source, a minute here.
+#[test]
+fn a_burst_of_sessions_waiting_for_a_host_name_slows_no_one() {
+    let server = TestRti::start();
+    let federate = Federate::connect(&server.address(TransportKind::Tcp));
+    federate.rti.create_federation_execution("Burst", &restaurant()).unwrap();
+    federate.rti.join_federation_execution_with_name("Chef", "Cook", "Burst").unwrap();
+    let call = || {
+        let started = Instant::now();
+        federate.rti.get_object_class_handle("HLAobjectRoot.Food").unwrap();
+        started.elapsed()
+    };
+    let (release, gate) = std::sync::mpsc::channel::<()>();
+    let stuck = Directory { name: "never.example", gate: Some(Mutex::new(gate)) };
+    let limit = Duration::from_secs(60);
+    server.server().set_federate_host_names(FederateHostNames::from_source(Arc::new(stuck), limit));
+    let opened_before = server.status().snapshot().sessions_opened;
+    let address = server.socket_addr(TransportKind::Tcp);
+    let mut streams = Vec::new();
+    for _ in 0..600 {
+        let Ok(mut stream) = std::net::TcpStream::connect(address) else { break };
+        use std::io::Write;
+        if stream.write_all(&new_session()).is_err() {
+            break;
+        }
+        streams.push(stream);
+    }
+    assert!(streams.len() > 512, "only {} connections could be opened", streams.len());
+    let burst = u64::try_from(streams.len()).unwrap();
+    let worst = (0..50).map(|_| call()).max().unwrap();
+    assert!(worst < Duration::from_secs(10), "a call of the federate took {worst:?} during the burst");
+    // Every session but the first is opened at once.
+    server.wait_until("the sessions of the burst are opened", |status| {
+        status.sessions_opened >= opened_before + burst - 1
+    });
+    drop(release);
+    drop(streams);
+    federate.rti.resign_federation_execution(ResignAction::NoAction).unwrap();
+    federate.rti.destroy_federation_execution("Burst").unwrap();
+    federate.disconnect();
     server.shutdown();
 }
 

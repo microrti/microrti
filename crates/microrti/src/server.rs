@@ -354,12 +354,12 @@ impl RunningServer {
     }
 
     /// Changes where `HLAfederateHost` (Table 19), the computer of a federate in the MOM, comes from for the
-    /// sessions opened from now on: by default the name of this computer for a federate on it and the
-    /// address of the peer for the others ([`FederateHostNames::local`]);
-    /// [`FederateHostNames::dns`] also asks the DNS for the names of the other computers,
-    /// [`FederateHostNames::addresses`] keeps every address, and an application may give a source of its
-    /// own. A session waits for the name when it opens, at most the time limit of `names`, without holding
-    /// the engine.
+    /// sessions opened from now on. By default it is the address of the peer, the loopback address
+    /// included ([`FederateHostNames::addresses`]): every federate may read it, and a name tells them what
+    /// the operator did not choose to show. [`FederateHostNames::local`] names this computer for a federate
+    /// on it, [`FederateHostNames::dns`] also asks the DNS for the names of the other computers, and an
+    /// application may give a source of its own. Only the session that starts the look-up of an address
+    /// waits for it, at most the time limit of `names`, without holding the engine.
     pub fn set_federate_host_names(&self, names: FederateHostNames) {
         self.status.service().set_federate_host_names(names);
     }

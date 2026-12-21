@@ -1,30 +1,34 @@
 //! The computer a federate executes on, for the MOM attribute `HLAfederateHost` of its `HLAfederate`
 //! object instance (IEEE 1516.1-2025, 11, Table 19): a host name.
 //!
-//! The RTI knows the address a session comes from, not the computer behind it. A [`HostNames`] source
-//! names the computer of an address; the server asks it once per address when a session opens, outside
-//! the engine and its lock, on threads of its own, waits for the answer at most a time limit, and gives the
-//! engine the address itself when there is no answer in time. The engine only stores what it is given
-//! ([`Rti::open_connection_from`](microrti_engine::Rti::open_connection_from)): it stays deterministic and
-//! does no I/O.
+//! The RTI knows the address a session comes from, not the computer behind it, and every federate may
+//! read `HLAfederateHost` of every other. By default ([`FederateHostNames::addresses`]) the server gives
+//! the address of the peer, the loopback address included: naming a computer, the one of the RTI or
+//! another, tells every federate something the operator did not choose to show, and the `microrti`
+//! binary has no setting for it yet. An application that embeds the server opts in with
+//! [`RunningServer::set_federate_host_names`](crate::RunningServer::set_federate_host_names):
 //!
-//! * [`LocalHostName`], the default, names this computer for a federate on it, whose session comes from
-//!   the loopback interface: the name of the system, without any network request. A federate of another
-//!   computer keeps its address.
-//! * [`DnsHostNames`] also asks the DNS for the name of another computer: the reverse look-up of its
-//!   address, kept only when the name leads back to the address (the owner of an address chooses what
-//!   its reverse zone says). Opt in with [`RunningServer::set_federate_host_names`](crate::RunningServer::set_federate_host_names).
+//! * [`FederateHostNames::local`] names this computer for a session from the loopback interface, with
+//!   the name the system gives, at once, without any network request, thread or cache.
+//! * [`FederateHostNames::dns`] does the same, and asks the DNS for the name of another computer
+//!   ([`DnsHostNames`]): the reverse look-up of its address, kept only when the name leads back to the
+//!   address (the owner of an address chooses what its reverse zone says).
+//! * [`FederateHostNames::from_source`] asks a [`HostNames`] source of the application for every address.
 //!
-//! Answers, names or none, are kept ten minutes per address. At most four look-ups run at once, and the
-//! server keeps at most 4096 addresses: beyond that, or while the look-up of an address that did not answer
-//! in time still runs, a session gets its address at once. A hostile peer can thus slow nothing but its
-//! own Connect, by the time limit at most, and the worst it obtains for the others is their address.
+//! A source is asked once per address, when a session opens, outside the engine and its lock, on a thread
+//! of its own; the engine only stores what it is given
+//! ([`Rti::open_connection_from`](microrti_engine::Rti::open_connection_from)), stays deterministic and
+//! does no I/O. Only the session that starts a look-up waits for it, at most the time limit; at most four
+//! look-ups run at once, so at most four sessions wait. Every other session gets an answer the server
+//! already has, or its address at once: one whose address is being looked up, one that finds four
+//! look-ups running. Answers, names or none, are kept ten minutes per address, for 4096 addresses at most:
+//! beyond that the answer kept longest goes. A hostile peer can thus slow nothing but its own Connect, by
+//! the time limit at most, and the worst it obtains for the others is their address.
 
 use std::collections::BTreeMap;
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 /// A source of host names: the name of the computer at an address.
@@ -36,21 +40,10 @@ pub trait HostNames: fmt::Debug + Send + Sync {
     fn host_name(&self, address: IpAddr) -> Option<String>;
 }
 
-/// The name of this computer for an address of the loopback interface, nothing for other addresses. No
-/// network request is made.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct LocalHostName;
-
-impl HostNames for LocalHostName {
-    fn host_name(&self, address: IpAddr) -> Option<String> {
-        if address.is_loopback() { local_host_name() } else { None }
-    }
-}
-
-/// [`LocalHostName`], and for another address the name the DNS gives it (reverse look-up), kept only when
-/// that name leads back to the address (forward look-up): the owner of an address chooses what its
-/// reverse zone says, not the owner of the name. Through the resolver of the system (`getnameinfo`,
-/// `getaddrinfo`), which may also read files such as `/etc/hosts`.
+/// The name the DNS gives an address (reverse look-up), kept only when that name leads back to the
+/// address (forward look-up): the owner of an address chooses what its reverse zone says, not the owner
+/// of the name. Through the resolver of the system (`getnameinfo`, `getaddrinfo`), which may also read
+/// files such as `/etc/hosts`. For an address of the loopback interface, the name of this computer.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DnsHostNames;
 
@@ -68,6 +61,12 @@ impl HostNames for DnsHostNames {
 /// The name of this computer as the system gives it, when it is a name a federate could show.
 pub fn local_host_name() -> Option<String> {
     dns_lookup::get_hostname().ok().and_then(|name| shown_name(&name))
+}
+
+/// [`local_host_name`], asked of the system once per process.
+fn this_computer() -> Option<&'static str> {
+    static NAME: OnceLock<Option<String>> = OnceLock::new();
+    NAME.get_or_init(local_host_name).as_deref()
 }
 
 /// `name` when it is a host name of the DNS: at most 253 octets without the final dot, labels of 1 to 63
@@ -91,45 +90,60 @@ fn shown_name(name: &str) -> Option<String> {
     (!name.is_empty() && name.len() <= 255 && !name.chars().any(char::is_control)).then(|| name.to_owned())
 }
 
-/// Where the server takes `HLAfederateHost` from: a source of host names and how long a session waits
-/// for it when it opens, or the address of the peer alone. The default is [`LocalHostName`] within
-/// [`FederateHostNames::DEFAULT_TIMEOUT`].
+/// Where the server takes `HLAfederateHost` from: the address of the peer, or names of computers. The
+/// default is [`FederateHostNames::addresses`].
 #[derive(Clone, Debug)]
 pub struct FederateHostNames {
+    /// A session from the loopback interface comes from this computer: its name, without a source.
+    this_computer: bool,
+    /// Asked for the other addresses (for every address when `this_computer` is false).
     source: Option<Arc<dyn HostNames>>,
     timeout: Duration,
 }
 
 impl FederateHostNames {
-    /// How long a session waits for the name of its computer by default: one second.
+    /// How long the session that starts the look-up of an address waits for it by default: one second.
     pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(1);
 
-    /// The address of the peer, never a name (the behaviour of MicroRTI 0.7.1 and before).
+    /// The address of the peer for every session, the loopback address included: the default, and the
+    /// behaviour of MicroRTI 0.7.1 and before.
     pub fn addresses() -> Self {
-        FederateHostNames { source: None, timeout: Duration::ZERO }
+        FederateHostNames { this_computer: false, source: None, timeout: Duration::ZERO }
     }
 
-    /// [`LocalHostName`]: the name of this computer for a federate on it, the address for the others.
+    /// The name of this computer for a session from the loopback interface, at once and without any
+    /// network request; the address of the peer for the others.
     pub fn local() -> Self {
-        FederateHostNames::from_source(Arc::new(LocalHostName), Self::DEFAULT_TIMEOUT)
+        FederateHostNames { this_computer: true, source: None, timeout: Duration::ZERO }
     }
 
-    /// [`DnsHostNames`]: also the name the DNS gives the address of another computer.
+    /// [`FederateHostNames::local`], and for another computer the name [`DnsHostNames`] gives its
+    /// address, waited for at most [`FederateHostNames::DEFAULT_TIMEOUT`].
     pub fn dns() -> Self {
-        FederateHostNames::from_source(Arc::new(DnsHostNames), Self::DEFAULT_TIMEOUT)
+        FederateHostNames {
+            this_computer: true,
+            source: Some(Arc::new(DnsHostNames)),
+            timeout: Self::DEFAULT_TIMEOUT,
+        }
     }
 
-    /// Names from a source of the application, waited for at most `timeout` when a session opens.
+    /// Names from a source of the application, for every address, the loopback ones included; the
+    /// session that starts the look-up of an address waits for it at most `timeout`.
     pub fn from_source(source: Arc<dyn HostNames>, timeout: Duration) -> Self {
-        FederateHostNames { source: Some(source), timeout }
+        FederateHostNames { this_computer: false, source: Some(source), timeout }
     }
 
-    /// The source of host names; `None` for the address of the peer alone.
+    /// Whether a session from the loopback interface gets the name of this computer without a source.
+    pub fn names_this_computer(&self) -> bool {
+        self.this_computer
+    }
+
+    /// The source asked for the addresses it does not name itself; `None` when there is none.
     pub fn source(&self) -> Option<&Arc<dyn HostNames>> {
         self.source.as_ref()
     }
 
-    /// How long a session waits for a name when it opens.
+    /// How long the session that starts a look-up waits for it.
     pub fn timeout(&self) -> Duration {
         self.timeout
     }
@@ -137,14 +151,16 @@ impl FederateHostNames {
 
 impl Default for FederateHostNames {
     fn default() -> Self {
-        FederateHostNames::local()
+        FederateHostNames::addresses()
     }
 }
 
-/// Look-ups that may run at once; a session that finds them all busy gets its address.
+/// Look-ups that may run at once, and so sessions that may wait at once: only the session that starts a
+/// look-up waits for it. A session that finds them all busy gets its address.
 const MAX_LOOKUPS: usize = 4;
 
-/// Addresses kept with their answer, or with their look-up in progress.
+/// Addresses kept with their answer, or with their look-up in progress; the answer kept longest goes
+/// first when one more is needed.
 const MAX_ADDRESSES: usize = 4096;
 
 /// How long an answer, a name or none, is kept.
@@ -166,16 +182,19 @@ struct Book {
 
 #[derive(Debug)]
 enum Entry {
-    Known { name: Option<String>, until: Instant },
-    Pending(Arc<Lookup>),
+    Known {
+        name: Option<String>,
+        until: Instant,
+    },
+    /// A look-up runs; the session that started it waits for it, no other does.
+    Pending,
 }
 
-/// A look-up in progress, and whether a session already stopped waiting for it.
+/// The answer of one look-up, for the session that started it.
 #[derive(Debug, Default)]
 struct Lookup {
     answer: Mutex<Option<Option<String>>>,
     answered: Condvar,
-    overdue: AtomicBool,
 }
 
 impl Lookup {
@@ -190,17 +209,47 @@ impl Lookup {
     }
 }
 
+impl Book {
+    /// Room for one more address: answers past their time go, then, when the book is still full, the
+    /// answer kept longest. False when only look-ups in progress fill it.
+    fn make_room(&mut self, now: Instant) -> bool {
+        self.entries.retain(|_, entry| !matches!(entry, Entry::Known { until, .. } if *until <= now));
+        if self.entries.len() < MAX_ADDRESSES {
+            return true;
+        }
+        let oldest = self
+            .entries
+            .iter()
+            .filter_map(|(address, entry)| match entry {
+                Entry::Known { until, .. } => Some((*until, *address)),
+                Entry::Pending => None,
+            })
+            .min();
+        match oldest {
+            Some((_, address)) => {
+                self.entries.remove(&address);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
 impl HostResolver {
     pub(crate) fn new(names: FederateHostNames) -> Self {
         HostResolver { names, book: Arc::default() }
     }
 
-    /// `HLAfederateHost` for a session that comes from `peer`: the name of its computer when the source
-    /// gives one within the time limit, otherwise the address (empty when the system did not report one).
-    /// Blocks at most the time limit.
+    /// `HLAfederateHost` for a session that comes from `peer`: a name when the settings give one, at once
+    /// or, for the session that starts a look-up, within the time limit; otherwise the address (empty when
+    /// the system did not report one). Blocks at most the time limit, and only in the session that starts
+    /// a look-up.
     pub(crate) fn host_of(&self, peer: Option<SocketAddr>) -> String {
         let Some(peer) = peer else { return String::new() };
         let address = peer.ip().to_canonical();
+        if address.is_loopback() && self.names.this_computer {
+            return this_computer().map_or_else(|| address.to_string(), str::to_owned);
+        }
         self.name_of(address).unwrap_or_else(|| address.to_string())
     }
 
@@ -209,31 +258,25 @@ impl HostResolver {
         let lookup = {
             let mut book = self.book.lock().unwrap_or_else(PoisonError::into_inner);
             let now = Instant::now();
-            book.entries.retain(|_, entry| !matches!(entry, Entry::Known { until, .. } if *until <= now));
             match book.entries.get(&address) {
-                Some(Entry::Known { name, .. }) => return name.clone(),
-                // A session already waited in vain for this look-up: the next ones do not wait again.
-                Some(Entry::Pending(lookup)) if lookup.overdue.load(Ordering::Relaxed) => return None,
-                Some(Entry::Pending(lookup)) => Arc::clone(lookup),
-                None if book.running >= MAX_LOOKUPS || book.entries.len() >= MAX_ADDRESSES => return None,
-                None => {
-                    let lookup = Arc::new(Lookup::default());
-                    if !self.start(Arc::clone(source), address, Arc::clone(&lookup)) {
-                        return None;
-                    }
-                    book.running += 1;
-                    book.entries.insert(address, Entry::Pending(Arc::clone(&lookup)));
-                    lookup
-                }
+                Some(Entry::Known { name, until }) if *until > now => return name.clone(),
+                // Another session started this look-up: it alone waits.
+                Some(Entry::Pending) => return None,
+                _ if book.running >= MAX_LOOKUPS => return None,
+                _ => {}
             }
+            if !book.make_room(now) {
+                return None;
+            }
+            let lookup = Arc::new(Lookup::default());
+            if !self.start(Arc::clone(source), address, Arc::clone(&lookup)) {
+                return None;
+            }
+            book.running += 1;
+            book.entries.insert(address, Entry::Pending);
+            lookup
         };
-        match lookup.wait(self.names.timeout) {
-            Some(name) => name,
-            None => {
-                lookup.overdue.store(true, Ordering::Relaxed);
-                None
-            }
-        }
+        lookup.wait(self.names.timeout).flatten()
     }
 
     /// Starts the look-up of `address` on a thread of its own; false when no thread can be started.
@@ -262,9 +305,10 @@ impl HostResolver {
 mod tests {
     use super::*;
     use std::net::{Ipv4Addr, Ipv6Addr};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc;
 
-    /// Answers from a table, after `release` lets it when there is a gate; counts its calls.
+    /// Answers from a table, after a gate lets it when there is one; counts its calls.
     #[derive(Debug, Default)]
     struct Table {
         names: BTreeMap<IpAddr, String>,
@@ -286,6 +330,15 @@ mod tests {
         Some(SocketAddr::from((address, 4000)))
     }
 
+    /// Waits until `done` holds, a minute at most.
+    fn eventually(what: &str, done: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !done() {
+            assert!(Instant::now() < deadline, "{what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     #[test]
     fn names_are_checked_before_they_are_shown() {
         assert_eq!(dns_host_name("node-7.lab.example."), Some("node-7.lab.example".to_owned()));
@@ -302,21 +355,40 @@ mod tests {
     }
 
     #[test]
-    fn the_local_source_names_the_loopback_interface_only() {
-        let name = local_host_name().expect("the system names this computer");
-        assert_eq!(LocalHostName.host_name(Ipv4Addr::LOCALHOST.into()), Some(name.clone()));
-        assert_eq!(LocalHostName.host_name(Ipv6Addr::LOCALHOST.into()), Some(name.clone()));
-        assert_eq!(LocalHostName.host_name(Ipv4Addr::new(192, 0, 2, 1).into()), None);
-        assert_eq!(DnsHostNames.host_name(Ipv4Addr::LOCALHOST.into()), Some(name));
-        let mapped = SocketAddr::from((Ipv4Addr::LOCALHOST.to_ipv6_mapped(), 4000));
+    fn by_default_every_session_gets_its_address() {
         let resolver = HostResolver::new(FederateHostNames::default());
-        assert_eq!(resolver.host_of(Some(mapped)), local_host_name().unwrap());
+        assert_eq!(resolver.host_of(peer([127, 0, 0, 1])), "127.0.0.1");
+        assert_eq!(resolver.host_of(Some(SocketAddr::from((Ipv6Addr::LOCALHOST, 4000)))), "::1");
         assert_eq!(resolver.host_of(peer([192, 0, 2, 1])), "192.0.2.1");
         assert_eq!(resolver.host_of(None), "");
-        assert_eq!(
-            HostResolver::new(FederateHostNames::addresses()).host_of(peer([127, 0, 0, 1])),
-            "127.0.0.1"
-        );
+        assert!(resolver.book.lock().unwrap().entries.is_empty());
+    }
+
+    #[test]
+    fn this_computer_is_named_at_once_without_a_look_up() {
+        let name = local_host_name().expect("the system names this computer");
+        let resolver = HostResolver::new(FederateHostNames::local());
+        let mapped = SocketAddr::from((Ipv4Addr::LOCALHOST.to_ipv6_mapped(), 4000));
+        assert_eq!(resolver.host_of(Some(mapped)), name);
+        assert_eq!(resolver.host_of(Some(SocketAddr::from((Ipv6Addr::LOCALHOST, 4000)))), name);
+        assert_eq!(resolver.host_of(peer([192, 0, 2, 1])), "192.0.2.1");
+        let book = resolver.book.lock().unwrap();
+        assert!(book.entries.is_empty() && book.running == 0, "no look-up, nothing kept: {book:?}");
+        drop(book);
+        assert_eq!(DnsHostNames.host_name(Ipv4Addr::LOCALHOST.into()), Some(name.clone()));
+
+        // With the DNS too, while every look-up is held: this computer is still named at once.
+        let (release, gate) = mpsc::channel();
+        let table = Arc::new(Table { gate: Some(Mutex::new(gate)), ..Table::default() });
+        let names = FederateHostNames { source: Some(table.clone()), ..FederateHostNames::dns() };
+        let resolver = HostResolver::new(FederateHostNames { timeout: Duration::ZERO, ..names });
+        for last in 1..=10u8 {
+            assert_eq!(resolver.host_of(peer([10, 0, 0, last])), format!("10.0.0.{last}"));
+        }
+        eventually("four look-ups run", || table.calls.lock().unwrap().len() == MAX_LOOKUPS);
+        assert_eq!(resolver.host_of(peer([127, 0, 0, 1])), name);
+        assert_eq!(table.calls.lock().unwrap().len(), MAX_LOOKUPS, "this computer is not looked up");
+        drop(release);
     }
 
     #[test]
@@ -342,44 +414,75 @@ mod tests {
     }
 
     #[test]
-    fn a_late_answer_gives_the_address_and_serves_later_sessions() {
+    fn only_the_session_that_starts_a_look_up_waits_for_it() {
         let (release, gate) = mpsc::channel();
         let names = BTreeMap::from([(IpAddr::from([10, 0, 0, 1]), "bench-1".to_owned())]);
         let table = Arc::new(Table { names, gate: Some(Mutex::new(gate)), ..Table::default() });
-        let resolver =
-            HostResolver::new(FederateHostNames::from_source(table.clone(), Duration::from_millis(20)));
-        assert_eq!(resolver.host_of(peer([10, 0, 0, 1])), "10.0.0.1", "not in time");
-        // The look-up is overdue: the next session does not wait for it.
-        let started = Instant::now();
-        assert_eq!(resolver.host_of(peer([10, 0, 0, 1])), "10.0.0.1");
-        assert!(started.elapsed() < Duration::from_secs(10));
-        release.send(()).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(60);
-        while resolver.host_of(peer([10, 0, 0, 1])) != "bench-1" {
-            assert!(Instant::now() < deadline, "the answer is kept once it comes");
-            std::thread::sleep(Duration::from_millis(5));
+        let resolver = Arc::new(HostResolver::new(FederateHostNames::from_source(
+            table.clone(),
+            Duration::from_secs(3600),
+        )));
+        // The first session starts the look-up and waits for it.
+        let first = {
+            let resolver = Arc::clone(&resolver);
+            std::thread::spawn(move || resolver.host_of(peer([10, 0, 0, 1])))
+        };
+        eventually("the look-up runs", || table.calls.lock().unwrap().len() == 1);
+        // Every other session of the address gets the address at once, however many there are.
+        for _ in 0..1000 {
+            assert_eq!(resolver.host_of(peer([10, 0, 0, 1])), "10.0.0.1");
         }
+        assert!(!first.is_finished(), "the first session still waits");
+        release.send(()).unwrap();
+        assert_eq!(first.join().unwrap(), "bench-1");
+        assert_eq!(resolver.host_of(peer([10, 0, 0, 1])), "bench-1", "the answer is kept");
         assert_eq!(table.calls.lock().unwrap().len(), 1);
     }
 
     #[test]
-    fn look_ups_are_bounded() {
+    fn at_most_four_sessions_wait() {
         let (release, gate) = mpsc::channel();
         let table = Arc::new(Table { gate: Some(Mutex::new(gate)), ..Table::default() });
-        let resolver = HostResolver::new(FederateHostNames::from_source(table.clone(), Duration::ZERO));
-        for last in 1..=10u8 {
-            assert_eq!(resolver.host_of(peer([10, 0, 0, last])), format!("10.0.0.{last}"));
-        }
-        // Four look-ups wait at the gate; the other six addresses were not looked up.
-        let deadline = Instant::now() + Duration::from_secs(60);
-        while table.calls.lock().unwrap().len() < MAX_LOOKUPS {
-            assert!(Instant::now() < deadline);
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        let resolver = Arc::new(HostResolver::new(FederateHostNames::from_source(
+            table.clone(),
+            Duration::from_secs(3600),
+        )));
+        let finished = Arc::new(AtomicUsize::new(0));
+        let sessions: Vec<_> = (1..=10u8)
+            .map(|last| {
+                let (resolver, finished) = (Arc::clone(&resolver), Arc::clone(&finished));
+                std::thread::spawn(move || {
+                    let host = resolver.host_of(peer([10, 0, 1, last]));
+                    finished.fetch_add(1, Ordering::SeqCst);
+                    host
+                })
+            })
+            .collect();
+        // Six sessions find four look-ups running: their address at once; four wait.
+        eventually("six sessions are answered", || finished.load(Ordering::SeqCst) == 6);
         assert_eq!(table.calls.lock().unwrap().len(), MAX_LOOKUPS);
         for _ in 0..MAX_LOOKUPS {
             release.send(()).unwrap();
         }
+        for session in sessions {
+            assert!(session.join().unwrap().starts_with("10.0.1."));
+        }
+    }
+
+    #[test]
+    fn a_full_book_lets_the_answer_kept_longest_go() {
+        let table = Arc::new(Table::default());
+        let resolver =
+            HostResolver::new(FederateHostNames::from_source(table.clone(), Duration::from_secs(60)));
+        let address = |n: usize| IpAddr::from([10, 1, (n / 256) as u8, (n % 256) as u8]);
+        for n in 0..=MAX_ADDRESSES {
+            resolver.host_of(Some(SocketAddr::new(address(n), 4000)));
+        }
+        let book = resolver.book.lock().unwrap();
+        assert_eq!(book.entries.len(), MAX_ADDRESSES);
+        assert!(!book.entries.contains_key(&address(0)), "the first answer went");
+        assert!(book.entries.contains_key(&address(MAX_ADDRESSES)), "the last address was looked up");
+        assert_eq!(table.calls.lock().unwrap().len(), MAX_ADDRESSES + 1);
     }
 
     #[test]

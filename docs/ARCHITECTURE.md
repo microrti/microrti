@@ -438,14 +438,15 @@ listeners and serves on its own threads; `RunningServer` gives `local_addrs()`, 
   `RtiConfig` serializes is accepted and handed to the engine; an unknown key is an error. Defaults: TCP
   on `0.0.0.0:15164`, plus TLS on `0.0.0.0:15165` when a certificate is configured. Every key is
   documented in `crates/microrti/microrti.example.toml`.
-* Sessions and the engine (`service`): a session is one engine connection, opened with the host name of
-  the computer of its federate (MOM `HLAfederateHost`, Table 19): `host_names.rs` asks a `HostNames` source
-  for the address of the peer (`CallbackSender::peer_addr`) before the engine lock is taken, on a thread of
-  its own (four at most, answers kept ten minutes per address, 4096 addresses), and waits at most one
-  second; without an answer in time the address stands. The default source, `LocalHostName`, names this
-  computer for a session from the loopback interface and nothing else, without any network request;
-  `RunningServer::set_federate_host_names` opts in to `DnsHostNames` (reverse look-up confirmed by the
-  forward one), to a source of the application, or to the addresses alone. Each call locks the engine,
+* Sessions and the engine (`service`): a session is one engine connection, opened with what MOM
+  `HLAfederateHost` (Table 19) says of its federate, found before the engine lock is taken
+  (`host_names.rs`): by default the address of the peer (`CallbackSender::peer_addr`), the loopback address
+  included, since every federate may read it. `RunningServer::set_federate_host_names` opts in to the name
+  of this computer for a session from the loopback interface (at once, no look-up), to `DnsHostNames`
+  (reverse look-up confirmed by the forward one) or to a `HostNames` source of the application. A source is
+  asked on a thread of its own, four at most at once; only the session that starts the look-up of an
+  address waits for it, one second at most, every other session gets an answer already known or its
+  address at once. Answers are kept ten minutes, for 4096 addresses, the oldest going first. Each call locks the engine,
   runs the service and takes the ready callbacks under the lock (`outbox::stage`); they are handed to the
   `CallbackSender`s after the lock is released, one flusher at a time, which keeps the order of each
   connection. The same happens after every tick (default 100 ms, own thread) and every session end. A

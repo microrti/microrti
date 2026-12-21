@@ -733,12 +733,12 @@ Not conforming, or a choice of this implementation:
   the argument in the report of Connect: the Federate Protocol leaves the callback model out of Connect
   (12.13.3.2), the RTI never learns it.
 * `HLAfederateHost` is what the host of the engine gave `Rti::open_connection_from`, which the engine
-  stores without any I/O. The server asks a source of host names before it takes the engine lock and
-  waits for it a bounded time: by default the name of its own computer for a federate on it (a session
-  from the loopback interface), the IP address of the peer that created the session for the others,
-  unless the application opts in to the DNS or a source of its own (`microrti::FederateHostNames`). The
-  value does not follow a session that is resumed from another address. The embedded link gives the
-  name of its computer.
+  stores without any I/O. The server gives by default the IP address of the peer that created the
+  session, the loopback address included, not a host name: every federate may read it, and the name of a
+  computer is something the operator did not choose to show. An application that embeds the server opts
+  in to names (`microrti::FederateHostNames`: this computer, the DNS, a source of its own), found before
+  the engine lock is taken. The value does not follow a session that is resumed from another address.
+  The embedded link gives the name of its computer: its federates are in the process.
 * `HLAreportServiceFile` has the update type of the MIM document (Conditional); Table 8 of clause 11
   says Static. Its designator is the choice of the `ServiceReportLog` port (`memory:...` by default, a
   file path with the server).

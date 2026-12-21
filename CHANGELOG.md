@@ -18,13 +18,15 @@ for what counts as a breaking change.
   `ByteReader::count_element`, `ByteReader::rejoin` and `DecoderError::TooManyEmptyElements`, for
   decoders of their own that follow the bound below.
 - `microrti`: `RunningServer::set_federate_host_names` and `FederateHostNames`, where `HLAfederateHost`
-  comes from (11, Table 19): the default `LocalHostName`, `DnsHostNames` (the reverse look-up of the
-  address of another computer, kept only when the name leads back to the address), the address alone, or
-  a source of the application (the trait `HostNames`); `local_host_name`. The server asks the source
-  before it takes the engine lock, on threads of its own (four at most, answers kept ten minutes per
-  address), and waits one second at most when the session opens; then the address stands. New
-  dependency: `dns-lookup` (`gethostname`, `getnameinfo`, `getaddrinfo` without `unsafe` here), also for
-  the feature `embedded` of `microrti-client`.
+  comes from (11, Table 19): the address of the peer (the default, unchanged), the name of this computer
+  for a session from the loopback interface (`FederateHostNames::local`, no look-up), the same and the DNS
+  for the other computers (`FederateHostNames::dns`, `DnsHostNames`: the reverse look-up of the address,
+  kept only when the name leads back to it), or a source of the application (the trait `HostNames`);
+  `local_host_name`. A source is asked before the engine lock is taken, on threads of its own (four at
+  most), and only the session that starts the look-up of an address waits for it, one second at most;
+  answers are kept ten minutes, for 4096 addresses. New dependency: `dns-lookup` (`gethostname`,
+  `getnameinfo`, `getaddrinfo` without `unsafe` here), also for the feature `embedded` of
+  `microrti-client`.
 
 ### Changed
 
@@ -36,11 +38,9 @@ for what counts as a breaking change.
   larger than the octets left plus what remains of that bound is still `CountExceedsInput`, before
   anything is allocated. A fixed array of the codec driven by the FOM was bounded alone; the bound is now
   shared with the arrays around it.
-- MOM `HLAfederateHost` (11, Table 19) is the host name of the computer of the federate where the RTI
-  knows it: a federate whose session comes from the loopback interface runs on the computer of the server,
-  which gives its own host name instead of `127.0.0.1`, and a federate of an embedded RTI
-  (`microrti-client`, feature `embedded`) gets the host name of its computer instead of an empty string. A
-  federate on another computer keeps the IP address of its peer unless the application opts in.
+- MOM `HLAfederateHost` (11, Table 19) of a federate of an embedded RTI (`microrti-client`, feature
+  `embedded`) is the host name of its computer instead of an empty string: the federate is in the
+  process. The server keeps the address of the peer unless the application opts in (above).
 - `microrti-client`, Connect over `tls://` and `wss://` (4.2): an unusable `TLS_SERVER_NAME` line, and any
   unusable `TLS_*` line once trust anchors are in effect (set in code, or from a usable
   `TLS_TRUST_ANCHORS` line), no longer fail Connect. They cannot turn the validation of the RTI
