@@ -224,6 +224,10 @@ What has been checked, and how:
 * The C++ variant of that client passes the scenarios of `interop/pitch-fedpro-cpp` over TCP, the only
   transport it implements: time management, synchronization points, ownership, part of the MOM, and a
   chat between its federates and those of this repository.
+* [MicroRTI for Java](https://github.com/microrti/microrti-java) (`org.microrti:microrti`, the Java client
+  of this project) passes the same scenarios of `interop/pitch-fedpro`, all optional groups included, on
+  TCP, TLS, WebSocket and secure WebSocket, also with the certificate of the server checked against a
+  trust anchor; the weekly `Interoperability` workflow runs its newest release.
 * The Rust client of this repository passes the 24 steps of `interop/other-rti` (connect to destroy,
   with ownership, time management, a synchronization point, save and restore and data distribution
   management) against MicroRTI, and against Pitch pRTI Free 5.5.10 through its Federate Protocol server,
