@@ -17,6 +17,14 @@ for what counts as a breaking change.
 - `microrti-encoding`: `MAX_EMPTY_ELEMENTS`, `ByteReader::empty_elements_left`,
   `ByteReader::count_element`, `ByteReader::rejoin` and `DecoderError::TooManyEmptyElements`, for
   decoders of their own that follow the bound below.
+- `microrti`: `RunningServer::set_federate_host_names` and `FederateHostNames`, where `HLAfederateHost`
+  comes from (11, Table 19): the default `LocalHostName`, `DnsHostNames` (the reverse look-up of the
+  address of another computer, kept only when the name leads back to the address), the address alone, or
+  a source of the application (the trait `HostNames`); `local_host_name`. The server asks the source
+  before it takes the engine lock, on threads of its own (four at most, answers kept ten minutes per
+  address), and waits one second at most when the session opens; then the address stands. New
+  dependency: `dns-lookup` (`gethostname`, `getnameinfo`, `getaddrinfo` without `unsafe` here), also for
+  the feature `embedded` of `microrti-client`.
 
 ### Changed
 
@@ -28,6 +36,11 @@ for what counts as a breaking change.
   larger than the octets left plus what remains of that bound is still `CountExceedsInput`, before
   anything is allocated. A fixed array of the codec driven by the FOM was bounded alone; the bound is now
   shared with the arrays around it.
+- MOM `HLAfederateHost` (11, Table 19) is the host name of the computer of the federate where the RTI
+  knows it: a federate whose session comes from the loopback interface runs on the computer of the server,
+  which gives its own host name instead of `127.0.0.1`, and a federate of an embedded RTI
+  (`microrti-client`, feature `embedded`) gets the host name of its computer instead of an empty string. A
+  federate on another computer keeps the IP address of its peer unless the application opts in.
 - Delete Region (9.4) no longer refuses a region that only update region associations waiting for
   ownership use: such an association has no effect (9.1.3.2 a), so the region is not in use. It loses the
   region; when the federate acquires the attribute, its other regions take effect, or the default region.

@@ -381,7 +381,8 @@ chose the link) complete it.
 
 With `embedded`, the federates of one process share one RTI without a network. Each `RtiAmbassador` has a
 link of its own to the same engine, a service invocation is a function call under the lock of the hub, and
-a thread calls `Rti::tick` through the hub every 100 ms (`DEFAULT_TICK_PERIOD`). The federates share
+a thread calls `Rti::tick` through the hub every 100 ms (`DEFAULT_TICK_PERIOD`). Its federates execute on
+the computer of the process: their `HLAfederateHost` is its host name. The federates share
 federation executions as they would through a server. The FOM modules named by URL are read as the server
 reads them, by a `FomUrlReader` (`EmbeddedRti::set_fom_url_policy`, `set_fom_url_reader`; by default every
 `file:`, `http:` and `https:` URL), by the threads of the reader with the same limits, while the calling
@@ -435,8 +436,14 @@ listeners and serves on its own threads; `RunningServer` gives `local_addrs()`, 
   `RtiConfig` serializes is accepted and handed to the engine; an unknown key is an error. Defaults: TCP
   on `0.0.0.0:15164`, plus TLS on `0.0.0.0:15165` when a certificate is configured. Every key is
   documented in `crates/microrti/microrti.example.toml`.
-* Sessions and the engine (`service`): a session is one engine connection, opened with the address of
-  its peer (`CallbackSender::peer_addr`, MOM `HLAfederateHost`). Each call locks the engine,
+* Sessions and the engine (`service`): a session is one engine connection, opened with the host name of
+  the computer of its federate (MOM `HLAfederateHost`, Table 19): `host_names.rs` asks a `HostNames` source
+  for the address of the peer (`CallbackSender::peer_addr`) before the engine lock is taken, on a thread of
+  its own (four at most, answers kept ten minutes per address, 4096 addresses), and waits at most one
+  second; without an answer in time the address stands. The default source, `LocalHostName`, names this
+  computer for a session from the loopback interface and nothing else, without any network request;
+  `RunningServer::set_federate_host_names` opts in to `DnsHostNames` (reverse look-up confirmed by the
+  forward one), to a source of the application, or to the addresses alone. Each call locks the engine,
   runs the service and takes the ready callbacks under the lock (`outbox::stage`); they are handed to the
   `CallbackSender`s after the lock is released, one flusher at a time, which keeps the order of each
   connection. The same happens after every tick (default 100 ms, own thread) and every session end. A

@@ -28,7 +28,7 @@
 //! that names it waits without the lock of the RTI: the other federates go on.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -44,9 +44,22 @@ use crate::types::RtiConfiguration;
 /// Default period of the background thread that calls [`Rti::tick`].
 pub const DEFAULT_TICK_PERIOD: Duration = Duration::from_millis(100);
 
+/// The host name of this computer, where every federate of an embedded RTI executes (MOM
+/// `HLAfederateHost`, Table 19); empty when the system gives none that can be shown.
+fn this_computer() -> &'static str {
+    static NAME: OnceLock<String> = OnceLock::new();
+    NAME.get_or_init(|| {
+        let name = dns_lookup::get_hostname().unwrap_or_default();
+        let name = name.trim();
+        let shown = name.len() <= 255 && !name.chars().any(char::is_control);
+        if shown { name.to_owned() } else { String::new() }
+    })
+}
+
 impl LocalRti for Rti {
     fn open_connection(&mut self) -> u64 {
-        let connection = Rti::open_connection(self);
+        // The federate executes in this process, on this computer.
+        let connection = Rti::open_connection_from(self, this_computer());
         // The link tells the outcome of every callback (MOM service reports, 11.5).
         Rti::expect_callback_responses(self, connection);
         connection

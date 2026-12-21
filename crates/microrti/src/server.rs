@@ -15,6 +15,7 @@ use tracing::{info, warn};
 use crate::admin::{
     self, AdminServer, Controls, Endpoint, EventKind, EventLog, LogControl, ServedBy, StartError,
 };
+use crate::host_names::FederateHostNames;
 use crate::report_log::FileServiceReportLog;
 use crate::save_store::FileSnapshotStore;
 use crate::service::{EngineService, ServerStatus};
@@ -350,6 +351,17 @@ impl RunningServer {
     /// `501 not_implemented`.
     pub fn set_log_control(&self, control: Arc<dyn LogControl>) {
         self.admin.controls.set_log_control(control);
+    }
+
+    /// Changes where `HLAfederateHost` (Table 19), the computer of a federate in the MOM, comes from for the
+    /// sessions opened from now on: by default the name of this computer for a federate on it and the
+    /// address of the peer for the others ([`FederateHostNames::local`]);
+    /// [`FederateHostNames::dns`] also asks the DNS for the names of the other computers,
+    /// [`FederateHostNames::addresses`] keeps every address, and an application may give a source of its
+    /// own. A session waits for the name when it opens, at most the time limit of `names`, without holding
+    /// the engine.
+    pub fn set_federate_host_names(&self, names: FederateHostNames) {
+        self.status.service().set_federate_host_names(names);
     }
 
     /// Lets the administration API ask the program to stop the server (`POST /v1/server/shutdown`): the

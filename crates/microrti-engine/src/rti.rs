@@ -245,7 +245,8 @@ impl Rti {
 
     /// A federate session appeared (before the HLA Connect service is called). Nothing is known about
     /// where the federate executes: the MOM attribute `HLAfederateHost` of a federate that joins on this
-    /// connection is empty, which is right for a federate in the process of the RTI.
+    /// connection is empty. A host that knows the computer, even its own, says so with
+    /// [`Rti::open_connection_from`].
     pub fn open_connection(&mut self) -> ConnId {
         self.open_connection_from(String::new())
     }

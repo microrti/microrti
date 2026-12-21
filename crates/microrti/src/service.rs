@@ -40,6 +40,7 @@ use serde_json::Value;
 use tracing::{debug, info, warn};
 
 use crate::admin::{EventDraft, EventKind, EventLog, FederateRef, Hint, Joined, Taps, exception_hint};
+use crate::host_names::{FederateHostNames, HostResolver};
 use crate::outbox::Outbox;
 use crate::session_ids::{PublicSession, SessionIds};
 use crate::text::{clipped, clipped_name};
@@ -1234,6 +1235,8 @@ pub(crate) struct EngineService {
     /// When the last `service_exception` event of each session, service and exception was recorded, and
     /// how many of the same failure were not.
     exception_events: Mutex<BTreeMap<FailureKey, (Instant, u64)>>,
+    /// Names the computer of a federate when its session opens (MOM `HLAfederateHost`, Table 19).
+    host_names: Mutex<Arc<HostResolver>>,
 }
 
 /// A failure, for the throttling of `service_exception` events: the session, the service, the exception.
@@ -1282,7 +1285,13 @@ impl EngineService {
             sessions,
             taps,
             exception_events: Mutex::new(BTreeMap::new()),
+            host_names: Mutex::new(Arc::new(HostResolver::new(FederateHostNames::default()))),
         })
+    }
+
+    /// Where the sessions opened from now on take `HLAfederateHost` from.
+    pub(crate) fn set_federate_host_names(&self, names: FederateHostNames) {
+        *self.host_names.lock().unwrap_or_else(PoisonError::into_inner) = Arc::new(HostResolver::new(names));
     }
 
     /// One more engine call, tick or session end. Called with both locks held.
@@ -1890,11 +1899,13 @@ impl EngineService {
 
 impl RtiService for EngineService {
     fn session_opened(&self, session: SessionId, callbacks: CallbackSender) {
+        // MOM (HLAfederateHost, Table 19): the name of the computer the session comes from, or its address.
+        // Asked before the engine lock is taken, and waited for a bounded time: the federate waits, no one
+        // else does.
+        let host_names = Arc::clone(&self.host_names.lock().unwrap_or_else(PoisonError::into_inner));
+        let host = host_names.host_of(callbacks.peer_addr());
         let conn = {
             let mut rti = self.lock_rti();
-            // MOM (HLAfederateHost, Table 19): the address the session was created from. No name
-            // look-up: that would be I/O under the engine lock.
-            let host = callbacks.peer_addr().map(|peer| peer.ip().to_string()).unwrap_or_default();
             let conn = rti.open_connection_from(host);
             // 12.13.4.6 b) 5: the federate answers every callback, and `callback_response` tells the
             // engine what it needs of that.
@@ -2088,6 +2099,11 @@ impl std::fmt::Debug for ServerStatus {
 impl ServerStatus {
     pub(crate) fn new(service: Arc<EngineService>) -> Self {
         ServerStatus { service }
+    }
+
+    /// The service the status reads.
+    pub(crate) fn service(&self) -> &EngineService {
+        &self.service
     }
 
     /// All the numbers at one instant.
