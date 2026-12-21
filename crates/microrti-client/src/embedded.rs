@@ -27,6 +27,7 @@
 //! with its limits (calls read for at once, URLs, bytes and one time limit per call), while the federate
 //! that names it waits without the lock of the RTI: the other federates go on.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -122,7 +123,12 @@ struct Inner {
     hub: LocalRtiHub<Engine>,
     stop: Arc<StopSignal>,
     ticker: Mutex<Option<JoinHandle<()>>>,
+    /// Tells this RTI apart from the others among the process-wide connectors; never reused.
+    id: u64,
 }
+
+/// The number of the next embedded RTI of the process.
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 impl Drop for Inner {
     fn drop(&mut self) {
@@ -192,7 +198,8 @@ impl EmbeddedRti {
                 None
             }
         };
-        EmbeddedRti { inner: Arc::new(Inner { hub, stop, ticker: Mutex::new(ticker) }) }
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        EmbeddedRti { inner: Arc::new(Inner { hub, stop, ticker: Mutex::new(ticker), id }) }
     }
 
     /// Opens a connection on the RTI and returns its link, for
@@ -209,9 +216,26 @@ impl EmbeddedRti {
 
     /// Registers this RTI as the process-wide connector of an address scheme, so that
     /// [`RtiAmbassador::new`](crate::RtiAmbassador::new) reaches it with an RTI address such as
-    /// `embedded:` when `scheme` is `embedded`. The registration keeps the RTI alive.
+    /// `embedded:` when `scheme` is `embedded`. The registration keeps the RTI alive until
+    /// [`EmbeddedRti::unregister`] (or [`unregister_connector`](crate::unregister_connector)) removes it,
+    /// or another connector replaces it.
     pub fn register(&self, scheme: &str) {
-        crate::link::register_connector(scheme, self.clone());
+        crate::link::register_owned_connector(scheme, self.clone(), self.inner.id);
+    }
+
+    /// Removes the process-wide connector of an address scheme if it is this RTI; returns whether it
+    /// was. An extension of this library, like the registration itself.
+    ///
+    /// A scheme registered since by another connector stays as it is. The registration no longer keeps
+    /// the RTI alive; the ambassadors already connected through it keep their connection.
+    pub fn unregister(&self, scheme: &str) -> bool {
+        crate::link::unregister_owned_connector(scheme, self.inner.id)
+    }
+
+    /// The process-wide address schemes that lead to this RTI, in lower case and sorted (see
+    /// [`EmbeddedRti::register`]). An extension of this library.
+    pub fn registered_schemes(&self) -> Vec<String> {
+        crate::link::schemes_owned_by(self.inner.id)
     }
 
     /// Runs `action` on the RTI, then wakes the links since it may have produced callbacks.
@@ -334,6 +358,22 @@ mod tests {
             rti.connect_with_configuration(NullFederateAmbassador, CallbackModel::Evoked, &configuration);
         assert!(result.unwrap().address_used);
         rti.disconnect().unwrap();
+    }
+
+    #[test]
+    fn a_registration_keeps_the_rti_alive_until_it_is_removed() {
+        let embedded = EmbeddedRti::with_tick_period(RtiConfig::default(), Duration::from_millis(1));
+        let stop = Arc::clone(&embedded.inner.stop);
+        embedded.register("embedded-lifetime-test");
+        drop(embedded);
+        assert!(!*stop.stopped.lock().unwrap(), "the registration keeps the RTI running");
+        assert!(crate::unregister_connector("embedded-lifetime-test"));
+        // Another test may hold a snapshot of the process-wide connectors for a moment.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !*stop.stopped.lock().unwrap() {
+            assert!(Instant::now() < deadline, "the RTI outlived its registration");
+            thread::sleep(Duration::from_millis(1));
+        }
     }
 
     #[test]

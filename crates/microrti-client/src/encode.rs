@@ -1,6 +1,5 @@
-//! The protobuf form of callback arguments, for [`Callback::encode`](crate::Callback::encode) (cargo
-//! feature `test-util`): the inverse of the [`FromWire`](crate::wire::FromWire) conversions of the
-//! callbacks. Unlike `ToWire`, which checks arguments against the joined federation execution, nothing
+//! The protobuf form of callback arguments, for [`Callback::encode`](crate::Callback::encode): the
+//! inverse of the [`FromWire`](crate::wire::FromWire) conversions of the callbacks. Unlike `ToWire`, which checks arguments against the joined federation execution, nothing
 //! here can fail.
 
 use std::collections::BTreeSet;

@@ -954,21 +954,19 @@ impl Callback {
     }
 
     /// The callback request message of this callback, as an RTI sends it: the inverse of
-    /// [`Callback::decode`]. With the cargo feature `test-util`, for tests that feed callbacks to a
-    /// scripted link ([`MockLink::push_raw_callback`](crate::testing::MockLink::push_raw_callback)).
+    /// [`Callback::decode`]. An extension of this library: for a binding to another language that
+    /// hands callbacks over as Federate Protocol messages (Annex D), and for tests that feed callbacks
+    /// to a scripted link (`MockLink::push_raw_callback`, cargo feature `test-util`).
     ///
     /// Sets and maps are encoded in their order, a logical time in its own representation, an
     /// argument without a value (12.10) as an absent field.
     ///
     /// ```
-    /// use microrti_client::testing::MockLink;
     /// use microrti_client::{Callback, TimeKind};
     ///
     /// let callback = Callback::FederationRestoreBegun;
     /// assert_eq!(Callback::decode(&callback.encode(), Some(TimeKind::Float64)), Ok(callback.clone()));
-    /// MockLink::new().push_raw_callback(callback.encode());
     /// ```
-    #[cfg(feature = "test-util")]
     pub fn encode(&self) -> proto::CallbackRequest {
         use crate::encode::Encode;
         let wire = match self {

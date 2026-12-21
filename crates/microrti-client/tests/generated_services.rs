@@ -368,6 +368,561 @@ fn request_names_are_the_message_names() {
     );
 }
 
+/// Without a script, the mock link answers every service with a response its method accepts; a returned
+/// handle is the four bytes `00 00 00 01`, never an empty handle.
+#[test]
+fn every_service_accepts_the_default_response_of_the_mock_link() {
+    let h = Harness::joined();
+    let handle = Bytes::from_static(&[0, 0, 0, 1]);
+    let result = h.rti.create_federation_execution(&t_string(1), &t_fom_module(2));
+    assert!(result.is_ok(), "create_federation_execution: {result:?}");
+    let result = h.rti.create_federation_execution_with_time(&t_string(1), &t_fom_module(2), &t_string(3));
+    assert!(result.is_ok(), "create_federation_execution_with_time: {result:?}");
+    let result = h.rti.create_federation_execution_with_modules(&t_string(1), &t_fom_module_set(2));
+    assert!(result.is_ok(), "create_federation_execution_with_modules: {result:?}");
+    let result = h.rti.create_federation_execution_with_modules_and_time(
+        &t_string(1),
+        &t_fom_module_set(2),
+        &t_string(3),
+    );
+    assert!(result.is_ok(), "create_federation_execution_with_modules_and_time: {result:?}");
+    let result =
+        h.rti.create_federation_execution_with_mim(&t_string(1), &t_fom_module_set(2), &t_fom_module(3));
+    assert!(result.is_ok(), "create_federation_execution_with_mim: {result:?}");
+    let result = h.rti.create_federation_execution_with_mim_and_time(
+        &t_string(1),
+        &t_fom_module_set(2),
+        &t_fom_module(3),
+        &t_string(4),
+    );
+    assert!(result.is_ok(), "create_federation_execution_with_mim_and_time: {result:?}");
+    let result = h.rti.destroy_federation_execution(&t_string(1));
+    assert!(result.is_ok(), "destroy_federation_execution: {result:?}");
+    let result = h.rti.list_federation_executions();
+    assert!(result.is_ok(), "list_federation_executions: {result:?}");
+    let result = h.rti.list_federation_execution_members(&t_string(1));
+    assert!(result.is_ok(), "list_federation_execution_members: {result:?}");
+    let result = h.rti.register_federation_synchronization_point(&t_string(1), &t_bytes(2));
+    assert!(result.is_ok(), "register_federation_synchronization_point: {result:?}");
+    let result = h.rti.register_federation_synchronization_point_with_set(
+        &t_string(1),
+        &t_bytes(2),
+        &t_federate_handle_set(3),
+    );
+    assert!(result.is_ok(), "register_federation_synchronization_point_with_set: {result:?}");
+    let result = h.rti.synchronization_point_achieved(&t_string(1), t_bool(2));
+    assert!(result.is_ok(), "synchronization_point_achieved: {result:?}");
+    let result = h.rti.request_federation_save(&t_string(1));
+    assert!(result.is_ok(), "request_federation_save: {result:?}");
+    let result = h.rti.request_federation_save_with_time(&t_string(1), t_logical_time(2));
+    assert!(result.is_ok(), "request_federation_save_with_time: {result:?}");
+    let result = h.rti.federate_save_begun();
+    assert!(result.is_ok(), "federate_save_begun: {result:?}");
+    let result = h.rti.federate_save_complete();
+    assert!(result.is_ok(), "federate_save_complete: {result:?}");
+    let result = h.rti.federate_save_not_complete();
+    assert!(result.is_ok(), "federate_save_not_complete: {result:?}");
+    let result = h.rti.abort_federation_save();
+    assert!(result.is_ok(), "abort_federation_save: {result:?}");
+    let result = h.rti.query_federation_save_status();
+    assert!(result.is_ok(), "query_federation_save_status: {result:?}");
+    let result = h.rti.request_federation_restore(&t_string(1));
+    assert!(result.is_ok(), "request_federation_restore: {result:?}");
+    let result = h.rti.federate_restore_complete();
+    assert!(result.is_ok(), "federate_restore_complete: {result:?}");
+    let result = h.rti.federate_restore_not_complete();
+    assert!(result.is_ok(), "federate_restore_not_complete: {result:?}");
+    let result = h.rti.abort_federation_restore();
+    assert!(result.is_ok(), "abort_federation_restore: {result:?}");
+    let result = h.rti.query_federation_restore_status();
+    assert!(result.is_ok(), "query_federation_restore_status: {result:?}");
+    let result = h.rti.publish_object_class_attributes(&t_object_class_handle(1), &t_attribute_handle_set(2));
+    assert!(result.is_ok(), "publish_object_class_attributes: {result:?}");
+    let result = h.rti.unpublish_object_class(&t_object_class_handle(1));
+    assert!(result.is_ok(), "unpublish_object_class: {result:?}");
+    let result =
+        h.rti.unpublish_object_class_attributes(&t_object_class_handle(1), &t_attribute_handle_set(2));
+    assert!(result.is_ok(), "unpublish_object_class_attributes: {result:?}");
+    let result = h.rti.publish_interaction_class(&t_interaction_class_handle(1));
+    assert!(result.is_ok(), "publish_interaction_class: {result:?}");
+    let result = h.rti.unpublish_interaction_class(&t_interaction_class_handle(1));
+    assert!(result.is_ok(), "unpublish_interaction_class: {result:?}");
+    let result = h.rti.publish_object_class_directed_interactions(
+        &t_object_class_handle(1),
+        &t_interaction_class_handle_set(2),
+    );
+    assert!(result.is_ok(), "publish_object_class_directed_interactions: {result:?}");
+    let result = h.rti.unpublish_object_class_directed_interactions(&t_object_class_handle(1));
+    assert!(result.is_ok(), "unpublish_object_class_directed_interactions: {result:?}");
+    let result = h.rti.unpublish_object_class_directed_interactions_with_set(
+        &t_object_class_handle(1),
+        &t_interaction_class_handle_set(2),
+    );
+    assert!(result.is_ok(), "unpublish_object_class_directed_interactions_with_set: {result:?}");
+    let result =
+        h.rti.subscribe_object_class_attributes(&t_object_class_handle(1), &t_attribute_handle_set(2));
+    assert!(result.is_ok(), "subscribe_object_class_attributes: {result:?}");
+    let result = h.rti.subscribe_object_class_attributes_with_rate(
+        &t_object_class_handle(1),
+        &t_attribute_handle_set(2),
+        &t_string(3),
+    );
+    assert!(result.is_ok(), "subscribe_object_class_attributes_with_rate: {result:?}");
+    let result = h
+        .rti
+        .subscribe_object_class_attributes_passively(&t_object_class_handle(1), &t_attribute_handle_set(2));
+    assert!(result.is_ok(), "subscribe_object_class_attributes_passively: {result:?}");
+    let result = h.rti.subscribe_object_class_attributes_passively_with_rate(
+        &t_object_class_handle(1),
+        &t_attribute_handle_set(2),
+        &t_string(3),
+    );
+    assert!(result.is_ok(), "subscribe_object_class_attributes_passively_with_rate: {result:?}");
+    let result = h.rti.unsubscribe_object_class(&t_object_class_handle(1));
+    assert!(result.is_ok(), "unsubscribe_object_class: {result:?}");
+    let result =
+        h.rti.unsubscribe_object_class_attributes(&t_object_class_handle(1), &t_attribute_handle_set(2));
+    assert!(result.is_ok(), "unsubscribe_object_class_attributes: {result:?}");
+    let result = h.rti.subscribe_interaction_class(&t_interaction_class_handle(1));
+    assert!(result.is_ok(), "subscribe_interaction_class: {result:?}");
+    let result = h.rti.subscribe_interaction_class_passively(&t_interaction_class_handle(1));
+    assert!(result.is_ok(), "subscribe_interaction_class_passively: {result:?}");
+    let result = h.rti.unsubscribe_interaction_class(&t_interaction_class_handle(1));
+    assert!(result.is_ok(), "unsubscribe_interaction_class: {result:?}");
+    let result = h.rti.subscribe_object_class_directed_interactions(
+        &t_object_class_handle(1),
+        &t_interaction_class_handle_set(2),
+    );
+    assert!(result.is_ok(), "subscribe_object_class_directed_interactions: {result:?}");
+    let result = h.rti.subscribe_object_class_directed_interactions_universally(
+        &t_object_class_handle(1),
+        &t_interaction_class_handle_set(2),
+    );
+    assert!(result.is_ok(), "subscribe_object_class_directed_interactions_universally: {result:?}");
+    let result = h.rti.unsubscribe_object_class_directed_interactions(&t_object_class_handle(1));
+    assert!(result.is_ok(), "unsubscribe_object_class_directed_interactions: {result:?}");
+    let result = h.rti.unsubscribe_object_class_directed_interactions_with_set(
+        &t_object_class_handle(1),
+        &t_interaction_class_handle_set(2),
+    );
+    assert!(result.is_ok(), "unsubscribe_object_class_directed_interactions_with_set: {result:?}");
+    let result = h.rti.reserve_object_instance_name(&t_string(1));
+    assert!(result.is_ok(), "reserve_object_instance_name: {result:?}");
+    let result = h.rti.release_object_instance_name(&t_string(1));
+    assert!(result.is_ok(), "release_object_instance_name: {result:?}");
+    let result = h.rti.reserve_multiple_object_instance_names(&t_strings(1));
+    assert!(result.is_ok(), "reserve_multiple_object_instance_names: {result:?}");
+    let result = h.rti.release_multiple_object_instance_names(&t_strings(1));
+    assert!(result.is_ok(), "release_multiple_object_instance_names: {result:?}");
+    assert_eq!(
+        h.rti.register_object_instance(&t_object_class_handle(1)).unwrap().encode(),
+        handle,
+        "register_object_instance"
+    );
+    assert_eq!(
+        h.rti.register_object_instance_with_name(&t_object_class_handle(1), &t_string(2)).unwrap().encode(),
+        handle,
+        "register_object_instance_with_name"
+    );
+    let result = h.rti.update_attribute_values(
+        &t_object_instance_handle(1),
+        &t_attribute_handle_value_map(2),
+        &t_bytes(3),
+    );
+    assert!(result.is_ok(), "update_attribute_values: {result:?}");
+    let result = h.rti.update_attribute_values_with_time(
+        &t_object_instance_handle(1),
+        &t_attribute_handle_value_map(2),
+        &t_bytes(3),
+        t_logical_time(4),
+    );
+    assert!(result.is_ok(), "update_attribute_values_with_time: {result:?}");
+    let result =
+        h.rti.send_interaction(&t_interaction_class_handle(1), &t_parameter_handle_value_map(2), &t_bytes(3));
+    assert!(result.is_ok(), "send_interaction: {result:?}");
+    let result = h.rti.send_interaction_with_time(
+        &t_interaction_class_handle(1),
+        &t_parameter_handle_value_map(2),
+        &t_bytes(3),
+        t_logical_time(4),
+    );
+    assert!(result.is_ok(), "send_interaction_with_time: {result:?}");
+    let result = h.rti.send_directed_interaction(
+        &t_interaction_class_handle(1),
+        &t_object_instance_handle(2),
+        &t_parameter_handle_value_map(3),
+        &t_bytes(4),
+    );
+    assert!(result.is_ok(), "send_directed_interaction: {result:?}");
+    let result = h.rti.send_directed_interaction_with_time(
+        &t_interaction_class_handle(1),
+        &t_object_instance_handle(2),
+        &t_parameter_handle_value_map(3),
+        &t_bytes(4),
+        t_logical_time(5),
+    );
+    assert!(result.is_ok(), "send_directed_interaction_with_time: {result:?}");
+    let result = h.rti.delete_object_instance(&t_object_instance_handle(1), &t_bytes(2));
+    assert!(result.is_ok(), "delete_object_instance: {result:?}");
+    let result =
+        h.rti.delete_object_instance_with_time(&t_object_instance_handle(1), &t_bytes(2), t_logical_time(3));
+    assert!(result.is_ok(), "delete_object_instance_with_time: {result:?}");
+    let result = h.rti.local_delete_object_instance(&t_object_instance_handle(1));
+    assert!(result.is_ok(), "local_delete_object_instance: {result:?}");
+    let result = h.rti.request_instance_attribute_value_update(
+        &t_object_instance_handle(1),
+        &t_attribute_handle_set(2),
+        &t_bytes(3),
+    );
+    assert!(result.is_ok(), "request_instance_attribute_value_update: {result:?}");
+    let result = h.rti.request_class_attribute_value_update(
+        &t_object_class_handle(1),
+        &t_attribute_handle_set(2),
+        &t_bytes(3),
+    );
+    assert!(result.is_ok(), "request_class_attribute_value_update: {result:?}");
+    let result = h.rti.request_attribute_transportation_type_change(
+        &t_object_instance_handle(1),
+        &t_attribute_handle_set(2),
+        &t_transportation_type_handle(3),
+    );
+    assert!(result.is_ok(), "request_attribute_transportation_type_change: {result:?}");
+    let result = h.rti.change_default_attribute_transportation_type(
+        &t_object_class_handle(1),
+        &t_attribute_handle_set(2),
+        &t_transportation_type_handle(3),
+    );
+    assert!(result.is_ok(), "change_default_attribute_transportation_type: {result:?}");
+    let result =
+        h.rti.query_attribute_transportation_type(&t_object_instance_handle(1), &t_attribute_handle(2));
+    assert!(result.is_ok(), "query_attribute_transportation_type: {result:?}");
+    let result = h.rti.request_interaction_transportation_type_change(
+        &t_interaction_class_handle(1),
+        &t_transportation_type_handle(2),
+    );
+    assert!(result.is_ok(), "request_interaction_transportation_type_change: {result:?}");
+    let result =
+        h.rti.query_interaction_transportation_type(&t_federate_handle(1), &t_interaction_class_handle(2));
+    assert!(result.is_ok(), "query_interaction_transportation_type: {result:?}");
+    let result = h.rti.unconditional_attribute_ownership_divestiture(
+        &t_object_instance_handle(1),
+        &t_attribute_handle_set(2),
+        &t_bytes(3),
+    );
+    assert!(result.is_ok(), "unconditional_attribute_ownership_divestiture: {result:?}");
+    let result = h.rti.negotiated_attribute_ownership_divestiture(
+        &t_object_instance_handle(1),
+        &t_attribute_handle_set(2),
+        &t_bytes(3),
+    );
+    assert!(result.is_ok(), "negotiated_attribute_ownership_divestiture: {result:?}");
+    let result =
+        h.rti.confirm_divestiture(&t_object_instance_handle(1), &t_attribute_handle_set(2), &t_bytes(3));
+    assert!(result.is_ok(), "confirm_divestiture: {result:?}");
+    let result = h.rti.attribute_ownership_acquisition(
+        &t_object_instance_handle(1),
+        &t_attribute_handle_set(2),
+        &t_bytes(3),
+    );
+    assert!(result.is_ok(), "attribute_ownership_acquisition: {result:?}");
+    let result = h.rti.attribute_ownership_acquisition_if_available(
+        &t_object_instance_handle(1),
+        &t_attribute_handle_set(2),
+        &t_bytes(3),
+    );
+    assert!(result.is_ok(), "attribute_ownership_acquisition_if_available: {result:?}");
+    let result = h.rti.attribute_ownership_release_denied(
+        &t_object_instance_handle(1),
+        &t_attribute_handle_set(2),
+        &t_bytes(3),
+    );
+    assert!(result.is_ok(), "attribute_ownership_release_denied: {result:?}");
+    let result = h.rti.attribute_ownership_divestiture_if_wanted(
+        &t_object_instance_handle(1),
+        &t_attribute_handle_set(2),
+        &t_bytes(3),
+    );
+    assert!(result.is_ok(), "attribute_ownership_divestiture_if_wanted: {result:?}");
+    let result = h.rti.cancel_negotiated_attribute_ownership_divestiture(
+        &t_object_instance_handle(1),
+        &t_attribute_handle_set(2),
+    );
+    assert!(result.is_ok(), "cancel_negotiated_attribute_ownership_divestiture: {result:?}");
+    let result = h
+        .rti
+        .cancel_attribute_ownership_acquisition(&t_object_instance_handle(1), &t_attribute_handle_set(2));
+    assert!(result.is_ok(), "cancel_attribute_ownership_acquisition: {result:?}");
+    let result = h.rti.query_attribute_ownership(&t_object_instance_handle(1), &t_attribute_handle_set(2));
+    assert!(result.is_ok(), "query_attribute_ownership: {result:?}");
+    let result = h.rti.is_attribute_owned_by_federate(&t_object_instance_handle(1), &t_attribute_handle(2));
+    assert!(result.is_ok(), "is_attribute_owned_by_federate: {result:?}");
+    let result = h.rti.enable_time_regulation(t_logical_time_interval(1));
+    assert!(result.is_ok(), "enable_time_regulation: {result:?}");
+    let result = h.rti.disable_time_regulation();
+    assert!(result.is_ok(), "disable_time_regulation: {result:?}");
+    let result = h.rti.enable_time_constrained();
+    assert!(result.is_ok(), "enable_time_constrained: {result:?}");
+    let result = h.rti.disable_time_constrained();
+    assert!(result.is_ok(), "disable_time_constrained: {result:?}");
+    let result = h.rti.time_advance_request(t_logical_time(1));
+    assert!(result.is_ok(), "time_advance_request: {result:?}");
+    let result = h.rti.time_advance_request_available(t_logical_time(1));
+    assert!(result.is_ok(), "time_advance_request_available: {result:?}");
+    let result = h.rti.next_message_request(t_logical_time(1));
+    assert!(result.is_ok(), "next_message_request: {result:?}");
+    let result = h.rti.next_message_request_available(t_logical_time(1));
+    assert!(result.is_ok(), "next_message_request_available: {result:?}");
+    let result = h.rti.flush_queue_request(t_logical_time(1));
+    assert!(result.is_ok(), "flush_queue_request: {result:?}");
+    let result = h.rti.enable_asynchronous_delivery();
+    assert!(result.is_ok(), "enable_asynchronous_delivery: {result:?}");
+    let result = h.rti.disable_asynchronous_delivery();
+    assert!(result.is_ok(), "disable_asynchronous_delivery: {result:?}");
+    let result = h.rti.query_galt();
+    assert!(result.is_ok(), "query_galt: {result:?}");
+    let result = h.rti.query_logical_time();
+    assert!(result.is_ok(), "query_logical_time: {result:?}");
+    let result = h.rti.query_lits();
+    assert!(result.is_ok(), "query_lits: {result:?}");
+    let result = h.rti.modify_lookahead(t_logical_time_interval(1));
+    assert!(result.is_ok(), "modify_lookahead: {result:?}");
+    let result = h.rti.query_lookahead();
+    assert!(result.is_ok(), "query_lookahead: {result:?}");
+    let result = h.rti.retract(&t_message_retraction_handle(1));
+    assert!(result.is_ok(), "retract: {result:?}");
+    let result = h.rti.change_attribute_order_type(
+        &t_object_instance_handle(1),
+        &t_attribute_handle_set(2),
+        t_order_type(3),
+    );
+    assert!(result.is_ok(), "change_attribute_order_type: {result:?}");
+    let result = h.rti.change_default_attribute_order_type(
+        &t_object_class_handle(1),
+        &t_attribute_handle_set(2),
+        t_order_type(3),
+    );
+    assert!(result.is_ok(), "change_default_attribute_order_type: {result:?}");
+    let result = h.rti.change_interaction_order_type(&t_interaction_class_handle(1), t_order_type(2));
+    assert!(result.is_ok(), "change_interaction_order_type: {result:?}");
+    assert_eq!(h.rti.create_region(&t_dimension_handle_set(1)).unwrap().encode(), handle, "create_region");
+    let result = h.rti.commit_region_modifications(&t_region_handle_set(1));
+    assert!(result.is_ok(), "commit_region_modifications: {result:?}");
+    let result = h.rti.delete_region(&t_region_handle(1));
+    assert!(result.is_ok(), "delete_region: {result:?}");
+    assert_eq!(
+        h.rti
+            .register_object_instance_with_regions(
+                &t_object_class_handle(1),
+                &t_attribute_set_region_set_pair_list(2)
+            )
+            .unwrap()
+            .encode(),
+        handle,
+        "register_object_instance_with_regions"
+    );
+    assert_eq!(
+        h.rti
+            .register_object_instance_with_name_and_regions(
+                &t_object_class_handle(1),
+                &t_attribute_set_region_set_pair_list(2),
+                &t_string(3)
+            )
+            .unwrap()
+            .encode(),
+        handle,
+        "register_object_instance_with_name_and_regions"
+    );
+    let result = h.rti.associate_regions_for_updates(
+        &t_object_instance_handle(1),
+        &t_attribute_set_region_set_pair_list(2),
+    );
+    assert!(result.is_ok(), "associate_regions_for_updates: {result:?}");
+    let result = h.rti.unassociate_regions_for_updates(
+        &t_object_instance_handle(1),
+        &t_attribute_set_region_set_pair_list(2),
+    );
+    assert!(result.is_ok(), "unassociate_regions_for_updates: {result:?}");
+    let result = h.rti.subscribe_object_class_attributes_with_regions(
+        &t_object_class_handle(1),
+        &t_attribute_set_region_set_pair_list(2),
+        t_bool(3),
+    );
+    assert!(result.is_ok(), "subscribe_object_class_attributes_with_regions: {result:?}");
+    let result = h.rti.subscribe_object_class_attributes_with_regions_and_rate(
+        &t_object_class_handle(1),
+        &t_attribute_set_region_set_pair_list(2),
+        t_bool(3),
+        &t_string(4),
+    );
+    assert!(result.is_ok(), "subscribe_object_class_attributes_with_regions_and_rate: {result:?}");
+    let result = h.rti.unsubscribe_object_class_attributes_with_regions(
+        &t_object_class_handle(1),
+        &t_attribute_set_region_set_pair_list(2),
+    );
+    assert!(result.is_ok(), "unsubscribe_object_class_attributes_with_regions: {result:?}");
+    let result = h.rti.subscribe_interaction_class_with_regions(
+        &t_interaction_class_handle(1),
+        t_bool(2),
+        &t_region_handle_set(3),
+    );
+    assert!(result.is_ok(), "subscribe_interaction_class_with_regions: {result:?}");
+    let result = h
+        .rti
+        .unsubscribe_interaction_class_with_regions(&t_interaction_class_handle(1), &t_region_handle_set(2));
+    assert!(result.is_ok(), "unsubscribe_interaction_class_with_regions: {result:?}");
+    let result = h.rti.send_interaction_with_regions(
+        &t_interaction_class_handle(1),
+        &t_parameter_handle_value_map(2),
+        &t_region_handle_set(3),
+        &t_bytes(4),
+    );
+    assert!(result.is_ok(), "send_interaction_with_regions: {result:?}");
+    let result = h.rti.send_interaction_with_regions_and_time(
+        &t_interaction_class_handle(1),
+        &t_parameter_handle_value_map(2),
+        &t_region_handle_set(3),
+        &t_bytes(4),
+        t_logical_time(5),
+    );
+    assert!(result.is_ok(), "send_interaction_with_regions_and_time: {result:?}");
+    let result = h.rti.request_attribute_value_update_with_regions(
+        &t_object_class_handle(1),
+        &t_attribute_set_region_set_pair_list(2),
+        &t_bytes(3),
+    );
+    assert!(result.is_ok(), "request_attribute_value_update_with_regions: {result:?}");
+    assert_eq!(h.rti.get_federate_handle(&t_string(1)).unwrap().encode(), handle, "get_federate_handle");
+    let result = h.rti.get_federate_name(&t_federate_handle(1));
+    assert!(result.is_ok(), "get_federate_name: {result:?}");
+    assert_eq!(
+        h.rti.get_object_class_handle(&t_string(1)).unwrap().encode(),
+        handle,
+        "get_object_class_handle"
+    );
+    let result = h.rti.get_object_class_name(&t_object_class_handle(1));
+    assert!(result.is_ok(), "get_object_class_name: {result:?}");
+    assert_eq!(
+        h.rti.get_known_object_class_handle(&t_object_instance_handle(1)).unwrap().encode(),
+        handle,
+        "get_known_object_class_handle"
+    );
+    assert_eq!(
+        h.rti.get_object_instance_handle(&t_string(1)).unwrap().encode(),
+        handle,
+        "get_object_instance_handle"
+    );
+    let result = h.rti.get_object_instance_name(&t_object_instance_handle(1));
+    assert!(result.is_ok(), "get_object_instance_name: {result:?}");
+    assert_eq!(
+        h.rti.get_attribute_handle(&t_object_class_handle(1), &t_string(2)).unwrap().encode(),
+        handle,
+        "get_attribute_handle"
+    );
+    let result = h.rti.get_attribute_name(&t_object_class_handle(1), &t_attribute_handle(2));
+    assert!(result.is_ok(), "get_attribute_name: {result:?}");
+    let result = h.rti.get_update_rate_value(&t_string(1));
+    assert!(result.is_ok(), "get_update_rate_value: {result:?}");
+    let result =
+        h.rti.get_update_rate_value_for_attribute(&t_object_instance_handle(1), &t_attribute_handle(2));
+    assert!(result.is_ok(), "get_update_rate_value_for_attribute: {result:?}");
+    assert_eq!(
+        h.rti.get_interaction_class_handle(&t_string(1)).unwrap().encode(),
+        handle,
+        "get_interaction_class_handle"
+    );
+    let result = h.rti.get_interaction_class_name(&t_interaction_class_handle(1));
+    assert!(result.is_ok(), "get_interaction_class_name: {result:?}");
+    assert_eq!(
+        h.rti.get_parameter_handle(&t_interaction_class_handle(1), &t_string(2)).unwrap().encode(),
+        handle,
+        "get_parameter_handle"
+    );
+    let result = h.rti.get_parameter_name(&t_interaction_class_handle(1), &t_parameter_handle(2));
+    assert!(result.is_ok(), "get_parameter_name: {result:?}");
+    let result = h.rti.get_order_type(&t_string(1));
+    assert!(result.is_ok(), "get_order_type: {result:?}");
+    let result = h.rti.get_order_name(t_order_type(1));
+    assert!(result.is_ok(), "get_order_name: {result:?}");
+    assert_eq!(
+        h.rti.get_transportation_type_handle(&t_string(1)).unwrap().encode(),
+        handle,
+        "get_transportation_type_handle"
+    );
+    let result = h.rti.get_transportation_type_name(&t_transportation_type_handle(1));
+    assert!(result.is_ok(), "get_transportation_type_name: {result:?}");
+    let result = h.rti.get_available_dimensions_for_object_class(&t_object_class_handle(1));
+    assert!(result.is_ok(), "get_available_dimensions_for_object_class: {result:?}");
+    let result = h.rti.get_available_dimensions_for_interaction_class(&t_interaction_class_handle(1));
+    assert!(result.is_ok(), "get_available_dimensions_for_interaction_class: {result:?}");
+    assert_eq!(h.rti.get_dimension_handle(&t_string(1)).unwrap().encode(), handle, "get_dimension_handle");
+    let result = h.rti.get_dimension_name(&t_dimension_handle(1));
+    assert!(result.is_ok(), "get_dimension_name: {result:?}");
+    let result = h.rti.get_dimension_upper_bound(&t_dimension_handle(1));
+    assert!(result.is_ok(), "get_dimension_upper_bound: {result:?}");
+    let result = h.rti.get_dimension_handle_set(&t_region_handle(1));
+    assert!(result.is_ok(), "get_dimension_handle_set: {result:?}");
+    let result = h.rti.get_range_bounds(&t_region_handle(1), &t_dimension_handle(2));
+    assert!(result.is_ok(), "get_range_bounds: {result:?}");
+    let result = h.rti.set_range_bounds(&t_region_handle(1), &t_dimension_handle(2), t_range_bounds(3));
+    assert!(result.is_ok(), "set_range_bounds: {result:?}");
+    let result = h.rti.normalize_service_group(t_service_group(1));
+    assert!(result.is_ok(), "normalize_service_group: {result:?}");
+    let result = h.rti.normalize_federate_handle(&t_federate_handle(1));
+    assert!(result.is_ok(), "normalize_federate_handle: {result:?}");
+    let result = h.rti.normalize_object_class_handle(&t_object_class_handle(1));
+    assert!(result.is_ok(), "normalize_object_class_handle: {result:?}");
+    let result = h.rti.normalize_interaction_class_handle(&t_interaction_class_handle(1));
+    assert!(result.is_ok(), "normalize_interaction_class_handle: {result:?}");
+    let result = h.rti.normalize_object_instance_handle(&t_object_instance_handle(1));
+    assert!(result.is_ok(), "normalize_object_instance_handle: {result:?}");
+    let result = h.rti.get_object_class_relevance_advisory_switch();
+    assert!(result.is_ok(), "get_object_class_relevance_advisory_switch: {result:?}");
+    let result = h.rti.set_object_class_relevance_advisory_switch(t_bool(1));
+    assert!(result.is_ok(), "set_object_class_relevance_advisory_switch: {result:?}");
+    let result = h.rti.get_attribute_relevance_advisory_switch();
+    assert!(result.is_ok(), "get_attribute_relevance_advisory_switch: {result:?}");
+    let result = h.rti.set_attribute_relevance_advisory_switch(t_bool(1));
+    assert!(result.is_ok(), "set_attribute_relevance_advisory_switch: {result:?}");
+    let result = h.rti.get_attribute_scope_advisory_switch();
+    assert!(result.is_ok(), "get_attribute_scope_advisory_switch: {result:?}");
+    let result = h.rti.set_attribute_scope_advisory_switch(t_bool(1));
+    assert!(result.is_ok(), "set_attribute_scope_advisory_switch: {result:?}");
+    let result = h.rti.get_interaction_relevance_advisory_switch();
+    assert!(result.is_ok(), "get_interaction_relevance_advisory_switch: {result:?}");
+    let result = h.rti.set_interaction_relevance_advisory_switch(t_bool(1));
+    assert!(result.is_ok(), "set_interaction_relevance_advisory_switch: {result:?}");
+    let result = h.rti.get_convey_region_designator_sets_switch();
+    assert!(result.is_ok(), "get_convey_region_designator_sets_switch: {result:?}");
+    let result = h.rti.set_convey_region_designator_sets_switch(t_bool(1));
+    assert!(result.is_ok(), "set_convey_region_designator_sets_switch: {result:?}");
+    let result = h.rti.get_automatic_resign_directive();
+    assert!(result.is_ok(), "get_automatic_resign_directive: {result:?}");
+    let result = h.rti.set_automatic_resign_directive(t_resign_action(1));
+    assert!(result.is_ok(), "set_automatic_resign_directive: {result:?}");
+    let result = h.rti.get_service_reporting_switch();
+    assert!(result.is_ok(), "get_service_reporting_switch: {result:?}");
+    let result = h.rti.set_service_reporting_switch(t_bool(1));
+    assert!(result.is_ok(), "set_service_reporting_switch: {result:?}");
+    let result = h.rti.get_exception_reporting_switch();
+    assert!(result.is_ok(), "get_exception_reporting_switch: {result:?}");
+    let result = h.rti.set_exception_reporting_switch(t_bool(1));
+    assert!(result.is_ok(), "set_exception_reporting_switch: {result:?}");
+    let result = h.rti.get_send_service_reports_to_file_switch();
+    assert!(result.is_ok(), "get_send_service_reports_to_file_switch: {result:?}");
+    let result = h.rti.set_send_service_reports_to_file_switch(t_bool(1));
+    assert!(result.is_ok(), "set_send_service_reports_to_file_switch: {result:?}");
+    let result = h.rti.get_auto_provide_switch();
+    assert!(result.is_ok(), "get_auto_provide_switch: {result:?}");
+    let result = h.rti.get_delay_subscription_evaluation_switch();
+    assert!(result.is_ok(), "get_delay_subscription_evaluation_switch: {result:?}");
+    let result = h.rti.get_advisories_use_known_class_switch();
+    assert!(result.is_ok(), "get_advisories_use_known_class_switch: {result:?}");
+    let result = h.rti.get_allow_relaxed_ddm_switch();
+    assert!(result.is_ok(), "get_allow_relaxed_ddm_switch: {result:?}");
+    let result = h.rti.get_non_regulated_grant_switch();
+    assert!(result.is_ok(), "get_non_regulated_grant_switch: {result:?}");
+}
+
 /// Clause 4: federation management.
 fn clause_4(h: &Harness, covered: &mut BTreeSet<usize>) {
     {

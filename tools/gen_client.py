@@ -450,21 +450,19 @@ def gen_callbacks(callbacks):
     out.append("    }")
     out.append("")
     out.append("    /// The callback request message of this callback, as an RTI sends it: the inverse of")
-    out.append("    /// [`Callback::decode`]. With the cargo feature `test-util`, for tests that feed callbacks to a")
-    out.append("    /// scripted link ([`MockLink::push_raw_callback`](crate::testing::MockLink::push_raw_callback)).")
+    out.append("    /// [`Callback::decode`]. An extension of this library: for a binding to another language that")
+    out.append("    /// hands callbacks over as Federate Protocol messages (Annex D), and for tests that feed callbacks")
+    out.append("    /// to a scripted link (`MockLink::push_raw_callback`, cargo feature `test-util`).")
     out.append("    ///")
     out.append("    /// Sets and maps are encoded in their order, a logical time in its own representation, an")
     out.append("    /// argument without a value (12.10) as an absent field.")
     out.append("    ///")
     out.append("    /// ```")
-    out.append("    /// use microrti_client::testing::MockLink;")
     out.append("    /// use microrti_client::{Callback, TimeKind};")
     out.append("    ///")
     out.append("    /// let callback = Callback::FederationRestoreBegun;")
     out.append("    /// assert_eq!(Callback::decode(&callback.encode(), Some(TimeKind::Float64)), Ok(callback.clone()));")
-    out.append("    /// MockLink::new().push_raw_callback(callback.encode());")
     out.append("    /// ```")
-    out.append("    #[cfg(feature = \"test-util\")]")
     out.append("    pub fn encode(&self) -> proto::CallbackRequest {")
     out.append("        use crate::encode::Encode;")
     out.append("        let wire = match self {")
@@ -735,6 +733,15 @@ fn every_call_request_alternative_is_a_method_with_exact_messages() {
 fn request_names_are_the_message_names() {
 %(names)s
 }
+
+/// Without a script, the mock link answers every service with a response its method accepts; a returned
+/// handle is the four bytes `00 00 00 01`, never an empty handle.
+#[test]
+fn every_service_accepts_the_default_response_of_the_mock_link() {
+    let h = Harness::joined();
+    let handle = Bytes::from_static(&[0, 0, 0, 1]);
+%(defaults)s
+}
 """
 
 
@@ -773,6 +780,19 @@ def gen_services_test(services):
             groups.append("        %s;" % call)
         groups.append("    }")
     groups.append("}")
+    defaults = []
+    for s in services:
+        if s.special:
+            continue
+        t_args = []
+        for n, (rep, ty, field) in enumerate(s.fields, 1):
+            t_args.append("%st_%s(%d)" % ("&" if by_reference(rep, ty) else "", sample_key(rep, ty), n))
+        call = "h.rti.%s(%s)" % (s.method, ", ".join(t_args))
+        if s.result and not s.result[0] and s.result[1] in HANDLES:
+            defaults.append("    assert_eq!(%s.unwrap().encode(), handle, \"%s\");" % (call, s.method))
+        else:
+            defaults.append("    let result = %s;" % call)
+            defaults.append("    assert!(result.is_ok(), \"%s: {result:?}\");" % s.method)
     picks = [s for s in services if s.request in ("ConnectRequest", "QueryGALTRequest", "GetAllowRelaxedDDMSwitchRequest",
                                                   "CreateFederationExecutionWithMIMAndTimeRequest")]  # fmt: skip
     names = "\n".join(
@@ -781,6 +801,7 @@ def gen_services_test(services):
     )
     text = SERVICES_TEST_PRELUDE % {
         "count": len(services), "ordinals": ordinals, "calls": "\n".join(calls), "names": names,
+        "defaults": "\n".join(defaults),
     }  # fmt: skip
     return HEADER + text.lstrip("\n") + "\n" + "\n".join(groups) + "\n"
 

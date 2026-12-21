@@ -7,6 +7,22 @@ for what counts as a breaking change.
 
 ## [Unreleased]
 
+### Added
+
+- `microrti-client`, for bindings to other languages that encode the Federate Protocol messages
+  themselves (extensions of the library, not services of the standard):
+  - `Callback::encode` no longer needs the feature `test-util`: a binding hands callbacks over as
+    `CallbackRequest` messages without a feature meant for tests.
+  - `RtiAmbassador::is_joined` and `RtiAmbassador::is_within_callback`: whether the federate is joined to a
+    federation execution, whether the calling thread is executing a callback of the ambassador (the six
+    services of 12.8 are refused there).
+  - `unregister_connector`, `Connectors::unregister`, `EmbeddedRti::unregister` and
+    `EmbeddedRti::registered_schemes`: an address scheme registered for a connector can be removed, and
+    with it the registration that kept an embedded RTI alive; an embedded RTI removes a scheme only while
+    it still leads to it.
+  - The scripted link of `test-util` is now proven to answer every service, without a script, with a
+    response its method accepts; a returned handle is `00 00 00 01`, never empty.
+
 ### Fixed
 
 - A federate that resumed its session on a new connection before the RTI saw the previous one close left no

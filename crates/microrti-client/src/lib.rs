@@ -65,8 +65,20 @@
 //! * [`RtiAmbassador::evoke_callback_counted`] and [`RtiAmbassador::evoke_multiple_callbacks_counted`]
 //!   tell how many callbacks they delivered ([`EvokeOutcome`]).
 //! * The trait [`Handle`] gathers what the ten handle types have in common.
-//! * With the feature `test-util`, `Callback::encode` makes the callback request message of a
-//!   [`Callback`], the inverse of [`Callback::decode`].
+//! * [`RtiAmbassador::is_joined`] tells whether the federate is joined, [`RtiAmbassador::is_within_callback`]
+//!   whether the calling thread is executing one of its callbacks.
+//! * [`Callback::encode`] makes the callback request message of a [`Callback`], the inverse of
+//!   [`Callback::decode`].
+//! * [`unregister_connector`] and [`Connectors::unregister`] remove the connector of an address scheme.
+//!
+//! ## For bindings to other languages
+//!
+//! A binding that encodes and decodes the Federate Protocol messages (Annex D) itself still lets
+//! [`RtiAmbassador`] keep the state of the connection: Connect, Disconnect, Join and Resign Federation
+//! Execution, the callback models, Evoke Callback, Evoke Multiple Callbacks, Enable and Disable Callbacks
+//! go through its typed methods. Besides those, the extensions above serve it: `Callback::encode` hands a
+//! callback over as a message, `is_within_callback` refuses the services of 12.8 before the binding does
+//! work of its own (such as reading a FOM module file), `is_joined` answers its state queries.
 //!
 //! # Generated code
 //!
@@ -132,7 +144,6 @@ mod ambassador;
 mod callback;
 #[cfg(feature = "embedded")]
 pub mod embedded;
-#[cfg(feature = "test-util")]
 mod encode;
 mod federate;
 #[cfg(feature = "fedpro")]
@@ -157,7 +168,7 @@ pub use handles::{
 };
 pub use link::{
     ConfigurationUsage, Connectors, LinkCallback, LinkError, LinkFactory, LinkState, RtiLink,
-    global_connectors, register_connector, register_default_connector,
+    global_connectors, register_connector, register_default_connector, unregister_connector,
 };
 pub use microrti_core::{
     ExceptionKind, HLA_VERSION, LogicalTime, LogicalTimeInterval, RtiError, RtiResult, TimeKind,

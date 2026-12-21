@@ -115,7 +115,7 @@ impl LinkSource {
         match self {
             LinkSource::Global => global_connectors().open_selected(configuration),
             LinkSource::Connectors(connectors) => connectors.open_selected(configuration),
-            LinkSource::Factory(factory) => factory.open(configuration).map(|link| (link, false)),
+            LinkSource::Factory(factory) => factory.open_selected(configuration),
             LinkSource::Link(slot) => {
                 let link = slot.lock().unwrap_or_else(PoisonError::into_inner).take().ok_or_else(|| {
                     LinkError::Unreachable(
@@ -645,7 +645,9 @@ impl RtiAmbassador {
         Self::from_source(LinkSource::Connectors(connectors))
     }
 
-    /// An ambassador whose Connect opens its link with `factory`, whatever the RTI address.
+    /// An ambassador whose Connect opens its link with `factory`, whatever the RTI address. The result of
+    /// Connect tells that the RTI address was used when the factory says the address chose it
+    /// ([`LinkFactory::open_selected`]).
     pub fn with_connector(factory: impl LinkFactory + 'static) -> Self {
         Self::from_source(LinkSource::Factory(Box::new(factory)))
     }
@@ -747,6 +749,30 @@ impl RtiAmbassador {
                 false
             }
         }
+    }
+
+    /// True while joined to a federation execution: from a successful Join Federation Execution (4.11)
+    /// until Resign Federation Execution (4.12) succeeds, the Federate Resigned callback (4.13) is
+    /// delivered, or the connection ends. Like [`RtiAmbassador::is_connected`], it notices a fault the link
+    /// has reported in the meantime. An extension of this library, not a service of the standard.
+    ///
+    /// [`RtiAmbassador::time_kind`] tells the same with the exception a service raises, `NotConnected`
+    /// or `FederateNotExecutionMember`. After Join or Resign given up at a call timeout, the ambassador
+    /// keeps what it knew before (see [`RtiAmbassador::with_call_timeout`]).
+    pub fn is_joined(&self) -> bool {
+        self.is_connected() && self.shared().lock().time_kind.is_some()
+    }
+
+    /// True when the calling thread is executing a callback of this ambassador, in either callback model,
+    /// Connection Lost included. An extension of this library, not a service of the standard.
+    ///
+    /// The six services 12.8 forbids there (Connect, Disconnect, Join Federation Execution, Resign
+    /// Federation Execution, Evoke Callback, Evoke Multiple Callbacks) fail with
+    /// `CallNotAllowedFromWithinCallback` on such a thread. A binding to another language that does work
+    /// of its own before invoking one of them, such as reading a FOM module file, asks first. Another
+    /// thread gets `false` while a callback runs.
+    pub fn is_within_callback(&self) -> bool {
+        self.shared().lock().within_callback()
     }
 
     /// The callback model chosen at Connect, while connected.
