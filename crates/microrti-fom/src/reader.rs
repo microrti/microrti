@@ -1120,14 +1120,20 @@ mod tests {
     }
 
     /// Resolving a path on Windows gives `\\?\C:\...`: the directory is shown as it is written, and stays the
-    /// one the policy reads from.
+    /// one the policy reads from. The policy is given the directory in another letter case, which Windows
+    /// ignores: an absolute path written from the directory as it is shown is then neither the directory as
+    /// resolved nor as given, and is read all the same.
     #[cfg(windows)]
     #[test]
     fn a_directory_policy_shows_its_directory_without_the_verbatim_prefix() {
         let manifest = env!("CARGO_MANIFEST_DIR");
-        let policy = FomUrlPolicy::directory(manifest).unwrap();
         let resolved = std::fs::canonicalize(manifest).unwrap();
         assert!(resolved.as_os_str().to_string_lossy().starts_with(r"\\?\"), "{}", resolved.display());
+        let as_written = dunce::simplified(&resolved).to_string_lossy().into_owned();
+        let upper = manifest.to_ascii_uppercase();
+        let spelling = if upper != as_written { upper } else { manifest.to_ascii_lowercase() };
+        assert_ne!(spelling, as_written, "no other spelling of {as_written}");
+        let policy = FomUrlPolicy::directory(&spelling).unwrap();
         let shown = policy.directory_path().unwrap();
         assert!(!shown.as_os_str().to_string_lossy().starts_with(r"\\?\"), "{}", shown.display());
         assert_eq!(std::fs::canonicalize(shown).unwrap(), resolved);
