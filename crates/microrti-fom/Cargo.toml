@@ -16,9 +16,10 @@ autotests = false
 [features]
 # `FomUrlReader` and `FomUrlPolicy`: reads the FOM modules and MIMs named by `file:`, `http:` and `https:`
 # URLs, for the host of an RTI. Adds I/O, and the dependencies on an HTTP client and on rustls.
-url-reader = ["dep:ureq", "dep:rustls", "dep:libc"]
+url-reader = ["dep:ureq", "dep:rustls", "dep:libc", "dep:dunce"]
 
 [dependencies]
+dunce = { workspace = true, optional = true }
 microrti-core.workspace = true
 roxmltree.workspace = true
 rustls = { workspace = true, optional = true }
