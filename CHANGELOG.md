@@ -16,6 +16,10 @@ for what counts as a breaking change.
     the typed methods (no connection, call timeout, a lost link that ends the connection and is reported
     once). It refuses Connect, Disconnect, Join and Resign Federation Execution, which have methods of
     their own.
+  - `RtiAmbassador::connect_raw` and the trait `RawFederateAmbassador`: a federate ambassador that
+    receives each `CallbackRequest` as the RTI sent it, not decoded (a logical time stays its bytes). The
+    ambassador still follows save, restore, resignation and the end of the connection from the
+    alternative of each message.
   - `Callback::encode` no longer needs the feature `test-util`: a binding hands callbacks over as
     `CallbackRequest` messages without a feature meant for tests.
   - `RtiAmbassador::is_joined` and `RtiAmbassador::is_within_callback`: whether the federate is joined to a

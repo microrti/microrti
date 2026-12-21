@@ -1,7 +1,7 @@
 //! The extensions of the library meant for bindings to other languages, which encode the Federate
-//! Protocol messages themselves and keep the state of the connection in this library: the raw call,
-//! whether a thread is within a callback, whether the federate is joined, connectors that delegate, the
-//! removal of process-wide connectors.
+//! Protocol messages themselves and keep the state of the connection in this library: the raw call, the
+//! raw delivery of callbacks, whether a thread is within a callback, whether the federate is joined,
+//! connectors that delegate, the removal of process-wide connectors.
 
 use crate::common;
 
@@ -429,4 +429,227 @@ fn a_connector_that_delegates_reports_that_the_address_chose_the_link() {
     // Without the flag the ambassador cannot know: one connector serves every address.
     assert!(!address_used(Delegating { connectors: lab_connectors(), tells: false }, "lab://host"));
     assert!(!address_used(mock_connector, "lab://host"));
+}
+
+// ---- Raw delivery of callbacks ----
+
+type Seen = Arc<Mutex<Vec<proto::CallbackRequest>>>;
+
+/// A raw federate ambassador that records the messages it receives.
+fn raw_collector() -> (Seen, impl RawFederateAmbassador + Send + 'static) {
+    let seen = Seen::default();
+    let sink = seen.clone();
+    let federate = move |request: proto::CallbackRequest| -> CallbackResult {
+        sink.lock().unwrap().push(request);
+        Ok(())
+    };
+    (seen, federate)
+}
+
+fn message(callback: WireCallback) -> proto::CallbackRequest {
+    proto::CallbackRequest { callback_request: Some(callback) }
+}
+
+/// Connected with a raw federate ambassador (EVOKED) and joined to a federation execution using `time`.
+fn raw_joined(time: &str) -> (RtiAmbassador, Arc<MockLink>, Seen) {
+    let (rti, link) = unconnected();
+    let (seen, federate) = raw_collector();
+    rti.connect_raw(federate, CallbackModel::Evoked, None, None).unwrap();
+    link.push_reply(join_reply(time));
+    rti.join_federation_execution("Federate", "Federation").unwrap();
+    (rti, link, seen)
+}
+
+fn succeeded() -> CallbackReply {
+    CallbackReply::CallbackSucceeded(proto::CallbackSucceeded {})
+}
+
+fn failed(details: &str) -> CallbackReply {
+    CallbackReply::CallbackFailed(proto::ExceptionData {
+        exception_name: "FederateInternalError".to_owned(),
+        details: details.to_owned(),
+    })
+}
+
+#[test]
+fn a_raw_federate_ambassador_receives_the_messages_as_the_rti_sent_them() {
+    let (rti, link, seen) = raw_joined("HLAinteger64Time");
+    // A time of three bytes, which no HLAinteger64Time has, and a set out of order: a typed federate
+    // ambassador could not take the first and would see the second sorted.
+    let odd_time = proto::LogicalTime { data: Bytes::from_static(&[1, 2, 3]) };
+    let execution = |name: &str| proto::FederationExecutionInformation {
+        federation_execution_name: name.to_owned(),
+        logical_time_implementation_name: "HLAinteger64Time".to_owned(),
+    };
+    let report = proto::FederationExecutionInformationSet {
+        federation_execution_information: vec![execution("Zulu"), execution("Alpha")],
+    };
+    let messages = vec![
+        message(WireCallback::TimeAdvanceGrant(proto::TimeAdvanceGrant { time: Some(odd_time) })),
+        message(WireCallback::ReportFederationExecutions(proto::ReportFederationExecutions {
+            report: Some(report),
+        })),
+    ];
+    for request in &messages {
+        link.push_raw_callback(request.clone());
+    }
+    let outcome = rti.evoke_multiple_callbacks_counted(Duration::ZERO, Duration::from_secs(10)).unwrap();
+    assert_eq!(outcome.delivered, 2);
+    assert_eq!(*seen.lock().unwrap(), messages);
+    let responses: Vec<CallbackReply> =
+        link.callback_responses().into_iter().map(|(_, reply)| reply).collect();
+    assert_eq!(responses, [succeeded(), succeeded()]);
+
+    // The same time cannot reach a typed federate ambassador.
+    let h = Harness::joined_with(NullFederateAmbassador, CallbackModel::Evoked, TimeKind::Integer64);
+    h.link.push_raw_callback(messages[0].clone());
+    h.rti.evoke_callback(Duration::from_secs(10)).unwrap();
+    let (_, reply) = h.link.callback_responses().pop().expect("a response");
+    assert!(matches!(reply, CallbackReply::CallbackFailed(_)), "{reply:?}");
+}
+
+#[test]
+fn the_ambassador_follows_save_restore_and_resignation_through_raw_messages() {
+    let (rti, link, seen) = raw_joined("HLAfloat64Time");
+    let deliver = |callback: WireCallback| {
+        link.push_callback(callback);
+        assert_eq!(rti.evoke_callback_counted(Duration::from_secs(10)).unwrap().delivered, 1);
+    };
+    let kind = |result: RtiResult<()>| result.err().map(|error| error.kind);
+    let time = proto::LogicalTime { data: Bytes::from_static(&[0; 8]) };
+    deliver(WireCallback::InitiateFederateSave(proto::InitiateFederateSave { label: "one".to_owned() }));
+    assert_eq!(kind(rti.enable_callbacks()), Some(ExceptionKind::SaveInProgress));
+    deliver(WireCallback::FederationSaved(proto::FederationSaved {}));
+    assert_eq!(kind(rti.enable_callbacks()), None);
+    deliver(WireCallback::InitiateFederateSaveWithTime(proto::InitiateFederateSaveWithTime {
+        label: "two".to_owned(),
+        time: Some(time),
+    }));
+    assert_eq!(kind(rti.disable_callbacks()), Some(ExceptionKind::SaveInProgress));
+    deliver(WireCallback::FederationNotSaved(proto::FederationNotSaved { reason: 0 }));
+    assert_eq!(kind(rti.disable_callbacks()), None);
+    rti.enable_callbacks().unwrap();
+    deliver(restore_begun());
+    assert_eq!(kind(rti.enable_callbacks()), Some(ExceptionKind::RestoreInProgress));
+    deliver(WireCallback::FederationRestored(proto::FederationRestored {}));
+    assert_eq!(kind(rti.enable_callbacks()), None);
+    deliver(restore_begun());
+    assert_eq!(kind(rti.enable_callbacks()), Some(ExceptionKind::RestoreInProgress));
+    deliver(WireCallback::FederationNotRestored(proto::FederationNotRestored { reason: 0 }));
+    assert_eq!(kind(rti.enable_callbacks()), None);
+
+    assert!(rti.is_joined());
+    let resigned = proto::FederateResigned { reason_for_resign_description: "automatic".to_owned() };
+    deliver(WireCallback::FederateResigned(resigned));
+    assert!(!rti.is_joined());
+    assert!(rti.is_connected());
+    // The RTI ends the connection: the ambassador leaves it without a Connection Lost of its own.
+    let lost = proto::ConnectionLost { fault_description: "the RTI shuts down".to_owned() };
+    deliver(WireCallback::ConnectionLost(lost));
+    assert!(!rti.is_connected());
+    assert_eq!(rti.evoke_callback_counted(Duration::from_millis(50)).unwrap().delivered, 0);
+    assert_eq!(seen.lock().unwrap().len(), 10);
+    assert!(link.is_closed());
+}
+
+#[test]
+fn a_fault_of_the_link_reaches_a_raw_federate_ambassador_as_a_connection_lost_message() {
+    let (rti, link, seen) = raw_joined("HLAfloat64Time");
+    link.lose_connection("cable cut");
+    rti.evoke_multiple_callbacks(Duration::ZERO, Duration::from_secs(10)).unwrap();
+    rti.evoke_multiple_callbacks(Duration::ZERO, Duration::from_millis(50)).unwrap();
+    let lost = proto::ConnectionLost { fault_description: "cable cut".to_owned() };
+    assert_eq!(*seen.lock().unwrap(), [message(WireCallback::ConnectionLost(lost))]);
+    assert!(!rti.is_connected());
+}
+
+#[test]
+fn the_failure_of_a_raw_federate_ambassador_is_reported_to_the_rti() {
+    let (rti, link) = unconnected();
+    let calls = Arc::new(Mutex::new(0));
+    let count = calls.clone();
+    let federate = move |_: proto::CallbackRequest| -> CallbackResult {
+        let mut calls = count.lock().unwrap();
+        *calls += 1;
+        match *calls {
+            1 => Err(FederateInternalError::new("not ready")),
+            2 => {
+                drop(calls);
+                panic!("the federate broke down")
+            }
+            _ => Ok(()),
+        }
+    };
+    rti.connect_raw(federate, CallbackModel::Evoked, None, None).unwrap();
+    link.push_callback(restore_begun());
+    link.push_callback(restore_begun());
+    link.push_raw_callback(proto::CallbackRequest { callback_request: None });
+    link.push_callback(restore_begun());
+    rti.evoke_multiple_callbacks(Duration::ZERO, Duration::from_secs(10)).unwrap();
+    let responses: Vec<CallbackReply> =
+        link.callback_responses().into_iter().map(|(_, reply)| reply).collect();
+    let expected = [
+        failed("not ready"),
+        failed("the federate ambassador panicked"),
+        failed("callback request without a known alternative"),
+        succeeded(),
+    ];
+    assert_eq!(responses, expected);
+    // The message without an alternative did not reach the federate ambassador.
+    assert_eq!(*calls.lock().unwrap(), 3);
+}
+
+#[test]
+fn a_raw_federate_ambassador_runs_under_the_rules_of_12_8_on_the_thread_of_the_immediate_model() {
+    let (rti, link) = unconnected();
+    let weak = rti.downgrade();
+    let (report, reports) = std::sync::mpsc::channel();
+    let federate = move |request: proto::CallbackRequest| -> CallbackResult {
+        let rti = weak.upgrade().expect("the ambassador");
+        let ignore = |_: proto::CallbackRequest| -> CallbackResult { Ok(()) };
+        let connect = rti.connect_raw(ignore, CallbackModel::Evoked, None, None).map(|_| ());
+        let evoke = rti.evoke_callback(Duration::ZERO).map(|_| ());
+        let call = rti.call_raw(raw(class_handle_request("Food"))).map(|_| ());
+        let kinds = [connect, evoke, call].map(|result| result.err().map(|error| error.kind));
+        let within = rti.is_within_callback();
+        report.send((request, within, kinds, std::thread::current().id())).unwrap();
+        Ok(())
+    };
+    rti.connect_raw(federate, CallbackModel::Immediate, None, None).unwrap();
+    link.push_callback(restore_begun());
+    let (request, within, kinds, thread) = reports.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!(request, message(restore_begun()));
+    assert!(within);
+    let refused = Some(ExceptionKind::CallNotAllowedFromWithinCallback);
+    assert_eq!(kinds, [refused, refused, None]);
+    assert_ne!(thread, std::thread::current().id());
+    assert!(link.wait_for_callback_responses(1, Duration::from_secs(10)));
+}
+
+#[test]
+fn connect_raw_sends_the_alternative_its_arguments_ask_for() {
+    let configuration = at("lab://host");
+    let credentials = Credentials::new("Badge", vec![1, 2, 3]);
+    let cases = [
+        (None, None, "ConnectRequest"),
+        (None, Some(&credentials), "ConnectWithCredentialsRequest"),
+        (Some(&configuration), None, "ConnectWithConfigurationRequest"),
+        (Some(&configuration), Some(&credentials), "ConnectWithConfigurationAndCredentialsRequest"),
+    ];
+    for (configuration, credentials, expected) in cases {
+        let (rti, link) = unconnected();
+        let (_, federate) = raw_collector();
+        rti.connect_raw(federate, CallbackModel::Evoked, configuration, credentials).unwrap();
+        let requests = link.requests();
+        assert_eq!(requests.iter().map(request_name).collect::<Vec<_>>(), [expected]);
+        if let Call::ConnectWithConfigurationAndCredentialsRequest(request) = &requests[0] {
+            let sent = request.rti_configuration.as_ref().expect("the configuration");
+            assert_eq!(sent.rti_address, "lab://host");
+            let sent = request.credentials.as_ref().expect("the credentials");
+            assert_eq!((sent.r#type.as_str(), sent.data.as_ref()), ("Badge", &[1, 2, 3][..]));
+        }
+        let (_, again) = raw_collector();
+        let refused = rti.connect_raw(again, CallbackModel::Evoked, configuration, credentials).unwrap_err();
+        assert_eq!(refused.kind, ExceptionKind::AlreadyConnected);
+    }
 }
