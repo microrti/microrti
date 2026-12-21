@@ -119,10 +119,11 @@ The cache takes 71 MB (clone 51 MB, classes 19 MB).
 | `--logical-time NAME` | create the federation with this time type, e.g. `HLAinteger64Time` |
 | `--protocol P` | `tcp` (default), `tls`, `websocket`, `websocketsecure` |
 | `--settings K=V,...` | more settings for the connect call; FedProClient's own carry the prefix `FedPro.` |
+| `--address-scheme` | the form of address and settings of MicroRTI for Java (see "MicroRTI for Java"); `run-microrti-java.sh` adds it |
 | `--evoke-seconds S` | length of the `evokeCallbacks` step (default 2) |
 | `--wait-seconds S` | how long to wait for an expected callback (default 10) |
 | `--step-timeout S` | limit for one step, then the run is aborted (default 30) |
-| `--connect-timeout S` | FedProClient `connect.timeout` (default 10) |
+| `--connect-timeout S` | FedProClient `connect.timeout` (default 10); with `--address-scheme`, `FED_TIMEOUT_CONNECT` |
 | `--trace` | every Federate Protocol message of the client on standard error |
 
 For TLS with a certificate the JDK does not trust, add `--settings FedPro.tls.mode=ENCRYPTED`
@@ -140,10 +141,12 @@ single --strict --time --sync --mom --mom-ext --save
 pair --strict --time --sync --mom --mom-ext --objects --ownership --ddm --save --burst 100
 ```
 
-The C++ harness runs in a job of its own (see [`../pitch-fedpro-cpp`](../pitch-fedpro-cpp)). A failed
-step fails the job, the first `STEP ... FAIL` line becomes an error annotation, every `RESULT` line goes
-to the summary of the run, and the output and the server log of a failed job are kept as the artifact
-`interop-logs-java-<transport>`.
+The same two runs are made with MicroRTI for Java, the newest release on Maven Central, in one job per
+transport (`tcp`, `ws`, `tls`, `wss`, and `tls-auth`, see "MicroRTI for Java"). The C++ harness runs in a
+job of its own (see [`../pitch-fedpro-cpp`](../pitch-fedpro-cpp)). A failed step fails the job, the first
+`STEP ... FAIL` line becomes an error annotation, every `RESULT` line goes to the summary of the run, and
+the output and the server log of a failed job are kept as the artifact `interop-logs-<client>-<transport>`
+(`java` or `microrti-java`).
 
 `interop/ci.sh` makes one of these runs on a workstation, the same way, after `cargo build -p microrti`:
 
@@ -158,6 +161,47 @@ while GitHub keeps it, which is seven days after its last use, so a weekly run o
 on a workstation that costs 12 s more for the Java client and 45 s for the C++ one, which builds protobuf
 and the client library. GitHub turns a scheduled workflow off after 60 days without activity in a public
 repository; it is turned on again in the Actions tab.
+
+## MicroRTI for Java
+
+The same test federate also runs with MicroRTI for Java (`org.microrti:microrti`, repository
+[microrti/microrti-java](https://github.com/microrti/microrti-java)), the project's own implementation of
+the standard Java API, in place of FedProClient. It is not an independent implementation of the Federate
+Protocol, since the jar calls the Rust client of this repository through JNI: these runs check the Java
+library (the API, its callbacks, its time and encoding factories) against the server.
+
+`run-microrti-java.sh` takes the arguments of `run.sh`, compiles the test federate against the jar alone
+(the standard API is in it) and adds `--address-scheme`. That client takes the transport from the scheme of
+the RTI address (`tcp://`, `tls://`, `ws://`, `wss://`) and its additional settings as `KEY=VALUE` lines
+(`FED_TIMEOUT_CONNECT`, `TLS_TRUST_ANCHORS`, ...), where FedProClient takes `FedPro.` settings separated by
+commas; the standard leaves the form of both to each implementation (1516.1 4.2). The option builds the
+address from `--protocol` and the lines from `--connect-timeout` and `--settings`. The jar is
+
+- `$MICRORTI_JAVA_JAR` when set, for example a jar just built;
+- otherwise `org.microrti:microrti` from Maven Central at `$MICRORTI_JAVA_VERSION` (default `latest`, the
+  newest release), fetched once into the cache directory (`microrti-java/`, 28 MB) and checked on every
+  run against the SHA-256 that Maven Central publishes with it.
+
+`interop/ci.sh microrti-java <transport> <single|pair>` makes the runs of the FedProClient jobs, with the
+same groups and the same step counts (99 and 247), on `tcp`, `ws`, `tls` and `wss`. Over TLS the client
+then encrypts without checking the certificate of the server, like FedProClient with
+`FedPro.tls.mode=ENCRYPTED`. Two more transports check it: `tls-auth` and `wss-auth` make a certificate for
+`127.0.0.1` with `openssl`, give it to the server (`--tls-cert`, `--tls-key`) and to the client as its trust
+anchor (`TLS_TRUST_ANCHORS`), and fail unless every connect reports that setting applied.
+
+```sh
+interop/ci.sh microrti-java wss pair
+MICRORTI_JAVA_VERSION=0.1.0 interop/ci.sh microrti-java tls-auth single
+MICRORTI_JAVA_JAR=../microrti-java/target/microrti-0.1.1-SNAPSHOT.jar interop/ci.sh microrti-java tcp pair
+```
+
+The `LOG` lines come from the log of either library (`se.pitch.oss.fedpro` or `org.microrti`, through
+java.util.logging); MicroRTI for Java logs only problems there, so `--trace` adds little with it.
+
+Checked on 2026-12-21 against the server built from `30f4daa` (0.7.1) with `org.microrti:microrti:0.1.0`
+from Maven Central: 99 and 247 steps on each of `tcp`, `ws`, `tls`, `wss`, `tls-auth` and `wss-auth`.
+With a trust anchor that did not sign the certificate of the server, connect fails (`invalid peer
+certificate`). The CI of `microrti-java` runs the scenario against the jar it has just built.
 
 ## Scenario
 
@@ -321,9 +365,10 @@ As found on 2026-11-23; none of them was downloaded.
 | File | Content |
 |---|---|
 | `run.sh` | fetch, verify, build, run |
+| `run-microrti-java.sh` | the same test federate with MicroRTI for Java (jar given or fetched from Maven Central) |
 | `checksums.sha256` | SHA-256 of the licence and the jars at the pinned commit |
 | `src/microrti/interop/*.java` | the test federate (our code, standard API only) |
 | `src/microrti/interop/Group.java` and `Ownership`, `Ddm`, `Sync`, `SaveRestore`, `MomExt`, `Objects`, `Burst` | the optional groups |
-| `tools/with_server.sh` | a fresh loopback `microrti` for one run of the harness, optionally through the relay |
+| `tools/with_server.sh` | a fresh loopback `microrti` for one run of the harness (`MICRORTI_INTEROP_CLIENT` chooses `run.sh` or `run-microrti-java.sh`), optionally through the relay |
 | `tools/flaky_proxy.py` | TCP relay that cuts the connection once |
 | `NOTES.md` | wire behaviour of the client |

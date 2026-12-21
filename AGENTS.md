@@ -68,6 +68,7 @@ that a test passes without having run it.
 ## Interoperability checks
 
 `interop/pitch-fedpro` drives the server with a third-party open-source Federate Protocol client in
-Java, `interop/pitch-fedpro-cpp` with its C++ variant (plain TCP only);
+Java (its scenario also runs MicroRTI for Java: `interop/ci.sh microrti-java ...`),
+`interop/pitch-fedpro-cpp` with its C++ variant (plain TCP only);
 `interop/other-rti` explains how to run this repository's federates against another RTI. Run the first
 after any change to the session layer, to callback delivery or to the Management Object Model.

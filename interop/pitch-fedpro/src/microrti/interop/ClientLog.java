@@ -6,7 +6,8 @@ import java.util.logging.LogRecord;
 import java.util.logging.Logger;
 
 /**
- * What the client library logs (it uses java.util.logging under {@code se.pitch.oss.fedpro}).
+ * What the client library logs through java.util.logging: FedProClient under {@code se.pitch.oss.fedpro},
+ * MicroRTI for Java under {@code org.microrti} (both are followed, whichever library is in use).
  *
  * <ul>
  * <li>Every warning or error becomes one {@code LOG} record on standard output, with the root cause of
@@ -18,18 +19,15 @@ import java.util.logging.Logger;
  * The default handler of java.util.logging stays in place: stack traces still appear on standard error.
  */
 final class ClientLog {
-   // java.util.logging keeps loggers weakly: hold the configured one.
-   private static Logger logger;
+   // java.util.logging keeps loggers weakly: hold the configured ones.
+   private static final String[] LOGGERS = {"se.pitch.oss.fedpro", "org.microrti"};
+   private static final Logger[] loggers = new Logger[LOGGERS.length];
    private static volatile String lastProblem;
 
    private ClientLog() {
    }
 
    static synchronized void install(boolean trace) {
-      logger = Logger.getLogger("se.pitch.oss.fedpro");
-      if (trace) {
-         logger.setLevel(Level.FINER);
-      }
       Handler handler = new Handler() {
          @Override
          public void publish(LogRecord record) {
@@ -59,7 +57,13 @@ final class ClientLog {
          }
       };
       handler.setLevel(Level.ALL);
-      logger.addHandler(handler);
+      for (int i = 0; i < LOGGERS.length; i++) {
+         loggers[i] = Logger.getLogger(LOGGERS[i]);
+         if (trace) {
+            loggers[i].setLevel(Level.FINER);
+         }
+         loggers[i].addHandler(handler);
+      }
    }
 
    /** Root cause of the last warning or error that carried an exception, or null. */
