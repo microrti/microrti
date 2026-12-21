@@ -52,6 +52,13 @@ Examples:
   microrti --admin-listen https://0.0.0.0:15170 --tls-self-signed --admin-token-file admin.token
   microrti check-config microrti.toml        validate a RID and print the effective settings
 
+Environment:
+  MICRORTI_CONFIG             the RID file, when --config gives none
+  MICRORTI_TOKEN_DIRECTORY    the directory of the admin token that the RTI generates (see --admin-listen),
+                              where microrti-cli looks for it too, instead of .microrti/tokens in the home
+                              directory (microrti\\tokens in the local application data on Windows)
+  RUST_LOG                    a log filter per module, in place of --log-level
+
 A federate reaches the RTI with the RTI address tcp://HOST:15164 (or tls://, ws://, wss://).";
 
 #[derive(Parser)]
