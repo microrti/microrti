@@ -223,17 +223,20 @@ impl EmbeddedRti {
         crate::link::register_owned_connector(scheme, self.clone(), self.inner.id);
     }
 
-    /// Removes the process-wide connector of an address scheme if it is this RTI; returns whether it
-    /// was. An extension of this library, like the registration itself.
+    /// Removes the process-wide connector of an address scheme if [`EmbeddedRti::register`] made it for
+    /// this RTI; returns whether it did. An extension of this library, like the registration itself.
     ///
-    /// A scheme registered since by another connector stays as it is. The registration no longer keeps
-    /// the RTI alive; the ambassadors already connected through it keep their connection.
+    /// A scheme registered since by another connector stays as it is, and so does this RTI registered by
+    /// [`register_connector`](crate::register_connector) (use
+    /// [`unregister_connector`](crate::unregister_connector)). The registration no longer keeps the RTI
+    /// alive: if it was the last handle, the RTI ends, and the ambassadors still connected through it keep
+    /// their links but nothing drives its wall-clock work any more (see [`EmbeddedRti`]).
     pub fn unregister(&self, scheme: &str) -> bool {
         crate::link::unregister_owned_connector(scheme, self.inner.id)
     }
 
-    /// The process-wide address schemes that lead to this RTI, in lower case and sorted (see
-    /// [`EmbeddedRti::register`]). An extension of this library.
+    /// The process-wide address schemes that [`EmbeddedRti::register`] made lead to this RTI and that no
+    /// other connector took since, in lower case and sorted. An extension of this library.
     pub fn registered_schemes(&self) -> Vec<String> {
         crate::link::schemes_owned_by(self.inner.id)
     }

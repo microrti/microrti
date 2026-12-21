@@ -702,3 +702,44 @@ fn a_save_begun_while_the_join_is_in_flight_outlives_the_join() {
         assert_eq!(save_begun_while_joining(raw), Some(ExceptionKind::SaveInProgress), "raw: {raw}");
     }
 }
+
+// ---- Replacing a process-wide connector ----
+
+/// A connector that looks at the process-wide connectors when it is released, and tells what it saw.
+struct LooksWhenReleased(std::sync::mpsc::Sender<Vec<String>>);
+
+impl LinkFactory for LooksWhenReleased {
+    fn open(&self, configuration: &RtiConfiguration) -> Result<Arc<dyn RtiLink>, LinkError> {
+        mock_connector(configuration)
+    }
+}
+
+impl Drop for LooksWhenReleased {
+    fn drop(&mut self) {
+        let _ = self.0.send(global_connectors().schemes());
+    }
+}
+
+#[test]
+fn a_replaced_process_wide_connector_is_released_without_the_lock() {
+    let scheme = "bindings-replaced-test";
+    let replace = |replacing: Box<dyn FnOnce() + Send>| {
+        let (released, told) = std::sync::mpsc::channel();
+        register_connector(scheme, LooksWhenReleased(released));
+        // On another thread: released under the lock of the set, the connector would wait for it for ever.
+        std::thread::spawn(replacing);
+        let schemes =
+            told.recv_timeout(Duration::from_secs(10)).expect("the replaced connector was released");
+        assert!(schemes.contains(&scheme.to_owned()), "{schemes:?}");
+    };
+    replace(Box::new(move || register_connector(scheme, mock_connector)));
+    #[cfg(feature = "embedded")]
+    {
+        use microrti_client::embedded::{EmbeddedRti, RtiConfig};
+        let embedded = EmbeddedRti::new(RtiConfig::default());
+        let registering = embedded.clone();
+        replace(Box::new(move || registering.register(scheme)));
+        assert_eq!(embedded.registered_schemes(), [scheme]);
+    }
+    assert!(unregister_connector(scheme));
+}

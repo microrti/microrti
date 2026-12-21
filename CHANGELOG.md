@@ -32,16 +32,18 @@ for what counts as a breaking change.
   - `LinkFactory::open_selected` (a provided method) and `Connectors::open_selected`, now public: a
     connector that delegates to a set of connectors tells that the scheme of the RTI address chose the
     link, and the result of Connect says the address was used (4.2).
-  - The scripted link of `test-util` is now proven to answer every service, without a script, with a
-    response its method accepts; a returned handle is `00 00 00 01`, never empty.
 
 ### Fixed
 
 - `microrti-client`: an Evoke Callback or Evoke Multiple Callbacks waiting on an ambassador without a
   connection held back a Connect invoked on another thread until the Evoke ended (for ever with a wait
   without end): the Connect needs what the waiting thread holds to install its federate ambassador. A
-  Connect now ends that wait. Without a Connect, an Evoke without a connection still waits its time
-  (10.57).
+  Connect now ends that wait, and an Evoke invoked while a Connect is in progress waits for it, no longer
+  than its minimum time, then serves the new connection. Without a Connect, an Evoke without a
+  connection still waits its time (10.57).
+- `microrti-client`: replacing a process-wide connector (`register_connector`,
+  `register_default_connector`, `EmbeddedRti::register`) released the one it replaced under the lock of
+  the process-wide set; it is now released after, as `unregister_connector` does.
 - A federate that resumed its session on a new connection before the RTI saw the previous one close left no
   `session_inactive` event, only `session_resumed`: the event log missed that the connection had been lost.
   The session layer now reports the session inactive, on the previous connection, before the resume

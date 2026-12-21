@@ -251,10 +251,16 @@ impl Connectors {
 
     /// Registers (or replaces) the connector of an address scheme. Schemes are case insensitive.
     pub fn register(&mut self, scheme: &str, factory: impl LinkFactory + 'static) -> &mut Self {
+        drop(self.replace(scheme, Arc::new(factory)));
+        self
+    }
+
+    /// Registers the connector of an address scheme and returns the one it replaces, for the caller to
+    /// release where it wants.
+    fn replace(&mut self, scheme: &str, factory: Arc<dyn LinkFactory>) -> Option<Arc<dyn LinkFactory>> {
         let scheme = scheme.to_ascii_lowercase();
         self.owners.remove(&scheme);
-        self.by_scheme.insert(scheme, Arc::new(factory));
-        self
+        self.by_scheme.insert(scheme, factory)
     }
 
     /// Removes the connector of an address scheme (case insensitive); returns whether one was registered.
@@ -276,9 +282,15 @@ impl Connectors {
     /// [`Connectors::register`] for a connector that belongs to `owner` (the number of an embedded RTI),
     /// which [`Connectors::take_owned`] and [`Connectors::schemes_owned_by`] recognize.
     #[cfg_attr(not(feature = "embedded"), allow(dead_code))]
-    pub(crate) fn register_owned(&mut self, scheme: &str, factory: impl LinkFactory + 'static, owner: u64) {
-        self.register(scheme, factory);
+    pub(crate) fn register_owned(
+        &mut self,
+        scheme: &str,
+        factory: impl LinkFactory + 'static,
+        owner: u64,
+    ) -> Option<Arc<dyn LinkFactory>> {
+        let replaced = self.replace(scheme, Arc::new(factory));
         self.owners.insert(scheme.to_ascii_lowercase(), owner);
+        replaced
     }
 
     /// Removes the connector of an address scheme if `owner` registered it, and returns it.
@@ -382,7 +394,9 @@ fn global() -> std::sync::MutexGuard<'static, Connectors> {
 /// Registers a connector for an address scheme in the process-wide set used by
 /// [`RtiAmbassador::new`](crate::RtiAmbassador::new).
 pub fn register_connector(scheme: &str, factory: impl LinkFactory + 'static) {
-    global().register(scheme, factory);
+    // The guard goes at the end of the statement: the connector replaced is dropped without the lock.
+    let replaced = global().replace(scheme, Arc::new(factory));
+    drop(replaced);
 }
 
 /// Removes the connector of an address scheme from the process-wide set used by
@@ -390,8 +404,9 @@ pub fn register_connector(scheme: &str, factory: impl LinkFactory + 'static) {
 /// [`Connectors::unregister`]). With the feature `fedpro` the built-in schemes can be removed too.
 ///
 /// Links already opened stay. The registration no longer keeps the connector alive: an embedded RTI
-/// registered for the scheme ends with its last handle. To remove a scheme only while it still leads to a
-/// given embedded RTI, see `EmbeddedRti::unregister` (feature `embedded`).
+/// registered for the scheme ends with its last handle, and the ambassadors still connected to it keep
+/// their links but nothing drives its wall-clock work any more. To remove a scheme only while it still
+/// leads to a given embedded RTI, see `EmbeddedRti::unregister` (feature `embedded`).
 pub fn unregister_connector(scheme: &str) -> bool {
     // The guard goes at the end of the statement: the connector is dropped without the lock.
     let removed = global().take(scheme);
@@ -401,7 +416,8 @@ pub fn unregister_connector(scheme: &str) -> bool {
 /// [`register_connector`] for an embedded RTI: the scheme is recorded as its own.
 #[cfg_attr(not(feature = "embedded"), allow(dead_code))]
 pub(crate) fn register_owned_connector(scheme: &str, factory: impl LinkFactory + 'static, owner: u64) {
-    global().register_owned(scheme, factory, owner);
+    let replaced = global().register_owned(scheme, factory, owner);
+    drop(replaced);
 }
 
 /// Removes the process-wide connector of a scheme if `owner` registered it; returns whether it did.
@@ -419,7 +435,8 @@ pub(crate) fn schemes_owned_by(owner: u64) -> Vec<String> {
 
 /// Registers the process-wide connector for addresses without a registered scheme.
 pub fn register_default_connector(factory: impl LinkFactory + 'static) {
-    global().register_default(factory);
+    let replaced = global().fallback.replace(Arc::new(factory));
+    drop(replaced);
 }
 
 /// A snapshot of the process-wide connector set.

@@ -1045,7 +1045,8 @@ impl RtiAmbassador {
     /// `ConnectWithConfigurationAndCredentialsRequest`. Everything else is as with the four typed methods:
     /// the callback models, the result, the exceptions.
     ///
-    /// The callbacks are not decoded, so a logical time stays the bytes the RTI sent. The ambassador
+    /// The callbacks are not decoded, so a logical time stays the bytes the RTI sent (the message is the
+    /// one the protobuf files of this crate read, see [`RawFederateAmbassador`]). The ambassador
     /// reads only the alternative of each message, for its own bookkeeping: whether a federate save or
     /// restore is in progress (10.59, 10.60), whether the federate stays joined (4.13) and connected
     /// (4.4). A message without a known alternative is answered with `FederateInternalError` and does
