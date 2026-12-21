@@ -596,7 +596,7 @@ fn a_dump_decodes_the_values_of_all_its_objects_within_one_budget() {
         })
         .count();
     assert!(
-        decoded >= 2 && decoded <= 8 && decoded + refused == shown.len(),
+        (2..=8).contains(&decoded) && decoded + refused == shown.len(),
         "{decoded} decoded, {refused} not"
     );
     assert!(shown.iter().all(|value| value["raw"].as_str().is_some_and(|raw| raw.len() == 8)));
