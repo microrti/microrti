@@ -251,7 +251,9 @@ impl DataElement for HLAfixedArray {
     fn decode_from(&mut self, reader: &mut ByteReader<'_>) -> Result<(), DecoderError> {
         reader.align(self.octet_boundary())?;
         for element in &mut self.elements {
+            let start = reader.position();
             element.decode_from(reader)?;
+            reader.count_element(start)?;
         }
         Ok(())
     }
@@ -339,7 +341,9 @@ impl DataElement for HLAvariableArray {
         self.elements.clear();
         for _ in 0..count {
             let mut element = self.prototype.clone();
+            let start = reader.position();
             element.decode_from(reader)?;
+            reader.count_element(start)?;
             self.elements.push(element);
         }
         Ok(())
@@ -719,6 +723,7 @@ impl DataElement for HLAextendableVariantRecord {
         {
             Some(Some(value)) => {
                 value.decode_from(alternative.reader())?;
+                reader.rejoin(alternative.reader());
                 alternative.finish()?;
             }
             // Without an association, or associated without data while another FOM module gives this

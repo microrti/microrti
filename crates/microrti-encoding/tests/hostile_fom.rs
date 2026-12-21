@@ -12,8 +12,7 @@
 use crate::fuzz;
 
 use fuzz::{Campaign, Rng, mutate};
-use microrti_encoding::DecoderError;
-use microrti_encoding::fom::{CodecError, FomCodec, Reason};
+use microrti_encoding::fom::{CodecError, FomCodec};
 use microrti_fom::{AttributeId, Fdd, FomModule, ParameterId, parse_module};
 
 fn module(relative: &str) -> FomModule {
@@ -63,21 +62,12 @@ fn decode_one(codec: &FomCodec, data_type: &str, bytes: &[u8]) -> bool {
             assert!(used <= bytes.len(), "{data_type}");
             let _ = value.to_string();
             if let Ok(canonical) = codec.encode(data_type, &value) {
-                match codec.decode(data_type, &canonical) {
-                    Ok(again) => {
-                        assert_eq!(codec.encode(data_type, &again).as_ref(), Ok(&canonical), "{data_type}")
-                    }
-                    // The one known exception (`ByteReader::read_count`): elements without content are
-                    // decoded only while their count does not exceed the octets that follow it, which
-                    // the input had and the canonical encoding has not.
-                    Err(error) => assert!(
-                        matches!(
-                            error.reason(),
-                            Some(Reason::Decoder(DecoderError::CountExceedsInput { .. }))
-                        ),
-                        "{data_type}: {error}"
-                    ),
-                }
+                // What decoded once decodes again from its canonical encoding, elements without content
+                // included: their number does not depend on the octets that follow them.
+                let again = codec
+                    .decode(data_type, &canonical)
+                    .unwrap_or_else(|error| panic!("{data_type}: {error}"));
+                assert_eq!(codec.encode(data_type, &again).as_ref(), Ok(&canonical), "{data_type}");
             }
             true
         }

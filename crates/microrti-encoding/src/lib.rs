@@ -88,7 +88,8 @@
 //!
 //! Decoding never panics. Errors are [`DecoderError`] values, element counts are checked against the
 //! octets that are left before anything is allocated, and memory use is bounded by a small multiple of
-//! the input size.
+//! the input size plus a constant: one decoding produces at most [`MAX_EMPTY_ELEMENTS`] elements that
+//! take no octets, which the count of an `HLAvariableArray` alone may announce (IEEE 1516.2 4.14.10.5).
 //!
 //! # FOM-driven codec
 //!
@@ -112,7 +113,7 @@ mod time;
 mod typed;
 
 pub use basic::*;
-pub use buffer::{ByteReader, ByteWriter, max_boundary, padding_for};
+pub use buffer::{ByteReader, ByteWriter, MAX_EMPTY_ELEMENTS, max_boundary, padding_for};
 pub use dynamic::{
     HLAextendableVariantRecord, HLAfixedArray, HLAfixedRecord, HLAvariableArray, HLAvariantRecord,
 };

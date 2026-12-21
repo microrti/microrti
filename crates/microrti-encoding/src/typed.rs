@@ -29,7 +29,9 @@ pub trait Encode {
 pub trait Decode: Encode + Sized {
     /// Skips the padding the octet boundary requires and decodes one value.
     ///
-    /// Never panics; never allocates more than a small multiple of the remaining input.
+    /// Never panics; never allocates more than a small multiple of the remaining input, plus a constant
+    /// for the elements without octets one decoding may produce ([`MAX_EMPTY_ELEMENTS`](crate::MAX_EMPTY_ELEMENTS)).
+    /// An implementation that decodes arrays counts their elements with [`ByteReader::count_element`].
     fn decode(reader: &mut ByteReader<'_>) -> Result<Self, DecoderError>;
 }
 
@@ -127,9 +129,12 @@ fn decode_variable<V>(
 ) -> Result<Vec<V>, DecoderError> {
     reader.align(boundary)?;
     let count = reader.read_count()?;
-    let mut items = Vec::with_capacity(bounded_capacity::<V>(count));
+    // Past the octets left, only elements without octets can follow: they are not reserved for.
+    let mut items = Vec::with_capacity(bounded_capacity::<V>(count.min(reader.remaining())));
     for _ in 0..count {
+        let start = reader.position();
         items.push(decode(reader)?);
+        reader.count_element(start)?;
     }
     Ok(items)
 }
@@ -154,7 +159,9 @@ fn decode_fixed<V, const N: usize>(
     reader.align(boundary)?;
     let mut items = Vec::with_capacity(bounded_capacity::<V>(N));
     for _ in 0..N {
+        let start = reader.position();
         items.push(decode(reader)?);
+        reader.count_element(start)?;
     }
     items.try_into().map_err(|rest: Vec<V>| DecoderError::CountMismatch {
         type_name: "HLAfixedArray",

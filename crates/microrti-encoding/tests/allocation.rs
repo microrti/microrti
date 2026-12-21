@@ -166,6 +166,81 @@ fn fom_decoders() -> Vec<Decoder> {
     Vec::new()
 }
 
+/// Decoders of arrays whose elements take no octets: an array of them is legal on its count alone
+/// (IEEE 1516.2 4.14.10.5), and what one decoding produces of them is bounded by [`MAX_EMPTY_ELEMENTS`]
+/// instead of by the input. Nested arrays, records and the alternatives of extendable variant records
+/// share the bound.
+fn empty_element_decoders() -> Vec<Decoder> {
+    let mut decoders = typed![Vec<HLAtoken>, Vec<[HLAtoken; 3]>, Vec<Vec<HLAtoken>>];
+    let mut bag = HLAextendableVariantRecord::new(HLAoctet(0));
+    bag.set_variant(HLAoctet(1), HLAvariableArray::new(HLAfixedRecord::new())).expect("a variant");
+    let prototypes: Vec<(&'static str, Box<dyn DataElement>)> = vec![
+        ("HLAvariableArray of empty HLAfixedRecord", Box::new(HLAvariableArray::new(HLAfixedRecord::new()))),
+        (
+            "HLAvariableArray of HLAfixedArray of empty HLAfixedRecord",
+            Box::new(HLAvariableArray::new(HLAfixedArray::new(HLAfixedRecord::new(), 3))),
+        ),
+        ("HLAvariableArray of HLAextendableVariantRecord", Box::new(HLAvariableArray::new(bag))),
+    ];
+    decoders.extend(prototypes.into_iter().map(|(name, prototype)| {
+        let decode: Decode = Box::new(move |bytes: &[u8]| {
+            let mut element = prototype.clone();
+            let _ = element.decode_slice(bytes);
+        });
+        (name, decode)
+    }));
+    decoders.extend(fom_empty_element_decoders());
+    decoders
+}
+
+#[cfg(feature = "fom")]
+fn fom_empty_element_decoders() -> Vec<Decoder> {
+    use microrti_encoding::fom::FomCodec;
+    use microrti_fom::{Fdd, parse_module};
+    let module = concat!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><objectModel xmlns="http://standards.ieee.org/IEEE1516-2025">"#,
+        "<dataTypes><enumeratedDataTypes><enumeratedData><name>BagKind</name>",
+        "<representation>HLAoctet</representation><enumerator><name>Full</name><value>1</value></enumerator>",
+        "</enumeratedData></enumeratedDataTypes><arrayDataTypes>",
+        "<arrayData><name>Tokens</name><dataType>HLAtoken</dataType><cardinality>Dynamic</cardinality>",
+        "<encoding>HLAvariableArray</encoding></arrayData>",
+        "<arrayData><name>ThreeTokens</name><dataType>HLAtoken</dataType><cardinality>3</cardinality>",
+        "<encoding>HLAfixedArray</encoding></arrayData>",
+        "<arrayData><name>TokenTriples</name><dataType>ThreeTokens</dataType><cardinality>Dynamic</cardinality>",
+        "<encoding>HLAvariableArray</encoding></arrayData>",
+        "<arrayData><name>Bundles</name><dataType>Bundle</dataType><cardinality>Dynamic</cardinality>",
+        "<encoding>HLAvariableArray</encoding></arrayData>",
+        "<arrayData><name>Bags</name><dataType>Bag</dataType><cardinality>Dynamic</cardinality>",
+        "<encoding>HLAvariableArray</encoding></arrayData>",
+        "</arrayDataTypes><fixedRecordDataTypes><fixedRecordData><name>Bundle</name>",
+        "<encoding>HLAfixedRecord</encoding><field><name>A</name><dataType>HLAtoken</dataType></field>",
+        "<field><name>B</name><dataType>Tokens</dataType></field></fixedRecordData></fixedRecordDataTypes>",
+        "<variantRecordDataTypes><variantRecordData><name>Bag</name><discriminant>Kind</discriminant>",
+        "<dataType>BagKind</dataType><alternative><enumerator>Full</enumerator><name>Content</name>",
+        "<dataType>Tokens</dataType></alternative><encoding>HLAextendableVariantRecord</encoding>",
+        "</variantRecordData></variantRecordDataTypes></dataTypes></objectModel>"
+    );
+    let mut fdd = Fdd::with_standard_mim();
+    fdd.merge(&[parse_module("Empty.xml", module.as_bytes()).expect("parses")]).expect("merges");
+    let codec = std::sync::Arc::new(FomCodec::new(&fdd).expect("a codec"));
+    ["Tokens", "TokenTriples", "Bundles", "Bags"]
+        .into_iter()
+        .map(|name| {
+            let codec = codec.clone();
+            let decode: Decode = Box::new(move |bytes: &[u8]| {
+                let _ = codec.decode_prefix(name, bytes);
+                let _ = codec.decode(name, bytes);
+            });
+            (name, decode)
+        })
+        .collect()
+}
+
+#[cfg(not(feature = "fom"))]
+fn fom_empty_element_decoders() -> Vec<Decoder> {
+    Vec::new()
+}
+
 /// Hostile counts: the largest count, counts just above what follows, a negative count, at the start
 /// and after a few octets, followed by little.
 fn hostile_counts() -> Vec<Vec<u8>> {
@@ -196,6 +271,12 @@ fn hostile_counts() -> Vec<Vec<u8>> {
 fn allowance(len: usize) -> usize {
     64 * 1024 + 128 * len
 }
+
+/// What the elements without octets may cost on top of [`allowance`]: one decoding produces at most
+/// [`MAX_EMPTY_ELEMENTS`] of them, each a few dozen octets of memory (a `Value` of 32 octets, a box of the
+/// dynamic layer and its place in the array, doubled by the growth of the array that holds them), and
+/// each decoder here decodes its input twice.
+const EMPTY_ELEMENTS_ALLOWANCE: usize = MAX_EMPTY_ELEMENTS * 128;
 
 /// Random octets whose 32-bit words are small numbers half of the time.
 fn random_input(rng: &mut Rng) -> Vec<u8> {
@@ -236,6 +317,22 @@ fn decoding_allocates_in_proportion_to_the_input_not_to_its_counts() {
         }
     }
     eprintln!("encoding-allocation: hostile counts cost at most {most} octets");
+
+    // Elements without octets: a constant more, whatever the counts announce.
+    let empty_decoders = empty_element_decoders();
+    let mut most = 0;
+    for input in hostile_counts() {
+        for (name, decode) in &empty_decoders {
+            let used = allocated(|| decode(&input));
+            assert!(
+                used <= allowance(input.len()) + EMPTY_ELEMENTS_ALLOWANCE,
+                "{name}: {used} octets for {} octets of input",
+                input.len()
+            );
+            most = most.max(used);
+        }
+    }
+    eprintln!("encoding-allocation: elements without octets cost at most {most} octets");
 
     // Random and mutated octets: counts are small often enough for decoding to get far. The inputs to
     // mutate are drawn before the campaign, so that every case depends on its number alone.

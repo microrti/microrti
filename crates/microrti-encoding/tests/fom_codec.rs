@@ -2141,26 +2141,74 @@ fn hostile_input_never_panics() {
 #[test]
 fn memory_is_bounded_by_the_input() {
     let codec = Tables::default()
+        .enumerated("BagKind", "HLAoctet", &[("Full", 1)])
         .array("Tokens", "HLAtoken", "Dynamic", "HLAvariableArray")
         .array("ThreeTokens", "HLAtoken", "3", "HLAfixedArray")
+        .array("TokenTriples", "ThreeTokens", "Dynamic", "HLAvariableArray")
+        .array("MostTokens", "HLAtoken", "65536", "HLAfixedArray")
         .array("ManyTokens", "HLAtoken", "4000000000", "HLAfixedArray")
         .array("ManyFloats", "HLAfloat64BE", "1000000000", "HLAfixedArray")
         .array("ManyBytes", "HLAbyte", "4000000000", "HLAfixedArray")
         .array("ManyLists", "HLAfederateHandleList", "1000000000", "HLAfixedArray")
         .array("Deep", "ManyLists", "1000000,1000000", "HLAfixedArray")
+        .record("Bundle", "HLAfixedRecord", &[("A", "HLAtoken"), ("B", "HLAtoken"), ("C", "HLAtoken")])
+        .array("Bundles", "Bundle", "Dynamic", "HLAvariableArray")
+        .variant("Bag", "HLAextendableVariantRecord", ("Kind", "BagKind"), &[("Full", "Content", "Tokens")])
+        .array("Bags", "Bag", "Dynamic", "HLAvariableArray")
         .codec();
 
-    // Elements without content take no input: the count of a variable array is still bounded by the
-    // octets that follow it, the cardinality of a fixed array by a constant.
+    // Elements without content take no input: a variable array of them decodes on its count alone (1516.2
+    // 4.14.10.5 bounds no count). What one value may hold of them is bounded ([`MAX_EMPTY_ELEMENTS`]):
+    // elements of nested arrays, fields of records and the content of the alternatives of extendable
+    // variant records count together. A count beyond the octets left plus what is left of that bound is
+    // refused before anything is reserved.
+    let token = || Value::Bytes(vec![]);
+    assert_eq!(codec.decode("Tokens", &[0, 0, 0, 3]), Ok(Value::array([token(), token(), token()])));
     let error = codec.decode("Tokens", &[0x3b, 0x9a, 0xca, 0, 0, 0]).unwrap_err();
     let exceeds = DecoderError::CountExceedsInput { count: 1_000_000_000, remaining: 2 };
     assert_eq!(error.reason(), Some(&Reason::Decoder(exceeds)));
-    assert_eq!(
-        codec.decode("ThreeTokens", &[]),
-        Ok(Value::array([Value::Bytes(vec![]), Value::Bytes(vec![]), Value::Bytes(vec![])]))
-    );
+    let count = |count: u32| count.to_be_bytes();
+    let Ok(Value::Array(most)) = codec.decode("Tokens", &count(65_536)) else { panic!("65 536 tokens") };
+    assert_eq!(most.len(), MAX_EMPTY_ELEMENTS);
+    let error = codec.decode("Tokens", &count(65_537)).unwrap_err();
+    let exceeds = DecoderError::CountExceedsInput { count: 65_537, remaining: 0 };
+    assert_eq!(error.reason(), Some(&Reason::Decoder(exceeds)));
+    assert_eq!(codec.decode("ThreeTokens", &[]), Ok(Value::array([token(), token(), token()])));
+    let Ok(Value::Array(most)) = codec.decode("MostTokens", &[]) else { panic!("65 536 tokens") };
+    assert_eq!(most.len(), MAX_EMPTY_ELEMENTS);
     let error = codec.decode("ManyTokens", &[]).unwrap_err();
     assert!(matches!(error.reason(), Some(Reason::InvalidValue { .. })), "{error}");
+    // Three tokens and their array are four elements without octets: 16 000 triples are 64 000, 20 000
+    // are too many. Three fields and their record likewise.
+    let too_many = Reason::Decoder(DecoderError::TooManyEmptyElements { limit: MAX_EMPTY_ELEMENTS });
+    let Ok(Value::Array(triples)) = codec.decode("TokenTriples", &count(16_000)) else { panic!("triples") };
+    assert_eq!(triples.len(), 16_000);
+    let error = codec.decode("TokenTriples", &count(20_000)).unwrap_err();
+    assert_eq!(error.reason(), Some(&too_many), "{error}");
+    let Ok(Value::Array(bundles)) = codec.decode("Bundles", &count(16_000)) else { panic!("bundles") };
+    assert_eq!(bundles.len(), 16_000);
+    let error = codec.decode("Bundles", &count(20_000)).unwrap_err();
+    assert_eq!(error.reason(), Some(&too_many), "{error}");
+    // Two bags of 40 000 tokens: the second has 25 536 left.
+    let bag = |tokens: u32| {
+        let mut octets = vec![1, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0];
+        octets[8..12].copy_from_slice(&tokens.to_be_bytes());
+        octets.truncate(12);
+        octets
+    };
+    let mut bags = vec![0, 0, 0, 2, 0, 0, 0, 0];
+    bags.extend(bag(30_000));
+    bags.extend([0, 0, 0, 0]);
+    bags.extend(bag(30_000));
+    let Ok(Value::Array(decoded)) = codec.decode("Bags", &bags) else { panic!("two bags") };
+    assert_eq!(decoded.len(), 2);
+    let mut bags = vec![0, 0, 0, 2, 0, 0, 0, 0];
+    bags.extend(bag(40_000));
+    bags.extend([0, 0, 0, 0]);
+    bags.extend(bag(40_000));
+    let error = codec.decode("Bags", &bags).unwrap_err();
+    let exceeds = DecoderError::CountExceedsInput { count: 40_000, remaining: 0 };
+    assert_eq!(error.reason(), Some(&Reason::Decoder(exceeds)), "{error}");
 
     // Elements with content: the octets that are left decide before anything is reserved.
     let error = codec.decode("ManyFloats", &[0; 64]).unwrap_err();

@@ -73,7 +73,10 @@ pub enum DecoderError {
         /// The decoded count.
         count: i32,
     },
-    /// An element count is larger than the number of octets left, so it cannot be honest.
+    /// An element count is larger than the elements the octets left can hold, so it cannot be honest:
+    /// larger than the octets left plus the elements without octets the decoding may still produce
+    /// ([`MAX_EMPTY_ELEMENTS`](crate::MAX_EMPTY_ELEMENTS)), or, for elements known to take octets, than
+    /// what fits in the octets left.
     #[error("element count {count} exceeds the {remaining} remaining octet(s)")]
     CountExceedsInput {
         /// The decoded count.
@@ -114,6 +117,13 @@ pub enum DecoderError {
         declared: usize,
         /// Octets the alternative datatype consumed.
         consumed: usize,
+    },
+    /// One decoding produced more elements without octets than
+    /// [`MAX_EMPTY_ELEMENTS`](crate::MAX_EMPTY_ELEMENTS) allows.
+    #[error("more than {limit} elements without octets in one value")]
+    TooManyEmptyElements {
+        /// The limit.
+        limit: usize,
     },
     /// Octets are left after the value (strict decoding only).
     #[error("{count} trailing octet(s) after the value")]

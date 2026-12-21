@@ -1,16 +1,14 @@
 //! Decoding octets as a resolved data type into a [`Value`]. Never panics; allocations are bounded by
-//! the octets that are left.
+//! the octets that are left and by the elements without octets one decoding may produce
+//! ([`MAX_EMPTY_ELEMENTS`]): array elements and record fields that take no octets count, since the shape
+//! of a value comes from FOM modules that federates supply.
 
 use super::error::{Fail, Reason};
 use super::types::{EnumInfo, Kind, Length, Node, Scalar, ScalarKind, TextUnit, TypeTable, VariantInfo};
 use super::value::{Enumerator, Value, VariantValue};
-use crate::buffer::ByteReader;
+use crate::buffer::{ByteReader, MAX_EMPTY_ELEMENTS};
 use crate::error::DecoderError;
 use crate::extendable;
-
-/// Most elements without content (empty arrays, records without fields) a fixed array may hold. Such
-/// elements take no input, so only this limit keeps a huge cardinality in the FDD from costing memory.
-const MAX_EMPTY_ELEMENTS: usize = 65_536;
 
 /// Upper bound, in octets of memory, for what is reserved before the elements have been seen.
 const PREALLOCATION_LIMIT: usize = 64 * 1024;
@@ -107,8 +105,10 @@ fn decode_enumerator(
 }
 
 /// Aligns for an array and returns its element count: the cardinality of a fixed array, the decoded
-/// count of a variable one. Either way the count is checked against the octets left before the caller
-/// allocates; `element_min` is the least number of octets one element takes.
+/// count of a variable one. Either way the count is checked before the caller allocates; `element_min`
+/// is the least number of octets one element takes. Elements that take octets must fit in the octets
+/// left; elements that may take none are bounded by the elements without octets the decoding may still
+/// produce, which the caller counts one by one ([`ByteReader::count_element`]).
 fn begin_elements(
     node: &Node,
     length: Length,
@@ -119,12 +119,7 @@ fn begin_elements(
     let at = reader.position();
     match length {
         Length::Variable { .. } => {
-            let count = reader.read_count().map_err(|error| Fail::decoder(at, error))?;
-            let remaining = reader.remaining();
-            if count.saturating_mul(element_min) > remaining {
-                return Err(Fail::decoder(at, DecoderError::CountExceedsInput { count, remaining }));
-            }
-            Ok(count)
+            reader.read_count_of(element_min).map_err(|error| Fail::decoder(at, error))
         }
         Length::Fixed(count) => {
             let remaining = reader.remaining();
@@ -132,17 +127,30 @@ fn begin_elements(
             if needed > remaining {
                 return Err(Fail::decoder(at, DecoderError::Truncated { offset: at, needed, remaining }));
             }
-            if element_min == 0 && count > MAX_EMPTY_ELEMENTS {
+            if element_min == 0 && count > remaining.saturating_add(MAX_EMPTY_ELEMENTS) {
                 let detail = format!(
-                    "{} has {count} elements without content, more than the {MAX_EMPTY_ELEMENTS} that are \
-                     decoded",
+                    "{} has {count} elements without content, more than the {MAX_EMPTY_ELEMENTS} that one \
+                     value may hold",
                     node.name
                 );
                 return Err(invalid(at, detail));
             }
+            if element_min == 0 && count > remaining.saturating_add(reader.empty_elements_left()) {
+                let too_many = DecoderError::TooManyEmptyElements { limit: MAX_EMPTY_ELEMENTS };
+                return Err(Fail::decoder(at, too_many));
+            }
             Ok(count)
         }
     }
+}
+
+/// Decodes the element or field of node `index` and counts it among the elements without octets of the
+/// decoding when it took none.
+fn decode_counted(table: &TypeTable, index: usize, reader: &mut ByteReader<'_>) -> Result<Value, Fail> {
+    let start = reader.position();
+    let value = table.decode(index, reader)?;
+    reader.count_element(start).map_err(|error| Fail::decoder(start, error))?;
+    Ok(value)
 }
 
 fn decode_text(
@@ -202,11 +210,13 @@ impl TypeTable {
             }
             Kind::Array { element, length } => {
                 let count = begin_elements(node, *length, self.nodes[*element].min_size, reader)?;
-                let mut items =
-                    Vec::with_capacity(count.min(PREALLOCATION_LIMIT / std::mem::size_of::<Value>()));
+                // Past the octets left, only elements without octets can follow: they are not reserved for.
+                let reserved =
+                    count.min(reader.remaining()).min(PREALLOCATION_LIMIT / std::mem::size_of::<Value>());
+                let mut items = Vec::with_capacity(reserved);
                 for position in 0..count {
-                    let item =
-                        self.decode(*element, reader).map_err(|fail| fail.inside(format!("[{position}]")))?;
+                    let item = decode_counted(self, *element, reader)
+                        .map_err(|fail| fail.inside(format!("[{position}]")))?;
                     items.push(item);
                 }
                 Ok(Value::Array(items))
@@ -215,8 +225,8 @@ impl TypeTable {
                 align(reader, node.boundary)?;
                 let mut values = Vec::with_capacity(fields.len());
                 for (name, field_node) in fields {
-                    let value =
-                        self.decode(*field_node, reader).map_err(|fail| fail.inside(format!(".{name}")))?;
+                    let value = decode_counted(self, *field_node, reader)
+                        .map_err(|fail| fail.inside(format!(".{name}")))?;
                     values.push((name.clone(), value));
                 }
                 Ok(Value::Record(values))
@@ -263,6 +273,7 @@ impl TypeTable {
                             let value = self
                                 .decode(alternative_node, window.reader())
                                 .map_err(|fail| fail.inside(alternative.segment()))?;
+                            reader.rejoin(window.reader());
                             let end = window.reader().position();
                             window
                                 .finish()

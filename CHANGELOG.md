@@ -14,9 +14,20 @@ for what counts as a breaking change.
   or contradict themselves, the exceptions and states that cannot occur, the known deviations from the
   text and the inconsistencies of the standards noticed so far. A test of `microrti-examples` fails when
   the page cites a test that no longer exists. The README and `docs/COMPLIANCE.md` link to it.
+- `microrti-encoding`: `MAX_EMPTY_ELEMENTS`, `ByteReader::empty_elements_left`,
+  `ByteReader::count_element`, `ByteReader::rejoin` and `DecoderError::TooManyEmptyElements`, for
+  decoders of their own that follow the bound below.
 
 ### Changed
 
+- `microrti-encoding`: an `HLAvariableArray` of elements that take no octets (`HLAtoken`, empty records or
+  fixed arrays) decodes on its count alone, as IEEE 1516.2 4.14.10.5 allows, instead of only while as many
+  octets followed it. One decoding produces at most 65 536 such elements (`MAX_EMPTY_ELEMENTS`), those of
+  nested arrays and of the alternatives of extendable variant records together, and in the codec driven by
+  the FOM the fields of records that take no octets as well: more is `TooManyEmptyElements`, and a count
+  larger than the octets left plus what remains of that bound is still `CountExceedsInput`, before
+  anything is allocated. A fixed array of the codec driven by the FOM was bounded alone; the bound is now
+  shared with the arrays around it.
 - Delete Region (9.4) no longer refuses a region that only update region associations waiting for
   ownership use: such an association has no effect (9.1.3.2 a), so the region is not in use. It loses the
   region; when the federate acquires the attribute, its other regions take effect, or the default region.

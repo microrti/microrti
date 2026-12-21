@@ -8,6 +8,17 @@ use crate::error::{DecoderError, EncoderError};
 /// Octet boundary of the element count that starts every `HLAvariableArray`.
 pub(crate) const COUNT_BOUNDARY: usize = 4;
 
+/// Most elements without octets one decoding produces: elements of arrays, fixed or variable, nested ones
+/// included, that take no octet of the input (`HLAtoken`, records without fields, empty fixed arrays), and
+/// in the codec driven by the FOM also fields of records that take none.
+///
+/// IEEE 1516.2 4.14.10.5 does not bound the count of an `HLAvariableArray`, and an array of such elements
+/// encodes as its count alone: it is legal, and decodes. These elements cost memory without costing
+/// input, so the number one decoding may produce is bounded, whatever the counts and cardinalities say:
+/// what a hostile value can claim stays within a constant plus a share of its length. An element that
+/// takes at least one octet is bounded by the input itself.
+pub const MAX_EMPTY_ELEMENTS: usize = 65_536;
+
 /// Largest of the given octet boundaries, 1 for an empty list. Usable in constants.
 pub const fn max_boundary(boundaries: &[usize]) -> usize {
     let mut max = 1;
@@ -110,17 +121,21 @@ impl<'a> ByteWriter<'a> {
 
 /// Source of a decoding: a cursor over a byte slice.
 ///
-/// Every read is bounds checked and returns [`DecoderError::Truncated`] instead of panicking.
+/// Every read is bounds checked and returns [`DecoderError::Truncated`] instead of panicking. The reader
+/// also counts the elements without octets the decoding produced ([`MAX_EMPTY_ELEMENTS`],
+/// [`ByteReader::count_element`]).
 #[derive(Debug, Clone)]
 pub struct ByteReader<'a> {
     data: &'a [u8],
     position: usize,
+    /// Elements without octets this decoding may still produce.
+    empty_left: usize,
 }
 
 impl<'a> ByteReader<'a> {
     /// Starts decoding an outermost value at the beginning of `data`.
     pub fn new(data: &'a [u8]) -> Self {
-        Self { data, position: 0 }
+        Self { data, position: 0, empty_left: MAX_EMPTY_ELEMENTS }
     }
 
     /// Octets consumed since the start of the outermost value.
@@ -174,23 +189,60 @@ impl<'a> ByteReader<'a> {
     /// Reads the element count of a variable array (`HLAinteger32BE`, IEEE 1516.2 4.14.10.5; no alignment
     /// is performed).
     ///
-    /// Negative counts are rejected, and so are counts larger than the number of octets left: an element
-    /// of almost every datatype takes at least one octet, and refusing early keeps hostile counts from
-    /// driving allocations. The price is a limit of this implementation, not of the standard: an array of
-    /// zero-length elements (`HLAtoken`, empty fixed arrays) only decodes while its count does not exceed
-    /// the octets that follow it.
+    /// A negative count is refused. So is, before anything is allocated, a count larger than the octets
+    /// left plus the elements without octets this decoding may still produce
+    /// ([`ByteReader::empty_elements_left`]): at most that many elements can follow, since every other
+    /// element takes at least one octet. The decoder of the elements counts each with
+    /// [`ByteReader::count_element`].
     pub fn read_count(&mut self) -> Result<usize, DecoderError> {
+        self.read_count_of(0)
+    }
+
+    /// [`ByteReader::read_count`] for elements that take at least `element_min` octets each: with
+    /// `element_min` above 0, the count is refused when that many elements cannot fit in the octets left.
+    pub(crate) fn read_count_of(&mut self, element_min: usize) -> Result<usize, DecoderError> {
         let raw = i32::from_be_bytes(self.take_array()?);
         let count = usize::try_from(raw).map_err(|_| DecoderError::InvalidCount { count: raw })?;
         let remaining = self.remaining();
-        if count > remaining {
+        let fits = match element_min {
+            0 => count <= remaining.saturating_add(self.empty_left),
+            min => count.saturating_mul(min) <= remaining,
+        };
+        if !fits {
             return Err(DecoderError::CountExceedsInput { count, remaining });
         }
         Ok(count)
     }
 
+    /// How many more elements without octets this decoding may produce (see [`MAX_EMPTY_ELEMENTS`]).
+    pub fn empty_elements_left(&self) -> usize {
+        self.empty_left
+    }
+
+    /// Counts an element of an array whose decoding started at position `start`: when it took no octets,
+    /// it is one of the [`MAX_EMPTY_ELEMENTS`] elements without octets this decoding may produce, and
+    /// [`DecoderError::TooManyEmptyElements`] when there is none left.
+    pub fn count_element(&mut self, start: usize) -> Result<(), DecoderError> {
+        if self.position == start {
+            self.empty_left = self
+                .empty_left
+                .checked_sub(1)
+                .ok_or(DecoderError::TooManyEmptyElements { limit: MAX_EMPTY_ELEMENTS })?;
+        }
+        Ok(())
+    }
+
+    /// Takes back the elements without octets that a reader made by [`ByteReader::window`] (for example
+    /// the reader of an [`Alternative`](crate::extendable::Alternative)) produced, once it is done: the
+    /// window counts on from what this reader had left, and the decoding as a whole stays within
+    /// [`MAX_EMPTY_ELEMENTS`].
+    pub fn rejoin(&mut self, window: &ByteReader<'_>) {
+        self.empty_left = self.empty_left.min(window.empty_left);
+    }
+
     /// Splits off the next `len` octets as a reader of their own. Offsets (and therefore padding) stay
-    /// relative to the outermost value.
+    /// relative to the outermost value. The window may produce as many elements without octets as this
+    /// reader has left; [`ByteReader::rejoin`] takes back what it used.
     pub fn window(&mut self, len: usize) -> Result<ByteReader<'a>, DecoderError> {
         let remaining = self.remaining();
         if len > remaining {
@@ -198,7 +250,7 @@ impl<'a> ByteReader<'a> {
         }
         let start = self.position;
         self.position += len;
-        Ok(ByteReader { data: &self.data[..self.position], position: start })
+        Ok(ByteReader { data: &self.data[..self.position], position: start, empty_left: self.empty_left })
     }
 
     /// Fails with [`DecoderError::TrailingBytes`] unless every octet has been consumed.

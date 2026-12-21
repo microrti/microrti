@@ -16,7 +16,7 @@ pub(crate) fn encode_octets(octets: &[u8], writer: &mut ByteWriter<'_>) {
 /// Decodes a variable array of single-octet elements without copying.
 pub(crate) fn decode_octets<'a>(reader: &mut ByteReader<'a>) -> Result<&'a [u8], DecoderError> {
     reader.align(COUNT_BOUNDARY)?;
-    let count = reader.read_count()?;
+    let count = reader.read_count_of(1)?;
     reader.take(count)
 }
 
@@ -30,7 +30,7 @@ fn encode_utf16(text: &str, writer: &mut ByteWriter<'_>) {
 
 fn decode_utf16(reader: &mut ByteReader<'_>) -> Result<String, DecoderError> {
     reader.align(COUNT_BOUNDARY)?;
-    let count = reader.read_count()?;
+    let count = reader.read_count_of(1)?;
     let octets = reader.take(count.saturating_mul(2))?;
     let units = octets.as_chunks::<2>().0.iter().map(|pair| u16::from_be_bytes(*pair));
     char::decode_utf16(units).collect::<Result<String, _>>().map_err(|error| DecoderError::InvalidValue {
