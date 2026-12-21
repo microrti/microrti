@@ -375,9 +375,14 @@ the callback services go through its typed methods, `connect_raw` hands each `Ca
 `RawFederateAmbassador` as the RTI sent it (the ambassador reads only the alternative, for its
 save/restore, resignation and connection bookkeeping), and `call_raw` exchanges every other
 `CallRequest` with the handling of a typed service (no connection, call timeout, lost link); it refuses
-the services whose outcome the ambassador must know. `is_joined`, `is_within_callback`,
-`Callback::encode` and `LinkFactory::open_selected` (a connector that delegates tells that the address
-chose the link) complete it.
+the services whose outcome the ambassador must know. `join_raw` joins, for a raw federate ambassador, a
+federation execution of any logical time implementation (the federate's own, 4.1.5, which another RTI may
+create): its times stay bytes, a typed time is sent without bytes for the RTI to refuse, and
+`callback_time_implementation_name` names, from within each callback, the implementation of the membership
+current when the library took the callback from the link (also after a resignation; a callback taken
+during a Join is taken to belong to it, and Join first takes the callbacks already waiting). `is_joined`, `is_within_callback`, `Callback::encode` and
+`LinkFactory::open_selected` (a connector that delegates tells that the address chose the link) complete
+it.
 
 With `embedded`, the federates of one process share one RTI without a network. Each `RtiAmbassador` has a
 link of its own to the same engine, a service invocation is a function call under the lock of the hub, and

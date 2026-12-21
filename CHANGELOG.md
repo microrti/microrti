@@ -7,6 +7,40 @@ for what counts as a breaking change.
 
 ## [Unreleased]
 
+### Added
+
+- `microrti-client` joins a federation execution whose logical time implementation is the federate's own
+  (IEEE 1516.1-2025, 4.1.5), as another RTI may create one: `RtiAmbassador::join_raw`, for a federate
+  ambassador connected with `connect_raw`, accepts any implementation and returns a `RawJoinResult` that
+  names it. Its logical times stay the bytes the federate encodes (12.13.3.3 f), carried as they are by
+  `call_raw` and the raw callback messages; a typed time is sent without bytes there (see below), the
+  typed time queries cannot decode the answer (`RTIinternalError`), and `time_kind` fails with
+  `CouldNotCreateLogicalTimeFactory`. The four typed methods of Join refuse such a federation execution as
+  before, and so does `join_raw` with a typed federate ambassador, which could not receive its times.
+  Extensions of the library.
+- `RtiAmbassador::callback_time_implementation_name`: the logical time implementation the times of a
+  callback are in, the one of the membership current when the library took the callback from the link,
+  kept after a resignation for the callbacks still queued; from within a callback, exactly the one of that
+  callback, even when another thread joins meanwhile. A callback taken while a Join is in flight belongs to
+  the outcome of that Join (waited for at most 5 seconds). A binding that decodes callbacks itself no
+  longer has to wait for its own side of a Join.
+
+### Changed
+
+- `microrti-client`: a logical time or a lookahead the federation execution cannot use (of the other
+  standard representation) is no longer refused by the library with `InvalidLogicalTime` or
+  `InvalidLookahead` before anything is sent: it is sent without bytes, which no implementation reads as a
+  time, and the RTI raises one of these exceptions, or one that has precedence over it (1.6 of IEEE
+  1516.1-2025), such as `SaveInProgress` during a save (8.8.5). The Java client already did so.
+- `microrti-client`: when the federate joins again, the callbacks still waiting from its previous
+  membership keep the logical time implementation of that membership: Join first takes the callbacks
+  already waiting in the link (the documentation of `callback_time_implementation_name` gives the limits).
+  They were decoded in the implementation of the new federation execution
+  before.
+- `microrti-client`: a Join result with the empty logical time implementation name, which the Federate
+  Protocol does not allow, is read as `HLAfloat64Time`, the default of 4.5.1 d (the name the standard Java
+  API gives it too), instead of being refused.
+
 ## [0.7.1] - 2026-12-21
 
 ### Added

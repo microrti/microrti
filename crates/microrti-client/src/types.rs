@@ -507,10 +507,29 @@ pub struct SupplementalReceiveInfo {
 pub struct JoinResult {
     /// Handle of the joined federate.
     pub federate_handle: FederateHandle,
-    /// Name of the logical time implementation of the federation execution.
+    /// Name of the logical time implementation of the federation execution (`HLAfloat64Time` when the RTI
+    /// gives the empty name, see [`RawJoinResult::logical_time_implementation_name`]).
     pub logical_time_implementation_name: String,
     /// The same information as a [`TimeKind`]; the RTI ambassador uses it to encode and decode times.
     pub time_kind: TimeKind,
+}
+
+/// Result of Join Federation Execution (4.11) by [`RtiAmbassador::join_raw`](crate::RtiAmbassador::join_raw),
+/// whose logical time implementation may be one this library does not provide. An extension of this
+/// library.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct RawJoinResult {
+    /// Handle of the joined federate.
+    pub federate_handle: FederateHandle,
+    /// Name of the logical time implementation of the federation execution, as the RTI gave it;
+    /// `HLAfloat64Time` for the empty name, which the Federate Protocol does not allow (12.13.3.3 b) and
+    /// which is read as the default of 4.5.1 d.
+    pub logical_time_implementation_name: String,
+    /// The implementation as a [`TimeKind`] when it is one of the two standardized ones, which the RTI
+    /// ambassador encodes and decodes; `None` for another one, whose logical times are bytes for the
+    /// federate to encode and decode.
+    pub time_kind: Option<TimeKind>,
 }
 
 /// Designator of a FOM module or MIM for Create and Join Federation Execution (12.13.3.3 a).

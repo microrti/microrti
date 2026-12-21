@@ -6,7 +6,7 @@
 
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError, Weak};
 use std::thread::{self, JoinHandle, ThreadId};
 use std::time::{Duration, Instant};
 
@@ -23,9 +23,10 @@ use crate::handles::FederateHandle;
 use crate::link::{Connectors, LinkCallback, LinkError, LinkFactory, LinkState, RtiLink, global_connectors};
 use crate::services::request_name;
 use crate::types::{
-    CallbackModel, ConfigurationResult, Credentials, FomModule, JoinResult, ResignAction, RtiConfiguration,
+    CallbackModel, ConfigurationResult, Credentials, FomModule, JoinResult, RawJoinResult, ResignAction,
+    RtiConfiguration,
 };
-use crate::wire::{FromWire, ToWire, WireCx, malformed};
+use crate::wire::{FromWire, JoinedTime, ToWire, WireCx, malformed};
 
 /// Defines one service method of [`RtiAmbassador`]: build the request message from the arguments, exchange
 /// it over the link, check the response alternative and decode the result.
@@ -147,19 +148,27 @@ struct State {
     generation: u64,
     model: CallbackModel,
     callbacks_enabled: bool,
-    /// Time representation of the joined federation execution; `Some` exactly while joined.
-    time_kind: Option<TimeKind>,
-    /// Time representation used to decode callbacks: the one of the latest join on this connection. It
-    /// outlives a resignation, because callbacks sent before it may still be queued.
-    callback_time: Option<TimeKind>,
+    /// The federate ambassador of the connection takes the callback request messages as they came
+    /// ([`RtiAmbassador::connect_raw`]): it decodes logical times itself.
+    raw_federate: bool,
+    /// Logical time implementation of the joined federation execution; `Some` exactly while joined.
+    joined_time: Option<JoinedTime>,
+    /// Logical time implementation used to decode callbacks: the one of the latest join on this
+    /// connection. It outlives a resignation, because callbacks sent before it may still be queued.
+    callback_time: Option<JoinedTime>,
+    /// The one of the callback in progress (`in_callback`), taken from `callback_time` when the callback
+    /// was taken for delivery; `None` between callbacks and for a Connection Lost.
+    delivering_time: Option<JoinedTime>,
     /// Number of Join Federation Execution invocations in flight.
     joining: u32,
+    /// Number of Join Federation Execution invocations that have sent their request on this ambassador.
+    joins_started: u64,
     /// The thread that is executing a callback right now.
     in_callback: Option<ThreadId>,
     /// Fault description of a lost connection the federate has not been told about yet.
     lost: Option<String>,
     /// Callbacks pulled from the link and not delivered yet, oldest first.
-    pending: VecDeque<LinkCallback>,
+    pending: VecDeque<Received>,
     /// The delivery thread of the IMMEDIATE model.
     thread: Option<JoinHandle<()>>,
     save_in_progress: bool,
@@ -173,7 +182,7 @@ impl State {
 
     /// Forgets everything tied to a federation execution membership.
     fn leave_federation(&mut self) {
-        self.time_kind = None;
+        self.joined_time = None;
         self.save_in_progress = false;
         self.restore_in_progress = false;
     }
@@ -202,7 +211,25 @@ enum Item {
     /// The link reported a fault: Connection Lost (4.4), produced locally.
     Lost(String),
     /// A callback request from the RTI.
-    Callback(Box<LinkCallback>),
+    Callback(Box<Received>),
+}
+
+/// The federation execution membership a callback belongs to, for the logical time implementation its
+/// times are in.
+enum Membership {
+    /// The one current when the callback was taken from the link (the logical time implementation of the
+    /// latest successful Join of the connection, `None` before the first).
+    Fixed(Option<JoinedTime>),
+    /// Taken while a Join was in flight, or one began while the library waited for it: the RTI may have
+    /// sent it as the first callback of the new membership. It belongs to the outcome of that Join, known
+    /// when the callback is delivered (`Shared::deliver_request`).
+    OfJoinInFlight,
+}
+
+/// A callback taken from the link and not delivered yet.
+struct Received {
+    callback: LinkCallback,
+    membership: Membership,
 }
 
 /// What a callback tells the ambassador about the federate, read from the alternative of its message:
@@ -266,9 +293,12 @@ impl Shared {
                 generation: 0,
                 model: CallbackModel::Evoked,
                 callbacks_enabled: true,
-                time_kind: None,
+                raw_federate: false,
+                joined_time: None,
                 callback_time: None,
+                delivering_time: None,
                 joining: 0,
+                joins_started: 0,
                 in_callback: None,
                 lost: None,
                 pending: VecDeque::new(),
@@ -350,7 +380,7 @@ impl Shared {
     fn take_deliverable(&self, generation: u64, wait: Duration) -> Option<Item> {
         let deadline = Instant::now().checked_add(wait);
         loop {
-            let link = {
+            let (link, joins) = {
                 let mut state = self.lock();
                 loop {
                     if state.generation != generation {
@@ -366,7 +396,7 @@ impl Shared {
                             return Some(Item::Callback(Box::new(callback)));
                         }
                         if let Some(link) = state.link.clone() {
-                            break link;
+                            break (link, state.joins_started);
                         }
                     }
                     // Without a connection, a Connect in progress needs the delivery lock this thread
@@ -394,12 +424,7 @@ impl Shared {
                 deadline.saturating_duration_since(Instant::now()).min(POLL_INTERVAL)
             });
             match link.next_callback(Some(slice)) {
-                Ok(Some(callback)) => {
-                    let mut state = self.lock();
-                    if state.generation == generation {
-                        state.pending.push_back(callback);
-                    }
-                }
+                Ok(Some(callback)) => self.receive(generation, joins, callback),
                 Ok(None) => {
                     if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                         return None;
@@ -418,9 +443,53 @@ impl Shared {
         state.generation != generation || (state.link.is_none() && state.connecting)
     }
 
+    /// Queues a callback just taken from the link of the connection `generation`, with its membership:
+    /// the current one, unless a Join is in flight or one began since `joins` was read, before the library
+    /// started to wait for the callback.
+    fn receive(&self, generation: u64, joins: u64, callback: LinkCallback) {
+        let mut state = self.lock();
+        if state.generation != generation {
+            return;
+        }
+        let membership = if state.joining == 0 && state.joins_started == joins {
+            Membership::Fixed(state.callback_time.clone())
+        } else {
+            Membership::OfJoinInFlight
+        };
+        state.pending.push_back(Received { callback, membership });
+    }
+
+    /// Before a Join sends its request: takes the callbacks already waiting in the link, which the RTI sent
+    /// before it saw that Join, so that they keep the membership current now. Only when no other thread
+    /// holds the delivery lock (a callback in progress, an Evoke, the thread of the IMMEDIATE model, which
+    /// take the callbacks themselves as they arrive), and for no longer than `POLL_INTERVAL`.
+    fn take_waiting_callbacks(&self) {
+        let _delivery = match self.federate.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => return,
+        };
+        let deadline = Instant::now() + POLL_INTERVAL;
+        while Instant::now() < deadline {
+            let (link, generation, joins) = {
+                let state = self.lock();
+                match state.link.clone() {
+                    Some(link) => (link, state.generation, state.joins_started),
+                    None => return,
+                }
+            };
+            match link.next_callback(Some(Duration::ZERO)) {
+                Ok(Some(callback)) => self.receive(generation, joins, callback),
+                Ok(None) => return,
+                Err(LinkError::Lost(reason)) => return self.mark_lost(&link, reason),
+                Err(error) => return self.mark_lost(&link, error.to_string()),
+            }
+        }
+    }
+
     /// The pending callback indicator of 10.57 and 10.58. Must be called with the delivery lock held.
     fn has_pending(&self, generation: u64) -> bool {
-        let link = {
+        let (link, joins) = {
             let state = self.lock();
             if state.generation != generation {
                 return false;
@@ -429,16 +498,13 @@ impl Shared {
                 return true;
             }
             match state.link.clone() {
-                Some(link) => link,
+                Some(link) => (link, state.joins_started),
                 None => return false,
             }
         };
         match link.next_callback(Some(Duration::ZERO)) {
             Ok(Some(callback)) => {
-                let mut state = self.lock();
-                if state.generation == generation {
-                    state.pending.push_back(callback);
-                }
+                self.receive(generation, joins, callback);
                 true
             }
             Ok(None) => false,
@@ -488,14 +554,15 @@ impl Shared {
         let released = {
             let mut state = self.lock();
             state.in_callback = None;
+            state.delivering_time = None;
             self.changed.notify_all();
             state.generation != generation
         };
         if released { federate.take() } else { None }
     }
 
-    fn deliver_request(&self, federate: &mut Option<BoxedFederate>, delivery: LinkCallback) {
-        let LinkCallback { id, request } = delivery;
+    fn deliver_request(&self, federate: &mut Option<BoxedFederate>, delivery: Received) {
+        let Received { callback: LinkCallback { id, request }, membership } = delivery;
         let (link, cx) = {
             let mut state = self.lock();
             // A join in flight decides how logical times are decoded, and its success starts the
@@ -515,7 +582,13 @@ impl Shared {
                     .unwrap_or_else(PoisonError::into_inner)
                     .0;
             }
-            (state.link.clone(), WireCx { time: state.callback_time })
+            let time = match membership {
+                Membership::Fixed(time) => time,
+                Membership::OfJoinInFlight => state.callback_time.clone(),
+            };
+            let cx = WireCx::joined(time.as_ref());
+            state.delivering_time = time;
+            (state.link.clone(), cx)
         };
         let mut after = After::Nothing;
         let outcome = match request.callback_request {
@@ -702,7 +775,8 @@ impl std::fmt::Debug for RtiAmbassador {
             .field("connected", &state.link.is_some())
             .field("callback_model", &state.model)
             .field("callbacks_enabled", &state.callbacks_enabled)
-            .field("time_kind", &state.time_kind)
+            .field("time_kind", &state.joined_time.as_ref().and_then(JoinedTime::kind))
+            .field("time_implementation", &state.joined_time.as_ref().map(JoinedTime::name))
             .field("call_timeout", &self.call_timeout)
             .finish()
     }
@@ -839,7 +913,7 @@ impl RtiAmbassador {
     /// or `FederateNotExecutionMember`. After Join or Resign given up at a call timeout, the ambassador
     /// keeps what it knew before (see [`RtiAmbassador::with_call_timeout`]).
     pub fn is_joined(&self) -> bool {
-        self.is_connected() && self.shared().lock().time_kind.is_some()
+        self.is_connected() && self.shared().lock().joined_time.is_some()
     }
 
     /// True when the calling thread is executing a callback of this ambassador, in either callback model,
@@ -863,19 +937,65 @@ impl RtiAmbassador {
     /// The time representation of the federation execution the federate is joined to (the role of
     /// `getTimeFactory` in the standard APIs): use it to create and interpret logical times.
     ///
-    /// Fails with `NotConnected` or `FederateNotExecutionMember`.
+    /// Fails with `NotConnected` or `FederateNotExecutionMember`, and with `CouldNotCreateLogicalTimeFactory`
+    /// when [`RtiAmbassador::join_raw`] joined a federation execution whose logical time implementation is
+    /// none of the two this API provides: its times are bytes for the federate to decode.
     pub fn time_kind(&self) -> RtiResult<TimeKind> {
         let state = self.shared().lock();
         if state.link.is_none() {
             return Err(RtiError::new(ExceptionKind::NotConnected, "not connected to an RTI"));
         }
-        state.time_kind.ok_or_else(|| {
-            RtiError::new(ExceptionKind::FederateNotExecutionMember, "not joined to a federation execution")
-        })
+        match &state.joined_time {
+            None => Err(RtiError::new(
+                ExceptionKind::FederateNotExecutionMember,
+                "not joined to a federation execution",
+            )),
+            Some(JoinedTime::Known(kind)) => Ok(*kind),
+            Some(JoinedTime::Foreign(name)) => Err(RtiError::new(
+                ExceptionKind::CouldNotCreateLogicalTimeFactory,
+                format!(
+                    "the federation execution uses logical time implementation {name:?}, which this API does \
+                     not provide: its times are the bytes of RtiAmbassador::call_raw and of the raw federate \
+                     ambassador"
+                ),
+            )),
+        }
+    }
+
+    /// The name of the logical time implementation (4.1.5) the logical times of a callback are in. An
+    /// extension of this library, not a service of the standard: for a federate ambassador that decodes
+    /// logical times itself ([`RtiAmbassador::connect_raw`]), above all with a logical time implementation
+    /// of its own ([`RtiAmbassador::join_raw`]). The typed federate ambassador gets its times decoded in
+    /// the same implementation.
+    ///
+    /// A callback is in the implementation of the federation execution the federate was a member of when
+    /// the library took the callback from the link: the one of the latest Join Federation Execution that
+    /// had succeeded on the connection, also after Resign Federation Execution or Federate Resigned, since
+    /// callbacks sent before them may still be queued. The Federate Protocol does not say which membership
+    /// a callback belongs to, so two cases are decided otherwise:
+    ///
+    /// * a callback taken while a Join is in flight may be the first one the RTI sends for the new
+    ///   membership: it belongs to the outcome of that Join, which its delivery waits for, at most 5
+    ///   seconds; after that it is in the implementation known then;
+    /// * when Join is invoked, the library first takes the callbacks already waiting in the link, which
+    ///   keep the current membership. Another thread delivering callbacks at that moment (in Evoke
+    ///   Callback, Evoke Multiple Callbacks, or the thread of the IMMEDIATE model) takes them itself as
+    ///   they arrive; but one that arrives while that thread executes a callback is taken later, and is
+    ///   then decided as in the first case.
+    ///
+    /// Invoked by a callback of this ambassador, on the thread executing it, it tells the implementation
+    /// of that callback, whatever another thread joins meanwhile: `None` for a callback taken before the
+    /// first successful Join of the connection, and within the Connection Lost of a fault the library
+    /// detected (4.4), which belongs to no federation execution. Elsewhere it tells the implementation of
+    /// the latest successful Join of the connection, `None` before the first one and without a connection.
+    pub fn callback_time_implementation_name(&self) -> Option<String> {
+        let state = self.shared().lock();
+        let time = if state.within_callback() { &state.delivering_time } else { &state.callback_time };
+        time.as_ref().map(|time| time.name().to_owned())
     }
 
     pub(crate) fn wire_cx(&self) -> WireCx {
-        WireCx { time: self.shared().lock().time_kind }
+        WireCx::joined(self.shared().lock().joined_time.as_ref())
     }
 
     /// [`RtiAmbassador::wire_cx`] for a service that needs a connection: `NotConnected` comes before any
@@ -886,7 +1006,7 @@ impl RtiAmbassador {
         if state.link.is_none() {
             return Err(RtiError::new(ExceptionKind::NotConnected, "not connected to an RTI"));
         }
-        Ok(WireCx { time: state.time_kind })
+        Ok(WireCx::joined(state.joined_time.as_ref()))
     }
 
     /// Exchanges one request over the link. Exceptions raised by the RTI and link failures become errors;
@@ -966,8 +1086,9 @@ impl RtiAmbassador {
             return Err(RtiError::internal("call request without a known alternative"));
         };
         if let Some(method) = typed_only(&request) {
+            let also = if method.starts_with("join_") { " or RtiAmbassador::join_raw" } else { "" };
             return Err(RtiError::internal(format!(
-                "{} is not exchanged as a raw call request: invoke RtiAmbassador::{method}",
+                "{} is not exchanged as a raw call request: invoke RtiAmbassador::{method}{also}",
                 request_name(&request)
             )));
         }
@@ -1050,8 +1171,12 @@ impl RtiAmbassador {
     /// reads only the alternative of each message, for its own bookkeeping: whether a federate save or
     /// restore is in progress (10.59, 10.60), whether the federate stays joined (4.13) and connected
     /// (4.4). A message without a known alternative is answered with `FederateInternalError` and does
-    /// not reach the federate ambassador, as with a typed one. Join Federation Execution still needs a
-    /// federation execution whose logical time implementation is one of [`TimeKind`].
+    /// not reach the federate ambassador, as with a typed one.
+    ///
+    /// The four typed methods of Join Federation Execution still need a federation execution whose
+    /// logical time implementation is one of [`TimeKind`]; [`RtiAmbassador::join_raw`] joins one whose
+    /// implementation is the federate's own, and [`RtiAmbassador::callback_time_implementation_name`]
+    /// tells which implementation the times of a callback are in.
     pub fn connect_raw(
         &self,
         federate_ambassador: impl RawFederateAmbassador + Send + 'static,
@@ -1125,6 +1250,7 @@ impl RtiAmbassador {
             }
         }
         state.link = Some(link);
+        state.raw_federate = matches!(federate, BoxedFederate::Raw(_));
         *federate_slot = Some(federate);
         shared.changed.notify_all();
         Ok(result)
@@ -1266,7 +1392,9 @@ impl RtiAmbassador {
     ///
     /// On success the ambassador knows the time representation of the federation execution (see
     /// [`RtiAmbassador::time_kind`]). If the RTI names a logical time implementation other than the two
-    /// standardized ones, the federate is resigned again and `CouldNotCreateLogicalTimeFactory` is raised.
+    /// standardized ones, the federate is resigned again and `CouldNotCreateLogicalTimeFactory` is raised
+    /// ([`RtiAmbassador::join_raw`] joins such a federation execution for a federate that decodes its
+    /// logical times itself). The same holds for the three other alternatives of Join.
     pub fn join_federation_execution(
         &self,
         federate_type: &str,
@@ -1337,28 +1465,157 @@ impl RtiAmbassador {
         })
     }
 
-    /// Join Federation Execution with the request `build` encodes. Inside a callback it is refused before
-    /// the arguments are encoded (12.8): a module file is not even read.
+    /// Join Federation Execution service (4.11) for a federate that may decode logical times itself:
+    /// the federation execution may use a logical time implementation of the federate's own (4.1.5). An
+    /// extension of this library, not a service of the standard: the standard APIs find the time
+    /// factory of the federate by the name the RTI gives (12.13.3.3 b); a binding to another language, or
+    /// a federate that takes logical times as bytes, does that itself.
+    ///
+    /// The alternative of Join follows from the arguments: `JoinFederationExecutionRequest` without a
+    /// federate name and modules, `JoinFederationExecutionWithModulesRequest`,
+    /// `JoinFederationExecutionWithNameRequest`, `JoinFederationExecutionWithNameAndModulesRequest`.
+    /// Everything else is as with the four typed methods: refused from within a callback before a module
+    /// file is read (12.8), `NotConnected` before an unreadable module file, callbacks that arrive during
+    /// the Join delivered after its outcome (waited for at most 5 seconds), the exceptions of the RTI. Which
+    /// implementation the times of a callback are in: [`RtiAmbassador::callback_time_implementation_name`].
+    ///
+    /// When the federate ambassador of the connection is a raw one ([`RtiAmbassador::connect_raw`]), any
+    /// logical time implementation is accepted. Its name is in the result; with one of the two this API
+    /// provides, `time_kind` is set and the typed services work as after a typed Join. With another one,
+    /// logical times are bytes encoded as the implementation defines (12.13.3.3 f), which the library
+    /// carries without reading them: in the callback request messages, and in the requests and responses
+    /// of [`RtiAmbassador::call_raw`]. Then, until the federate leaves the federation execution:
+    ///
+    /// * [`RtiAmbassador::is_joined`] is true, [`RtiAmbassador::time_kind`] fails with
+    ///   `CouldNotCreateLogicalTimeFactory`;
+    /// * the typed services that take a logical time or a lookahead send it without bytes, as a value of the
+    ///   other representation: the RTI raises `InvalidLogicalTime` (`InvalidLookahead` for a lookahead),
+    ///   or an exception that has precedence over it (1.6);
+    /// * the typed queries that return one (Query GALT, Query Logical Time, Query LITS, Query Lookahead)
+    ///   fail with `RTIinternalError` once the answer of the RTI has come;
+    /// * every other typed service works as usual.
+    ///
+    /// With a typed federate ambassador, which could not receive the times of such a federation execution,
+    /// an implementation other than those of [`TimeKind`] is refused as by the typed methods: the federate
+    /// is resigned again and `CouldNotCreateLogicalTimeFactory` is raised. A federate that has no use for
+    /// the implementation it got resigns itself.
+    ///
+    /// ```
+    /// # use microrti_client::testing::MockLink;
+    /// # use microrti_client::proto::{self, call_response::CallResponse as Reply};
+    /// use microrti_client::{CallbackModel, CallbackResult, ExceptionKind, RtiAmbassador};
+    /// # let link = MockLink::new();
+    /// # let rti = RtiAmbassador::with_link(link.clone());
+    /// let federate = |_request: proto::CallbackRequest| -> CallbackResult { Ok(()) };
+    /// rti.connect_raw(federate, CallbackModel::Evoked, None, None)?;
+    /// # link.push_reply(Reply::JoinFederationExecutionWithNameResponse(proto::JoinFederationExecutionWithNameResponse {
+    /// #     result: Some(proto::JoinResult {
+    /// #         federate_handle: Some(proto::FederateHandle { data: vec![1].into() }),
+    /// #         logical_time_implementation_name: "DecimalTime".to_owned(),
+    /// #     }),
+    /// # }));
+    /// let joined = rti.join_raw(Some("chef-1"), "Chef", "Lunch", None)?;
+    /// assert_eq!(joined.logical_time_implementation_name, "DecimalTime");
+    /// assert_eq!(joined.time_kind, None);
+    /// assert!(rti.is_joined());
+    /// assert_eq!(rti.time_kind().unwrap_err().kind, ExceptionKind::CouldNotCreateLogicalTimeFactory);
+    /// assert_eq!(rti.callback_time_implementation_name().as_deref(), Some("DecimalTime"));
+    /// # Ok::<(), microrti_client::RtiError>(())
+    /// ```
+    pub fn join_raw(
+        &self,
+        federate_name: Option<&str>,
+        federate_type: &str,
+        federation_name: &str,
+        additional_fom_modules: Option<&[FomModule]>,
+    ) -> RtiResult<RawJoinResult> {
+        let (federate_handle, time) = self.join_with(true, |cx| {
+            let federate_type = federate_type.to_wire(cx)?;
+            let federation_name = federation_name.to_wire(cx)?;
+            Ok(match (federate_name, additional_fom_modules) {
+                (None, None) => Call::JoinFederationExecutionRequest(proto::JoinFederationExecutionRequest {
+                    federate_type,
+                    federation_name,
+                }),
+                (None, Some(modules)) => Call::JoinFederationExecutionWithModulesRequest(
+                    proto::JoinFederationExecutionWithModulesRequest {
+                        federate_type,
+                        federation_name,
+                        additional_fom_modules: modules.to_wire(cx)?,
+                    },
+                ),
+                (Some(name), None) => Call::JoinFederationExecutionWithNameRequest(
+                    proto::JoinFederationExecutionWithNameRequest {
+                        federate_name: name.to_wire(cx)?,
+                        federate_type,
+                        federation_name,
+                    },
+                ),
+                (Some(name), Some(modules)) => Call::JoinFederationExecutionWithNameAndModulesRequest(
+                    proto::JoinFederationExecutionWithNameAndModulesRequest {
+                        federate_name: name.to_wire(cx)?,
+                        federate_type,
+                        federation_name,
+                        additional_fom_modules: modules.to_wire(cx)?,
+                    },
+                ),
+            })
+        })?;
+        Ok(RawJoinResult {
+            federate_handle,
+            logical_time_implementation_name: time.name().to_owned(),
+            time_kind: time.kind(),
+        })
+    }
+
+    /// Join Federation Execution with the request `build` encodes, for the typed methods: the logical time
+    /// implementation must be one of [`TimeKind`].
     fn join(&self, build: impl FnOnce(&WireCx) -> RtiResult<Call>) -> RtiResult<JoinResult> {
+        let (federate_handle, time) = self.join_with(false, build)?;
+        match time {
+            JoinedTime::Known(time_kind) => Ok(JoinResult {
+                federate_handle,
+                logical_time_implementation_name: time_kind.name().to_owned(),
+                time_kind,
+            }),
+            // Not reached: `exchange_join` has refused it, and resigned.
+            JoinedTime::Foreign(name) => Err(no_time_factory(&name, false)),
+        }
+    }
+
+    /// Join Federation Execution with the request `build` encodes. Inside a callback it is refused before
+    /// the arguments are encoded (12.8): a module file is not even read. `foreign` accepts a logical time
+    /// implementation other than those of [`TimeKind`] for a raw federate ambassador.
+    fn join_with(
+        &self,
+        foreign: bool,
+        build: impl FnOnce(&WireCx) -> RtiResult<Call>,
+    ) -> RtiResult<(FederateHandle, JoinedTime)> {
         self.forbid_within_callback("Join Federation Execution")?;
         let request = build(&self.connected_wire_cx()?)?;
         let shared = self.shared();
+        // The callbacks the RTI sent before this Join belong to the current membership.
+        shared.take_waiting_callbacks();
         // Callbacks pulled while the join is in flight wait for its outcome, see `deliver_request`.
-        shared.lock().joining += 1;
-        let outcome = self.exchange_join(request);
+        {
+            let mut state = shared.lock();
+            state.joining += 1;
+            state.joins_started += 1;
+        }
+        let outcome = self.exchange_join(request, foreign);
         let mut state = shared.lock();
         state.joining -= 1;
-        if let Ok(joined) = &outcome {
+        if let Ok((_, time)) = &outcome {
             state.leave_federation();
-            state.time_kind = Some(joined.time_kind);
-            state.callback_time = Some(joined.time_kind);
+            state.joined_time = Some(time.clone());
+            state.callback_time = Some(time.clone());
         }
         shared.changed.notify_all();
         drop(state);
         outcome
     }
 
-    fn exchange_join(&self, request: Call) -> RtiResult<JoinResult> {
+    fn exchange_join(&self, request: Call, foreign: bool) -> RtiResult<(FederateHandle, JoinedTime)> {
         let result = match self.invoke(request)? {
             Reply::JoinFederationExecutionResponse(response) => response.result,
             Reply::JoinFederationExecutionWithModulesResponse(response) => response.result,
@@ -1366,7 +1623,14 @@ impl RtiAmbassador {
             Reply::JoinFederationExecutionWithNameAndModulesResponse(response) => response.result,
             _ => return Err(unexpected_response("JoinFederationExecution")),
         };
-        decode_join_result(result).inspect_err(|_| {
+        // The implementation is judged before the rest of the result, as 0.7.1 did.
+        let accept = |time: &JoinedTime| match time {
+            JoinedTime::Foreign(name) if !(foreign && self.shared().lock().raw_federate) => {
+                Err(no_time_factory(name, foreign))
+            }
+            _ => Ok(()),
+        };
+        decode_join_result(result, accept).inspect_err(|_| {
             // The RTI considers the federate joined, but this ambassador cannot serve it: undo the join.
             let undo =
                 proto::ResignFederationExecutionRequest { resign_action: ResignAction::NoAction.to_i32() };
@@ -1596,22 +1860,35 @@ fn typed_only(request: &Call) -> Option<&'static str> {
     })
 }
 
-fn decode_join_result(result: Option<proto::JoinResult>) -> RtiResult<JoinResult> {
+/// The result of Join; `accept` refuses an implementation the ambassador cannot serve, before the federate
+/// handle is read.
+fn decode_join_result(
+    result: Option<proto::JoinResult>,
+    accept: impl FnOnce(&JoinedTime) -> RtiResult<()>,
+) -> RtiResult<(FederateHandle, JoinedTime)> {
     let result = result.ok_or_else(|| malformed("missing join result"))?;
-    let Some(time_kind) = TimeKind::from_name(&result.logical_time_implementation_name) else {
-        return Err(RtiError::new(
-            ExceptionKind::CouldNotCreateLogicalTimeFactory,
-            format!(
-                "the federation execution uses logical time implementation {:?}; this API provides {} and {}",
-                result.logical_time_implementation_name,
-                TimeKind::Integer64,
-                TimeKind::Float64
-            ),
-        ));
+    let time = JoinedTime::from_name(&result.logical_time_implementation_name);
+    accept(&time)?;
+    let federate_handle = FederateHandle::from_wire(result.federate_handle, &WireCx::default())?;
+    Ok((federate_handle, time))
+}
+
+/// The error of a Join whose logical time implementation is none of [`TimeKind`]: by a typed method
+/// (`raw_join` false), or by [`RtiAmbassador::join_raw`] for a typed federate ambassador.
+fn no_time_factory(name: &str, raw_join: bool) -> RtiError {
+    let remedy = if raw_join {
+        "a typed federate ambassador cannot receive its logical times: connect with RtiAmbassador::connect_raw \
+         to join it"
+    } else {
+        "RtiAmbassador::join_raw joins it for a raw federate ambassador, which decodes logical times itself"
     };
-    Ok(JoinResult {
-        federate_handle: FederateHandle::from_wire(result.federate_handle, &WireCx::default())?,
-        logical_time_implementation_name: result.logical_time_implementation_name,
-        time_kind,
-    })
+    RtiError::new(
+        ExceptionKind::CouldNotCreateLogicalTimeFactory,
+        format!(
+            "the federation execution uses logical time implementation {name:?}; this API provides {} and {}; \
+             {remedy}",
+            TimeKind::Integer64,
+            TimeKind::Float64
+        ),
+    )
 }
