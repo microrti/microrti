@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use microrti_fom::{AttributeId, Fdd, InteractionClassId, ObjectClassId, ParameterId};
 
 use super::decode::DecodeBudget;
-use super::error::{CodecError, Fail, Reason};
+use super::error::{CodecError, Fail, Reason, quoted};
 use super::resolved::ResolvedType;
 use super::types::{self, Kind, TypeTable};
 use super::value::Value;
@@ -70,9 +70,10 @@ impl Members {
 
     /// `attribute HLAobjectRoot.HLAmanager.HLAfederate.HLAfederateName`.
     fn label(&self, member: &Member) -> String {
+        let name = quoted(&member.name);
         match self.classes.get(member.class) {
-            Some(class) => format!("{} {}.{}", self.kind, class.name, member.name),
-            None => format!("{} {}", self.kind, member.name),
+            Some(class) => format!("{} {}.{name}", self.kind, quoted(&class.name)),
+            None => format!("{} {name}", self.kind),
         }
     }
 

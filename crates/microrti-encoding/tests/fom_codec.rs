@@ -2163,6 +2163,7 @@ fn the_memory_a_value_takes_is_bounded_by_its_input() {
         .record("Wide", "HLAfixedRecord", &[(&long, "HLAtoken")])
         .record("Full", "HLAfixedRecord", &[(&long, "HLAoctet")])
         .record("Holder", "HLAfixedRecord", &[(&field, "Status")])
+        .record("Box", "HLAfixedRecord", &[(&long, "Wides")])
         .variant("Choice", "HLAvariantRecord", ("Kind", "Long"), &[(&long, "Data", "HLAoctet")])
         .codec();
     let count = |count: u32| count.to_be_bytes().to_vec();
@@ -2178,6 +2179,10 @@ fn the_memory_a_value_takes_is_bounded_by_its_input() {
     assert_eq!(wides.len(), fit as usize);
     let error = codec.decode("Wides", &count(fit + 1)).unwrap_err();
     assert_eq!(error.reason().cloned(), too_large(4), "{error}");
+    // The description of a failure quotes a long name cut to 64 octets.
+    let error = codec.decode("Box", &count(fit + 1)).unwrap_err();
+    let path = error.path().unwrap();
+    assert!(path.starts_with(&format!("Box.{}…[", "N".repeat(64))) && path.len() < 100, "{error}");
     // An array whose elements alone cannot fit is refused before anything is reserved.
     let error = codec.decode("Wides", &count(65_536)).unwrap_err();
     assert_eq!(error.reason().cloned(), too_large(4), "{error}");

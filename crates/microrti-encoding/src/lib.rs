@@ -100,7 +100,8 @@
 //!   alternatives, texts, octets) is counted at its size in memory before it is allocated, against a
 //!   `fom::DecodeBudget`: at most `fom::MAX_VALUE_OCTETS` (4 MiB) plus `fom::MAX_VALUE_OCTETS_PER_OCTET`
 //!   (512) octets per octet of input, past which the decoding fails. What a decoding allocates for its
-//!   value is what it counts; a failure adds the description of where it failed.
+//!   value is what it counts; a decoding that fails also allocates the description of the failure, at
+//!   most 32 KiB (the names it quotes are cut to 64 octets).
 //!
 //! `tests/allocation.rs` checks these bounds by counting the allocations: hostile counts, elements
 //! without octets, long names, dense shapes (records nested eight deep around one octet) and random input.

@@ -193,6 +193,22 @@ impl From<CodecError> for RtiError {
     }
 }
 
+/// Longest name a description of a failure quotes, in octets: longer ones are cut, with `…` after them,
+/// so that describing a failure in a value of long names stays small.
+const QUOTED_NAME: usize = 64;
+
+/// `name` as a description of a failure quotes it: cut to [`QUOTED_NAME`] octets.
+pub(crate) fn quoted(name: &str) -> std::borrow::Cow<'_, str> {
+    if name.len() <= QUOTED_NAME {
+        return std::borrow::Cow::Borrowed(name);
+    }
+    let mut end = QUOTED_NAME;
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    std::borrow::Cow::Owned(format!("{}…", &name[..end]))
+}
+
 /// A failure on its way out of the value: the path is collected innermost segment first.
 #[derive(Debug)]
 pub(crate) struct Fail {
@@ -223,7 +239,7 @@ impl Fail {
 
     /// The public form, with the path rooted at the data type name.
     pub(crate) fn into_failure(self, root: &str) -> Box<Failure> {
-        let mut path = root.to_owned();
+        let mut path = quoted(root).into_owned();
         for segment in self.segments.iter().rev() {
             path.push_str(segment);
         }

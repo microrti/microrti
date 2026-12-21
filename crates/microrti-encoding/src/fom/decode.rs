@@ -5,7 +5,7 @@
 
 use std::mem::size_of;
 
-use super::error::{Fail, Reason};
+use super::error::{Fail, Reason, quoted};
 use super::types::{EnumInfo, Kind, Length, Node, Scalar, ScalarKind, TextUnit, TypeTable, VariantInfo};
 use super::value::{Enumerator, Value, VariantValue};
 use crate::buffer::{ByteReader, MAX_EMPTY_ELEMENTS};
@@ -25,7 +25,9 @@ pub const MAX_VALUE_OCTETS_PER_OCTET: usize = 512;
 /// which federates supply, decide those shapes and names, so that a short input could otherwise make a
 /// large value (4 octets announcing 32 768 empty records with a 4 096-octet field name: 134 MB). Each
 /// part is counted at its size in memory before it is allocated, and a decoding that would go past what
-/// is left fails with [`Reason::TooLarge`]. What one decoding allocates for its value is what it counts.
+/// is left fails with [`Reason::TooLarge`]. What one decoding allocates for its value is what it counts;
+/// one that fails also allocates the description of the failure, at most 32 KiB (the names it quotes are
+/// cut to 64 octets).
 ///
 /// [`FomCodec::decode`](super::FomCodec::decode) and the other decodings give each value
 /// [`DecodeBudget::for_input`]; [`FomCodec::decode_attribute_within`](super::FomCodec::decode_attribute_within)
@@ -234,7 +236,7 @@ fn begin_elements(
                 let detail = format!(
                     "{} has {count} elements without content, more than the {MAX_EMPTY_ELEMENTS} that one \
                      value may hold",
-                    node.name
+                    quoted(&node.name)
                 );
                 return Err(invalid(at, detail));
             }
@@ -357,7 +359,7 @@ impl TypeTable {
                 for (name, field_node) in fields {
                     let at = reader.position();
                     let value = decode_counted(self, *field_node, reader, budget)
-                        .map_err(|fail| fail.inside(format!(".{name}")))?;
+                        .map_err(|fail| fail.inside(format!(".{}", quoted(name))))?;
                     values.push((budget.copy(name, at)?, value));
                 }
                 Ok(Value::Record(values))
@@ -382,7 +384,7 @@ impl TypeTable {
         budget: &mut DecodeBudget,
     ) -> Result<Value, Fail> {
         let Kind::Enumerated(enumeration) = &self.nodes[info.discriminant].kind else {
-            let detail = format!("the discriminant of {} is not an enumerated data type", node.name);
+            let detail = format!("the discriminant of {} is not an enumerated data type", quoted(&node.name));
             return Err(invalid(reader.position(), detail));
         };
         if info.extendable {
@@ -392,10 +394,10 @@ impl TypeTable {
             align(reader, node.boundary)?;
         }
         let read = decode_enumerator_number(enumeration, reader)
-            .map_err(|fail| fail.inside(format!(".{}", info.discriminant_name)))?;
+            .map_err(|fail| fail.inside(format!(".{}", quoted(&info.discriminant_name))))?;
         let (entry, at) = (read.1, read.2);
         let discriminant = enumerator(enumeration, read, budget)
-            .map_err(|fail| fail.inside(format!(".{}", info.discriminant_name)))?;
+            .map_err(|fail| fail.inside(format!(".{}", quoted(&info.discriminant_name))))?;
 
         let alternative = entry
             .and_then(|entry| info.by_entry.get(entry).copied().flatten())

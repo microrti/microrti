@@ -349,10 +349,11 @@ fn dense_decoders() -> Vec<Decoder> {
 }
 
 /// What a value of the codec driven by the FOM may take, for the two decodings of each decoder here:
-/// its `DecodeBudget` (`MAX_VALUE_OCTETS` plus `MAX_VALUE_OCTETS_PER_OCTET` per octet of input) each.
+/// its `DecodeBudget` (`MAX_VALUE_OCTETS` plus `MAX_VALUE_OCTETS_PER_OCTET` per octet of input) each,
+/// and the description of a failure, 32 KiB at most.
 #[cfg(feature = "fom")]
 fn value_budget(len: usize) -> usize {
-    2 * microrti_encoding::fom::DecodeBudget::for_input(len).limit()
+    2 * (microrti_encoding::fom::DecodeBudget::for_input(len).limit() + 32 * 1024)
 }
 
 /// Hostile counts: the largest count, counts just above what follows, a negative count, at the start

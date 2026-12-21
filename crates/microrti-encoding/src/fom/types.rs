@@ -159,7 +159,7 @@ impl AltInfo {
     /// Path segment of the alternative in error messages.
     pub(crate) fn segment(&self) -> String {
         match &self.name {
-            Some(name) => format!(".{name}"),
+            Some(name) => format!(".{}", super::error::quoted(name)),
             None => ".<alternative>".to_owned(),
         }
     }
