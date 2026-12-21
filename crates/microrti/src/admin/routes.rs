@@ -776,6 +776,10 @@ fn event_filter(params: &Params) -> Result<EventFilter, ApiError> {
         level,
         kinds,
         federation: params.get("federation")?.map(crate::text::clipped_name),
+        federation_shown: params
+            .get("federation")?
+            .filter(|name| name.len() <= crate::text::LONGEST && crate::text::is_marked(name))
+            .map(str::to_owned),
         federate,
         session: params.get("session")?.map(session_id).transpose()?,
         host: params.get("host")?.map(str::to_owned),

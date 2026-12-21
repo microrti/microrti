@@ -451,6 +451,43 @@ fn federations_whose_names_begin_alike_are_told_apart_in_the_event_log() {
     rti.shutdown();
 }
 
+/// A federation execution named exactly as the events show another one, whose name is longer than they keep:
+/// the events show them apart, and the whole name of each finds its own events. The name shown for the
+/// longer one, which is the whole name of the other, finds both: that text is the name of both.
+#[test]
+fn a_federation_named_as_another_is_shown_is_told_apart_from_it() {
+    let (rti, api) = admin::start(|_| {});
+    let federate = Federate::connect(&rti.address(TransportKind::Tcp));
+    let life = |name: &str| {
+        federate.rti.create_federation_execution(name, &restaurant()).unwrap();
+        federate.rti.join_federation_execution_with_name("Waiter", "Waiter", name).unwrap();
+        federate.rti.resign_federation_execution(ResignAction::NoAction).unwrap();
+        federate.rti.destroy_federation_execution(name).unwrap();
+    };
+    let shown_names = || {
+        let (events, _) = all_events(&api, "kind=federation_created", 50);
+        events.iter().map(|event| event["federation"].as_str().unwrap().to_owned()).collect::<Vec<_>>()
+    };
+    let long = "Lunch".to_owned() + &"é".repeat(600);
+    life(&long);
+    let [shown_for_long] = shown_names().try_into().unwrap();
+    // The other federation execution takes that name.
+    let named_so = shown_for_long.clone();
+    life(&named_so);
+    federate.disconnect();
+    wait_for_event(&api, "kind=session_closed", |_| true);
+
+    let shown = shown_names();
+    assert_eq!(shown.len(), 2, "{shown:?}");
+    assert_ne!(shown[0], shown[1], "two federation executions shown under one name");
+    let shown_for_other = shown.iter().find(|name| **name != shown_for_long).unwrap();
+    let total = |name: &str| all_events(&api, &format!("federation={}", utf8_percent(name)), 50).1;
+    assert_eq!(total(&long), 4);
+    assert_eq!(total(shown_for_other), 4);
+    assert_eq!(total(&named_so), 8);
+    rti.shutdown();
+}
+
 /// Percent-encodes every octet but the unreserved characters.
 fn utf8_percent(text: &str) -> String {
     text.bytes()

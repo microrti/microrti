@@ -828,18 +828,49 @@ function icon(tone, shape = tone, label = null) {
 
 /* ---------- Events ---------- */
 
+/** How the server ends a name it cuts or marks: `…#` and 32 hexadecimal digits of the SHA-256 of the name. */
+const MARKED = /…#([0-9a-f]{32})$/;
+const LONGEST_NAME = 1024; // octets of a name that the server shows whole
+const fingerprints = new Map(); // a name the server does not show whole → its fingerprint, once known
+
 /**
- * Whether an event is about the federation execution `name`. The server cuts the long names of its events,
- * and marks the cut: such a name is the start of the one it stands for, then `…`, `#` and a fingerprint of
- * the whole name. The page compares the start only (the browser may offer no SHA-256 to a page served over
- * HTTP); the events that the API selects by name are told apart by the fingerprint.
+ * The fingerprint the server gives the whole name `whole`, `undefined` when it shows that name whole, `null`
+ * while it is not known: the browser computes it once (`crypto.subtle`, which a page served over HTTP to
+ * another host than this one does not have), and the page is drawn again then.
+ */
+function fingerprintOf(whole) {
+  if (fingerprints.has(whole)) return fingerprints.get(whole);
+  const octets = new TextEncoder().encode(whole);
+  if (octets.length <= LONGEST_NAME && !MARKED.test(whole)) return undefined;
+  fingerprints.set(whole, null);
+  if (fingerprints.size > 64) fingerprints.delete(fingerprints.keys().next().value);
+  globalThis.crypto?.subtle?.digest("SHA-256", octets).then(
+    (digest) => {
+      const hex = [...new Uint8Array(digest).slice(0, 16)].map((octet) => octet.toString(16).padStart(2, "0"));
+      if (fingerprints.get(whole) !== null) return;
+      fingerprints.set(whole, hex.join(""));
+      render();
+    },
+    () => {},
+  );
+  return null;
+}
+
+/**
+ * Whether an event is about the federation execution `name`. The server shows a name whole, or, when it is
+ * longer than 1 KiB or ends as a cut name does, its start, `…#` and a fingerprint of the whole name
+ * (`text.rs`). The page compares the fingerprint when the browser can compute it, and only the start
+ * otherwise: then the events of two federation executions whose names begin with the same kibibyte are
+ * both shown for each. The events that the API selects by name are told apart in every case.
  */
 function about(told, name) {
-  if (told === name) return true;
-  if (typeof told !== "string" || told.length < SHORT) return false;
-  const [start, whole] = [real(told), real(name)];
-  const cut = /…(#[0-9a-f]{32})?$/.exec(start);
-  return cut !== null && cut.index < whole.length && whole.startsWith(start.slice(0, cut.index));
+  if (typeof told !== "string" || typeof name !== "string") return false;
+  const [shown, whole] = [real(told), real(name)];
+  const fingerprint = fingerprintOf(whole);
+  if (fingerprint === undefined) return shown === whole;
+  const cut = MARKED.exec(shown);
+  if (cut === null || !whole.startsWith(shown.slice(0, cut.index))) return false;
+  return fingerprint === null || fingerprint === cut[1];
 }
 
 /** The events of a filter of the API, newest first: those kept, and those that came since. */

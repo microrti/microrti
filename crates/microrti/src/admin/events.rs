@@ -382,8 +382,10 @@ pub(crate) struct EventFilter {
     pub(crate) since: Option<u64>,
     pub(crate) level: Option<Level>,
     pub(crate) kinds: Vec<EventKind>,
-    /// As events name it: [`text::clipped_name`].
+    /// The whole name asked for, as events name it: [`text::clipped_name`].
     pub(crate) federation: Option<String>,
+    /// The name asked for itself, when events may show it for another one, longer ([`text::is_marked`]).
+    pub(crate) federation_shown: Option<String>,
     pub(crate) federate: Option<u32>,
     pub(crate) session: Option<String>,
     pub(crate) host: Option<String>,
@@ -395,7 +397,9 @@ impl EventFilter {
         self.since.is_none_or(|since| record.seq > since)
             && self.level.is_none_or(|level| record.level >= level)
             && (self.kinds.is_empty() || self.kinds.contains(&draft.kind))
-            && self.federation.as_ref().is_none_or(|name| draft.federation.as_ref() == Some(name))
+            && (self.federation.is_none()
+                || draft.federation.is_some()
+                    && (draft.federation == self.federation || draft.federation == self.federation_shown))
             && self
                 .federate
                 .is_none_or(|handle| draft.federate.as_ref().and_then(|f| f.handle) == Some(handle))
