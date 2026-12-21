@@ -460,6 +460,48 @@ async fn tls_older_than_1_3_is_refused() {
     .await;
 }
 
+/// The key exchange of the TLS listeners, as the rustls of `Cargo.lock` makes it: X25519, in one round trip,
+/// for a client of this crate and for one that offers X25519 first and also P-384 (as browsers, OpenSSL and
+/// Java do). The groups and their order belong to the version of rustls: from 0.23.48 its *ring* provider
+/// puts P-384 first, and such a client gets a HelloRetryRequest, one more round trip. This test fails then:
+/// a change of rustls that changes the TLS of the RTI does not go unseen.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_tls_listener_settles_on_x25519_in_one_round_trip() {
+    use rustls::crypto::ring::kx_group::{SECP256R1, SECP384R1, X25519};
+    bounded(async {
+        let certificate = TestCertificate::generate();
+        let listener = ListenerConfig::tls(loopback(), certificate.server_tls());
+        let server = TestServer::start(ServerConfig::new(vec![listener])).await;
+        let mut roots = rustls::RootCertStore::empty();
+        for parsed in rustls_pemfile::certs(&mut certificate.certificate_pem.as_bytes()) {
+            roots.add(parsed.expect("certificate")).expect("trust anchor");
+        }
+        let x25519_first = rustls::crypto::CryptoProvider {
+            kx_groups: vec![X25519, SECP384R1, SECP256R1],
+            ..ring_provider()
+        };
+        for (client, provider) in [("this crate", ring_provider()), ("X25519 first", x25519_first)] {
+            let config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .expect("protocol versions")
+                .with_root_certificates(roots.clone())
+                .with_no_client_auth();
+            let name = rustls::pki_types::ServerName::try_from("localhost").expect("server name");
+            let tcp = tokio::net::TcpStream::connect(server.addr()).await.expect("tcp");
+            let stream = tokio_rustls::TlsConnector::from(Arc::new(config))
+                .connect(name, tcp)
+                .await
+                .expect("TLS 1.3 handshake");
+            let (_, connection) = stream.get_ref();
+            let group = connection.negotiated_key_exchange_group().map(|group| group.name());
+            assert_eq!(group, Some(rustls::NamedGroup::X25519), "{client}");
+            assert_eq!(connection.handshake_kind(), Some(rustls::HandshakeKind::Full), "{client}");
+        }
+        server.stop().await;
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_limit_is_reported_as_out_of_resources() {
     bounded(async {

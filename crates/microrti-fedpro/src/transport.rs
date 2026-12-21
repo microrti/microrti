@@ -321,9 +321,11 @@ async fn tls_connect(
         .map_err(|error| FedProError::Transport(format!("TLS handshake with {endpoint} failed: {error}")))
 }
 
-/// The *ring* provider of rustls, as before: rustls 0.23.48 deprecates its constructor because *ring* has no
-/// post-quantum key exchange, which the Federate Protocol transports do not offer either; the TLS they speak
-/// is unchanged.
+/// The *ring* provider of rustls, as before. rustls 0.23.48 deprecates its constructor, *ring* having no
+/// post-quantum key exchange. The key exchange groups, and the order of preference among them, are those
+/// of the rustls that is built: X25519 first up to 0.23.47, P-384 first from 0.23.48 (`Cargo.lock` of
+/// the repository: X25519; see `the_tls_listener_settles_on_x25519_in_one_round_trip` in
+/// `microrti-fedpro`).
 #[allow(deprecated)]
 pub(crate) fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
