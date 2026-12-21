@@ -45,8 +45,10 @@ pub fn is_federate_key(key: &str) -> bool {
     prefix.eq_ignore_ascii_case("FED_") || prefix.eq_ignore_ascii_case("TLS_")
 }
 
-/// The setting lines of an additional settings text, in order, without blank and comment lines.
+/// The setting lines of an additional settings text, in order, without blank and comment lines. A byte
+/// order mark at the start of the text, which an editor may leave there, is not part of the first line.
 pub fn entries(text: &str) -> impl Iterator<Item = Setting<'_>> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     text.lines().enumerate().filter_map(|(index, raw)| {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -92,5 +94,15 @@ mod tests {
         assert_eq!(seen.iter().filter(|s| s.is_federate_side()).count(), 1);
         assert_eq!(entries("").count(), 0);
         assert_eq!(entries("# only\n\n   \n").count(), 0);
+        // A byte order mark at the start of the text is no part of the first key.
+        let marked: Vec<_> = entries("\u{feff}TLS_TRUST_ANCHORS=/ca.pem\nx=\u{feff}").collect();
+        assert_eq!(
+            marked,
+            [
+                Setting { line: 1, key: Some("TLS_TRUST_ANCHORS"), value: "/ca.pem" },
+                Setting { line: 2, key: Some("x"), value: "\u{feff}" },
+            ]
+        );
+        assert!(marked[0].is_federate_side());
     }
 }

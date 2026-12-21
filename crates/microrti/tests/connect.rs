@@ -166,6 +166,18 @@ fn a_tls_setting_that_cannot_be_used_stops_the_connection_over_tls() {
             (format!("TLS_TRUST_ANCHORS {}", stranger.path_text()), "TLS_TRUST_ANCHORS"),
             ("TLS_TRUST_ANCHORS=".to_owned(), "TLS_TRUST_ANCHORS:"),
             ("TLS_VERIFY=strict".to_owned(), "TLS_VERIFY:"),
+            // Decided on the key: a server name in front of the anchors does not let them pass.
+            (
+                format!("TLS_SERVER_NAME localhost TLS_TRUST_ANCHORS {}", stranger.path_text()),
+                "TLS_SERVER_NAME:",
+            ),
+            (format!("TLS_SERVER_NAME:TLS_TRUST_ANCHORS={}", stranger.path_text()), "TLS_TRUST_ANCHORS:"),
+            (
+                format!("TLS_SERVER_NAME=127.0.0.1;TLS_TRUST_ANCHORS={}", stranger.path_text()),
+                "TLS_SERVER_NAME:",
+            ),
+            // A key the RTI would get that may be the anchors.
+            (format!("export TLS_TRUST_ANCHORS={}", stranger.path_text()), "export TLS_TRUST_ANCHORS:"),
         ] {
             let error = connect(&address, &settings).expect_err("refused");
             assert_eq!(error.kind, ExceptionKind::ConnectionFailed, "{transport} {settings:?}: {error}");
@@ -179,11 +191,20 @@ fn a_tls_setting_that_cannot_be_used_stops_the_connection_over_tls() {
         assert_eq!(result.additional_settings_result_code, SettingsFailedToParse, "{transport}");
         assert!(result.message.contains("line 1: TLS_SERVER_NAME: a host name"), "{}", result.message);
         works(rti);
-        // The right key with the right anchors: validated, connected, applied.
+        // The right key with the right anchors: validated, connected, applied; also after a byte order
+        // mark, which the line keeps no more than its key: the anchors of another authority fail.
         let (rti, result) = connect(&address, &format!("TLS_TRUST_ANCHORS={}", trusted.path_text())).unwrap();
         assert_eq!(result.additional_settings_result_code, SettingsApplied, "{transport}: {result:?}");
         assert_eq!(result.message, "applied on the federate side: TLS_TRUST_ANCHORS", "{transport}");
         works(rti);
+        let (rti, result) = connect(&address, &format!("\u{feff}TLS_TRUST_ANCHORS={}", trusted.path_text()))
+            .unwrap_or_else(|error| panic!("{transport}: {error}"));
+        assert_eq!(result.additional_settings_result_code, SettingsApplied, "{transport}: {result:?}");
+        works(rti);
+        let error = connect(&address, &format!("\u{feff}TLS_TRUST_ANCHORS={}", stranger.path_text()))
+            .expect_err("validated against other anchors");
+        assert_eq!(error.kind, ExceptionKind::ConnectionFailed, "{transport}: {error}");
+        assert!(!error.message.contains("no connection is made"), "{transport}: {error}");
         // Next to usable trust anchors, a TLS line written wrong cannot turn the validation off: reported,
         // connected (4.2), the certificate validated all the same, as the anchors of another authority
         // show.
@@ -219,7 +240,7 @@ fn a_tls_setting_that_cannot_be_used_stops_the_connection_over_tls() {
     assert_eq!(result.additional_settings_result_code, SettingsFailedToParse);
     works(rti);
     let after = server.wait_until("the sessions are gone", |status| status.sessions == 0);
-    assert_eq!(after.sessions_opened, 11, "a refused Connect never becomes a session");
+    assert_eq!(after.sessions_opened, 13, "a refused Connect never becomes a session");
     server.shutdown();
 }
 

@@ -41,13 +41,17 @@ for what counts as a breaking change.
 - MOM `HLAfederateHost` (11, Table 19) of a federate of an embedded RTI (`microrti-client`, feature
   `embedded`) is the host name of its computer instead of an empty string: the federate is in the
   process. The server keeps the address of the peer unless the application opts in (above).
-- `microrti-client`, Connect over `tls://` and `wss://` (4.2): an unusable `TLS_SERVER_NAME` line, and any
-  unusable `TLS_*` line once trust anchors are in effect (set in code, or from a usable
+- `microrti-client`, Connect over `tls://` and `wss://` (4.2): `TLS_SERVER_NAME=` with an empty value, and
+  any unusable `TLS_*` line once trust anchors are in effect (set in code, or from a usable
   `TLS_TRUST_ANCHORS` line), no longer fail Connect. They cannot turn the validation of the RTI
   certificate off: they are reported in the `ConfigurationResult` and the connection is made, as 4.2
-  asks. Without trust anchors in effect, a line that may be the trust anchors written wrong
-  (`TLS_TRUST_ANCHORS` without a value or without `=`, a `TLS_*` key the link does not know) still fails
-  Connect with `ConnectionFailed`.
+  asks. Without trust anchors in effect, a line that may be the trust anchors written wrong still fails
+  Connect with `ConnectionFailed`, decided on the key of the line: a `TLS_*` key that cannot be used, a
+  line without `=` that starts with `TLS_` or names `TLS_TRUST`, and now also a key the RTI would get that
+  contains `TLS_TRUST` (`export TLS_TRUST_ANCHORS=...`). A server name with a blank, `=`, `;` or `,`
+  cannot be used.
+- `microrti-core`: a byte order mark at the start of an additional settings text is no part of the first
+  key (`settings::entries`), on both sides of Connect.
 - Delete Region (9.4) no longer refuses a region that only update region associations waiting for
   ownership use: such an association has no effect (9.1.3.2 a), so the region is not in use. It loses the
   region; when the federate acquires the attribute, its other regions take effect, or the default region.

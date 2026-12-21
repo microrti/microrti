@@ -246,9 +246,9 @@ What is not established:
 * Connect completes the connection whatever additional settings the RTI side cannot parse (IEEE
   1516.1-2025, 4.2), with one deliberate exception on the federate side: over `tls://` and `wss://`, when
   no trust anchors are in effect, a line that may be the trust anchors written wrong (`TLS_TRUST_ANCHORS`
-  with an empty value, a `TLS_*` key the link does not know such as `TLS_TRUST_ANCHOR`) fails Connect with
-  `ConnectionFailed`: connecting would silently drop the validation of the RTI certificate (12.13.5.1)
-  and send the credentials of Connect to whoever answers.
+  with an empty value, a `TLS_*` key the link does not know such as `TLS_TRUST_ANCHOR`, a key or a line
+  that names `TLS_TRUST`) fails Connect with `ConnectionFailed`: connecting would silently drop the
+  validation of the RTI certificate (12.13.5.1) and send the credentials of Connect to whoever answers.
 * The 14 read services of the switches of clause 10 answer during a save, as their clauses say (10.34.3
   and 10.34.5, and the same subclauses of the other thirteen), whereas the official Java and C++ APIs
   declare `SaveInProgress` for them.
