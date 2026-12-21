@@ -14,10 +14,11 @@ use microrti_core::{ExceptionKind, HLA_VERSION, RtiError, RtiResult, TimeKind};
 use microrti_proto as proto;
 pub(crate) use proto::call_request::CallRequest as Call;
 pub(crate) use proto::call_response::CallResponse as Reply;
+use proto::callback_request::CallbackRequest as WireCallback;
 use proto::callback_response::CallbackResponse as CallbackReply;
 
 use crate::callback::{Callback, FederateAmbassador};
-use crate::federate::{CallbackResult, FederateInternalError};
+use crate::federate::{CallbackResult, FederateInternalError, RawFederateAmbassador};
 use crate::handles::FederateHandle;
 use crate::link::{Connectors, LinkCallback, LinkError, LinkFactory, LinkState, RtiLink, global_connectors};
 use crate::services::request_name;
@@ -94,7 +95,13 @@ const POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// Longest time the delivery of a callback waits for a Join Federation Execution in flight.
 const JOIN_WAIT: Duration = Duration::from_secs(5);
 
-type BoxedFederate = Box<dyn FederateAmbassador + Send>;
+/// The federate ambassador of a connection.
+enum BoxedFederate {
+    /// Receives the decoded callbacks.
+    Typed(Box<dyn FederateAmbassador + Send>),
+    /// Receives the callback request messages as they came ([`RtiAmbassador::connect_raw`]).
+    Raw(Box<dyn RawFederateAmbassador + Send>),
+}
 
 /// Where Connect gets its link from.
 enum LinkSource {
@@ -115,7 +122,7 @@ impl LinkSource {
         match self {
             LinkSource::Global => global_connectors().open_selected(configuration),
             LinkSource::Connectors(connectors) => connectors.open_selected(configuration),
-            LinkSource::Factory(factory) => factory.open(configuration).map(|link| (link, false)),
+            LinkSource::Factory(factory) => factory.open_selected(configuration),
             LinkSource::Link(slot) => {
                 let link = slot.lock().unwrap_or_else(PoisonError::into_inner).take().ok_or_else(|| {
                     LinkError::Unreachable(
@@ -196,6 +203,38 @@ enum Item {
     Lost(String),
     /// A callback request from the RTI.
     Callback(Box<LinkCallback>),
+}
+
+/// What a callback tells the ambassador about the federate, read from the alternative of its message:
+/// whether a federate save or restore is in progress (needed by 10.59 and 10.60), whether the federate
+/// stays joined and connected.
+#[derive(Clone, Copy)]
+enum Effect {
+    Nothing,
+    SaveBegun,
+    SaveEnded,
+    RestoreBegun,
+    RestoreEnded,
+    Resigned,
+    Severed,
+}
+
+impl Effect {
+    fn of(callback: &WireCallback) -> Self {
+        match callback {
+            WireCallback::InitiateFederateSave(_) | WireCallback::InitiateFederateSaveWithTime(_) => {
+                Effect::SaveBegun
+            }
+            WireCallback::FederationSaved(_) | WireCallback::FederationNotSaved(_) => Effect::SaveEnded,
+            WireCallback::FederationRestoreBegun(_) => Effect::RestoreBegun,
+            WireCallback::FederationRestored(_) | WireCallback::FederationNotRestored(_) => {
+                Effect::RestoreEnded
+            }
+            WireCallback::FederateResigned(_) => Effect::Resigned,
+            WireCallback::ConnectionLost(_) => Effect::Severed,
+            _ => Effect::Nothing,
+        }
+    }
 }
 
 /// What remains to be done once a callback has returned.
@@ -330,6 +369,11 @@ impl Shared {
                             break link;
                         }
                     }
+                    // Without a connection, a Connect in progress needs the delivery lock this thread
+                    // holds: give up the wait, nothing can be delivered before that Connect is done.
+                    if state.link.is_none() && state.connecting {
+                        return None;
+                    }
                     // Callbacks are disabled or there is no connection: wait for that to change.
                     state = match deadline {
                         Some(deadline) => {
@@ -365,6 +409,13 @@ impl Shared {
                 Err(error) => self.mark_lost(&link, error.to_string()),
             }
         }
+    }
+
+    /// An Evoke Multiple Callbacks with nothing to deliver stops early: its connection is gone, or there is
+    /// none and a Connect in progress waits for the delivery lock.
+    fn evoke_over(&self, generation: u64) -> bool {
+        let state = self.lock();
+        state.generation != generation || (state.link.is_none() && state.connecting)
     }
 
     /// The pending callback indicator of 10.57 and 10.58. Must be called with the delivery lock held.
@@ -418,9 +469,17 @@ impl Shared {
     ) -> Option<BoxedFederate> {
         match item {
             Item::Lost(fault_description) => {
-                if let Some(federate) = federate.as_mut()
-                    && let Err(error) = run(federate, Callback::ConnectionLost { fault_description })
-                {
+                let outcome = match federate.as_mut() {
+                    Some(BoxedFederate::Typed(federate)) => {
+                        run(federate, Callback::ConnectionLost { fault_description })
+                    }
+                    Some(BoxedFederate::Raw(federate)) => {
+                        let lost = WireCallback::ConnectionLost(proto::ConnectionLost { fault_description });
+                        run_raw(federate, proto::CallbackRequest { callback_request: Some(lost) })
+                    }
+                    None => Ok(()),
+                };
+                if let Err(error) = outcome {
                     tracing::warn!(%error, "the Connection Lost callback failed");
                 }
             }
@@ -436,10 +495,14 @@ impl Shared {
     }
 
     fn deliver_request(&self, federate: &mut Option<BoxedFederate>, delivery: LinkCallback) {
+        let LinkCallback { id, request } = delivery;
         let (link, cx) = {
             let mut state = self.lock();
-            // A join in flight decides how logical times are decoded: wait for its outcome (bounded, so
-            // that an RTI holding back the join response cannot block delivery for good).
+            // A join in flight decides how logical times are decoded, and its success starts the
+            // membership afresh: a callback the RTI sent after its response (Initiate Federate Save,
+            // Federation Restore Begun) must be noted after it, for a raw federate ambassador too. Wait for
+            // its outcome (bounded, so that an RTI holding back the join response cannot block delivery for
+            // good).
             let deadline = Instant::now() + JOIN_WAIT;
             while state.joining > 0 {
                 let now = Instant::now();
@@ -454,21 +517,30 @@ impl Shared {
             }
             (state.link.clone(), WireCx { time: state.callback_time })
         };
-        let decoded = match delivery.request.callback_request {
-            Some(wire) => Callback::from_wire(wire, &cx)
-                .map_err(|error| FederateInternalError::new(format!("cannot decode the callback: {error}"))),
-            None => Err(FederateInternalError::new("callback request without a known alternative")),
-        };
         let mut after = After::Nothing;
-        let outcome = match decoded {
-            Ok(callback) => {
-                after = self.note(&callback);
+        let outcome = match request.callback_request {
+            None => Err(FederateInternalError::new("callback request without a known alternative")),
+            Some(wire) => {
+                let effect = Effect::of(&wire);
                 match federate.as_mut() {
-                    Some(federate) => run(federate, callback),
-                    None => Ok(()),
+                    Some(BoxedFederate::Raw(federate)) => {
+                        after = self.note(effect);
+                        run_raw(federate, proto::CallbackRequest { callback_request: Some(wire) })
+                    }
+                    typed => match Callback::from_wire(wire, &cx) {
+                        Ok(callback) => {
+                            after = self.note(effect);
+                            match typed {
+                                Some(BoxedFederate::Typed(federate)) => run(federate, callback),
+                                _ => Ok(()),
+                            }
+                        }
+                        Err(error) => {
+                            Err(FederateInternalError::new(format!("cannot decode the callback: {error}")))
+                        }
+                    },
                 }
             }
-            Err(error) => Err(error),
         };
         let response = match outcome {
             Ok(()) => CallbackReply::CallbackSucceeded(proto::CallbackSucceeded {}),
@@ -482,7 +554,7 @@ impl Shared {
         };
         if let Some(link) = &link {
             let response = proto::CallbackResponse { callback_response: Some(response) };
-            if let Err(error) = link.respond(delivery.id, response) {
+            if let Err(error) = link.respond(id, response) {
                 tracing::debug!(%error, "could not send a callback response");
             }
         }
@@ -499,20 +571,16 @@ impl Shared {
 
     /// Bookkeeping driven by the callbacks themselves: whether a federate save or restore is in progress
     /// (needed by 10.59 and 10.60) and whether the federate stays joined and connected.
-    fn note(&self, callback: &Callback) -> After {
+    fn note(&self, effect: Effect) -> After {
         let mut state = self.lock();
-        match callback {
-            Callback::InitiateFederateSave { .. } | Callback::InitiateFederateSaveWithTime { .. } => {
-                state.save_in_progress = true;
-            }
-            Callback::FederationSaved | Callback::FederationNotSaved { .. } => state.save_in_progress = false,
-            Callback::FederationRestoreBegun => state.restore_in_progress = true,
-            Callback::FederationRestored | Callback::FederationNotRestored { .. } => {
-                state.restore_in_progress = false;
-            }
-            Callback::FederateResigned { .. } => return After::Resigned,
-            Callback::ConnectionLost { .. } => return After::Severed,
-            _ => {}
+        match effect {
+            Effect::SaveBegun => state.save_in_progress = true,
+            Effect::SaveEnded => state.save_in_progress = false,
+            Effect::RestoreBegun => state.restore_in_progress = true,
+            Effect::RestoreEnded => state.restore_in_progress = false,
+            Effect::Resigned => return After::Resigned,
+            Effect::Severed => return After::Severed,
+            Effect::Nothing => {}
         }
         After::Nothing
     }
@@ -520,8 +588,19 @@ impl Shared {
 
 /// Runs the federate's code. A panic in it is reported like a failed callback instead of tearing down the
 /// delivery thread.
-fn run(federate: &mut BoxedFederate, callback: Callback) -> CallbackResult {
+fn run(federate: &mut Box<dyn FederateAmbassador + Send>, callback: Callback) -> CallbackResult {
     match catch_unwind(AssertUnwindSafe(|| federate.handle_callback(callback))) {
+        Ok(result) => result,
+        Err(_) => Err(FederateInternalError::new("the federate ambassador panicked")),
+    }
+}
+
+/// [`run`] for a raw federate ambassador.
+fn run_raw(
+    federate: &mut Box<dyn RawFederateAmbassador + Send>,
+    request: proto::CallbackRequest,
+) -> CallbackResult {
+    match catch_unwind(AssertUnwindSafe(|| federate.handle_callback_request(request))) {
         Ok(result) => result,
         Err(_) => Err(FederateInternalError::new("the federate ambassador panicked")),
     }
@@ -645,7 +724,9 @@ impl RtiAmbassador {
         Self::from_source(LinkSource::Connectors(connectors))
     }
 
-    /// An ambassador whose Connect opens its link with `factory`, whatever the RTI address.
+    /// An ambassador whose Connect opens its link with `factory`, whatever the RTI address. The result of
+    /// Connect tells that the RTI address was used when the factory says the address chose it
+    /// ([`LinkFactory::open_selected`]).
     pub fn with_connector(factory: impl LinkFactory + 'static) -> Self {
         Self::from_source(LinkSource::Factory(Box::new(factory)))
     }
@@ -749,6 +830,30 @@ impl RtiAmbassador {
         }
     }
 
+    /// True while joined to a federation execution: from a successful Join Federation Execution (4.11)
+    /// until Resign Federation Execution (4.12) succeeds, the Federate Resigned callback (4.13) is
+    /// delivered, or the connection ends. Like [`RtiAmbassador::is_connected`], it notices a fault the link
+    /// has reported in the meantime. An extension of this library, not a service of the standard.
+    ///
+    /// [`RtiAmbassador::time_kind`] tells the same with the exception a service raises, `NotConnected`
+    /// or `FederateNotExecutionMember`. After Join or Resign given up at a call timeout, the ambassador
+    /// keeps what it knew before (see [`RtiAmbassador::with_call_timeout`]).
+    pub fn is_joined(&self) -> bool {
+        self.is_connected() && self.shared().lock().time_kind.is_some()
+    }
+
+    /// True when the calling thread is executing a callback of this ambassador, in either callback model,
+    /// Connection Lost included. An extension of this library, not a service of the standard.
+    ///
+    /// The six services 12.8 forbids there (Connect, Disconnect, Join Federation Execution, Resign
+    /// Federation Execution, Evoke Callback, Evoke Multiple Callbacks) fail with
+    /// `CallNotAllowedFromWithinCallback` on such a thread. A binding to another language that does work
+    /// of its own before invoking one of them, such as reading a FOM module file, asks first. Another
+    /// thread gets `false` while a callback runs.
+    pub fn is_within_callback(&self) -> bool {
+        self.shared().lock().within_callback()
+    }
+
     /// The callback model chosen at Connect, while connected.
     pub fn callback_model(&self) -> Option<CallbackModel> {
         let state = self.shared().lock();
@@ -787,16 +892,22 @@ impl RtiAmbassador {
     /// Exchanges one request over the link. Exceptions raised by the RTI and link failures become errors;
     /// anything else is the response alternative for the caller to check.
     pub(crate) fn invoke(&self, request: Call) -> RtiResult<Reply> {
+        match self.exchange(request)?.call_response {
+            Some(Reply::ExceptionData(data)) => Err(RtiError::from_exception_data(&data)),
+            Some(reply) => Ok(reply),
+            None => Err(malformed("call response without a known alternative")),
+        }
+    }
+
+    /// Exchanges one request over the link and returns the response message, an exception of the RTI
+    /// included. Link failures become errors; a lost link leaves the Connected state (4.4).
+    fn exchange(&self, request: Call) -> RtiResult<proto::CallResponse> {
         let Some(link) = self.shared().lock().link.clone() else {
             return Err(RtiError::new(ExceptionKind::NotConnected, "not connected to an RTI"));
         };
         let name = request_name(&request);
         match self.send(&*link, request) {
-            Ok(Some(response)) => match response.call_response {
-                Some(Reply::ExceptionData(data)) => Err(RtiError::from_exception_data(&data)),
-                Some(reply) => Ok(reply),
-                None => Err(malformed("call response without a known alternative")),
-            },
+            Ok(Some(response)) => Ok(response),
             Ok(None) => Err(call_timed_out(name, self.call_timeout.unwrap_or_default())),
             Err(LinkError::Lost(reason)) => {
                 let error = RtiError::new(ExceptionKind::NotConnected, format!("connection lost: {reason}"));
@@ -808,6 +919,63 @@ impl RtiAmbassador {
             }
             Err(error) => Err(RtiError::internal(error.to_string())),
         }
+    }
+
+    /// Exchanges a service request the caller has encoded and returns the response of the RTI as it
+    /// came, exception included. An extension of this library, not a service of the standard: for a
+    /// binding to another language that encodes and decodes the Federate Protocol messages (Annex D)
+    /// itself, while this ambassador keeps the state of the connection.
+    ///
+    /// The exchange is the one of the typed methods: it needs a connection, waits no longer than the call
+    /// timeout of this handle ([`RtiAmbassador::with_call_timeout`]), and a link lost on the way leaves
+    /// the Connected state as with any service: the error is `NotConnected` and the federate ambassador
+    /// receives Connection Lost (4.4) once. It may be invoked from inside a callback.
+    ///
+    /// The response holds the alternative of the service, or `ExceptionData` for an exception the RTI
+    /// raised, for the caller to map to its own exceptions (the typed methods use
+    /// [`RtiError::from_exception_data`]). Its alternative is not compared with the one of the request.
+    ///
+    /// Fails, before anything is sent, with `RTIinternalError` for a request without an alternative and
+    /// for the services whose outcome this ambassador must know: Connect (4.2) and Join Federation
+    /// Execution (4.11) in their four forms, Disconnect (4.3), Resign Federation Execution (4.12). Their
+    /// methods carry them out. Then with `NotConnected` without a connection or when the link is lost or
+    /// closed, and with `RTIinternalError` when the call timeout passes ([`is_call_timeout`]), for a
+    /// response without an alternative, or for another failure of the link.
+    ///
+    /// ```
+    /// # use microrti_client::testing::MockLink;
+    /// use microrti_client::proto::{self, call_request::CallRequest as Call, call_response::CallResponse as Reply};
+    /// use microrti_client::{CallbackModel, NullFederateAmbassador, RtiAmbassador};
+    /// # let link = MockLink::new();
+    /// # let rti = RtiAmbassador::with_link(link.clone());
+    /// rti.connect(NullFederateAmbassador, CallbackModel::Evoked)?;
+    /// let request = Call::GetObjectClassHandleRequest(proto::GetObjectClassHandleRequest {
+    ///     object_class_name: "HLAobjectRoot.Food".to_owned(),
+    /// });
+    /// # link.push_exception("FederateNotExecutionMember", "not joined");
+    /// let response = rti.call_raw(proto::CallRequest { call_request: Some(request) })?;
+    /// match response.call_response {
+    ///     Some(Reply::GetObjectClassHandleResponse(found)) => println!("{:?}", found.result),
+    ///     Some(Reply::ExceptionData(raised)) => println!("the RTI raised {}", raised.exception_name),
+    ///     _ => println!("the response of another service"),
+    /// }
+    /// # Ok::<(), microrti_client::RtiError>(())
+    /// ```
+    pub fn call_raw(&self, request: proto::CallRequest) -> RtiResult<proto::CallResponse> {
+        let Some(request) = request.call_request else {
+            return Err(RtiError::internal("call request without a known alternative"));
+        };
+        if let Some(method) = typed_only(&request) {
+            return Err(RtiError::internal(format!(
+                "{} is not exchanged as a raw call request: invoke RtiAmbassador::{method}",
+                request_name(&request)
+            )));
+        }
+        let response = self.exchange(request)?;
+        if response.call_response.is_none() {
+            return Err(malformed("call response without a known alternative"));
+        }
+        Ok(response)
     }
 
     fn forbid_within_callback(&self, service: &str) -> RtiResult<()> {
@@ -825,7 +993,7 @@ impl RtiAmbassador {
         federate_ambassador: impl FederateAmbassador + Send + 'static,
         callback_model: CallbackModel,
     ) -> RtiResult<ConfigurationResult> {
-        self.connect_impl(Box::new(federate_ambassador), callback_model, None, None)
+        self.connect_impl(BoxedFederate::Typed(Box::new(federate_ambassador)), callback_model, None, None)
     }
 
     /// Connect service (4.2) with credentials; wire message `ConnectWithCredentialsRequest`.
@@ -835,7 +1003,8 @@ impl RtiAmbassador {
         callback_model: CallbackModel,
         credentials: &Credentials,
     ) -> RtiResult<ConfigurationResult> {
-        self.connect_impl(Box::new(federate_ambassador), callback_model, None, Some(credentials))
+        let federate = BoxedFederate::Typed(Box::new(federate_ambassador));
+        self.connect_impl(federate, callback_model, None, Some(credentials))
     }
 
     /// Connect service (4.2) with a configuration; wire message `ConnectWithConfigurationRequest`.
@@ -850,7 +1019,8 @@ impl RtiAmbassador {
         callback_model: CallbackModel,
         configuration: &RtiConfiguration,
     ) -> RtiResult<ConfigurationResult> {
-        self.connect_impl(Box::new(federate_ambassador), callback_model, Some(configuration), None)
+        let federate = BoxedFederate::Typed(Box::new(federate_ambassador));
+        self.connect_impl(federate, callback_model, Some(configuration), None)
     }
 
     /// Connect service (4.2) with a configuration and credentials; wire message
@@ -862,12 +1032,35 @@ impl RtiAmbassador {
         configuration: &RtiConfiguration,
         credentials: &Credentials,
     ) -> RtiResult<ConfigurationResult> {
-        self.connect_impl(
-            Box::new(federate_ambassador),
-            callback_model,
-            Some(configuration),
-            Some(credentials),
-        )
+        let federate = BoxedFederate::Typed(Box::new(federate_ambassador));
+        self.connect_impl(federate, callback_model, Some(configuration), Some(credentials))
+    }
+
+    /// Connect service (4.2) with a federate ambassador that receives each callback request message as
+    /// the RTI sent it ([`RawFederateAmbassador`]). An extension of this library, not a service of the
+    /// standard: for a binding to another language that decodes the messages itself.
+    ///
+    /// The alternative of Connect follows from the arguments: `ConnectRequest` without configuration and
+    /// credentials, `ConnectWithCredentialsRequest`, `ConnectWithConfigurationRequest`,
+    /// `ConnectWithConfigurationAndCredentialsRequest`. Everything else is as with the four typed methods:
+    /// the callback models, the result, the exceptions.
+    ///
+    /// The callbacks are not decoded, so a logical time stays the bytes the RTI sent (the message is the
+    /// one the protobuf files of this crate read, see [`RawFederateAmbassador`]). The ambassador
+    /// reads only the alternative of each message, for its own bookkeeping: whether a federate save or
+    /// restore is in progress (10.59, 10.60), whether the federate stays joined (4.13) and connected
+    /// (4.4). A message without a known alternative is answered with `FederateInternalError` and does
+    /// not reach the federate ambassador, as with a typed one. Join Federation Execution still needs a
+    /// federation execution whose logical time implementation is one of [`TimeKind`].
+    pub fn connect_raw(
+        &self,
+        federate_ambassador: impl RawFederateAmbassador + Send + 'static,
+        callback_model: CallbackModel,
+        configuration: Option<&RtiConfiguration>,
+        credentials: Option<&Credentials>,
+    ) -> RtiResult<ConfigurationResult> {
+        let federate = BoxedFederate::Raw(Box::new(federate_ambassador));
+        self.connect_impl(federate, callback_model, configuration, credentials)
     }
 
     fn connect_impl(
@@ -891,6 +1084,8 @@ impl RtiAmbassador {
             }
             state.connecting = true;
             state.lost = None;
+            // An Evoke waiting without a connection holds the delivery lock this Connect needs: wake it.
+            shared.changed.notify_all();
             state.thread.take()
         };
         // The delivery thread of a connection that was lost earlier has nothing left to do.
@@ -901,7 +1096,14 @@ impl RtiAmbassador {
         let mut federate_slot = shared.lock_federate();
         let mut state = shared.lock();
         state.connecting = false;
-        let (link, result) = opened?;
+        let (link, result) = match opened {
+            Ok(opened) => opened,
+            Err(error) => {
+                // An Evoke waiting for this Connect stops waiting for it.
+                shared.changed.notify_all();
+                return Err(error);
+            }
+        };
         state.generation += 1;
         state.model = model;
         state.callbacks_enabled = true;
@@ -1196,6 +1398,14 @@ impl RtiAmbassador {
     /// `approximate_minimum_time`. Returns whether more callbacks are pending. Has no effect in the
     /// IMMEDIATE callback model. [`RtiAmbassador::evoke_callback_counted`] also tells whether a callback
     /// was delivered.
+    ///
+    /// Without a connection it waits all the same (10.57 has no precondition), and delivers the Connection
+    /// Lost of a fault not reported yet. The standard does not say how it meets a Connect invoked on
+    /// another thread, which needs what a waiting Evoke holds to install its federate ambassador: a Connect
+    /// ends the wait of an Evoke already waiting without a connection, and an Evoke invoked while a Connect
+    /// is in progress waits for it, no longer than its minimum time, then serves the new connection.
+    /// Invocations on several threads at once are served one after the other: callbacks are never
+    /// concurrent (12.8).
     pub fn evoke_callback(&self, approximate_minimum_time: Duration) -> RtiResult<bool> {
         self.evoke(approximate_minimum_time, None).map(|outcome| outcome.pending)
     }
@@ -1206,7 +1416,8 @@ impl RtiAmbassador {
     /// `approximate_minimum_time` has passed, then goes on only while callbacks are immediately available
     /// and `approximate_maximum_time` has not passed. Returns whether more callbacks are pending. Has no
     /// effect in the IMMEDIATE callback model. [`RtiAmbassador::evoke_multiple_callbacks_counted`] also
-    /// tells how many callbacks were delivered.
+    /// tells how many callbacks were delivered. Without a connection, and on several threads at once, it
+    /// behaves as [`RtiAmbassador::evoke_callback`] does.
     pub fn evoke_multiple_callbacks(
         &self,
         approximate_minimum_time: Duration,
@@ -1259,25 +1470,45 @@ impl RtiAmbassador {
     /// A duration too long to be added to the current instant waits without end.
     fn evoke(&self, minimum: Duration, maximum: Option<Duration>) -> RtiResult<EvokeOutcome> {
         let shared = self.shared();
+        let start = Instant::now();
+        let minimum_deadline = start.checked_add(minimum);
         let generation = {
-            let state = shared.lock();
+            let mut state = shared.lock();
             if state.within_callback() {
                 return Err(not_allowed("Evoke Callback"));
+            }
+            // A Connect in progress needs the delivery lock to install its federate ambassador: wait for it
+            // without that lock, no longer than the minimum time (10.57), then serve its connection.
+            while state.link.is_none() && state.connecting {
+                state = match minimum_deadline {
+                    Some(deadline) => {
+                        let now = Instant::now();
+                        if now >= deadline {
+                            break;
+                        }
+                        shared
+                            .changed
+                            .wait_timeout(state, deadline - now)
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .0
+                    }
+                    None => shared.changed.wait(state).unwrap_or_else(PoisonError::into_inner),
+                };
             }
             if state.link.is_some() && state.model == CallbackModel::Immediate {
                 return Ok(EvokeOutcome::default());
             }
             state.generation
         };
-        let start = Instant::now();
-        let minimum_deadline = start.checked_add(minimum);
         let passed = |deadline: Option<Instant>| deadline.is_some_and(|deadline| Instant::now() >= deadline);
         let mut delivered = 0;
         let mut retired = None;
         let mut federate = shared.lock_federate();
         match maximum {
             None => {
-                if let Some(item) = shared.take_deliverable(generation, minimum) {
+                let wait = minimum_deadline
+                    .map_or(Duration::MAX, |deadline| deadline.saturating_duration_since(Instant::now()));
+                if let Some(item) = shared.take_deliverable(generation, wait) {
                     retired = shared.deliver(&mut federate, item, generation);
                     delivered += 1;
                 }
@@ -1293,7 +1524,7 @@ impl RtiAmbassador {
                             delivered += 1;
                         }
                         None => {
-                            if passed(minimum_deadline) || shared.lock().generation != generation {
+                            if passed(minimum_deadline) || shared.evoke_over(generation) {
                                 break;
                             }
                         }
@@ -1341,6 +1572,28 @@ impl RtiAmbassador {
         }
         Ok(())
     }
+}
+
+/// The method of [`RtiAmbassador`] that carries out `request`, when the ambassador must know its outcome
+/// and [`RtiAmbassador::call_raw`] refuses it.
+fn typed_only(request: &Call) -> Option<&'static str> {
+    Some(match request {
+        Call::ConnectRequest(_) => "connect",
+        Call::ConnectWithCredentialsRequest(_) => "connect_with_credentials",
+        Call::ConnectWithConfigurationRequest(_) => "connect_with_configuration",
+        Call::ConnectWithConfigurationAndCredentialsRequest(_) => {
+            "connect_with_configuration_and_credentials"
+        }
+        Call::DisconnectRequest(_) => "disconnect",
+        Call::JoinFederationExecutionRequest(_) => "join_federation_execution",
+        Call::JoinFederationExecutionWithModulesRequest(_) => "join_federation_execution_with_modules",
+        Call::JoinFederationExecutionWithNameRequest(_) => "join_federation_execution_with_name",
+        Call::JoinFederationExecutionWithNameAndModulesRequest(_) => {
+            "join_federation_execution_with_name_and_modules"
+        }
+        Call::ResignFederationExecutionRequest(_) => "resign_federation_execution",
+        _ => return None,
+    })
 }
 
 fn decode_join_result(result: Option<proto::JoinResult>) -> RtiResult<JoinResult> {

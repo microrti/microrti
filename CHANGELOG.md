@@ -7,6 +7,32 @@ for what counts as a breaking change.
 
 ## [Unreleased]
 
+### Added
+
+- `microrti-client`, for bindings to other languages that encode the Federate Protocol messages
+  themselves (extensions of the library, not services of the standard):
+  - `RtiAmbassador::call_raw` exchanges a `CallRequest` the binding has encoded and returns the
+    `CallResponse` as it came, an exception of the RTI included, with the handling of the connection of
+    the typed methods (no connection, call timeout, a lost link that ends the connection and is reported
+    once). It refuses Connect, Disconnect, Join and Resign Federation Execution, which have methods of
+    their own.
+  - `RtiAmbassador::connect_raw` and the trait `RawFederateAmbassador`: a federate ambassador that
+    receives each `CallbackRequest` as the RTI sent it, not decoded (a logical time stays its bytes). The
+    ambassador still follows save, restore, resignation and the end of the connection from the
+    alternative of each message.
+  - `Callback::encode` no longer needs the feature `test-util`: a binding hands callbacks over as
+    `CallbackRequest` messages without a feature meant for tests.
+  - `RtiAmbassador::is_joined` and `RtiAmbassador::is_within_callback`: whether the federate is joined to a
+    federation execution, whether the calling thread is executing a callback of the ambassador (the six
+    services of 12.8 are refused there).
+  - `unregister_connector`, `Connectors::unregister`, `EmbeddedRti::unregister` and
+    `EmbeddedRti::registered_schemes`: an address scheme registered for a connector can be removed, and
+    with it the registration that kept an embedded RTI alive; an embedded RTI removes a scheme only while
+    it still leads to it.
+  - `LinkFactory::open_selected` (a provided method) and `Connectors::open_selected`, now public: a
+    connector that delegates to a set of connectors tells that the scheme of the RTI address chose the
+    link, and the result of Connect says the address was used (4.2).
+
 ### Changed
 
 - `microrti --help` and `microrti -h` end with the environment variables the server reads:
@@ -15,6 +41,15 @@ for what counts as a breaking change.
 
 ### Fixed
 
+- `microrti-client`: an Evoke Callback or Evoke Multiple Callbacks waiting on an ambassador without a
+  connection held back a Connect invoked on another thread until the Evoke ended (for ever with a wait
+  without end): the Connect needs what the waiting thread holds to install its federate ambassador. A
+  Connect now ends that wait, and an Evoke invoked while a Connect is in progress waits for it, no longer
+  than its minimum time, then serves the new connection. Without a Connect, an Evoke without a
+  connection still waits its time (10.57).
+- `microrti-client`: replacing a process-wide connector (`register_connector`,
+  `register_default_connector`, `EmbeddedRti::register`) released the one it replaced under the lock of
+  the process-wide set; it is now released after, as `unregister_connector` does.
 - A federate that resumed its session on a new connection before the RTI saw the previous one close left no
   `session_inactive` event, only `session_resumed`: the event log missed that the connection had been lost.
   The session layer now reports the session inactive, on the previous connection, before the resume

@@ -4,6 +4,7 @@
 
 mod common;
 
+mod bindings;
 mod call_timeout;
 mod callback_models;
 mod close;

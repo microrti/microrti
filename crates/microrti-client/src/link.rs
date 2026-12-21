@@ -185,6 +185,39 @@ impl ConfigurationUsage {
 pub trait LinkFactory: Send + Sync {
     /// Opens a link to the RTI designated by `configuration` (usually by its RTI address).
     fn open(&self, configuration: &RtiConfiguration) -> Result<Arc<dyn RtiLink>, LinkError>;
+
+    /// [`LinkFactory::open`], and whether the scheme of the RTI address chose the connector that opened
+    /// the link. The RTI ambassador calls it at Connect; when the flag is true, the result of Connect
+    /// tells that the RTI address was used (4.2, see [`ConfigurationUsage`]).
+    ///
+    /// The default opens with [`LinkFactory::open`] and answers `false`: right for a connector that
+    /// serves every address. A connector that delegates to a set of connectors selected by scheme, such as
+    /// the process-wide one, returns the flag of [`Connectors::open_selected`].
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    ///
+    /// use microrti_client::{LinkError, LinkFactory, RtiConfiguration, RtiLink, global_connectors};
+    ///
+    /// /// Prepares something of its own, then opens the link the RTI address selects.
+    /// struct Delegating;
+    ///
+    /// impl LinkFactory for Delegating {
+    ///     fn open(&self, configuration: &RtiConfiguration) -> Result<Arc<dyn RtiLink>, LinkError> {
+    ///         self.open_selected(configuration).map(|(link, _)| link)
+    ///     }
+    ///
+    ///     fn open_selected(
+    ///         &self,
+    ///         configuration: &RtiConfiguration,
+    ///     ) -> Result<(Arc<dyn RtiLink>, bool), LinkError> {
+    ///         global_connectors().open_selected(configuration)
+    ///     }
+    /// }
+    /// ```
+    fn open_selected(&self, configuration: &RtiConfiguration) -> Result<(Arc<dyn RtiLink>, bool), LinkError> {
+        self.open(configuration).map(|link| (link, false))
+    }
 }
 
 impl<F> LinkFactory for F
@@ -205,18 +238,71 @@ where
 pub struct Connectors {
     by_scheme: BTreeMap<String, Arc<dyn LinkFactory>>,
     fallback: Option<Arc<dyn LinkFactory>>,
+    /// The schemes whose connector an embedded RTI registered, with the number of that RTI (see
+    /// [`Connectors::register_owned`]).
+    owners: BTreeMap<String, u64>,
 }
 
 impl Connectors {
     /// Creates an empty set.
     pub const fn new() -> Self {
-        Self { by_scheme: BTreeMap::new(), fallback: None }
+        Self { by_scheme: BTreeMap::new(), fallback: None, owners: BTreeMap::new() }
     }
 
     /// Registers (or replaces) the connector of an address scheme. Schemes are case insensitive.
     pub fn register(&mut self, scheme: &str, factory: impl LinkFactory + 'static) -> &mut Self {
-        self.by_scheme.insert(scheme.to_ascii_lowercase(), Arc::new(factory));
+        drop(self.replace(scheme, Arc::new(factory)));
         self
+    }
+
+    /// Registers the connector of an address scheme and returns the one it replaces, for the caller to
+    /// release where it wants.
+    fn replace(&mut self, scheme: &str, factory: Arc<dyn LinkFactory>) -> Option<Arc<dyn LinkFactory>> {
+        let scheme = scheme.to_ascii_lowercase();
+        self.owners.remove(&scheme);
+        self.by_scheme.insert(scheme, factory)
+    }
+
+    /// Removes the connector of an address scheme (case insensitive); returns whether one was registered.
+    ///
+    /// An RTI address of that scheme then goes where an unregistered scheme goes: `scheme://...` has no
+    /// connector, any other form goes to the default connector. Links already opened by the connector are
+    /// not affected.
+    pub fn unregister(&mut self, scheme: &str) -> bool {
+        self.take(scheme).is_some()
+    }
+
+    /// Removes the connector of an address scheme and returns it.
+    fn take(&mut self, scheme: &str) -> Option<Arc<dyn LinkFactory>> {
+        let scheme = scheme.to_ascii_lowercase();
+        self.owners.remove(&scheme);
+        self.by_scheme.remove(&scheme)
+    }
+
+    /// [`Connectors::register`] for a connector that belongs to `owner` (the number of an embedded RTI),
+    /// which [`Connectors::take_owned`] and [`Connectors::schemes_owned_by`] recognize.
+    #[cfg_attr(not(feature = "embedded"), allow(dead_code))]
+    pub(crate) fn register_owned(
+        &mut self,
+        scheme: &str,
+        factory: impl LinkFactory + 'static,
+        owner: u64,
+    ) -> Option<Arc<dyn LinkFactory>> {
+        let replaced = self.replace(scheme, Arc::new(factory));
+        self.owners.insert(scheme.to_ascii_lowercase(), owner);
+        replaced
+    }
+
+    /// Removes the connector of an address scheme if `owner` registered it, and returns it.
+    #[cfg_attr(not(feature = "embedded"), allow(dead_code))]
+    pub(crate) fn take_owned(&mut self, scheme: &str, owner: u64) -> Option<Arc<dyn LinkFactory>> {
+        if self.owners.get(&scheme.to_ascii_lowercase()) == Some(&owner) { self.take(scheme) } else { None }
+    }
+
+    /// The schemes whose connector `owner` registered, sorted.
+    #[cfg_attr(not(feature = "embedded"), allow(dead_code))]
+    pub(crate) fn schemes_owned_by(&self, owner: u64) -> Vec<String> {
+        self.owners.iter().filter(|(_, by)| **by == owner).map(|(scheme, _)| scheme.clone()).collect()
     }
 
     /// Registers (or replaces) the connector used for addresses without a registered scheme.
@@ -255,8 +341,11 @@ impl Connectors {
         self.open_selected(configuration).map(|(link, _)| link)
     }
 
-    /// [`Connectors::open`], and whether the scheme of the RTI address chose the connector.
-    pub(crate) fn open_selected(
+    /// [`Connectors::open`], and whether the scheme of the RTI address chose the connector (rather than
+    /// the default one). A connector that delegates to a set of connectors returns this from its
+    /// [`LinkFactory::open_selected`], so that the result of Connect tells that the RTI address was used
+    /// (4.2, see [`ConfigurationUsage`]).
+    pub fn open_selected(
         &self,
         configuration: &RtiConfiguration,
     ) -> Result<(Arc<dyn RtiLink>, bool), LinkError> {
@@ -305,12 +394,49 @@ fn global() -> std::sync::MutexGuard<'static, Connectors> {
 /// Registers a connector for an address scheme in the process-wide set used by
 /// [`RtiAmbassador::new`](crate::RtiAmbassador::new).
 pub fn register_connector(scheme: &str, factory: impl LinkFactory + 'static) {
-    global().register(scheme, factory);
+    // The guard goes at the end of the statement: the connector replaced is dropped without the lock.
+    let replaced = global().replace(scheme, Arc::new(factory));
+    drop(replaced);
+}
+
+/// Removes the connector of an address scheme from the process-wide set used by
+/// [`RtiAmbassador::new`](crate::RtiAmbassador::new); returns whether one was registered (see
+/// [`Connectors::unregister`]). With the feature `fedpro` the built-in schemes can be removed too.
+///
+/// Links already opened stay. The registration no longer keeps the connector alive: an embedded RTI
+/// registered for the scheme ends with its last handle, and the ambassadors still connected to it keep
+/// their links but nothing drives its wall-clock work any more. To remove a scheme only while it still
+/// leads to a given embedded RTI, see `EmbeddedRti::unregister` (feature `embedded`).
+pub fn unregister_connector(scheme: &str) -> bool {
+    // The guard goes at the end of the statement: the connector is dropped without the lock.
+    let removed = global().take(scheme);
+    removed.is_some()
+}
+
+/// [`register_connector`] for an embedded RTI: the scheme is recorded as its own.
+#[cfg_attr(not(feature = "embedded"), allow(dead_code))]
+pub(crate) fn register_owned_connector(scheme: &str, factory: impl LinkFactory + 'static, owner: u64) {
+    let replaced = global().register_owned(scheme, factory, owner);
+    drop(replaced);
+}
+
+/// Removes the process-wide connector of a scheme if `owner` registered it; returns whether it did.
+#[cfg_attr(not(feature = "embedded"), allow(dead_code))]
+pub(crate) fn unregister_owned_connector(scheme: &str, owner: u64) -> bool {
+    let removed = global().take_owned(scheme, owner);
+    removed.is_some()
+}
+
+/// The process-wide schemes whose connector `owner` registered, sorted.
+#[cfg_attr(not(feature = "embedded"), allow(dead_code))]
+pub(crate) fn schemes_owned_by(owner: u64) -> Vec<String> {
+    global().schemes_owned_by(owner)
 }
 
 /// Registers the process-wide connector for addresses without a registered scheme.
 pub fn register_default_connector(factory: impl LinkFactory + 'static) {
-    global().register_default(factory);
+    let replaced = global().fallback.replace(Arc::new(factory));
+    drop(replaced);
 }
 
 /// A snapshot of the process-wide connector set.

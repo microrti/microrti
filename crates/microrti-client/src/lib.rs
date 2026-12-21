@@ -65,8 +65,30 @@
 //! * [`RtiAmbassador::evoke_callback_counted`] and [`RtiAmbassador::evoke_multiple_callbacks_counted`]
 //!   tell how many callbacks they delivered ([`EvokeOutcome`]).
 //! * The trait [`Handle`] gathers what the ten handle types have in common.
-//! * With the feature `test-util`, `Callback::encode` makes the callback request message of a
-//!   [`Callback`], the inverse of [`Callback::decode`].
+//! * [`RtiAmbassador::is_joined`] tells whether the federate is joined, [`RtiAmbassador::is_within_callback`]
+//!   whether the calling thread is executing one of its callbacks.
+//! * [`Callback::encode`] makes the callback request message of a [`Callback`], the inverse of
+//!   [`Callback::decode`].
+//! * [`RtiAmbassador::call_raw`] exchanges a `CallRequest` the caller has encoded and returns the
+//!   `CallResponse` as it came; [`RtiAmbassador::connect_raw`] connects a [`RawFederateAmbassador`],
+//!   which receives each `CallbackRequest` as the RTI sent it.
+//! * [`unregister_connector`] and [`Connectors::unregister`] remove the connector of an address scheme;
+//!   [`LinkFactory::open_selected`] lets a connector that delegates to others tell that the RTI address
+//!   chose the link.
+//!
+//! ## For bindings to other languages
+//!
+//! A binding that encodes and decodes the Federate Protocol messages (Annex D) itself still lets
+//! [`RtiAmbassador`] keep the state of the connection: Connect, Disconnect, Join and Resign Federation
+//! Execution, the callback models, Evoke Callback, Evoke Multiple Callbacks, Enable and Disable Callbacks
+//! go through its typed methods, Connect through `connect_raw` so that callbacks reach the binding as the
+//! messages the RTI sent, without being decoded and encoded again. Every other service goes through
+//! [`RtiAmbassador::call_raw`], with the same handling of the connection as a typed method (no
+//! connection, call timeout, lost link). Besides those, `is_within_callback` refuses the services of 12.8
+//! before the binding does work of its own (such as reading a FOM module file), `is_joined` answers its
+//! state queries, and a connector of the binding that prepares something before delegating to the
+//! process-wide connectors keeps the `address_used` of the configuration result right (`open_selected`).
+//! `Callback::encode` serves a binding that takes decoded callbacks.
 //!
 //! # Generated code
 //!
@@ -132,7 +154,6 @@ mod ambassador;
 mod callback;
 #[cfg(feature = "embedded")]
 pub mod embedded;
-#[cfg(feature = "test-util")]
 mod encode;
 mod federate;
 #[cfg(feature = "fedpro")]
@@ -149,7 +170,9 @@ mod wire;
 pub use ambassador::{EvokeOutcome, RtiAmbassador, WeakRtiAmbassador, is_call_timeout};
 pub use bytes::Bytes;
 pub use callback::{Callback, FederateAmbassador};
-pub use federate::{CallbackFn, CallbackResult, FederateInternalError, NullFederateAmbassador};
+pub use federate::{
+    CallbackFn, CallbackResult, FederateInternalError, NullFederateAmbassador, RawFederateAmbassador,
+};
 pub use handles::{
     AttributeHandle, DimensionHandle, FederateHandle, Handle, InteractionClassHandle,
     MessageRetractionHandle, ObjectClassHandle, ObjectInstanceHandle, ParameterHandle, RegionHandle,
@@ -157,7 +180,7 @@ pub use handles::{
 };
 pub use link::{
     ConfigurationUsage, Connectors, LinkCallback, LinkError, LinkFactory, LinkState, RtiLink,
-    global_connectors, register_connector, register_default_connector,
+    global_connectors, register_connector, register_default_connector, unregister_connector,
 };
 pub use microrti_core::{
     ExceptionKind, HLA_VERSION, LogicalTime, LogicalTimeInterval, RtiError, RtiResult, TimeKind,

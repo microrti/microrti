@@ -1,5 +1,7 @@
 //! Hand-written companions of the generated [`Callback`] enum and [`FederateAmbassador`] trait.
 
+use microrti_proto as proto;
+
 use crate::callback::{Callback, FederateAmbassador};
 use crate::types::{SupplementalReceiveInfo, SupplementalReflectInfo};
 
@@ -84,6 +86,50 @@ where
 impl<F> std::fmt::Debug for CallbackFn<F> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("CallbackFn")
+    }
+}
+
+/// A federate ambassador that receives each RTI-initiated service as the callback request message the
+/// RTI sent (12.13.3.1, Annex D), not decoded into a [`Callback`]. An extension of this library, not an
+/// interface of the standard: for a binding to another language that decodes the messages itself. Connect
+/// it with [`RtiAmbassador::connect_raw`](crate::RtiAmbassador::connect_raw).
+///
+/// The message is the one the link received, as the protobuf files of this crate read it: a field they
+/// do not know is not in it, and an alternative they do not know does not reach the federate ambassador
+/// (the RTI is answered `FederateInternalError`).
+///
+/// The rest is as for a [`FederateAmbassador`]: the callback models, callbacks never invoked
+/// concurrently, every service but the six of 12.8 allowed from inside, an error (or a panic) reported to
+/// the RTI as `FederateInternalError`. Closures taking the message implement the trait.
+///
+/// ```
+/// use microrti_client::proto::callback_request::CallbackRequest as Wire;
+/// use microrti_client::{CallbackResult, RawFederateAmbassador, proto};
+///
+/// fn handle(request: proto::CallbackRequest) -> CallbackResult {
+///     if let Some(Wire::ConnectionLost(lost)) = request.callback_request {
+///         println!("lost: {}", lost.fault_description);
+///     }
+///     Ok(())
+/// }
+///
+/// fn takes(_: impl RawFederateAmbassador) {}
+/// takes(handle);
+/// ```
+pub trait RawFederateAmbassador {
+    /// Handles one callback request, as it came from the RTI: a logical time stays the bytes the RTI
+    /// sent, sets and maps keep its order (see the trait for what the protobuf files of this crate leave
+    /// out). The Connection Lost of a fault the library detected itself
+    /// (4.4) comes as a `ConnectionLost` message the library made.
+    fn handle_callback_request(&mut self, request: proto::CallbackRequest) -> CallbackResult;
+}
+
+impl<F> RawFederateAmbassador for F
+where
+    F: FnMut(proto::CallbackRequest) -> CallbackResult,
+{
+    fn handle_callback_request(&mut self, request: proto::CallbackRequest) -> CallbackResult {
+        self(request)
     }
 }
 
