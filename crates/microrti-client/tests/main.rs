@@ -9,6 +9,7 @@ mod call_timeout;
 mod callback_models;
 mod close;
 mod connect;
+mod foreign_times;
 mod generated_callbacks;
 mod generated_services;
 mod services;

@@ -118,9 +118,11 @@ impl<F> std::fmt::Debug for CallbackFn<F> {
 /// ```
 pub trait RawFederateAmbassador {
     /// Handles one callback request, as it came from the RTI: a logical time stays the bytes the RTI
-    /// sent, sets and maps keep its order (see the trait for what the protobuf files of this crate leave
-    /// out). The Connection Lost of a fault the library detected itself
-    /// (4.4) comes as a `ConnectionLost` message the library made.
+    /// sent, in the implementation that
+    /// [`RtiAmbassador::callback_time_implementation_name`](crate::RtiAmbassador::callback_time_implementation_name)
+    /// names from within the callback; sets and maps keep its order (see the trait for what the protobuf
+    /// files of this crate leave out). The Connection Lost of a fault the library detected itself (4.4)
+    /// comes as a `ConnectionLost` message the library made.
     fn handle_callback_request(&mut self, request: proto::CallbackRequest) -> CallbackResult;
 }
 

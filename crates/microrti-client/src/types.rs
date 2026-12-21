@@ -513,6 +513,22 @@ pub struct JoinResult {
     pub time_kind: TimeKind,
 }
 
+/// Result of Join Federation Execution (4.11) by [`RtiAmbassador::join_raw`](crate::RtiAmbassador::join_raw),
+/// whose logical time implementation may be one this library does not provide. An extension of this
+/// library.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct RawJoinResult {
+    /// Handle of the joined federate.
+    pub federate_handle: FederateHandle,
+    /// Name of the logical time implementation of the federation execution, as the RTI gave it.
+    pub logical_time_implementation_name: String,
+    /// The implementation as a [`TimeKind`] when it is one of the two standardized ones, which the RTI
+    /// ambassador encodes and decodes; `None` for another one, whose logical times are bytes for the
+    /// federate to encode and decode.
+    pub time_kind: Option<TimeKind>,
+}
+
 /// Designator of a FOM module or MIM for Create and Join Federation Execution (12.13.3.3 a).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum FomModule {

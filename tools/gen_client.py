@@ -436,7 +436,7 @@ def gen_callbacks(callbacks):
     out.append("    /// have the shape Annex D requires.")
     out.append("    pub fn decode(request: &proto::CallbackRequest, time: Option<TimeKind>) -> RtiResult<Self> {")
     out.append("        match &request.callback_request {")
-    out.append("            Some(wire) => Self::from_wire(wire.clone(), &WireCx { time }),")
+    out.append("            Some(wire) => Self::from_wire(wire.clone(), &WireCx { time, ..WireCx::default() }),")
     out.append("            None => Err(malformed(\"callback request without a known alternative\")),")
     out.append("        }")
     out.append("    }")

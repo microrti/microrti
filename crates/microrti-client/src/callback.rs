@@ -611,7 +611,7 @@ impl Callback {
     /// have the shape Annex D requires.
     pub fn decode(request: &proto::CallbackRequest, time: Option<TimeKind>) -> RtiResult<Self> {
         match &request.callback_request {
-            Some(wire) => Self::from_wire(wire.clone(), &WireCx { time }),
+            Some(wire) => Self::from_wire(wire.clone(), &WireCx { time, ..WireCx::default() }),
             None => Err(malformed("callback request without a known alternative")),
         }
     }

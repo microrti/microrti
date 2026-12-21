@@ -45,7 +45,9 @@
 //!   callbacks travel independently on a session.
 //! * `CouldNotCreateLogicalTimeFactory` (4.11): any alternative of Join when the RTI names a logical time
 //!   implementation other than `HLAinteger64Time` and `HLAfloat64Time` ([`TimeKind`]); the federate is
-//!   resigned again at once. The `microrti` RTI never does: its Create refuses other names.
+//!   resigned again at once. The `microrti` RTI never does: its Create refuses other names. Another RTI
+//!   may let the federate that creates a federation execution supply its own implementation (4.1.5):
+//!   [`RtiAmbassador::join_raw`] joins it for a federate that decodes logical times itself.
 //! * `UnsupportedCallbackModel` (4.2): never at Connect, which takes a [`CallbackModel`] with only the two
 //!   standard values (the model is not part of the Connect messages, 12.13.3.2). `CallbackModel::try_from`
 //!   raises it for any other value taken from outside, such as a configuration file.
@@ -72,6 +74,10 @@
 //! * [`RtiAmbassador::call_raw`] exchanges a `CallRequest` the caller has encoded and returns the
 //!   `CallResponse` as it came; [`RtiAmbassador::connect_raw`] connects a [`RawFederateAmbassador`],
 //!   which receives each `CallbackRequest` as the RTI sent it.
+//! * [`RtiAmbassador::join_raw`] joins a federation execution whatever its logical time implementation,
+//!   for a raw federate ambassador: with one of the federate's own (4.1.5), logical times stay bytes
+//!   ([`RawJoinResult`]). [`RtiAmbassador::callback_time_implementation_name`] tells which
+//!   implementation the logical times of a callback are in, also after a resignation.
 //! * [`unregister_connector`] and [`Connectors::unregister`] remove the connector of an address scheme;
 //!   [`LinkFactory::open_selected`] lets a connector that delegates to others tell that the RTI address
 //!   chose the link.
@@ -82,9 +88,14 @@
 //! [`RtiAmbassador`] keep the state of the connection: Connect, Disconnect, Join and Resign Federation
 //! Execution, the callback models, Evoke Callback, Evoke Multiple Callbacks, Enable and Disable Callbacks
 //! go through its typed methods, Connect through `connect_raw` so that callbacks reach the binding as the
-//! messages the RTI sent, without being decoded and encoded again. Every other service goes through
+//! messages the RTI sent, without being decoded and encoded again, Join through `join_raw` so that the
+//! federation execution may use a logical time implementation the binding provides (the time factories
+//! of a federate, found by name in the standard APIs). Every other service goes through
 //! [`RtiAmbassador::call_raw`], with the same handling of the connection as a typed method (no
-//! connection, call timeout, lost link). Besides those, `is_within_callback` refuses the services of 12.8
+//! connection, call timeout, lost link). The binding decodes the logical times of a callback in the
+//! implementation `callback_time_implementation_name` gives, asked from within that callback: the one of
+//! the Join the callback belongs to, even while a Join is in flight or after a resignation. Besides
+//! those, `is_within_callback` refuses the services of 12.8
 //! before the binding does work of its own (such as reading a FOM module file), `is_joined` answers its
 //! state queries, and a connector of the binding that prepares something before delegating to the
 //! process-wide connectors keeps the `address_used` of the configuration result right (`open_selected`).
@@ -194,7 +205,8 @@ pub use types::{
     Credentials, DimensionHandleSet, FederateHandleSaveStatusPair, FederateHandleSet, FederateRestoreStatus,
     FederationExecutionInformation, FederationExecutionMemberInformation, FomModule,
     InteractionClassHandleSet, JoinResult, MessageRetractionReturn, OrderType, ParameterHandleValueMap,
-    RangeBounds, RegionHandleSet, ResignAction, RestoreFailureReason, RestoreStatus, RtiConfiguration,
-    SaveFailureReason, SaveStatus, ServiceGroup, SupplementalReceiveInfo, SupplementalReflectInfo,
-    SynchronizationPointFailureReason, TimeQueryReturn, decode_hla_unicode_string, encode_hla_unicode_string,
+    RangeBounds, RawJoinResult, RegionHandleSet, ResignAction, RestoreFailureReason, RestoreStatus,
+    RtiConfiguration, SaveFailureReason, SaveStatus, ServiceGroup, SupplementalReceiveInfo,
+    SupplementalReflectInfo, SynchronizationPointFailureReason, TimeQueryReturn, decode_hla_unicode_string,
+    encode_hla_unicode_string,
 };
