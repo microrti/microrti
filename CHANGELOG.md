@@ -7,6 +7,8 @@ for what counts as a breaking change.
 
 ## [Unreleased]
 
+## [0.7.2] - 2026-12-22
+
 ### Added
 
 - `microrti-client` joins a federation execution whose logical time implementation is the federate's own
