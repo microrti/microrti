@@ -5,7 +5,8 @@ use std::collections::BTreeMap;
 
 use microrti_fom::{AttributeId, Fdd, InteractionClassId, ObjectClassId, ParameterId};
 
-use super::error::{CodecError, Fail, Reason};
+use super::decode::DecodeBudget;
+use super::error::{CodecError, Fail, Reason, quoted};
 use super::resolved::ResolvedType;
 use super::types::{self, Kind, TypeTable};
 use super::value::Value;
@@ -69,9 +70,10 @@ impl Members {
 
     /// `attribute HLAobjectRoot.HLAmanager.HLAfederate.HLAfederateName`.
     fn label(&self, member: &Member) -> String {
+        let name = quoted(&member.name);
         match self.classes.get(member.class) {
-            Some(class) => format!("{} {}.{}", self.kind, class.name, member.name),
-            None => format!("{} {}", self.kind, member.name),
+            Some(class) => format!("{} {}.{name}", self.kind, quoted(&class.name)),
+            None => format!("{} {name}", self.kind),
         }
     }
 
@@ -239,7 +241,8 @@ impl FomCodec {
     }
 
     /// Decodes one value from the start of `bytes` and returns it with the number of octets it used;
-    /// octets after the value are ignored.
+    /// octets after the value are ignored. The value may take [`DecodeBudget::for_input`] of all of
+    /// `bytes`, the octets after it included: nothing tells where it ends before it is decoded.
     pub fn decode_prefix(&self, data_type: &str, bytes: &[u8]) -> Result<(Value, usize), CodecError> {
         self.decode_root(self.node(data_type)?, data_type, bytes, false)
     }
@@ -253,7 +256,20 @@ impl FomCodec {
     /// Decodes the value of an attribute; strict like [`FomCodec::decode`]. An attribute without a
     /// usable data type gives [`Value::Raw`].
     pub fn decode_attribute(&self, attribute: AttributeId, bytes: &[u8]) -> Result<Value, CodecError> {
-        self.decode_member(&self.attributes, self.attributes.member(attribute.0)?, bytes)
+        let mut budget = DecodeBudget::for_input(bytes.len());
+        self.decode_member(&self.attributes, self.attributes.member(attribute.0)?, bytes, &mut budget)
+    }
+
+    /// [`FomCodec::decode_attribute`] within a budget that several values share, those of one response
+    /// for example: the value may take what is left of `budget`, and no more than one value alone
+    /// ([`DecodeBudget::for_input`]); what it takes, also when it fails, is taken from `budget`.
+    pub fn decode_attribute_within(
+        &self,
+        attribute: AttributeId,
+        bytes: &[u8],
+        budget: &mut DecodeBudget,
+    ) -> Result<Value, CodecError> {
+        self.decode_member(&self.attributes, self.attributes.member(attribute.0)?, bytes, budget)
     }
 
     /// Encodes the value of a parameter as the data type the FDD gives it.
@@ -263,7 +279,19 @@ impl FomCodec {
 
     /// Decodes the value of a parameter; strict like [`FomCodec::decode`].
     pub fn decode_parameter(&self, parameter: ParameterId, bytes: &[u8]) -> Result<Value, CodecError> {
-        self.decode_member(&self.parameters, self.parameters.member(parameter.0)?, bytes)
+        let mut budget = DecodeBudget::for_input(bytes.len());
+        self.decode_member(&self.parameters, self.parameters.member(parameter.0)?, bytes, &mut budget)
+    }
+
+    /// [`FomCodec::decode_parameter`] within a budget that several values share, as
+    /// [`FomCodec::decode_attribute_within`].
+    pub fn decode_parameter_within(
+        &self,
+        parameter: ParameterId,
+        bytes: &[u8],
+        budget: &mut DecodeBudget,
+    ) -> Result<Value, CodecError> {
+        self.decode_member(&self.parameters, self.parameters.member(parameter.0)?, bytes, budget)
     }
 
     /// Encodes attribute values given by attribute name, for example a `&BTreeMap<String, Value>`.
@@ -301,11 +329,15 @@ impl FomCodec {
         B: AsRef<[u8]>,
     {
         let class = self.attributes.class(class.0)?;
+        // The values share one budget: the memory of all of them is bounded by all their octets.
+        let values: Vec<(K, B)> = values.into_iter().collect();
+        let octets = values.iter().map(|(_, bytes)| bytes.as_ref().len()).fold(0, usize::saturating_add);
+        let mut budget = DecodeBudget::for_input(octets);
         let mut decoded = BTreeMap::new();
-        for (attribute, bytes) in values {
+        for (attribute, bytes) in &values {
             let member = self.attributes.in_class(class, attribute.borrow().0)?;
-            decoded
-                .insert(member.name.clone(), self.decode_member(&self.attributes, member, bytes.as_ref())?);
+            let value = self.decode_member(&self.attributes, member, bytes.as_ref(), &mut budget)?;
+            decoded.insert(member.name.clone(), value);
         }
         Ok(decoded)
     }
@@ -345,11 +377,15 @@ impl FomCodec {
         B: AsRef<[u8]>,
     {
         let class = self.parameters.class(class.0)?;
+        // The values share one budget: the memory of all of them is bounded by all their octets.
+        let values: Vec<(K, B)> = values.into_iter().collect();
+        let octets = values.iter().map(|(_, bytes)| bytes.as_ref().len()).fold(0, usize::saturating_add);
+        let mut budget = DecodeBudget::for_input(octets);
         let mut decoded = BTreeMap::new();
-        for (parameter, bytes) in values {
+        for (parameter, bytes) in &values {
             let member = self.parameters.in_class(class, parameter.borrow().0)?;
-            decoded
-                .insert(member.name.clone(), self.decode_member(&self.parameters, member, bytes.as_ref())?);
+            let value = self.decode_member(&self.parameters, member, bytes.as_ref(), &mut budget)?;
+            decoded.insert(member.name.clone(), value);
         }
         Ok(decoded)
     }
@@ -372,10 +408,18 @@ impl FomCodec {
             .map_err(|error| error.with_member(|| members.label(member)))
     }
 
-    fn decode_member(&self, members: &Members, member: &Member, bytes: &[u8]) -> Result<Value, CodecError> {
-        self.decode_root(member.node, member.type_name(), bytes, true)
-            .map(|(value, _)| value)
-            .map_err(|error| error.with_member(|| members.label(member)))
+    fn decode_member(
+        &self,
+        members: &Members,
+        member: &Member,
+        bytes: &[u8],
+        shared: &mut DecodeBudget,
+    ) -> Result<Value, CodecError> {
+        let mut budget = DecodeBudget::for_input(bytes.len()).within(shared);
+        let start = budget.clone();
+        let decoded = self.decode_root_within(member.node, member.type_name(), bytes, true, &mut budget);
+        shared.charge_spent(&start, &budget);
+        decoded.map(|(value, _)| value).map_err(|error| error.with_member(|| members.label(member)))
     }
 
     fn encode_root(&self, node: usize, root: &str, value: &Value) -> Result<Vec<u8>, CodecError> {
@@ -397,10 +441,21 @@ impl FomCodec {
         bytes: &[u8],
         strict: bool,
     ) -> Result<(Value, usize), CodecError> {
+        self.decode_root_within(node, root, bytes, strict, &mut DecodeBudget::for_input(bytes.len()))
+    }
+
+    fn decode_root_within(
+        &self,
+        node: usize,
+        root: &str,
+        bytes: &[u8],
+        strict: bool,
+        budget: &mut DecodeBudget,
+    ) -> Result<(Value, usize), CodecError> {
         let mut reader = ByteReader::new(bytes);
         let value = self
             .table
-            .decode(node, &mut reader)
+            .decode(node, &mut reader, budget)
             .map_err(|fail| CodecError::Decode(fail.into_failure(root)))?;
         if strict && let Err(error) = reader.expect_end() {
             let fail = Fail::decoder(reader.position(), error);

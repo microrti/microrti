@@ -879,29 +879,46 @@ fn what_was_read_keeps_its_reader_until_it_is_executed() {
 
 /// A Create that names 100 000 URLs costs what its size costs: the URLs are deduplicated with a set and
 /// cut to the first 64 (and the one after) before anything is done for each. Measured against a quarter
-/// of them: a linear cost gives at most four times as long, a quadratic one sixteen.
+/// of them: a linear cost gives at most four times as long, a quadratic one sixteen; the bound is ten.
+///
+/// Load on the machine only makes a run slower, never faster than its cost. So the two sizes are measured
+/// in turns, the order alternating, and each keeps its fastest run: a burst of load has to slow every run
+/// of the larger size, spread over the whole test, to fail it, and the fastest runs come closer to the
+/// costs as runs are added. When the bound is not met, the same number of turns is measured again and the
+/// fastest runs of both series decide; a quadratic cost stays at sixteen however many runs there are.
 #[test]
 fn a_hundred_thousand_urls_cost_what_their_size_costs() {
+    const TURNS: usize = 5;
     let setup = Setup { urls: FomUrls::All, timeout: Duration::from_secs(60), roots: None };
     let host = Host::server(&setup, Rti::new(RtiConfig::default()));
     let federate = host.federate();
-    let time = |count: usize| {
-        let modules: Vec<FomModule> =
-            (0..count).map(|n| FomModule::url(format!("http://127.0.0.1:1/u{n}"))).collect();
-        (0..3)
-            .map(|_| {
-                let started = std::time::Instant::now();
-                let error =
-                    federate.rti.create_federation_execution_with_modules(&unique(), &modules).unwrap_err();
-                assert_eq!(error.kind, ExceptionKind::CouldNotOpenFOM, "{error}");
-                started.elapsed()
-            })
-            .min()
-            .unwrap_or_default()
+    let modules = |count: usize| -> Vec<FomModule> {
+        (0..count).map(|n| FomModule::url(format!("http://127.0.0.1:1/u{n}"))).collect()
     };
-    let quarter = time(25_000);
-    let all = time(100_000);
-    assert!(all < quarter * 10, "100 000 URLs took {all:?}, 25 000 took {quarter:?}");
+    let (quarter_modules, all_modules) = (modules(25_000), modules(100_000));
+    let time = |modules: &[FomModule]| {
+        let started = std::time::Instant::now();
+        let error = federate.rti.create_federation_execution_with_modules(&unique(), modules).unwrap_err();
+        assert_eq!(error.kind, ExceptionKind::CouldNotOpenFOM, "{error}");
+        started.elapsed()
+    };
+    let (mut quarter, mut all) = (Duration::MAX, Duration::MAX);
+    let mut measure = || {
+        for turn in 0..TURNS {
+            if turn % 2 == 0 {
+                quarter = quarter.min(time(&quarter_modules));
+                all = all.min(time(&all_modules));
+            } else {
+                all = all.min(time(&all_modules));
+                quarter = quarter.min(time(&quarter_modules));
+            }
+        }
+        all < quarter * 10
+    };
+    if !measure() {
+        measure();
+    }
+    assert!(all < quarter * 10, "100 000 URLs took {all:?} at best, 25 000 took {quarter:?} at best");
 }
 
 /// A session terminated by its federate while its call executes or waits: the response always tells the

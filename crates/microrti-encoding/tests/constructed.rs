@@ -217,28 +217,95 @@ hla_fixed_record! {
     }
 }
 
-/// A limit of this implementation, not of the standard (1516.2 4.14.10.5 sets none): a variable array whose
-/// count is larger than the octets that follow it is refused, which only an array of elements without
-/// octets (`HLAtoken`, empty records) can be in a valid encoding. Such an array encodes as its count alone
-/// and decodes while at least as many octets follow it; at the end of a value it does not decode. The limit
-/// keeps a hostile count from costing memory.
+hla_extendable_variant_record! {
+    /// Records whose alternative holds elements without octets: those of every alternative count together.
+    enum TokenBag: HLAoctet {
+        Tokens(Vec<HLAtoken>) = HLAoctet(1),
+    }
+}
+
+/// The count of a variable array (1516.2 4.14.10.5) has no bound in the standard, and an array of elements
+/// without octets (`HLAtoken`, empty records or fixed arrays) encodes as its count alone: it decodes,
+/// whatever follows it. What bounds memory is [`MAX_EMPTY_ELEMENTS`]: one decoding produces at most that
+/// many elements without octets, those of nested arrays and of the alternatives of extendable variant
+/// records together. A count above the octets left plus what is left of that is refused at once.
 #[test]
-fn an_array_of_elements_without_octets_decodes_while_as_many_octets_follow_it() {
+fn an_array_of_elements_without_octets_decodes_on_its_count_alone() {
     let tokens: Vec<HLAtoken> = vec![[]; 3];
     let alone = encode_to_vec(&tokens);
     assert_eq!(alone, [0, 0, 0, 3]);
-    assert_eq!(
-        decode_from_slice::<Vec<HLAtoken>>(&alone),
-        Err(DecoderError::CountExceedsInput { count: 3, remaining: 0 })
-    );
+    assert_eq!(decode_from_slice::<Vec<HLAtoken>>(&alone), Ok(tokens.clone()));
     let mut dynamic = HLAvariableArray::new(HLAfixedArray::new(HLAbyte(0), 0));
-    assert_eq!(dynamic.decode_slice(&alone), Err(DecoderError::CountExceedsInput { count: 3, remaining: 0 }));
-
+    assert_eq!(dynamic.decode_slice(&alone), Ok(()));
+    assert_eq!(dynamic.len(), 3);
+    let mut records = HLAvariableArray::new(HLAfixedRecord::new());
+    assert_eq!(records.decode_slice(&alone), Ok(()));
+    assert_eq!(records.len(), 3);
     check(TokensThenOctets { tokens, tail: [HLAoctet(7); 3] }, &[0, 0, 0, 3, 7, 7, 7]);
-    let longer = TokensThenOctets { tokens: vec![[]; 4], tail: [HLAoctet(7); 3] };
+    check(TokensThenOctets { tokens: vec![[]; 4], tail: [HLAoctet(7); 3] }, &[0, 0, 0, 4, 7, 7, 7]);
+
+    // As many as one value may hold, and one more.
+    let count = |count: usize| u32::try_from(count).unwrap().to_be_bytes();
+    let most = decode_from_slice::<Vec<HLAtoken>>(&count(MAX_EMPTY_ELEMENTS)).unwrap();
+    assert_eq!(most.len(), MAX_EMPTY_ELEMENTS);
+    let over = MAX_EMPTY_ELEMENTS + 1;
+    let refused = DecoderError::CountExceedsInput { count: over, remaining: 0 };
+    assert_eq!(decode_from_slice::<Vec<HLAtoken>>(&count(over)), Err(refused.clone()));
+    assert_eq!(records.decode_slice(&count(over)), Err(refused));
+    // Octets after the array do not pay for elements that take none: the decoding stops at the bound.
+    let mut input = count(over).to_vec();
+    input.extend([7, 7, 7]);
     assert_eq!(
-        decode_from_slice::<TokensThenOctets>(&encode_to_vec(&longer)),
-        Err(DecoderError::CountExceedsInput { count: 4, remaining: 3 })
+        decode_prefix::<Vec<HLAtoken>>(&input).map(|(tokens, _)| tokens.len()),
+        Err(DecoderError::TooManyEmptyElements { limit: MAX_EMPTY_ELEMENTS })
+    );
+
+    // Elements that take octets and run out of them: the count was the error, as before the bound.
+    let mut input = count(MAX_EMPTY_ELEMENTS + 8).to_vec();
+    input.extend([0; 32]);
+    let dishonest = DecoderError::CountExceedsInput { count: MAX_EMPTY_ELEMENTS + 8, remaining: 32 };
+    assert_eq!(decode_from_slice::<Vec<HLAinteger32BE>>(&input), Err(dishonest.clone()));
+    assert_eq!(HLAvariableArray::new(HLAinteger32BE(0)).decode_slice(&input), Err(dishonest));
+    // A count the octets can hold is not: the input is short.
+    assert!(matches!(
+        decode_from_slice::<Vec<HLAinteger32BE>>(&[0, 0, 0, 3, 0, 0, 0, 1]),
+        Err(DecoderError::Truncated { .. })
+    ));
+
+    // Nested arrays share the bound: every element of the inner fixed arrays counts, and each of these
+    // arrays as an element of the outer one. 20 000 elements of three tokens are 80 000.
+    let nested = count(20_000);
+    assert_eq!(
+        decode_from_slice::<Vec<[HLAtoken; 3]>>(&nested),
+        Err(DecoderError::TooManyEmptyElements { limit: MAX_EMPTY_ELEMENTS })
+    );
+    assert_eq!(decode_from_slice::<Vec<[HLAtoken; 3]>>(&count(16_000)).map(|v| v.len()), Ok(16_000));
+    let mut triples = HLAvariableArray::new(HLAfixedArray::new(HLAfixedRecord::new(), 3));
+    assert_eq!(
+        triples.decode_slice(&nested),
+        Err(DecoderError::TooManyEmptyElements { limit: MAX_EMPTY_ELEMENTS })
+    );
+    let lists = [count(2), count(40_000), count(40_000)].concat();
+    assert_eq!(
+        decode_from_slice::<Vec<Vec<HLAtoken>>>(&lists),
+        Err(DecoderError::CountExceedsInput { count: 40_000, remaining: 0 })
+    );
+
+    // So do the alternatives of extendable variant records, read through windows of their own.
+    let bags = |each: usize| vec![TokenBag::Tokens(vec![[]; each]), TokenBag::Tokens(vec![[]; each])];
+    let within = bags(MAX_EMPTY_ELEMENTS / 2 - 1);
+    assert_eq!(decode_from_slice::<Vec<TokenBag>>(&encode_to_vec(&within)), Ok(within));
+    let beyond = encode_to_vec(&bags(40_000));
+    assert_eq!(
+        decode_from_slice::<Vec<TokenBag>>(&beyond),
+        Err(DecoderError::CountExceedsInput { count: 40_000, remaining: 0 })
+    );
+    let mut bag = HLAextendableVariantRecord::new(HLAoctet(0));
+    bag.set_variant(HLAoctet(1), HLAvariableArray::new(HLAfixedRecord::new())).unwrap();
+    let mut dynamic_bags = HLAvariableArray::new(bag);
+    assert_eq!(
+        dynamic_bags.decode_slice(&beyond),
+        Err(DecoderError::CountExceedsInput { count: 40_000, remaining: 0 })
     );
 }
 

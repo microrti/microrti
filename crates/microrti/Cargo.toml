@@ -28,6 +28,8 @@ include = ["microrti.example.toml", "NOTICE"]
 # The HTTP administration API (`src/admin`): routing, HTTP/1.1 connections, the `Service` trait.
 axum.workspace = true
 clap.workspace = true
+# The name of the computer of a federate (MOM `HLAfederateHost`, `src/host_names.rs`).
+dns-lookup.workspace = true
 futures-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true

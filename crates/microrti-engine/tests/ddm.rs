@@ -619,15 +619,69 @@ fn delete_region_is_refused_while_the_region_is_in_use() {
     b.call_ok(unsubscribe_interaction_request(event, &[interaction]));
     b.call_ok(delete_request(interaction));
 
-    // An association that waits for ownership uses the region as well: b knows the instance and
-    // associates a region with an attribute a owns.
+    // An association that waits for ownership does not use the region (9.1.3.2 a): b knows the instance
+    // and associates a region with an attribute a owns. A subscription with the same region does.
     let waiting = spec(&b, &[("Y", 0, 10)]);
     b.subscribe("Track", &["Position"]);
     b.callbacks();
     b.call_ok(associate_request(instance, &[position], &[waiting]));
+    subscribe_with(&b, track, &[speed], &[waiting]);
     b.expect_exception(delete_request(waiting), in_use);
-    b.call_ok(unassociate_request(instance, &[position], &[waiting]));
+    b.call_ok(unsubscribe_request(track, &[speed], &[waiting]));
     b.call_ok(delete_request(waiting));
+}
+
+/// 9.4 with 9.1.3.2 a: a region that only associations waiting for ownership use is not in use, and Delete
+/// Region takes it. The associations lose it: when the federate acquires the attribute, its other regions
+/// are in effect, or the default region when it had no other.
+#[test]
+fn a_region_only_waiting_associations_use_is_deleted_with_them() {
+    let rti = TestRti::new();
+    let Tracks { a, b, c, track, position, speed, .. } = tracks(&rti);
+    b.publish("Track", &["Position", "Speed"]);
+    b.subscribe("Track", &["Position"]);
+    // C hears updates from the X range [50, 60) only.
+    let far = spec(&c, &[("X", 50, 60)]);
+    subscribe_with(&c, track, &[position, speed], &[far]);
+    let instance = a.register("Track");
+    assert_eq!(discovered(&b), [instance]);
+    assert_eq!(discovered(&c), [instance]);
+
+    // B associates regions with attributes A owns: the associations wait. Position gets a region away from
+    // C alone, Speed the same region and one that overlaps C.
+    let near = spec(&b, &[("X", 0, 10)]);
+    let overlapping = spec(&b, &[("X", 55, 56)]);
+    b.call_ok(associate_request(instance, &[position], &[near]));
+    b.call_ok(associate_request(instance, &[speed], &[near, overlapping]));
+    b.call_ok(delete_request(near));
+    b.expect_exception(delete_request(near), ExceptionKind::InvalidRegion);
+
+    // B acquires both attributes: Position uses the default region, which overlaps every region, Speed the
+    // region left in its association. Had `near` stayed in the association of Position, the update would
+    // not reach C.
+    a.call_ok(proto::UnconditionalAttributeOwnershipDivestitureRequest {
+        object_instance: Some(instance.to_proto()),
+        attributes: Some(convert::encode_handle_set([position, speed])),
+        user_supplied_tag: bytes(""),
+    });
+    b.call_ok(proto::AttributeOwnershipAcquisitionIfAvailableRequest {
+        object_instance: Some(instance.to_proto()),
+        desired_attributes: Some(convert::encode_handle_set([position, speed])),
+        user_supplied_tag: bytes(""),
+    });
+    let acquired = b.callbacks().iter().any(|callback| {
+        matches!(callback, Callback::AttributeOwnershipAcquisitionNotification(acquired)
+            if acquired.secured_attributes.as_ref().map(set_of) == Some(BTreeSet::from([position, speed])))
+    });
+    assert!(acquired, "B owns both attributes");
+    a.callbacks();
+    c.callbacks();
+    b.update(instance, &[(position, "p")], "position");
+    expect_reflected(&c, &[&[(position, "p")]]);
+    b.update(instance, &[(speed, "s")], "speed");
+    expect_reflected(&c, &[&[(speed, "s")]]);
+    // The region that overlaps C is in use now, in effect for Speed.
+    b.expect_exception(delete_request(overlapping), ExceptionKind::RegionInUseForUpdateOrSubscription);
 }
 
 #[test]
@@ -935,12 +989,12 @@ fn an_association_that_makes_regions_overlap_makes_the_instance_discovered() {
     b.expect_no_callbacks();
 
     // The association of a federate that does not own the attribute waits for the ownership
-    // (9.1.3.2): the regions of the owner decide.
+    // (9.1.3.2): the regions of the owner decide, and the waiting region is not in use (9.4).
     let waiting = spec(&b, &[("X", 0, 100)]);
     b.call_ok(associate_request(instance, &[position], &[waiting]));
     a.update(instance, &[(position, "r")], "tag");
     b.expect_no_callbacks();
-    b.expect_exception(delete_request(waiting), IN_USE);
+    b.call_ok(delete_request(waiting));
     a.expect_no_callbacks();
 }
 

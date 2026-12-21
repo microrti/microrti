@@ -29,7 +29,9 @@ pub trait Encode {
 pub trait Decode: Encode + Sized {
     /// Skips the padding the octet boundary requires and decodes one value.
     ///
-    /// Never panics; never allocates more than a small multiple of the remaining input.
+    /// Never panics; never allocates more than a small multiple of the remaining input, plus a constant
+    /// for the elements without octets one decoding may produce ([`MAX_EMPTY_ELEMENTS`](crate::MAX_EMPTY_ELEMENTS)).
+    /// An implementation that decodes arrays counts their elements with [`ByteReader::count_element`].
     fn decode(reader: &mut ByteReader<'_>) -> Result<Self, DecoderError>;
 }
 
@@ -127,11 +129,26 @@ fn decode_variable<V>(
 ) -> Result<Vec<V>, DecoderError> {
     reader.align(boundary)?;
     let count = reader.read_count()?;
-    let mut items = Vec::with_capacity(bounded_capacity::<V>(count));
+    let remaining = reader.remaining();
+    // Past the octets left, only elements without octets can follow: they are not reserved for.
+    let mut items = Vec::with_capacity(bounded_capacity::<V>(count.min(remaining)));
     for _ in 0..count {
-        items.push(decode(reader)?);
+        let start = reader.position();
+        items.push(decode(reader).map_err(|error| dishonest_count(error, count, remaining))?);
+        reader.count_element(start)?;
     }
     Ok(items)
+}
+
+/// A count above the octets that followed it holds only if its elements take no octets: when they run
+/// out of input instead, the count was the error.
+pub(crate) fn dishonest_count(error: DecoderError, count: usize, remaining: usize) -> DecoderError {
+    match error {
+        DecoderError::Truncated { .. } if count > remaining => {
+            DecoderError::CountExceedsInput { count, remaining }
+        }
+        error => error,
+    }
 }
 
 fn encode_fixed<V>(
@@ -154,7 +171,9 @@ fn decode_fixed<V, const N: usize>(
     reader.align(boundary)?;
     let mut items = Vec::with_capacity(bounded_capacity::<V>(N));
     for _ in 0..N {
+        let start = reader.position();
         items.push(decode(reader)?);
+        reader.count_element(start)?;
     }
     items.try_into().map_err(|rest: Vec<V>| DecoderError::CountMismatch {
         type_name: "HLAfixedArray",

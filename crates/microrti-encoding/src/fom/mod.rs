@@ -109,6 +109,7 @@ mod types;
 mod value;
 
 pub use codec::FomCodec;
+pub use decode::{DecodeBudget, MAX_VALUE_OCTETS, MAX_VALUE_OCTETS_PER_OCTET};
 pub use error::{CodecError, Failure, Reason};
 pub use resolved::{ResolvedType, Shape};
 pub use value::{Enumerator, Value, VariantValue};

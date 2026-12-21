@@ -416,3 +416,111 @@ fn the_overview_shows_who_waits_for_whom_and_since_when() {
     assert_eq!((shown["time"].as_array().unwrap().len(), shown["load"].as_array().unwrap().len()), (1, 1));
     rti.shutdown();
 }
+
+/// A FOM module with `attributes` attributes on the class `Bag`, alternately of `Wides` (empty records
+/// with a field name of 4 096 octets) and of `Tokens` (arrays of `HLAtoken`).
+fn bag_module(attributes: usize) -> String {
+    let long = "N".repeat(4096);
+    let mut text = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<objectModel xmlns=\"http://standards.ieee.org/IEEE1516-2025\">\
+         <objects><objectClass><name>HLAobjectRoot</name><objectClass><name>Bag</name><sharing>PublishSubscribe</sharing>",
+    );
+    for n in 0..attributes {
+        let data_type = if n % 2 == 0 { "Wides" } else { "Tokens" };
+        text.push_str(&format!(
+            "<attribute><name>a{n}</name><dataType>{data_type}</dataType><updateType>Conditional</updateType>\
+             <updateCondition>NA</updateCondition><ownership>NoTransfer</ownership><sharing>PublishSubscribe</sharing>\
+             <transportation>HLAreliable</transportation><order>Receive</order></attribute>"
+        ));
+    }
+    text.push_str(&format!(
+        "</objectClass></objectClass></objects><dataTypes><arrayDataTypes>\
+         <arrayData><name>Wides</name><dataType>Wide</dataType><cardinality>Dynamic</cardinality><encoding>HLAvariableArray</encoding></arrayData>\
+         <arrayData><name>Tokens</name><dataType>HLAtoken</dataType><cardinality>Dynamic</cardinality><encoding>HLAvariableArray</encoding></arrayData>\
+         </arrayDataTypes><fixedRecordDataTypes>\
+         <fixedRecordData><name>Wide</name><encoding>HLAfixedRecord</encoding><field><name>{long}</name><dataType>HLAtoken</dataType></field></fixedRecordData>\
+         </fixedRecordDataTypes></dataTypes></objectModel>"
+    ));
+    text
+}
+
+/// The octets of the response to a GET, status line and headers included, read to its end.
+fn response_size(base: &str, path: &str) -> usize {
+    use std::io::{Read, Write};
+    let address = base.strip_prefix("http://").expect("plain HTTP");
+    let mut stream = std::net::TcpStream::connect(address).unwrap();
+    let request = format!(
+        "GET {path} HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+        admin::TOKEN
+    );
+    stream.write_all(request.as_bytes()).unwrap();
+    let (mut total, mut buffer) = (0, vec![0u8; 1 << 16]);
+    loop {
+        match stream.read(&mut buffer) {
+            Ok(0) | Err(_) => return total,
+            Ok(read) => total += read,
+        }
+    }
+}
+
+/// An object whose 64 attributes hold 4 octets each, which the FOM makes decode into a megabyte or two
+/// each (the second review: 306 MB for 320 attributes): the decoded values of one response share one
+/// budget of 4 MiB of memory, so that the response stays of a few megabytes; the values past it are not
+/// decoded, say so, and keep their octets.
+#[test]
+fn one_response_decodes_its_values_within_one_budget() {
+    use microrti_client::{AttributeHandleSet, AttributeHandleValueMap, Bytes, FomModule, ResignAction};
+    let attributes = 64;
+    let (rti, api) = admin::start(|_| {});
+    let base = rti.server().admin_endpoint().unwrap();
+    let federate = common::Federate::connect(&rti.address(TransportKind::Tcp));
+    let module = FomModule::content("Bag.xml", Bytes::from(bag_module(attributes)));
+    federate.rti.create_federation_execution_with_modules("Bags", &[module]).unwrap();
+    federate.rti.join_federation_execution_with_name("Filler", "Filler", "Bags").unwrap();
+    let class = federate.rti.get_object_class_handle("HLAobjectRoot.Bag").unwrap();
+    let handles: Vec<_> = (0..attributes)
+        .map(|n| federate.rti.get_attribute_handle(&class, &format!("a{n}")).unwrap())
+        .collect();
+    let set: AttributeHandleSet = handles.iter().cloned().collect();
+    federate.rti.publish_object_class_attributes(&class, &set).unwrap();
+    let instance = federate.rti.register_object_instance(&class).unwrap();
+    // Wides: 256 records (1 MiB of names); Tokens: 65 536 tokens. 4 octets each.
+    let values: AttributeHandleValueMap = handles
+        .iter()
+        .enumerate()
+        .map(|(n, handle)| {
+            let count: u32 = if n % 2 == 0 { 256 } else { 65_536 };
+            (handle.clone(), Bytes::copy_from_slice(&count.to_be_bytes()))
+        })
+        .collect();
+    federate.rti.update_attribute_values(&instance, &values, b"").unwrap();
+    let listed = api.get("/v1/federations/Bags/objects?class=Bag").data();
+    let handle = listed["items"][0]["handle"].as_str().unwrap().to_owned();
+    let path = format!("/v1/federations/Bags/objects/{handle}");
+    let size = response_size(&base, &path);
+    assert!(size < 16 << 20, "a response of {size} octets");
+    let object = api.get(&path).data();
+    let shown: Vec<&Value> = object["attributes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|attribute| attribute.get("last_value"))
+        .map(|last| &last["value"])
+        .collect();
+    assert_eq!(shown.len(), attributes);
+    let decoded = shown.iter().filter(|value| value.get("decoded").is_some()).count();
+    let refused = shown
+        .iter()
+        .filter(|value| {
+            value["error"]
+                .as_str()
+                .is_some_and(|error| error.starts_with("not decoded: the decoded values of one"))
+        })
+        .count();
+    assert!(decoded >= 2 && decoded + refused == attributes, "{decoded} decoded, {refused} not");
+    assert!(shown.iter().all(|value| value["raw"].as_str().is_some_and(|raw| raw.len() == 8)));
+    federate.rti.resign_federation_execution(ResignAction::DeleteObjects).unwrap();
+    federate.rti.destroy_federation_execution("Bags").unwrap();
+    federate.disconnect();
+    rti.shutdown();
+}

@@ -372,10 +372,13 @@ Seen from the federate, the link is part of the RTI. The `ConfigurationResult` o
 answer of the RTI completed by the ambassador with `RtiLink::configuration_usage`: the RTI address the
 link reached (or the scheme that chose its connector), the keys it applied, those it could not parse. A
 setting that cannot be parsed does not stop the connection (4.2): `SettingsFailedToParse`. One deliberate
-deviation from 4.2: on `tls://` and `wss://`, without trust anchors set in code, a `TLS_*` line that cannot
-be used (an unknown key such as `TLS_TRUST_ANCHOR`, an empty value, a line without `=`) fails Connect with
-`ConnectionFailed` naming the line: it may be the trust anchors written wrong, and connecting would
-silently drop the validation of the RTI certificate (12.13.5.1). The engine answers for itself only: no
+deviation from 4.2: on `tls://` and `wss://`, without trust anchors in effect (none set in code, none from a
+usable `TLS_TRUST_ANCHORS` line), a line that may be the trust anchors written wrong (a `TLS_*` key that
+cannot be used such as `TLS_TRUST_ANCHOR`, a line without `=` that starts with `TLS_`, any line whose text
+names trust anchors, behind another key too), decided on the key and the text of the line, fails Connect with `ConnectionFailed` naming it:
+connecting would silently drop the validation of the RTI certificate (12.13.5.1). An empty
+`TLS_SERVER_NAME`, and any line next to trust anchors in effect, keep 4.2: they cannot turn the validation
+off. The engine answers for itself only: no
 named configurations, the address unused, the keys other than `FED_*` and `TLS_*` named as ignored.
 
 Faults: an RTI that cannot be reached at Connect is `ConnectionFailed`; a resumed session is invisible;
@@ -406,7 +409,8 @@ it.
 
 With `embedded`, the federates of one process share one RTI without a network. Each `RtiAmbassador` has a
 link of its own to the same engine, a service invocation is a function call under the lock of the hub, and
-a thread calls `Rti::tick` through the hub every 100 ms (`DEFAULT_TICK_PERIOD`). The federates share
+a thread calls `Rti::tick` through the hub every 100 ms (`DEFAULT_TICK_PERIOD`). Its federates execute on
+the computer of the process: their `HLAfederateHost` is its host name. The federates share
 federation executions as they would through a server. The FOM modules named by URL are read as the server
 reads them, by a `FomUrlReader` (`EmbeddedRti::set_fom_url_policy`, `set_fom_url_reader`; by default every
 `file:`, `http:` and `https:` URL), by the threads of the reader with the same limits, while the calling
@@ -460,8 +464,15 @@ listeners and serves on its own threads; `RunningServer` gives `local_addrs()`, 
   `RtiConfig` serializes is accepted and handed to the engine; an unknown key is an error. Defaults: TCP
   on `0.0.0.0:15164`, plus TLS on `0.0.0.0:15165` when a certificate is configured. Every key is
   documented in `crates/microrti/microrti.example.toml`.
-* Sessions and the engine (`service`): a session is one engine connection, opened with the address of
-  its peer (`CallbackSender::peer_addr`, MOM `HLAfederateHost`). Each call locks the engine,
+* Sessions and the engine (`service`): a session is one engine connection, opened with what MOM
+  `HLAfederateHost` (Table 19) says of its federate, found before the engine lock is taken
+  (`host_names.rs`): by default the address of the peer (`CallbackSender::peer_addr`), the loopback address
+  included, since every federate may read it. `RunningServer::set_federate_host_names` opts in to the name
+  of this computer for a session from the loopback interface (at once, no look-up), to `DnsHostNames`
+  (reverse look-up confirmed by the forward one) or to a `HostNames` source of the application. A source is
+  asked on a thread of its own, four at most at once; only the session that starts the look-up of an
+  address waits for it, one second at most, every other session gets an answer already known or its
+  address at once. Answers are kept ten minutes, for 4096 addresses, the oldest going first. Each call locks the engine,
   runs the service and takes the ready callbacks under the lock (`outbox::stage`); they are handed to the
   `CallbackSender`s after the lock is released, one flusher at a time, which keeps the order of each
   connection. The same happens after every tick (default 100 ms, own thread) and every session end. A
@@ -605,7 +616,7 @@ written in the tests, in `tests/fuzz/mod.rs` of each crate concerned.
 | Federate Protocol (12.13.4, 12.13.5) | `microrti-fedpro/tests/hostile.rs`: byte streams decoded whole and in pieces (same result, decoder failed for good after a bad message, no reservation on the word of a header), protobuf payloads, TLS material on `ServerTls::check`, addresses, a federate against a hostile RTI, an RTI against hostile WebSocket peers; `microrti/tests/hostile_wire.rs`: a real server against hostile TCP peers (noise, sessions with wrong numbers, types, identifiers, payloads, oversized messages, resumes), then damaged save files under a live federation (most with their checksum computed again) |
 | Service requests | `microrti-engine/tests/hostile_calls.rs`: requests generated from the protobuf schema of Annex D (`protox`), handles learned from the responses, against a populated federation; damaged saves restored and used, most with their checksum computed again so that decoding goes deep, the others refused |
 | FOM modules | `microrti-fom/tests/hostile.rs`: mutations of the modules of `fom/` and of the examples (elements removed, repeated, moved, nested thousands deep, hostile values, cycles of types, DTDs and entities), documents of the OMT grammar, large tables in linear time |
-| Encoded values | `microrti-encoding/tests/hostile_fom.rs`: every data type of the MIM and of the modules, codecs of damaged data type tables; `microrti-encoding/tests/allocation.rs`: what decoding allocates, counted with `stats_alloc`, stays within 64 KiB plus 128 octets per octet of input whatever the counts announce |
+| Encoded values | `microrti-encoding/tests/hostile_fom.rs`: every data type of the MIM and of the modules, codecs of damaged data type tables; `microrti-encoding/tests/allocation.rs`: what decoding allocates, counted with `stats_alloc`, stays within 64 KiB plus 128 octets per octet of input whatever the counts announce, plus 64 octets per element without octets (`MAX_EMPTY_ELEMENTS` of them at most), for the data types of the crate; in the codec driven by the FOM, within the `DecodeBudget` of the value (4 MiB plus 512 octets per octet of input), which counts every part before it is allocated: long names and dense shapes included |
 
 A panic of any thread (tokio tasks and the blocking threads of the server included) is counted by a panic
 hook in the network campaigns. Three variables steer every campaign:

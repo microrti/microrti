@@ -32,6 +32,26 @@ for what counts as a breaking change.
   `wss-auth`, where the client checks the certificate of the server against a trust anchor. The weekly
   `Interoperability` workflow runs the newest release on five transports.
 
+- `docs/CONFORMANCE.md`: what MicroRTI claims and the limits it declares, then, each with its clause, the
+  question, the answer, the reason and a test, the choices made where IEEE 1516.1 and 1516.2 are silent
+  or contradict themselves, the exceptions and states that cannot occur, the known deviations from the
+  text and the inconsistencies of the standards noticed so far. A test of `microrti-examples` fails when
+  the page cites a test that no longer exists. The README and `docs/COMPLIANCE.md` link to it.
+- `microrti-encoding`: `MAX_EMPTY_ELEMENTS`, `ByteReader::empty_elements_left`,
+  `ByteReader::count_element`, `ByteReader::rejoin` and `DecoderError::TooManyEmptyElements`, for
+  decoders of their own that follow the bound below; `fom::DecodeBudget`,
+  `FomCodec::decode_attribute_within`, `FomCodec::decode_parameter_within` and `fom::Reason::TooLarge`.
+- `microrti`: `RunningServer::set_federate_host_names` and `FederateHostNames`, where `HLAfederateHost`
+  comes from (11, Table 19): the address of the peer (the default, unchanged), the name of this computer
+  for a session from the loopback interface (`FederateHostNames::local`, no look-up), the same and the DNS
+  for the other computers (`FederateHostNames::dns`, `DnsHostNames`: the reverse look-up of the address,
+  kept only when the name leads back to it), or a source of the application (the trait `HostNames`);
+  `local_host_name`. A source is asked before the engine lock is taken, on threads of its own (four at
+  most), and only the session that starts the look-up of an address waits for it, one second at most;
+  answers are kept ten minutes, for 4096 addresses. New dependency: `dns-lookup` (`gethostname`,
+  `getnameinfo`, `getaddrinfo` without `unsafe` here), also for the feature `embedded` of
+  `microrti-client`.
+
 ### Changed
 
 - `microrti-client`: a logical time or a lookahead the federation execution cannot use (of the other
@@ -47,6 +67,48 @@ for what counts as a breaking change.
 - `microrti-client`: a Join result with the empty logical time implementation name, which the Federate
   Protocol does not allow, is read as `HLAfloat64Time`, the default of 4.5.1 d (the name the standard Java
   API gives it too), instead of being refused.
+
+- `microrti-encoding`: an `HLAvariableArray` of elements that take no octets (`HLAtoken`, empty records or
+  fixed arrays) decodes on its count alone, as IEEE 1516.2 4.14.10.5 allows, instead of only while as many
+  octets followed it. One decoding produces at most 65 536 such elements (`MAX_EMPTY_ELEMENTS`), those of
+  nested arrays and of the alternatives of extendable variant records together, and in the codec driven by
+  the FOM the fields of records that take no octets as well: more is `TooManyEmptyElements`, and a count
+  larger than the octets left plus what remains of that bound is still `CountExceedsInput`, before
+  anything is allocated; so is, in the typed and dynamic layers, a count above the octets left whose
+  elements run out of them. A fixed array of the codec driven by the FOM was bounded alone; the bound is now
+  shared with the arrays around it.
+- MOM `HLAfederateHost` (11, Table 19) of a federate of an embedded RTI (`microrti-client`, feature
+  `embedded`) is the host name of its computer instead of an empty string: the federate is in the
+  process. The server keeps the address of the peer unless the application opts in (above).
+- `microrti-client`, Connect over `tls://` and `wss://` (4.2): `TLS_SERVER_NAME=` with an empty value, and
+  any unusable `TLS_*` line once trust anchors are in effect (set in code, or from a usable
+  `TLS_TRUST_ANCHORS` line), no longer fail Connect. They cannot turn the validation of the RTI
+  certificate off: they are reported in the `ConfigurationResult` and the connection is made, as 4.2
+  asks. Without trust anchors in effect, a line that may be the trust anchors written wrong still fails
+  Connect with `ConnectionFailed`, decided on the key and the text of the line: a `TLS_*` key that cannot
+  be used, a line without `=` that starts with `TLS_`, and now also any line whose text names trust
+  anchors, behind another key too (its letters, all marks set aside, contain `TLSTRUST` or `TRUSTANCHOR`:
+  `export TLS_TRUST_ANCHORS=...`, `FED_INT_HEART=5;TLS_TRUST_ANCHORS=...`, `TRUST_ANCHORS=...`). A server
+  name with a blank, `=`, `;` or `,` cannot be used.
+- `microrti-encoding`, codec driven by the FOM: FOM modules, which federates supply, decide the shapes and
+  the names of a decoded value, and every field, alternative and enumerator holds a copy of its name, so
+  that a short input could make a large value (4 octets announcing 32 768 empty records with a field name
+  of 4 096 octets: 134 MB). Every part of a value (elements, fields and their names, enumerators,
+  alternatives, texts, octets) is now counted at its size in memory before it is allocated: one value
+  takes at most 4 MiB plus 512 octets per octet of input (`fom::DecodeBudget`, `fom::MAX_VALUE_OCTETS`,
+  `fom::MAX_VALUE_OCTETS_PER_OCTET`); past it the decoding fails with the new `Reason::TooLarge`. The
+  attributes or parameters of one call of `FomCodec::decode_attributes` / `decode_parameters` share one
+  budget, and `FomCodec::decode_attribute_within` / `decode_parameter_within` (new) decode within a budget
+  the caller shares among values. An array is reserved at its count once that count fits the budget.
+- `microrti`, administration API: the decoded values of one response (an object, a record of traffic or
+  of a trace) share one budget of 4 MiB of memory. Each value was decoded within its own bound, so that
+  320 attributes of 4 octets made a response of 306 MB; the values past the budget are now not decoded,
+  say so in `error` and keep `raw` (`docs/ADMIN-API.md`, "Values").
+- `microrti-core`: a byte order mark at the start of an additional settings text is no part of the first
+  key (`settings::entries`), on both sides of Connect.
+- Delete Region (9.4) no longer refuses a region that only update region associations waiting for
+  ownership use: such an association has no effect (9.1.3.2 a), so the region is not in use. It loses the
+  region; when the federate acquires the attribute, its other regions take effect, or the default region.
 
 ### Fixed
 

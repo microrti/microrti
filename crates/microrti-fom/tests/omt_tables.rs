@@ -198,6 +198,26 @@ fn names_follow_the_xml_and_hla_naming_conventions() {
     invalid(&level_and(&variant("V", "Level", "HLAvariantRecord", &[("Low", "a#b")])), &["'a#b'", "3.3.1"]);
 }
 
+/// 3.3.1 c reserves the names that begin with "hla", in any case, for the standard. Neither the reader
+/// nor the merge checks it: only the current FDD tells a standard name repeated by a module from a new
+/// one, and a module may carry copies of standard constructs of another edition that the MIM of 2025 does
+/// not have. A module that defines such names is accepted.
+#[test]
+fn names_beginning_with_hla_are_not_refused() {
+    let fdd = accepted(&format!(
+        "{}{}",
+        objects(&object_class("HLAvehicle", &attribute("hlaSpeed", "HLAreliable", "Receive"))),
+        simple("HlaMeters", "HLAfloat64BE"),
+    ));
+    let vehicle = fdd.object_class_by_name("HLAvehicle").expect("the class is in the FDD");
+    assert!(fdd.attribute_by_name(vehicle, "hlaSpeed").is_some());
+    assert!(
+        matches!(fdd.data_type("HlaMeters"), Some(DataType::Simple(_))),
+        "{:?}",
+        fdd.data_type("HlaMeters")
+    );
+}
+
 // --- 4.2, 4.3 class structure tables (6.2.2, 6.2.3) --------------------------------------------------
 
 #[test]

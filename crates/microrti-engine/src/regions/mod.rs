@@ -27,7 +27,7 @@
 //! | FDD extended by a join | [`RegionStore::sync_dimensions`] |
 //! | Create Region (9.2) | [`RegionStore::create_region`] |
 //! | Commit Region Modifications (9.3) | [`RegionStore::commit_region_modifications`] -> [`CommitReport`] |
-//! | Delete Region (9.4) | [`RegionStore::delete_region`] |
+//! | Delete Region (9.4) | [`RegionStore::delete_region_unless`] |
 //! | Get Dimension Upper Bound (10.25) | `store.dimensions().upper_bound(dimension)` |
 //! | Get Dimension Handle Set (10.26) | [`RegionStore::dimension_handle_set`] |
 //! | Get Range Bounds (10.27) | [`RegionStore::get_range_bounds`] |
@@ -80,8 +80,9 @@
 //! * The specified dimensions of a region never change after creation and are dimensions of the FDD.
 //! * A specification has exactly one committed range per specified dimension; a template has none.
 //!   Every stored range satisfies `lower < upper <= upper bound of the dimension`.
-//! * Only specifications have usages; a region with a usage cannot be deleted, only removed together
-//!   with its creator.
+//! * Only specifications have usages; a region with a usage in effect cannot be deleted, only removed
+//!   together with its creator. An update association that waits for ownership does not put its region
+//!   in use (9.1.3.2 a, 9.4): it goes with the region.
 //! * Overlap tests and conveyed regions read committed ranges only. Overlap tests never allocate;
 //!   conveyed regions allocate their result only.
 //! * The state is `Clone + Debug + PartialEq + Serialize + Deserialize` and uses ordered collections
@@ -153,7 +154,9 @@
 //! * **Delete / Remove Object Instance**: [`RegionStore::unregister_object`].
 //! * **Resign or lost federate**: drop its subscriptions with regions and its update entries on all
 //!   object instances, then [`RegionStore::remove_federate`].
-//! * **9.4 Delete Region** needs no federation state: the registered usages decide.
+//! * **9.4 Delete Region**: the registered usages decide, except an update usage of an instance attribute
+//!   the creator of the region does not own: that association waits for ownership, is not in use, and
+//!   is dropped with the region.
 //! * **MOM** (clause 11, items h to j): the RTI updates and sends with point ranges on `HLAfederate` and
 //!   `HLAserviceGroup`. It creates these regions in the store under a federate handle reserved for the
 //!   RTI and passes them as the update side like any federate.

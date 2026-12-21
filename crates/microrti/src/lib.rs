@@ -40,13 +40,14 @@
 //!
 //! | Session event | Engine |
 //! | --- | --- |
-//! | session opened | `open_connection` |
+//! | session opened | `open_connection_from` with the address of the peer, or with the name of its computer when the application opted in ([`FederateHostNames`]), found before the engine lock is taken |
 //! | `HLA_CALL_REQUEST` | `call`; the Disconnect service keeps the session, Connect may follow. For a Create or Join Federation Execution that names modules by URL: `fom_urls_to_read`, then the engine lock is released while the [`FomUrlReader`] reads them, then `call_with_fom_urls` |
 //! | terminated by the federate | `close_connection` |
 //! | lost (purged after the timeouts, fatal protocol error, RTI shutdown) | `connection_lost`, then `close_connection`: the federate is resigned (4.1.6) and the others are told |
 #![warn(missing_docs)]
 
 mod admin;
+mod host_names;
 mod outbox;
 mod report_log;
 mod save_store;
@@ -57,6 +58,7 @@ pub mod settings;
 mod text;
 
 pub use admin::LogControl;
+pub use host_names::{DnsHostNames, FederateHostNames, HostNames, local_host_name};
 pub use microrti_engine::{AuthorizationConfig, Rti, RtiConfig, SnapshotError, SnapshotStore};
 pub use microrti_fedpro::{ServerTls, TransportKind};
 pub use microrti_fom::{FomUrlPolicy, FomUrlReader};

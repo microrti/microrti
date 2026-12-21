@@ -557,6 +557,7 @@ macro_rules! hla_extendable_variant_record {
                                 <$crate::__hla_repr!($aty $(, $repr)?) as $crate::Representation<$aty>>
                                     ::decode_value(alternative.reader())?
                             ))?;
+                            reader.rejoin(alternative.reader());
                             alternative.finish()?;
                             return ::core::result::Result::Ok(decoded);
                         }

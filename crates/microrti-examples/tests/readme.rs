@@ -70,6 +70,7 @@ fn the_quick_start_names_what_exists() {
         "crates/microrti-examples/src/bin/chat.rs",
         "crates/microrti/microrti.example.toml",
         "docs/ARCHITECTURE.md",
+        "docs/CONFORMANCE.md",
         "docs/CONTRIBUTING.md",
         "NOTICE",
     ] {

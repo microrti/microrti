@@ -19,7 +19,7 @@ use std::collections::BTreeMap;
 use microrti_admin_proto::v1;
 
 use super::api::rfc3339;
-use super::digest::{Digest, hex, undecoded};
+use super::digest::{Digest, ResponseBudget, hex, undecoded};
 use super::taps::{TraceCapture, TrafficRecord, callback_name};
 use crate::text::written;
 
@@ -43,22 +43,25 @@ fn time(digest: Option<&Digest>, bytes: Option<&Bytes>) -> Option<v1::LogicalTim
     digest.zip(bytes).and_then(|(digest, bytes)| digest.time(bytes))
 }
 
-/// The values of attributes by name: `{"Flavor": {raw, decoded, error}}`.
+/// The values of attributes by name: `{"Flavor": {raw, decoded, error}}`, decoded within the budget of one
+/// record.
 fn attribute_values(digest: Option<&Digest>, values: &[(u32, Bytes)]) -> BTreeMap<String, v1::Value> {
+    let mut budget = ResponseBudget::new();
     values
         .iter()
         .map(|(id, bytes)| match digest {
-            Some(digest) => (digest.attribute(*id), digest.attribute_value(*id, bytes)),
+            Some(digest) => (digest.attribute(*id), digest.attribute_value(*id, bytes, &mut budget)),
             None => (format!("attribute {id}"), undecoded(bytes)),
         })
         .collect()
 }
 
 fn parameter_values(digest: Option<&Digest>, values: &[(u32, Bytes)]) -> BTreeMap<String, v1::Value> {
+    let mut budget = ResponseBudget::new();
     values
         .iter()
         .map(|(id, bytes)| match digest {
-            Some(digest) => (digest.parameter(*id), digest.parameter_value(*id, bytes)),
+            Some(digest) => (digest.parameter(*id), digest.parameter_value(*id, bytes, &mut budget)),
             None => (format!("parameter {id}"), undecoded(bytes)),
         })
         .collect()
@@ -458,5 +461,64 @@ mod tests {
                 v1::TrafficRecord { values: BTreeMap::new(), parameters: BTreeMap::new(), ..whole }
             );
         }
+    }
+
+    /// The decoded values of one record share one budget: 32 values of 4 octets that each decode into a
+    /// megabyte (256 empty records with a field name of 4 096 octets) make a record of a few megabytes, the
+    /// values beyond the budget said not decoded, with their octets.
+    #[test]
+    fn the_decoded_values_of_one_record_share_one_budget() {
+        use super::super::digest::{Digest, NOT_DECODED};
+        let long = "N".repeat(4096);
+        let mut attributes = String::new();
+        for n in 0..32 {
+            attributes.push_str(&format!(
+                "<attribute><name>a{n}</name><dataType>Wides</dataType><updateType>Conditional</updateType>\
+                 <updateCondition>NA</updateCondition><ownership>NoTransfer</ownership>\
+                 <sharing>PublishSubscribe</sharing><transportation>HLAreliable</transportation>\
+                 <order>Receive</order></attribute>"
+            ));
+        }
+        let module = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+             <objectModel xmlns=\"http://standards.ieee.org/IEEE1516-2025\"><objects><objectClass>\
+             <name>HLAobjectRoot</name><objectClass><name>Bag</name><sharing>PublishSubscribe</sharing>\
+             {attributes}</objectClass></objectClass></objects><dataTypes><arrayDataTypes><arrayData>\
+             <name>Wides</name><dataType>Wide</dataType><cardinality>Dynamic</cardinality>\
+             <encoding>HLAvariableArray</encoding></arrayData></arrayDataTypes><fixedRecordDataTypes>\
+             <fixedRecordData><name>Wide</name><encoding>HLAfixedRecord</encoding><field><name>{long}</name>\
+             <dataType>HLAtoken</dataType></field></fixedRecordData></fixedRecordDataTypes></dataTypes>\
+             </objectModel>"
+        );
+        let mut fdd = microrti_fom::Fdd::with_standard_mim();
+        fdd.merge(&[microrti_fom::parse_module("Bag.xml", module.as_bytes()).unwrap()]).unwrap();
+        let class = fdd.object_class_by_name("Bag").unwrap();
+        let ids: Vec<u32> =
+            (0..32).map(|n| fdd.attribute_by_name(class, &format!("a{n}")).unwrap().0).collect();
+        let digest = Digest::build(&fdd, "HLAfloat64Time");
+        let record = TrafficRecord {
+            seq: 1,
+            kind: "update",
+            time: SystemTime::UNIX_EPOCH,
+            federation: "Bags".to_owned(),
+            federate: 1,
+            federate_name: None,
+            object: Some(101),
+            object_name: None,
+            class: None,
+            name: None,
+            timestamp: None,
+            tag: None,
+            values: ids.iter().map(|id| (*id, Bytes::copy_from_slice(&256u32.to_be_bytes()))).collect(),
+        };
+        let rendered = traffic(&record, Some(&digest), true);
+        assert_eq!(rendered.values.len(), 32);
+        let decoded = rendered.values.values().filter(|value| value.decoded.is_some()).count();
+        let refused =
+            rendered.values.values().filter(|value| value.error.as_deref() == Some(NOT_DECODED)).count();
+        assert!(decoded >= 1 && decoded + refused == 32, "{decoded} decoded, {refused} refused");
+        assert!(rendered.values.values().all(|value| value.raw == "00000100"));
+        let json = serde_json::to_string(&rendered).unwrap();
+        assert!(json.len() < 8 << 20, "{} octets of JSON", json.len());
     }
 }

@@ -327,7 +327,7 @@ and sends a callback per difference; too many calls are harmless. Which call aft
 | Auto-Provide Switch, Advisories Use Known Class Switch (MOM `HLAsetSwitches`) | `set_auto_provide_switch(bool)`, `set_advisories_use_known_class_switch(bool)` |
 | update regions of instance attributes that have an owner: Commit Region Modifications (9.3), Associate / Unassociate Regions For Updates (9.6, 9.7), Register Object Instance With Regions (9.5) | `evaluate_discovery(DiscoveryScope::Instance(i))`, once per object instance: done by `ddm.rs` and `objects.rs` |
 | subscription regions of object class attributes: Commit Region Modifications (9.3), Subscribe / Unsubscribe Object Class Attributes With Regions (9.8, 9.9) | `evaluate_discovery(DiscoveryScope::Federate(f))`, once: done by `ddm.rs` |
-| Delete Region (9.4), the interaction services with regions (9.10 to 9.12), Request Attribute Value Update With Regions (9.13) | nothing: a region in use cannot be deleted, and the others change nothing about object instances |
+| Delete Region (9.4), the interaction services with regions (9.10 to 9.12), Request Attribute Value Update With Regions (9.13) | nothing: a region in use cannot be deleted (the associations it leaves wait for ownership and have no effect), and the others change nothing about object instances |
 
 Nothing is to be called for the per-federate advisory switches (10.37, 10.39): a switch only decides
 whether a change is told. Regions: `scope::subscriptions_in_effect` is the one place that says which
@@ -732,10 +732,13 @@ Not conforming, or a choice of this implementation:
 * `CallbackModel` in the initial record of a service report log (Table 5) is always `null`, and so is
   the argument in the report of Connect: the Federate Protocol leaves the callback model out of Connect
   (12.13.3.2), the RTI never learns it.
-* `HLAfederateHost` is what the host of the engine gave `Rti::open_connection_from`: the server gives the
-  IP address of the peer that created the session, not a host name (no name look-up under the engine
-  lock), and it does not follow a session that is resumed from another address. It is empty for the
-  embedded link.
+* `HLAfederateHost` is what the host of the engine gave `Rti::open_connection_from`, which the engine
+  stores without any I/O. The server gives by default the IP address of the peer that created the
+  session, the loopback address included, not a host name: every federate may read it, and the name of a
+  computer is something the operator did not choose to show. An application that embeds the server opts
+  in to names (`microrti::FederateHostNames`: this computer, the DNS, a source of its own), found before
+  the engine lock is taken. The value does not follow a session that is resumed from another address.
+  The embedded link gives the name of its computer: its federates are in the process.
 * `HLAreportServiceFile` has the update type of the MIM document (Conditional); Table 8 of clause 11
   says Static. Its designator is the choice of the `ServiceReportLog` port (`memory:...` by default, a
   file path with the server).

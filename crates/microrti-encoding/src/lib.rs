@@ -86,9 +86,25 @@
 //!
 //! # Robustness
 //!
-//! Decoding never panics. Errors are [`DecoderError`] values, element counts are checked against the
-//! octets that are left before anything is allocated, and memory use is bounded by a small multiple of
-//! the input size.
+//! Decoding never panics. Errors are [`DecoderError`] values, and element counts are checked against
+//! the octets that are left before anything is allocated: one decoding produces at most as many elements
+//! as octets of input, plus [`MAX_EMPTY_ELEMENTS`] elements that take no octets (the count of an
+//! `HLAvariableArray` alone may announce them, IEEE 1516.2 4.14.10.5).
+//!
+//! * The typed and dynamic layers allocate for an element what its Rust type or its prototype holds, a
+//!   size the program fixes, not the input. For the data types of this crate (those of the MIM) one
+//!   decoding allocates at most 64 KiB plus 128 octets per octet of input, plus 64 octets per element
+//!   without octets.
+//! * In the codec driven by the FOM the shapes and the names come from FOM modules that federates
+//!   supply, so every part of a value (elements, fields with a copy of their name, enumerators,
+//!   alternatives, texts, octets) is counted at its size in memory before it is allocated, against a
+//!   `fom::DecodeBudget`: at most `fom::MAX_VALUE_OCTETS` (4 MiB) plus `fom::MAX_VALUE_OCTETS_PER_OCTET`
+//!   (512) octets per octet of input, past which the decoding fails. What a decoding allocates for its
+//!   value is what it counts; a decoding that fails also allocates the description of the failure, at
+//!   most 32 KiB (the names it quotes are cut to 64 octets).
+//!
+//! `tests/allocation.rs` checks these bounds by counting the allocations: hostile counts, elements
+//! without octets, long names, dense shapes (records nested eight deep around one octet) and random input.
 //!
 //! # FOM-driven codec
 //!
@@ -112,7 +128,7 @@ mod time;
 mod typed;
 
 pub use basic::*;
-pub use buffer::{ByteReader, ByteWriter, max_boundary, padding_for};
+pub use buffer::{ByteReader, ByteWriter, MAX_EMPTY_ELEMENTS, max_boundary, padding_for};
 pub use dynamic::{
     HLAextendableVariantRecord, HLAfixedArray, HLAfixedRecord, HLAvariableArray, HLAvariantRecord,
 };

@@ -35,6 +35,9 @@ clap = { version = "4", features = ["derive", "env"] }
 # The checksum of federation saves (CRC-32); already built for the zip archives of FOM modules.
 crc32fast = "1"
 ctrlc = { version = "3", features = ["termination"] }
+# The host name of a computer (MOM `HLAfederateHost`): `gethostname`, and `getnameinfo` / `getaddrinfo` for
+# the reverse look-up a server may opt in to, without `unsafe` here.
+dns-lookup = "4"
 # Paths shown without the `\\?\` prefix that `std::fs::canonicalize` gives on Windows (`microrti-fom`).
 dunce = "1"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
