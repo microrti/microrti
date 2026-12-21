@@ -252,7 +252,7 @@ the standards leave room and its known deviations are in [CONFORMANCE.md](CONFOR
 | 10.54 | Get Advisories Use Known Class Switch | service | `GetAdvisoriesUseKnownClassSwitchRequest` | implemented | method | 3 / 3 | 1 / 1 | - |
 | 10.55 | Get Allow Relaxed DDM Switch | service | `GetAllowRelaxedDDMSwitchRequest` | implemented | method | 4 / 3 | 1 / 1 | - |
 | 10.56 | Get Non Regulated Grant Switch | service | `GetNonRegulatedGrantSwitchRequest` | implemented | method | 4 / 3 | 1 / 1 | - |
-| 10.57 | Evoke Callback | service (client) | (no message) | client-side | method | 5 / 22 | 2 / 2 | - |
+| 10.57 | Evoke Callback | service (client) | (no message) | client-side | method | 6 / 26 | 2 / 2 | - |
 | 10.58 | Evoke Multiple Callbacks | service (client) | (no message) | client-side | method | 4 / 13 | 3 / 1 | - |
 | 10.59 | Enable Callbacks | service (client) | (no message) | client-side | method | 3 / 6 | 1 / 1 | - |
 | 10.60 | Disable Callbacks | service (client) | (no message) | client-side | method | 3 / 6 | 1 / 1 | - |
