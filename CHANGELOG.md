@@ -7,6 +7,22 @@ for what counts as a breaking change.
 
 ## [Unreleased]
 
+### Added
+
+- `microrti-client` joins a federation execution whose logical time implementation is the federate's own
+  (IEEE 1516.1-2025, 4.1.5), as another RTI may create one: `RtiAmbassador::join_raw`, for a federate
+  ambassador connected with `connect_raw`, accepts any implementation and returns a `RawJoinResult` that
+  names it. Its logical times stay the bytes the federate encodes (12.13.3.3 f), carried as they are by
+  `call_raw` and the raw callback messages; the typed services refuse a typed time there before sending it
+  (`InvalidLogicalTime`, `InvalidLookahead`), the typed time queries cannot decode the answer
+  (`RTIinternalError`), and `time_kind` fails with `CouldNotCreateLogicalTimeFactory`. The four typed
+  methods of Join refuse such a federation execution as before, and so does `join_raw` with a typed
+  federate ambassador, which could not receive its times. Extensions of the library.
+- `RtiAmbassador::callback_time_implementation_name`: the logical time implementation the times of a
+  callback are in, the one of the latest Join on the connection, kept after a resignation for the callbacks
+  still queued; from within a callback, exactly the one of that callback, even when another thread joins
+  meanwhile. A binding that decodes callbacks itself no longer has to wait for its own side of a Join.
+
 ## [0.7.1] - 2026-12-21
 
 ### Added

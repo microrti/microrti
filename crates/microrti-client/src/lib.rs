@@ -95,11 +95,11 @@
 //! connection, call timeout, lost link). The binding decodes the logical times of a callback in the
 //! implementation `callback_time_implementation_name` gives, asked from within that callback: the one of
 //! the Join the callback belongs to, even while a Join is in flight or after a resignation. Besides
-//! those, `is_within_callback` refuses the services of 12.8
-//! before the binding does work of its own (such as reading a FOM module file), `is_joined` answers its
-//! state queries, and a connector of the binding that prepares something before delegating to the
-//! process-wide connectors keeps the `address_used` of the configuration result right (`open_selected`).
-//! `Callback::encode` serves a binding that takes decoded callbacks.
+//! those, `is_within_callback` refuses the services of 12.8 before the binding does work of its own (such
+//! as reading a FOM module file), `is_joined` answers its state queries, and a connector of the binding
+//! that prepares something before delegating to the process-wide connectors keeps the `address_used` of
+//! the configuration result right (`open_selected`). `Callback::encode` serves a binding that takes
+//! decoded callbacks.
 //!
 //! # Generated code
 //!

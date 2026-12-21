@@ -238,8 +238,11 @@ What is not established:
 * The points of the MOM that the standard leaves open, and the choices made, are listed in
   `crates/microrti-engine/README.md` (section "MOM: what the standard leaves open, and what is not
   verified").
-* Logical time: the two standard time types of IEEE 1516.1 12.4, `HLAinteger64Time` and `HLAfloat64Time`.
-  A federation cannot supply a logical time implementation of its own, which 4.1.5 allows.
+* Logical time: the RTI `microrti` creates federation executions of the two standard time types of IEEE
+  1516.1 12.4, `HLAinteger64Time` and `HLAfloat64Time`; a federation cannot supply a logical time
+  implementation of its own, which 4.1.5 allows. The client joins such a federation execution of another
+  RTI when the federate decodes its times itself (`RtiAmbassador::join_raw`); this was tried against a test
+  RTI only.
 * Connect completes the connection whatever additional settings the RTI side cannot parse (IEEE
   1516.1-2025, 4.2), with one deliberate exception on the federate side: over `tls://` and `wss://`, when
   no trust anchors are set in code, a `TLS_*` line that cannot be used (an unknown key such as
