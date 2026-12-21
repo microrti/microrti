@@ -365,11 +365,14 @@ impl LogicalTimeInterval {
     /// `self + other`, failing with `IllegalTimeArithmetic` on overflow.
     ///
     /// For `HLAfloat64Time` the result is the sum rounded to the nearest value, even when that is `self`
-    /// (`1e9 + epsilon` gives `1e9`): unlike [`LogicalTime::checked_add`], no change is forced. 12.4 and
-    /// 12.4.2 require the change for a logical time moved by epsilon; the Java API of Annex B asks it of
-    /// interval arithmetic too, the C++ API of Annex C does not. Here the nearest value is kept because the
-    /// RTI computes with intervals: the lookahead left during a reduction (8.20) is the lookahead less the
-    /// time advanced, and a forced change would put it below the exact value.
+    /// (`1e9 + epsilon` gives `1e9`): unlike [`LogicalTime::checked_add`], no change is forced. The standard
+    /// is ambiguous here. 12.4 requires the change for a logical time moved by epsilon, and 12.4.2 can be
+    /// read as asking it of every arithmetic operation with epsilon, intervals included; the Java API of
+    /// Annex B asks it of interval arithmetic with any operand that is not zero, the C++ API of Annex C says
+    /// nothing. Rust and the Java client of MicroRTI differ on purpose: the Java client follows its annex,
+    /// this crate keeps the nearest value, since the RTI computes with intervals (the lookahead left during
+    /// a reduction, 8.20, is the lookahead less the time advanced) and a forced change would put such a
+    /// result below the exact value.
     pub fn checked_add(self, other: LogicalTimeInterval) -> RtiResult<LogicalTimeInterval> {
         match (self, other) {
             (LogicalTimeInterval::Integer64(a), LogicalTimeInterval::Integer64(b)) => a
