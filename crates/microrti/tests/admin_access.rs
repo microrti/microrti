@@ -5,6 +5,7 @@
 
 use crate::common;
 
+use std::io::{Read, Write};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -17,6 +18,31 @@ use microrti::{
 };
 use microrti_admin_proto::token_file;
 use serde_json::Value;
+
+/// A request refused before its body has arrived: the rest of the body does not make the client lose the
+/// answer, as a connection closed whole at once would (a reset; an aborted connection on Windows).
+#[test]
+fn a_refusal_reaches_a_client_that_is_still_sending() {
+    let (rti, api) = admin::start(|_| {});
+    let address = rti.server().admin_endpoint().unwrap().strip_prefix("http://").unwrap().to_owned();
+    for (method, path, status) in [("POST", "/v1/server/shutdown", 401), ("POST", "/", 405)] {
+        let mut stream = std::net::TcpStream::connect(&address).expect("connect");
+        stream.set_read_timeout(Some(WAIT)).unwrap();
+        let head = format!("{method} {path} HTTP/1.1\r\nHost: {address}\r\nContent-Length: 20000\r\n\r\n");
+        stream.write_all(head.as_bytes()).expect("send the head");
+        // The answer is there, unread, when the body leaves in two parts: the first would provoke the reset.
+        assert!(stream.peek(&mut [0]).expect("the answer") > 0);
+        for _ in 0..2 {
+            stream.write_all(&[b' '; 10_000]).expect("send the body");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap_or_else(|error| panic!("{method} {path}: {error}"));
+        assert!(answer.starts_with(&format!("HTTP/1.1 {status} ")), "{method} {path}: {answer}");
+    }
+    assert_eq!(api.get("/healthz").status, 200, "the server goes on");
+    rti.shutdown();
+}
 
 #[test]
 fn tokens_give_roles() {

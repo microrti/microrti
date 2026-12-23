@@ -1,6 +1,7 @@
 //! The connections of the administration API: HTTP/1.1, over TCP or TLS, on a runtime of its own. The peer
 //! address of each connection is given to the router (`ConnectInfo`) for the rate limit.
 
+use std::future::poll_fn;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -10,7 +11,7 @@ use axum::extract::ConnectInfo;
 use hyper::body::Incoming;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use microrti_fedpro::transport::TlsAcceptor;
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
@@ -21,6 +22,9 @@ const MAX_CONNECTIONS: usize = 256;
 
 /// How long a client may take to send the headers of a request, and to complete a TLS handshake.
 const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long a connection waits for the client to close its side, once the last answer is sent.
+const LINGER: Duration = Duration::from_secs(1);
 
 /// How long open connections may take to finish once the server stops.
 const DRAIN: Duration = Duration::from_secs(2);
@@ -91,24 +95,46 @@ where
     let service = hyper::service::service_fn(move |mut request: hyper::Request<Incoming>| {
         request.extensions_mut().insert(ConnectInfo(peer));
         let mut router = router.clone();
-        async move { tower::Service::call(&mut router, request).await }
+        Box::pin(async move { tower::Service::call(&mut router, request).await })
     });
-    let connection = hyper::server::conn::http1::Builder::new()
+    let mut connection = hyper::server::conn::http1::Builder::new()
         .timer(TokioTimer::new())
         .header_read_timeout(HEADER_TIMEOUT)
         .serve_connection(TokioIo::new(stream), service);
-    tokio::pin!(connection);
-    tokio::select! {
-        served = connection.as_mut() => {
-            if let Err(error) = served {
-                debug!(%peer, %error, "administration API connection ended with an error");
-            }
-        }
+    let mut stopping = false;
+    let served = tokio::select! {
+        served = poll_fn(|cx| connection.poll_without_shutdown(cx)) => served,
         _ = shutdown.changed() => {
-            connection.as_mut().graceful_shutdown();
-            let _ = connection.await;
+            stopping = true;
+            std::pin::Pin::new(&mut connection).graceful_shutdown();
+            poll_fn(|cx| connection.poll_without_shutdown(cx)).await
         }
+    };
+    if let Err(error) = served {
+        debug!(%peer, %error, "administration API connection ended with an error");
     }
+    close(connection.into_parts().io.into_inner(), stopping).await;
+}
+
+/// Closes a connection: this side at once, then the whole when the client has closed its own, or after
+/// [`LINGER`]. What the client still sends is read and dropped.
+///
+/// A request may be refused before its body is read, or before it has arrived. If the connection were closed
+/// whole, the rest of the body would be answered by a reset, on which the client may lose the answer it has
+/// not read yet: Windows then reports an aborted connection instead of the refusal. A server that is
+/// `stopping` does not wait.
+async fn close<S>(mut stream: S, stopping: bool)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let closing = async {
+        if stream.shutdown().await.is_err() || stopping {
+            return;
+        }
+        let mut dropped = [0; 4096];
+        while matches!(stream.read(&mut dropped).await, Ok(read) if read > 0) {}
+    };
+    let _ = tokio::time::timeout(LINGER, closing).await;
 }
 
 /// The TLS of an `https` listener, from the certificate of the `tls` and `wss` listeners: TLS 1.2 and 1.3,

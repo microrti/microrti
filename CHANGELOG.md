@@ -14,6 +14,9 @@ for what counts as a breaking change.
 - On Windows, a listener of the Federate Protocol has the exclusive use of its port. A second RTI could
   listen on `127.0.0.1` with the port another one served on `0.0.0.0`, or the reverse, without an error,
   and take part of its connections; it is now refused, as on Linux and macOS.
+- A client of the administration API that is still sending its request when the server refuses it (no valid
+  token, a method or an origin not allowed) receives the refusal. The connection was closed at once, and the
+  client could see a broken connection instead, mostly on Windows.
 
 ### Changed
 
