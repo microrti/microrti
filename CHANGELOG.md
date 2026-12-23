@@ -7,6 +7,13 @@ for what counts as a breaking change.
 
 ## [Unreleased]
 
+### Fixed
+
+- The listener of the administration API has the exclusive use of its port on Windows and macOS, as those of
+  the Federate Protocol. A second server could serve its administration API on `127.0.0.1` with the port
+  another one served on `0.0.0.0`, or the reverse, without an error, and receive part of its requests,
+  tokens included; its start is now refused, as on Linux.
+
 ## [0.7.3] - 2026-12-23
 
 ### Fixed

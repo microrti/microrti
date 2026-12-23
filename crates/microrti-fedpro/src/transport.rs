@@ -802,7 +802,6 @@ impl Listener {
         } else {
             None
         };
-        refuse_shared_port(config.addr)?;
         let tcp = listen(config.addr)
             .await
             .map_err(|error| FedProError::Transport(format!("cannot listen on {}: {error}", config.addr)))?;
@@ -844,19 +843,40 @@ impl Listener {
     }
 }
 
-/// Listens on `addr`, as tokio does.
+/// Listens on `addr`, as tokio does, unless another socket listens on an address that shares its port.
 #[cfg(not(windows))]
 async fn listen(addr: SocketAddr) -> std::io::Result<TcpListener> {
+    refuse_shared_port(addr)?;
     TcpListener::bind(addr).await
 }
 
-/// Listens on `addr` with the exclusive use of its port (`SO_EXCLUSIVEADDRUSE`).
+/// Listens on `addr` with the exclusive use of its port (see [`listen_alone`]).
+#[cfg(windows)]
+async fn listen(addr: SocketAddr) -> std::io::Result<TcpListener> {
+    TcpListener::from_std(listen_alone(addr)?)
+}
+
+/// Listens on `addr`, unless another socket listens on an address that shares its port, for a listener
+/// that is not one of this crate: the one of the administration API of `microrti`. The listener does not
+/// block. Not a stable part of the API of this crate.
+#[doc(hidden)]
+#[cfg(not(windows))]
+pub fn listen_alone(addr: SocketAddr) -> std::io::Result<std::net::TcpListener> {
+    refuse_shared_port(addr)?;
+    let listener = std::net::TcpListener::bind(addr)?;
+    listener.set_nonblocking(true)?;
+    Ok(listener)
+}
+
+/// Listens on `addr` with the exclusive use of its port (`SO_EXCLUSIVEADDRUSE`), without blocking. Not a
+/// stable part of the API of this crate.
 ///
 /// Without that option Windows lets a second socket listen on a specific address while another listens on
 /// the wildcard address of the same port, or the reverse, without an error: a second RTI would silently
 /// take part of the connections.
+#[doc(hidden)]
 #[cfg(windows)]
-async fn listen(addr: SocketAddr) -> std::io::Result<TcpListener> {
+pub fn listen_alone(addr: SocketAddr) -> std::io::Result<std::net::TcpListener> {
     use socket2::{Domain, Protocol, Socket, Type};
     let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
     socket.set_exclusive_address(true)?;
@@ -864,13 +884,13 @@ async fn listen(addr: SocketAddr) -> std::io::Result<TcpListener> {
     socket.bind(&addr.into())?;
     // The length of the queue that tokio asks for.
     socket.listen(1024)?;
-    TcpListener::from_std(socket.into())
+    Ok(socket.into())
 }
 
 /// Fails when another socket already listens on an address that covers `addr` or that `addr` covers,
 /// with the same port.
 ///
-/// tokio sets `SO_REUSEADDR` on a listening socket, so that a restarted RTI can bind its port while the
+/// tokio, as the standard library, sets `SO_REUSEADDR` on a listening socket, so that a restarted RTI can bind its port while the
 /// connections of the previous one are in TIME_WAIT. On macOS the same option also lets one socket listen
 /// on a specific address while another listens on the wildcard address of the same port, without an
 /// error: a second RTI would silently take part of the connections. A trial bind of the other address,
@@ -879,8 +899,9 @@ async fn listen(addr: SocketAddr) -> std::io::Result<TcpListener> {
 /// accepts IPv4 too), and a wildcard address over a loopback one. A wildcard address over another
 /// specific address is not detected. Other systems are not probed: Linux refuses such a bind by itself,
 /// since a listening socket conflicts there with every overlapping address, `SO_REUSEADDR` or not, and so
-/// does Windows for a socket with the exclusive use of its port (see [`listen`]).
-fn refuse_shared_port(addr: SocketAddr) -> Result<(), FedProError> {
+/// does Windows for a socket with the exclusive use of its port (see [`listen_alone`]).
+#[cfg(not(windows))]
+fn refuse_shared_port(addr: SocketAddr) -> std::io::Result<()> {
     for other in overlapping_addresses(addr) {
         let socket = match other {
             SocketAddr::V4(_) => tokio::net::TcpSocket::new_v4(),
@@ -893,10 +914,10 @@ fn refuse_shared_port(addr: SocketAddr) -> Result<(), FedProError> {
         if let Err(error) = trial
             && error.kind() == std::io::ErrorKind::AddrInUse
         {
-            return Err(FedProError::Transport(format!(
-                "cannot listen on {addr}: another socket listens on {other}, which shares the port with \
-                 it ({error})"
-            )));
+            return Err(std::io::Error::new(
+                error.kind(),
+                format!("another socket listens on {other}, which shares the port with it ({error})"),
+            ));
         }
     }
     Ok(())
@@ -922,7 +943,7 @@ fn overlapping_addresses(addr: SocketAddr) -> Vec<SocketAddr> {
 }
 
 /// Not probed on other systems (see [`refuse_shared_port`]).
-#[cfg(not(target_vendor = "apple"))]
+#[cfg(not(any(target_vendor = "apple", windows)))]
 fn overlapping_addresses(_addr: SocketAddr) -> Vec<SocketAddr> {
     Vec::new()
 }
