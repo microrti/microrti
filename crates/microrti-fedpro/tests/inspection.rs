@@ -12,7 +12,7 @@ use microrti_fedpro::frame::{
     Frame, Message, NO_SESSION_ID, NewSessionStatus, PROTOCOL_VERSION, ResumeStatus,
 };
 use microrti_fedpro::{
-    ClientSession, CloseReason, FedProError, InactiveCause, ListenerConfig, LossCause, Refusal,
+    ClientSession, CloseReason, Endpoint, FedProError, InactiveCause, ListenerConfig, LossCause, Refusal,
     SequenceNumber, ServerConfig, SessionEvent, SessionEventKind, SessionId, SessionInfo, SessionPhase,
     SessionState, TransportKind,
 };
@@ -528,6 +528,75 @@ async fn a_failed_tls_handshake_is_reported() {
             "{event:?}"
         );
         assert!(server.handle.session_infos().is_empty());
+        server.stop().await;
+    })
+    .await;
+}
+
+/// Connections that stall in their TLS handshake never make a federate wait, even one of the same address:
+/// beyond the bound of the address the oldest are dropped, the operator is told once, and the sessions
+/// already open do not count.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stalled_tls_connections_push_out_one_another_and_no_federate_waits() {
+    const LIMIT: usize = 8;
+    const STALLED: usize = 100;
+    bounded(async {
+        let certificate = TestCertificate::generate();
+        let tls = certificate.server_tls();
+        let mut config =
+            ServerConfig::new(vec![ListenerConfig::tls(loopback(), tls.clone()), ListenerConfig::wss(loopback(), tls)]);
+        // Longer than the test: nothing goes for want of time.
+        config.handshake_timeout = Duration::from_secs(600);
+        config.tls_handshakes_per_address = LIMIT;
+        let server = TestServer::start(config).await;
+        let mut events = server.handle.subscribe_events();
+        let (tls_port, wss_port) = (server.addrs[0].port(), server.addrs[1].port());
+        let connect = |secure_websocket: bool| {
+            let trusted = certificate.trusted();
+            let endpoint = if secure_websocket {
+                Endpoint::wss("127.0.0.1", wss_port, trusted)
+            } else {
+                Endpoint::tls("127.0.0.1", tls_port, trusted)
+            };
+            async move { ClientSession::connect(client_config(endpoint)).await.expect("a federate is served") }
+        };
+        // More sessions than the bound: they are past their handshakes.
+        let mut sessions = Vec::new();
+        for number in 0..LIMIT + 2 {
+            sessions.push(connect(number % 2 == 0).await);
+        }
+
+        let mut stalled = Vec::new();
+        for number in 0..STALLED {
+            let addr = server.addrs[number % 2];
+            stalled.push(tokio::net::TcpStream::connect(addr).await.expect("connect"));
+            if number % 20 == 19 {
+                sessions.push(connect(number % 40 == 19).await);
+            }
+        }
+        // The connections of the bound are left, or fewer: a federate took places for its handshake.
+        let mut closed = 0;
+        while closed < STALLED - LIMIT {
+            closed = 0;
+            for stream in &stalled {
+                let end = stream.try_read(&mut [0; 16]);
+                closed += usize::from(!matches!(end, Err(ref error) if error.kind() == std::io::ErrorKind::WouldBlock));
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(closed < STALLED, "the newest connections are left alone");
+
+        let event = next_event(&mut events).await;
+        assert!(
+            matches!(&event.kind, SessionEventKind::TlsHandshakeFailed { error } if error.contains("more than 8 connections")),
+            "{event:?}"
+        );
+        for (session, _callbacks) in &sessions {
+            let answer = session.call(echo_request("still there")).await.expect("the session goes on");
+            assert_eq!(echoed(&answer), "still there");
+        }
+        assert!(events.try_recv().is_err(), "told once a minute for one address");
+        drop(sessions);
         server.stop().await;
     })
     .await;

@@ -423,9 +423,10 @@ enum Start {
 }
 
 /// Reads the start of a connection into `read` until it holds a whole ClientHello, and gives the groups it
-/// lists. Alert records before it go to rustls at once, on a connection with `every_group` (see
-/// [`TlsAcceptor::accept`]), and leave `read`. Any other start is told as soon as it shows. rustls bounds
-/// what is read: it refuses a handshake message larger than it accepts.
+/// lists. The ClientHello is counted in `read`, and parsed by rustls once whole. Alert records before it go
+/// to rustls at once, on a connection with `every_group` (see [`TlsAcceptor::accept`]), and leave `read`.
+/// Any other start is told as soon as it shows. rustls bounds what is read: it refuses a handshake message
+/// larger than it accepts.
 async fn read_start(
     tcp: &mut TcpStream,
     read: &mut Vec<u8>,
@@ -438,6 +439,7 @@ async fn read_start(
     let mut alerts: Option<rustls::ServerConnection> = None;
     // `read[..taken]` went to the acceptor; the alerts before the ClientHello left `read`.
     let (mut taken, mut in_hello) = (0, false);
+    let mut hello = HelloRecords::default();
     loop {
         while !in_hello && let Some(&kind) = read.first() {
             if rustls::ContentType::from(kind) != rustls::ContentType::Alert {
@@ -465,8 +467,13 @@ async fn read_start(
                 break;
             }
         }
+        // The acceptor keeps a copy of what it is given: nothing until the ClientHello is whole.
+        let waits = in_hello && taken == 0 && hello.is_partial(read);
         // Given to the acceptor a record or so at a time: what follows a whole ClientHello stays for rustls.
-        while in_hello && let Some(rest) = read.get(taken..).filter(|rest| !rest.is_empty()) {
+        while in_hello
+            && !waits
+            && let Some(rest) = read.get(taken..).filter(|rest| !rest.is_empty())
+        {
             match acceptor.read_tls(&mut &rest[..]) {
                 Ok(count) if count > 0 => taken += count,
                 _ => return Start::Other(None),
@@ -484,6 +491,58 @@ async fn read_start(
             Ok(0) => return Start::Other(None),
             Ok(_) => {}
             Err(error) => return Start::Other(Some(error)),
+        }
+    }
+}
+
+/// The records at the start of a connection, counted until they hold a whole ClientHello.
+#[derive(Default)]
+struct HelloRecords {
+    /// Where the first record not counted yet starts.
+    at: usize,
+    /// The bytes of the handshake message in the records counted, and the first four: its type and length.
+    held: usize,
+    header: [u8; 4],
+}
+
+impl HelloRecords {
+    /// `true` while `read`, which only grows from one call to the next, is the start of a ClientHello in
+    /// records rustls accepts, and not the whole. `false` for anything else, which is for rustls to judge.
+    fn is_partial(&mut self, read: &[u8]) -> bool {
+        // What rustls accepts of a handshake message (RFC 8446, 5.1, for a record). It bounds the bytes of
+        // the records it holds by the same number.
+        const MAX_MESSAGE: usize = 0xffff;
+        const MAX_RECORD: usize = 1 << 14;
+        const HANDSHAKE: u8 = 22;
+        const CLIENT_HELLO: u8 = 1;
+        if read.len() > MAX_MESSAGE {
+            return false;
+        }
+        loop {
+            let rest = read.get(self.at..).unwrap_or_default();
+            if rest.first().is_some_and(|kind| *kind != HANDSHAKE)
+                || rest.get(1).is_some_and(|major| *major != 3)
+            {
+                return false;
+            }
+            let Some(&[_, _, _, high, low]) = rest.get(..5) else { return true };
+            let len = usize::from(u16::from_be_bytes([high, low]));
+            if len == 0 || len > MAX_RECORD {
+                return false;
+            }
+            let Some(payload) = rest.get(5..5 + len) else { return true };
+            for (to, from) in self.header.iter_mut().skip(self.held).zip(payload) {
+                *to = *from;
+            }
+            self.held += len;
+            self.at += 5 + len;
+            if self.held >= 4 {
+                let [kind, high, middle, low] = self.header;
+                let message = u32::from_be_bytes([0, high, middle, low]) as usize;
+                if kind != CLIENT_HELLO || message > MAX_MESSAGE || self.held >= 4 + message {
+                    return false;
+                }
+            }
         }
     }
 }
@@ -802,7 +861,6 @@ impl Listener {
         } else {
             None
         };
-        refuse_shared_port(config.addr)?;
         let tcp = listen(config.addr)
             .await
             .map_err(|error| FedProError::Transport(format!("cannot listen on {}: {error}", config.addr)))?;
@@ -844,19 +902,40 @@ impl Listener {
     }
 }
 
-/// Listens on `addr`, as tokio does.
+/// Listens on `addr`, as tokio does, unless another socket listens on an address that shares its port.
 #[cfg(not(windows))]
 async fn listen(addr: SocketAddr) -> std::io::Result<TcpListener> {
+    refuse_shared_port(addr)?;
     TcpListener::bind(addr).await
 }
 
-/// Listens on `addr` with the exclusive use of its port (`SO_EXCLUSIVEADDRUSE`).
+/// Listens on `addr` with the exclusive use of its port (see [`listen_alone`]).
+#[cfg(windows)]
+async fn listen(addr: SocketAddr) -> std::io::Result<TcpListener> {
+    TcpListener::from_std(listen_alone(addr)?)
+}
+
+/// Listens on `addr`, unless another socket listens on an address that shares its port, for a listener
+/// that is not one of this crate: the one of the administration API of `microrti`. The listener does not
+/// block. Not a stable part of the API of this crate.
+#[doc(hidden)]
+#[cfg(not(windows))]
+pub fn listen_alone(addr: SocketAddr) -> std::io::Result<std::net::TcpListener> {
+    refuse_shared_port(addr)?;
+    let listener = std::net::TcpListener::bind(addr)?;
+    listener.set_nonblocking(true)?;
+    Ok(listener)
+}
+
+/// Listens on `addr` with the exclusive use of its port (`SO_EXCLUSIVEADDRUSE`), without blocking. Not a
+/// stable part of the API of this crate.
 ///
 /// Without that option Windows lets a second socket listen on a specific address while another listens on
 /// the wildcard address of the same port, or the reverse, without an error: a second RTI would silently
 /// take part of the connections.
+#[doc(hidden)]
 #[cfg(windows)]
-async fn listen(addr: SocketAddr) -> std::io::Result<TcpListener> {
+pub fn listen_alone(addr: SocketAddr) -> std::io::Result<std::net::TcpListener> {
     use socket2::{Domain, Protocol, Socket, Type};
     let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
     socket.set_exclusive_address(true)?;
@@ -864,14 +943,14 @@ async fn listen(addr: SocketAddr) -> std::io::Result<TcpListener> {
     socket.bind(&addr.into())?;
     // The length of the queue that tokio asks for.
     socket.listen(1024)?;
-    TcpListener::from_std(socket.into())
+    Ok(socket.into())
 }
 
 /// Fails when another socket already listens on an address that covers `addr` or that `addr` covers,
 /// with the same port.
 ///
-/// tokio sets `SO_REUSEADDR` on a listening socket, so that a restarted RTI can bind its port while the
-/// connections of the previous one are in TIME_WAIT. On macOS the same option also lets one socket listen
+/// tokio, as the standard library, sets `SO_REUSEADDR` on a listening socket, so that a restarted RTI can
+/// bind its port while the connections of the previous one are in TIME_WAIT. On macOS the same option also lets one socket listen
 /// on a specific address while another listens on the wildcard address of the same port, without an
 /// error: a second RTI would silently take part of the connections. A trial bind of the other address,
 /// with `SO_REUSEADDR` too, finds a socket bound to exactly that address (connections never get in the
@@ -879,8 +958,9 @@ async fn listen(addr: SocketAddr) -> std::io::Result<TcpListener> {
 /// accepts IPv4 too), and a wildcard address over a loopback one. A wildcard address over another
 /// specific address is not detected. Other systems are not probed: Linux refuses such a bind by itself,
 /// since a listening socket conflicts there with every overlapping address, `SO_REUSEADDR` or not, and so
-/// does Windows for a socket with the exclusive use of its port (see [`listen`]).
-fn refuse_shared_port(addr: SocketAddr) -> Result<(), FedProError> {
+/// does Windows for a socket with the exclusive use of its port (see [`listen_alone`]).
+#[cfg(not(windows))]
+fn refuse_shared_port(addr: SocketAddr) -> std::io::Result<()> {
     for other in overlapping_addresses(addr) {
         let socket = match other {
             SocketAddr::V4(_) => tokio::net::TcpSocket::new_v4(),
@@ -893,10 +973,10 @@ fn refuse_shared_port(addr: SocketAddr) -> Result<(), FedProError> {
         if let Err(error) = trial
             && error.kind() == std::io::ErrorKind::AddrInUse
         {
-            return Err(FedProError::Transport(format!(
-                "cannot listen on {addr}: another socket listens on {other}, which shares the port with \
-                 it ({error})"
-            )));
+            return Err(std::io::Error::new(
+                error.kind(),
+                format!("another socket listens on {other}, which shares the port with it ({error})"),
+            ));
         }
     }
     Ok(())
@@ -922,7 +1002,7 @@ fn overlapping_addresses(addr: SocketAddr) -> Vec<SocketAddr> {
 }
 
 /// Not probed on other systems (see [`refuse_shared_port`]).
-#[cfg(not(target_vendor = "apple"))]
+#[cfg(not(any(target_vendor = "apple", windows)))]
 fn overlapping_addresses(_addr: SocketAddr) -> Vec<SocketAddr> {
     Vec::new()
 }
@@ -1323,6 +1403,52 @@ mod tests {
             assert!(matches!(start, Start::Other(None)), "{bytes:?}");
             assert!(bytes.starts_with(&read) && !read.is_empty(), "{read:?}");
         }
+    }
+
+    /// The ClientHello in records of `size` bytes of it at most.
+    fn in_records(hello: &[u8], size: usize) -> Vec<u8> {
+        let mut records = Vec::new();
+        for piece in hello[5..].chunks(size) {
+            records.extend_from_slice(&[22, 3, 1]);
+            records.extend_from_slice(&u16::try_from(piece.len()).unwrap().to_be_bytes());
+            records.extend_from_slice(piece);
+        }
+        records
+    }
+
+    /// A ClientHello is held back from the parser of rustls, which would copy it, until its last byte,
+    /// whatever its records; and nothing else is held back.
+    #[tokio::test]
+    async fn the_client_hello_goes_to_rustls_once_whole() {
+        let hello = client_hello();
+        for size in [1, 2, 3, 5, 100, 1 << 14] {
+            let records = in_records(&hello, size);
+            // Counted once per byte received, as it goes, and in one look at any prefix.
+            let mut counted = HelloRecords::default();
+            for end in 1..=records.len() {
+                let partial = end < records.len();
+                assert_eq!(counted.is_partial(&records[..end]), partial, "{size}: {end} bytes");
+                assert_eq!(HelloRecords::default().is_partial(&records[..end]), partial, "{size}: {end}");
+            }
+            let (start, read) = start_read(vec![records.clone()]).await;
+            assert!(matches!(start, Start::Hello(_)) && read == records, "records of {size} bytes");
+        }
+        let long = [&[22, 3, 1, 0x40, 0, 1, 0, 0xff, 0xf0][..], &[0; (1 << 14) - 4]].concat();
+        assert!(HelloRecords::default().is_partial(&long));
+        for (bytes, what) in [
+            (&b"GET / HTTP/1.1"[..], "no TLS"),
+            (&[22, 2], "a version of SSL"),
+            (&[22, 3, 1, 0, 0], "an empty record"),
+            (&[22, 3, 1, 0x40, 1], "a record too long"),
+            (&[22, 3, 1, 0, 4, 2, 0, 0, 9], "another handshake message"),
+            (&[22, 3, 1, 0, 4, 1, 1, 0, 0], "a message too long"),
+            (&[22, 3, 1, 0, 4, 1, 0, 0, 9, 23], "another record inside"),
+        ] {
+            assert!(!HelloRecords::default().is_partial(bytes), "{what}");
+        }
+        let mut endless = in_records(&long[..1 << 14], 1);
+        endless.truncate(1 << 16);
+        assert!(!HelloRecords::default().is_partial(&endless), "more bytes than rustls holds");
     }
 
     #[test]

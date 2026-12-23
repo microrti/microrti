@@ -194,6 +194,8 @@ impl RtiServer {
         let events = prepared.as_ref().map(admin::Prepared::events);
         let taps = prepared.as_ref().map(admin::Prepared::taps);
         let service = EngineService::start(rti, fom_urls, events.clone(), ids, Some(handle.clone()), taps);
+        // Before the first session opens.
+        service.set_federate_host_names(settings.federate_host_names.into());
         let controls = Arc::new(Controls::default());
         let mut endpoints: Vec<Endpoint> = listeners
             .iter()
@@ -354,9 +356,10 @@ impl RunningServer {
     }
 
     /// Changes where `HLAfederateHost` (Table 19), the computer of a federate in the MOM, comes from for the
-    /// sessions opened from now on. By default it is the address of the peer, the loopback address
-    /// included ([`FederateHostNames::addresses`]): every federate may read it, and a name tells them what
-    /// the operator did not choose to show. [`FederateHostNames::local`] names this computer for a federate
+    /// sessions opened from now on, in place of what the setting
+    /// [`federate_host_names`](ServerSettings::federate_host_names) says. By default it is the address of
+    /// the peer, the loopback address included ([`FederateHostNames::addresses`]): every federate may read
+    /// it, and a name tells them what the operator did not choose to show. [`FederateHostNames::local`] names this computer for a federate
     /// on it, [`FederateHostNames::dns`] also asks the DNS for the names of the other computers, and an
     /// application may give a source of its own. Only the session that starts the look-up of an address
     /// waits for it, at most the time limit of `names`, without holding the engine.

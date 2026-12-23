@@ -355,9 +355,10 @@ pub(crate) fn prepare(
              use https://"
         );
     }
-    let listener = std::net::TcpListener::bind(listen.address)
+    // A second server is refused a port that another one serves on an overlapping address: it would take
+    // part of the requests, the tokens they carry included.
+    let listener = microrti_fedpro::transport::listen_alone(listen.address)
         .map_err(|error| StartError::Other(format!("cannot listen on {listen}: {error}")))?;
-    listener.set_nonblocking(true).map_err(|error| StartError::Other(error.to_string()))?;
     let bound = listener.local_addr().map_err(|error| StartError::Other(error.to_string()))?;
     // The file is named after the port the system chose, and is there before the server says it listens.
     let token_file = if admin.generates_token() {

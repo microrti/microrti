@@ -62,6 +62,7 @@ pub mod client;
 pub mod config;
 pub mod error;
 pub mod frame;
+mod handshakes;
 pub mod history;
 mod link;
 pub mod seq;
@@ -75,9 +76,9 @@ pub use client::{
     Callback, CallbackResponder, CallbackStream, ClientSession, PendingCall, SessionState, StateEvents,
 };
 pub use config::{
-    ClientConfig, Endpoint, FED_INT_HEART, FED_TIMEOUT_HEART, FED_TIMEOUT_RECONNECT, ListenerConfig,
-    RTI_TIMEOUT_HEART, RTI_TIMEOUT_PURGE, ServerConfig, ServerTls, SessionLabels, TlsMode, TransportKind,
-    TrustAnchors,
+    ClientConfig, DEFAULT_TLS_HANDSHAKES_PER_ADDRESS, Endpoint, FED_INT_HEART, FED_TIMEOUT_HEART,
+    FED_TIMEOUT_RECONNECT, ListenerConfig, RTI_TIMEOUT_HEART, RTI_TIMEOUT_PURGE, ServerConfig, ServerTls,
+    SessionLabels, TlsMode, TransportKind, TrustAnchors,
 };
 pub use error::FedProError;
 pub use frame::{Frame, FrameError, Message, MessageType, NewSessionStatus, ResumeStatus};

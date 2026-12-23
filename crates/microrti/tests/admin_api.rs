@@ -4,12 +4,15 @@
 
 use crate::common;
 
+use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use common::admin::{self, Api};
 use common::{Federate, TempFile, TestRti, WAIT};
-use microrti::{AdminListen, LogControl, Rid, RidAdmin, RtiServer, ServerSettings, TransportKind};
+use microrti::{
+    AdminListen, AdminToken, LogControl, Rid, RidAdmin, RtiServer, ServerError, ServerSettings, TransportKind,
+};
 use microrti_client::{FomModule, ResignAction};
 use serde_json::Value;
 
@@ -24,6 +27,36 @@ fn the_api_is_off_without_an_admin_table() {
     assert_eq!(rti.server().admin_endpoint(), None);
     assert_eq!(rti.server().listeners().len(), 4, "only the Federate Protocol listeners");
     rti.shutdown();
+}
+
+/// A second server does not start when its administration API would share the port of another server,
+/// on the same address or on one that overlaps it (Windows and macOS let two sockets listen so, each taking
+/// part of the requests); once the first server is gone, the port is free.
+#[test]
+fn a_port_whose_administration_api_another_server_serves_is_refused() {
+    let settings = |ip: Ipv4Addr, port: u16| {
+        let mut settings = ServerSettings::loopback(&[TransportKind::Tcp]);
+        settings.admin.listen = Some(AdminListen { address: (ip, port).into(), https: false });
+        settings.admin.admin_token = Some(AdminToken::new(admin::TOKEN).unwrap());
+        settings
+    };
+    let (any, loopback) = (Ipv4Addr::UNSPECIFIED, Ipv4Addr::LOCALHOST);
+    for (first, second) in [(any, loopback), (loopback, any), (loopback, loopback)] {
+        let server = RtiServer::start(settings(first, 0)).unwrap();
+        let port = server.admin_listener().unwrap().address.port();
+        match RtiServer::start(settings(second, port)) {
+            Err(ServerError::Admin(text)) => {
+                assert!(text.contains(&format!("cannot listen on http://{second}:{port}")), "{text}");
+            }
+            other => panic!("{second} shares the port of {first}: {other:?}"),
+        }
+        // The first one still serves its API.
+        let api = Api::new(&server.admin_endpoint().unwrap()).token(admin::TOKEN);
+        assert_eq!(api.get("/v1/server").status, 200);
+        server.shutdown();
+        let again = RtiServer::start(settings(second, port)).expect("the port is free again");
+        again.shutdown();
+    }
 }
 
 #[test]

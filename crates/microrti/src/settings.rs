@@ -32,10 +32,13 @@ use std::time::Duration;
 use microrti_engine::RtiConfig;
 use microrti_fedpro::frame::DEFAULT_MAX_MESSAGE_SIZE;
 use microrti_fedpro::{
-    FedProError, ListenerConfig, RTI_TIMEOUT_HEART, RTI_TIMEOUT_PURGE, ServerConfig, ServerTls, TransportKind,
+    DEFAULT_TLS_HANDSHAKES_PER_ADDRESS, FedProError, ListenerConfig, RTI_TIMEOUT_HEART, RTI_TIMEOUT_PURGE,
+    ServerConfig, ServerTls, TransportKind,
 };
 use microrti_fom::{FomUrlPolicy, FomUrlReader};
 use serde::Deserialize;
+
+use crate::host_names::FederateHostNames;
 
 /// Default period of the engine tick.
 pub const DEFAULT_TICK_PERIOD: Duration = Duration::from_millis(100);
@@ -57,7 +60,7 @@ pub const DEFAULT_SERVER_NAME: &str = "microrti";
 pub const MAX_SERVER_NAME: usize = 128;
 
 /// The top-level RID keys that belong to the server; every other accepted key belongs to the engine.
-const SERVER_KEYS: [&str; 20] = [
+const SERVER_KEYS: [&str; 22] = [
     "name",
     "admin",
     "listener",
@@ -65,6 +68,7 @@ const SERVER_KEYS: [&str; 20] = [
     "tls_certificate_chain",
     "tls_private_key",
     "tls_self_signed",
+    "tls_handshakes_per_address",
     "rti_timeout_heart",
     "RTI_TIMEOUT_HEART",
     "rti_timeout_purge",
@@ -77,6 +81,7 @@ const SERVER_KEYS: [&str; 20] = [
     "fom_url_directory",
     "fom_url_timeout",
     "fom_url_root_certificates",
+    "federate_host_names",
     "log_level",
 ];
 
@@ -85,7 +90,7 @@ const PASSWORD_SOURCE_KEYS: [&str; 2] = ["password_env", "password_file"];
 
 /// The keys of the server, in whichever table, that take a string; those of the engine are found in its
 /// settings, those of `[admin]` in [`admin::ADMIN_STRING_KEYS`].
-const SERVER_STRING_KEYS: [&str; 13] = [
+const SERVER_STRING_KEYS: [&str; 14] = [
     "name",
     "transport",
     "address",
@@ -96,6 +101,7 @@ const SERVER_STRING_KEYS: [&str; 13] = [
     "fom_urls",
     "fom_url_directory",
     "fom_url_root_certificates",
+    "federate_host_names",
     "log_level",
     "password_env",
     "password_file",
@@ -205,6 +211,68 @@ pub enum FomUrls {
     /// ([`FomUrlPolicy::directory`]): `fom_url_directory`. Nothing outside it is read, also through `..`
     /// or a symbolic link, and `http:` and `https:` URLs are refused.
     Directory(PathBuf),
+}
+
+/// What the MOM attribute `HLAfederateHost` (Table 19) says of the federates: the RID key
+/// `federate_host_names`. Every federate may read it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HostNameSource {
+    /// The address of the peer, the loopback address included ([`FederateHostNames::addresses`]):
+    /// `federate_host_names = "addresses"`, the default.
+    #[default]
+    Addresses,
+    /// The name of this computer for a federate on it, the address of the peer for the others
+    /// ([`FederateHostNames::local`]): `federate_host_names = "local"`.
+    Local,
+    /// The same, and for a federate on another computer the name the DNS gives its address
+    /// ([`FederateHostNames::dns`]): `federate_host_names = "dns"`.
+    Dns,
+}
+
+impl HostNameSource {
+    /// The value as written in the RID.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            HostNameSource::Addresses => "addresses",
+            HostNameSource::Local => "local",
+            HostNameSource::Dns => "dns",
+        }
+    }
+}
+
+impl fmt::Display for HostNameSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for HostNameSource {
+    type Err = SettingsError;
+
+    fn from_str(text: &str) -> Result<Self, SettingsError> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "addresses" => Ok(HostNameSource::Addresses),
+            "local" => Ok(HostNameSource::Local),
+            "dns" => Ok(HostNameSource::Dns),
+            _ => Err(invalid(
+                "federate_host_names",
+                format!(
+                    "`{text}` is not accepted: addresses (the address of every federate), local (the name of \
+                     this computer for the federates on it) or dns (also the DNS names of the other computers)"
+                ),
+            )),
+        }
+    }
+}
+
+impl From<HostNameSource> for FederateHostNames {
+    fn from(source: HostNameSource) -> Self {
+        match source {
+            HostNameSource::Addresses => FederateHostNames::addresses(),
+            HostNameSource::Local => FederateHostNames::local(),
+            HostNameSource::Dns => FederateHostNames::dns(),
+        }
+    }
 }
 
 /// One listening address of the RTI.
@@ -451,6 +519,8 @@ pub struct Rid {
     pub tls_private_key: Option<PathBuf>,
     /// Generate an ephemeral self-signed certificate instead of reading one.
     pub tls_self_signed: Option<bool>,
+    /// Connections in their TLS handshakes one address may have on the `tls` and `wss` listeners.
+    pub tls_handshakes_per_address: Option<u64>,
     /// `RTI_TIMEOUT_HEART` in seconds (Table 31).
     #[serde(alias = "RTI_TIMEOUT_HEART")]
     pub rti_timeout_heart: Option<f64>,
@@ -475,6 +545,8 @@ pub struct Rid {
     /// PEM file of the certificates `https:` servers are verified against, instead of the trust store
     /// of the system.
     pub fom_url_root_certificates: Option<PathBuf>,
+    /// `addresses`, `local` or `dns`: what the MOM attribute `HLAfederateHost` says of the federates.
+    pub federate_host_names: Option<String>,
     /// `error`, `warn`, `info`, `debug` or `trace`.
     pub log_level: Option<String>,
     /// The `[authorization]` table.
@@ -567,6 +639,7 @@ impl Rid {
         take(&mut self.tls_certificate_chain, overrides.tls_certificate_chain);
         take(&mut self.tls_private_key, overrides.tls_private_key);
         take(&mut self.tls_self_signed, overrides.tls_self_signed);
+        take(&mut self.tls_handshakes_per_address, overrides.tls_handshakes_per_address);
         take(&mut self.rti_timeout_heart, overrides.rti_timeout_heart);
         take(&mut self.rti_timeout_purge, overrides.rti_timeout_purge);
         take(&mut self.max_message_size, overrides.max_message_size);
@@ -583,6 +656,7 @@ impl Rid {
         take(&mut self.fom_url_directory, overrides.fom_url_directory);
         take(&mut self.fom_url_timeout, overrides.fom_url_timeout);
         take(&mut self.fom_url_root_certificates, overrides.fom_url_root_certificates);
+        take(&mut self.federate_host_names, overrides.federate_host_names);
         take(&mut self.log_level, overrides.log_level);
         take(&mut self.name, overrides.name);
         self.admin.merge(overrides.admin);
@@ -612,6 +686,7 @@ impl Rid {
         note("tls_certificate_chain", self.tls_certificate_chain.is_some());
         note("tls_private_key", self.tls_private_key.is_some());
         note("tls_self_signed", self.tls_self_signed.is_some());
+        note("tls_handshakes_per_address", self.tls_handshakes_per_address.is_some());
         note("rti_timeout_heart", self.rti_timeout_heart.is_some());
         note("rti_timeout_purge", self.rti_timeout_purge.is_some());
         note("max_message_size", self.max_message_size.is_some());
@@ -622,6 +697,7 @@ impl Rid {
         note("fom_url_directory", self.fom_url_directory.is_some());
         note("fom_url_timeout", self.fom_url_timeout.is_some());
         note("fom_url_root_certificates", self.fom_url_root_certificates.is_some());
+        note("federate_host_names", self.federate_host_names.is_some());
         note("log_level", self.log_level.is_some());
         note("authorization.enabled", self.authorization.enabled.is_some());
         note("authorization.authorizer", self.authorization.authorizer.is_some());
@@ -763,6 +839,10 @@ impl Rid {
             listeners,
             websocket_allowed_origins: self.websocket_allowed_origins.unwrap_or_default(),
             tls,
+            tls_handshakes_per_address: match self.tls_handshakes_per_address {
+                Some(count) => usize::try_from(count).unwrap_or(usize::MAX),
+                None => DEFAULT_TLS_HANDSHAKES_PER_ADDRESS,
+            },
             rti_timeout_heart: match self.rti_timeout_heart {
                 Some(seconds) => timeout("rti_timeout_heart", seconds)?,
                 None => RTI_TIMEOUT_HEART,
@@ -786,6 +866,10 @@ impl Rid {
                 None => FomUrlReader::DEFAULT_TIMEOUT,
             },
             fom_url_root_certificates: self.fom_url_root_certificates,
+            federate_host_names: match self.federate_host_names {
+                Some(source) => source.parse()?,
+                None => HostNameSource::default(),
+            },
             log_level: match self.log_level {
                 Some(level) => level.parse()?,
                 None => LogLevel::default(),
@@ -1089,6 +1173,11 @@ pub struct ServerSettings {
     pub listeners: Vec<ListenerSettings>,
     /// The certificate of the `tls` and `wss` listeners. Default: none.
     pub tls: TlsSettings,
+    /// Connections of the `tls` and `wss` listeners, all together, that one address may have before their
+    /// first message, TLS handshakes included; an IPv6 network of 64 bits counts as one address. One more
+    /// is served at once, and the oldest of that address is dropped: none waits. Default 512
+    /// ([`DEFAULT_TLS_HANDSHAKES_PER_ADDRESS`]).
+    pub tls_handshakes_per_address: usize,
     /// The browser origins allowed to connect to the `ws` and `wss` listeners, as a browser sends them in
     /// `Origin` (`scheme://host[:port]`). A WebSocket handshake from a page of another origin is refused
     /// with `403 Forbidden`; one without `Origin` (a federate that is not a browser) is accepted. Empty by
@@ -1127,6 +1216,10 @@ pub struct ServerSettings {
     /// A PEM file of the certificates `https:` servers are verified against, instead of the trust store
     /// of the system (a network with a certificate authority of its own). Default: none.
     pub fom_url_root_certificates: Option<PathBuf>,
+    /// What the MOM attribute `HLAfederateHost` (Table 19), which every federate may read, says of the
+    /// federates. Default: [`HostNameSource::Addresses`], their addresses. An application may give a
+    /// source of its own once the server runs ([`crate::RunningServer::set_federate_host_names`]).
+    pub federate_host_names: HostNameSource,
     /// Verbosity of the log of the `microrti` binary. Default `info`.
     pub log_level: LogLevel,
     /// The settings of the engine, authorization included, with the password already fetched.
@@ -1145,6 +1238,7 @@ impl Default for ServerSettings {
             listeners: default_listeners(false),
             websocket_allowed_origins: Vec::new(),
             tls: TlsSettings::None,
+            tls_handshakes_per_address: DEFAULT_TLS_HANDSHAKES_PER_ADDRESS,
             rti_timeout_heart: RTI_TIMEOUT_HEART,
             rti_timeout_purge: RTI_TIMEOUT_PURGE,
             max_message_size: DEFAULT_MAX_MESSAGE_SIZE,
@@ -1154,6 +1248,7 @@ impl Default for ServerSettings {
             fom_urls: FomUrls::All,
             fom_url_timeout: FomUrlReader::DEFAULT_TIMEOUT,
             fom_url_root_certificates: None,
+            federate_host_names: HostNameSource::default(),
             log_level: LogLevel::default(),
             engine: RtiConfig::default(),
             name: DEFAULT_SERVER_NAME.to_owned(),
@@ -1320,6 +1415,12 @@ impl ServerSettings {
                 ),
             ));
         }
+        if self.tls_handshakes_per_address == 0 {
+            return Err(invalid(
+                "tls_handshakes_per_address",
+                "0 would let no federate in over TLS: give at least 1",
+            ));
+        }
         if self.tick_period < Duration::from_millis(1) || self.tick_period > Duration::from_secs(60) {
             return Err(invalid(
                 "tick_period_ms",
@@ -1344,6 +1445,7 @@ impl ServerSettings {
         config.rti_timeout_heart = self.rti_timeout_heart;
         config.rti_timeout_purge = self.rti_timeout_purge;
         config.max_message_size = self.max_message_size;
+        config.tls_handshakes_per_address = self.tls_handshakes_per_address;
         Ok((config, tls))
     }
 }
@@ -1408,6 +1510,7 @@ impl fmt::Display for ServerSettings {
                  system"
             )?,
         }
+        writeln!(f, "federate_host_names = {}", quoted(self.federate_host_names.as_str()))?;
         let origins: Vec<String> =
             self.websocket_allowed_origins.iter().map(|origin| quoted(origin)).collect();
         writeln!(f, "websocket_allowed_origins = [{}]", origins.join(", "))?;
@@ -1423,6 +1526,7 @@ impl fmt::Display for ServerSettings {
             TlsSettings::Pem(_) => writeln!(f, "# TLS certificate and private key held in memory")?,
             TlsSettings::SelfSigned => writeln!(f, "tls_self_signed = true")?,
         }
+        writeln!(f, "tls_handshakes_per_address = {}", self.tls_handshakes_per_address)?;
         // Engine settings other than the authorization, which is shown without its password below.
         let mut engine = toml::Table::try_from(&self.engine).unwrap_or_default();
         engine.remove("authorization");
@@ -1499,6 +1603,35 @@ mod tests {
             }
             other => panic!("{text}: unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn the_tls_handshakes_of_one_address_are_bounded_by_the_rid() {
+        let default = ServerSettings::default();
+        assert_eq!(default.tls_handshakes_per_address, 512);
+        assert_eq!(default.fedpro_config().unwrap().tls_handshakes_per_address, 512);
+        let settings = ServerSettings::from_toml("tls_handshakes_per_address = 20").unwrap();
+        assert_eq!(settings.fedpro_config().unwrap().tls_handshakes_per_address, 20);
+        assert_eq!(settings.provenance.source("tls_handshakes_per_address"), SettingSource::Rid);
+        assert_eq!(ServerSettings::from_toml(&settings.to_string()), Ok(settings));
+        assert_invalid("tls_handshakes_per_address = 0", "tls_handshakes_per_address", "at least 1");
+    }
+
+    #[test]
+    fn federate_host_names_are_addresses_unless_the_rid_says_otherwise() {
+        assert_eq!(ServerSettings::default().federate_host_names, HostNameSource::Addresses);
+        for (value, source) in [
+            ("addresses", HostNameSource::Addresses),
+            ("local", HostNameSource::Local),
+            ("DNS", HostNameSource::Dns),
+        ] {
+            let settings = ServerSettings::from_toml(&format!("federate_host_names = \"{value}\"")).unwrap();
+            assert_eq!(settings.federate_host_names, source);
+            assert_eq!(settings.provenance.source("federate_host_names"), SettingSource::Rid);
+            assert_eq!(ServerSettings::from_toml(&settings.to_string()), Ok(settings));
+        }
+        assert_invalid("federate_host_names = \"names\"", "federate_host_names", "`names` is not accepted");
+        assert_invalid("federate_host_names = \"\"", "federate_host_names", "is not accepted");
     }
 
     #[test]

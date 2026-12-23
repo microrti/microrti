@@ -112,6 +112,11 @@ struct Options {
     #[arg(long, global = true, conflicts_with_all = ["tls_cert", "tls_key"])]
     tls_self_signed: bool,
 
+    /// Connections in their TLS handshakes that one address may have on the tls and wss listeners; one more
+    /// is served at once and the oldest of that address is dropped [default: 512]
+    #[arg(long, global = true, value_name = "COUNT")]
+    tls_handshakes_per_address: Option<u64>,
+
     /// RTI_TIMEOUT_HEART: a session whose federate was silent for this long becomes inactive and may
     /// be resumed [default: 180]
     #[arg(long, global = true, value_name = "SECONDS")]
@@ -158,6 +163,12 @@ struct Options {
     /// the trust store of the system
     #[arg(long, global = true, value_name = "FILE")]
     fom_url_root_certificates: Option<PathBuf>,
+
+    /// What the MOM attribute HLAfederateHost, which every federate may read, says of the federates:
+    /// addresses (the address of every federate), local (the name of this computer for the federates on
+    /// it) or dns (also the names that the DNS gives the other computers) [default: addresses]
+    #[arg(long, global = true, value_name = "addresses|local|dns")]
+    federate_host_names: Option<String>,
 
     /// Require authorization (the HLAauthorizer with a global password) or switch it off
     #[arg(long, global = true, value_name = "true|false")]
@@ -211,6 +222,7 @@ impl Options {
             tls_certificate_chain: self.tls_cert,
             tls_private_key: self.tls_key,
             tls_self_signed: self.tls_self_signed.then_some(true),
+            tls_handshakes_per_address: self.tls_handshakes_per_address,
             rti_timeout_heart: self.rti_timeout_heart,
             rti_timeout_purge: self.rti_timeout_purge,
             max_message_size: self.max_message_size,
@@ -220,6 +232,7 @@ impl Options {
             fom_url_directory: self.fom_url_directory,
             fom_url_timeout: self.fom_url_timeout,
             fom_url_root_certificates: self.fom_url_root_certificates,
+            federate_host_names: self.federate_host_names,
             log_level: self.log_level,
             authorization: RidAuthorization {
                 enabled: self.authorization,

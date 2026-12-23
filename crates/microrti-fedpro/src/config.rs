@@ -454,6 +454,10 @@ impl ListenerConfig {
     }
 }
 
+/// Default of [`ServerConfig::tls_handshakes_per_address`]: many more federates than connect at the same
+/// moment from one address, and half of the 1024 descriptors a process often has.
+pub const DEFAULT_TLS_HANDSHAKES_PER_ADDRESS: usize = 512;
+
 /// Settings of the RTI side.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerConfig {
@@ -467,6 +471,13 @@ pub struct ServerConfig {
     /// Bound on the transport handshakes and on the wait for the first message of a new connection
     /// (default 10 s).
     pub handshake_timeout: Duration,
+    /// Connections of the TLS and secure WebSocket listeners, all together, that one address may have
+    /// before their first message, handshakes included (default
+    /// [`DEFAULT_TLS_HANDSHAKES_PER_ADDRESS`]). One more is served at once, and the oldest of that address
+    /// is dropped. An IPv6 network of 64 bits counts as one address. Federates behind one address
+    /// translation, or a proxy, share the number: keep it above the federates that may connect at the same
+    /// moment.
+    pub tls_handshakes_per_address: usize,
     /// Number of sessions that may exist at the same time; further `CTRL_NEW_SESSION` requests are
     /// answered "out of resources" (default 4096).
     pub max_sessions: usize,
@@ -532,6 +543,7 @@ impl ServerConfig {
             rti_timeout_heart: RTI_TIMEOUT_HEART,
             rti_timeout_purge: RTI_TIMEOUT_PURGE,
             handshake_timeout: Duration::from_secs(10),
+            tls_handshakes_per_address: DEFAULT_TLS_HANDSHAKES_PER_ADDRESS,
             max_sessions: 4096,
             history_limit: DEFAULT_HISTORY_LIMIT,
             max_message_size: DEFAULT_MAX_MESSAGE_SIZE,
@@ -563,6 +575,9 @@ impl ServerConfig {
             if value.is_zero() {
                 return Err(FedProError::Config(format!("{name} must not be zero")));
             }
+        }
+        if self.tls_handshakes_per_address == 0 {
+            return Err(FedProError::Config("tls_handshakes_per_address must not be zero".to_owned()));
         }
         Ok(())
     }
@@ -688,6 +703,10 @@ mod tests {
         let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
         let mut server = ServerConfig::new(vec![ListenerConfig::tcp(addr), ListenerConfig::ws(addr)]);
         assert_eq!(server.validate(), Ok(()));
+        let none = ServerConfig { tls_handshakes_per_address: 0, ..server.clone() };
+        assert!(
+            matches!(none.validate(), Err(FedProError::Config(text)) if text.contains("tls_handshakes_per_address"))
+        );
         server.listeners.push(ListenerConfig { kind: TransportKind::Tls, ..ListenerConfig::tcp(addr) });
         assert!(matches!(server.validate(), Err(FedProError::Config(text)) if text.contains("certificate")));
         let tls = ServerTls::from_pem("cert", "secret key");

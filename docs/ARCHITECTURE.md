@@ -336,15 +336,23 @@ offers `call(CallRequest) -> CallResponse` plus a stream of `CallbackRequest`.
   and the choice does not depend on the version of rustls. The configurations of the groups share one
   store of sessions. Warning alerts before the ClientHello go to rustls at once, on a connection of their
   own; the handshake that follows may have four more (rustls alone allows four in all).
-* Known limit of the `tls` and `wss` listeners: the number of connections in their handshakes is not
-  bounded. A peer that opens connections and stalls holds each one until `handshake_timeout` (10 s by
-  default), and while a ClientHello is read it is held twice (the copy read first, that of rustls): about
-  130 KiB per connection that sent 60 KB of a ClientHello (rustls accepts up to 64 KiB), against about
-  75 KiB before 0.7.2 (measured with 1000 such connections on macOS). Tried and withdrawn: a bound of 256
-  handshakes with a wait for a place, since a few dozen empty connections a second then made honest
-  federates wait up to the time limit. For 0.8.0: a setting for that bound, a cap per peer address, and at
-  the bound the oldest handshake dropped rather than the new connection made to wait; a ClientHello held
-  once (counting its records before handing them to the parser of rustls).
+* The connections of the `tls` and `wss` listeners that have not sent their first message, TLS handshakes
+  included, are bounded per address of the peer (`handshakes.rs`,
+  `ServerConfig::tls_handshakes_per_address`, RID key `tls_handshakes_per_address`, 512 by default, all these
+  listeners together; an IPv6 network of 64 bits is one address). Beyond the bound the new connection goes on
+  at once and the oldest of the same address is dropped, reported as a failed handshake. Nobody waits for a
+  place: with a bound common to all and a wait, tried before 0.7.2, a few dozen empty connections a second
+  made honest federates wait up to `handshake_timeout`. Here a stalled connection is pushed out by the next
+  ones, while a handshake that goes on is over in a few round trips, even next to a flood from its own
+  address (measured: 200 stalled connections a second, a client of the same address served in less than
+  10 ms). Federates that share an address (address translation, a proxy) share the number: more of them
+  connecting at the same moment push one another out, and may try again.
+* While a ClientHello is read it is held once, about 64 KiB for the largest rustls accepts: its records are
+  counted, and handed to the parser of rustls, which copies them, once the message is whole; a start that
+  is not a ClientHello in well-formed records goes to rustls at once, which judges it.
+* Known limit: the number of addresses is not bounded, so a flood from many addresses still holds
+  descriptors and memory, each connection until `handshake_timeout` (10 s by default). The `tcp` and `ws`
+  listeners have no bound per address.
 
 ## 7. Client (`microrti-client`)
 
@@ -447,7 +455,7 @@ listeners and serves on its own threads; `RunningServer` gives `local_addrs()`, 
   `ServerSettings`. Keys: `[[listener]]` (`transport` = tcp / tls / ws / wss, `address`),
   `websocket_allowed_origins` (browser origins the ws and wss listeners accept; a WebSocket handshake
   from another `Origin` is refused with 403, one without `Origin` accepted),
-  `tls_certificate_chain`, `tls_private_key`, `tls_self_signed`, `rti_timeout_heart`, `rti_timeout_purge`
+  `tls_certificate_chain`, `tls_private_key`, `tls_self_signed`, `tls_handshakes_per_address`, `rti_timeout_heart`, `rti_timeout_purge`
   (Table 31, seconds), `max_message_size`, `tick_period_ms`, `service_report_directory` (one MOM service
   report log file per federate, 11.5.2), `save_directory` (federation saves as files, 4.1.2:
   `FileSnapshotStore`, given to the engine by `RtiServer::start`; without it they stay in memory),
@@ -459,6 +467,7 @@ listeners and serves on its own threads; `RunningServer` gives `local_addrs()`, 
   (PEM: the roots `https:` servers are verified against instead of the trust store of the system); together
   `ServerSettings::fom_url_reader`, used by `RtiServer::start` and `RtiServer::start_with_rti`, logged once
   at start, shown by `check-config`),
+  `federate_host_names` (`addresses`, the default, `local` or `dns`: what `HLAfederateHost` says, below),
   `log_level`, `[authorization]` (`enabled`,
   `authorizer`, `password` or `password_env` or `password_file`). Every other key the engine's
   `RtiConfig` serializes is accepted and handed to the engine; an unknown key is an error. Defaults: TCP
@@ -467,9 +476,10 @@ listeners and serves on its own threads; `RunningServer` gives `local_addrs()`, 
 * Sessions and the engine (`service`): a session is one engine connection, opened with what MOM
   `HLAfederateHost` (Table 19) says of its federate, found before the engine lock is taken
   (`host_names.rs`): by default the address of the peer (`CallbackSender::peer_addr`), the loopback address
-  included, since every federate may read it. `RunningServer::set_federate_host_names` opts in to the name
-  of this computer for a session from the loopback interface (at once, no look-up), to `DnsHostNames`
-  (reverse look-up confirmed by the forward one) or to a `HostNames` source of the application. A source is
+  included, since every federate may read it. The RID key `federate_host_names` opts in to the name
+  of this computer for a session from the loopback interface (`local`: at once, no look-up) and to
+  `DnsHostNames` for the others (`dns`: reverse look-up confirmed by the forward one);
+  `RunningServer::set_federate_host_names` also takes a `HostNames` source of the application. A source is
   asked on a thread of its own, four at most at once; only the session that starts the look-up of an
   address waits for it, one second at most, every other session gets an answer already known or its
   address at once. Answers are kept ten minutes, for 4096 addresses, the oldest going first. Each call locks the engine,

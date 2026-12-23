@@ -119,6 +119,19 @@
 #
 # The RTI says in its log at start which modules named by URL it reads.
 
+# What the MOM attribute HLAfederateHost (Table 19) says of the computer of each federate. Every federate
+# may read it.
+#   "addresses"  the IP address the session of the federate comes from, 127.0.0.1 included (the default);
+#   "local"      the name of this computer for the federates on it (sessions from the loopback interface),
+#                at once and without any network request; the address for the others;
+#   "dns"        the same, and for the federates on other computers the name the DNS gives their address,
+#                kept only when the name leads back to the address; a request to the DNS for each new
+#                address, whose first session waits for the answer one second at most, then shows the
+#                address. Answers are kept ten minutes.
+# A name tells every federate more than an address does, and the DNS names an address, not a computer: with
+# address translation or a proxy, several computers have the same.
+# federate_host_names = "addresses"
+
 # Largest Federate Protocol message accepted from a federate, in bytes, header included
 # (1024 to 4294967295). The default is 64 MiB. A larger service call (a Create Federation Execution
 # with large FOM modules, for example) is read to its end without being kept and answered with
@@ -152,6 +165,16 @@
 # or a self-signed certificate generated at every start, for encryption without authentication of
 # the RTI (federates cannot validate it; they must connect in their encryption-only mode):
 # tls_self_signed = true
+
+# Connections of the "tls" and "wss" listeners, all together, that one address may have before the first
+# message of their federate, TLS handshakes included (at least 1). A peer that opens connections and stalls
+# holds each for ten seconds, with up to about 64 KiB of memory. Beyond this number the new connection is
+# served at once and the oldest of the same address is dropped, which the log says once a minute: no federate
+# waits, and an address takes nothing from the others. An IPv6 network of 64 bits (/64) counts as one
+# address. Federates behind the same address translation or proxy share the number: raise it if more of them
+# than that may connect at the same moment. The number of addresses is not bounded: a flood from many
+# addresses is for a firewall.
+# tls_handshakes_per_address = 512
 
 # Browser origins (scheme://host[:port], as a browser sends them in the Origin header) allowed to connect
 # to the "ws" and "wss" listeners. A WebSocket handshake from a web page of another origin is refused with

@@ -4,13 +4,14 @@
 //! The RTI knows the address a session comes from, not the computer behind it, and every federate may
 //! read `HLAfederateHost` of every other. By default ([`FederateHostNames::addresses`]) the server gives
 //! the address of the peer, the loopback address included: naming a computer, the one of the RTI or
-//! another, tells every federate something the operator did not choose to show, and the `microrti`
-//! binary has no setting for it yet. An application that embeds the server opts in with
+//! another, tells every federate something the operator did not choose to show. The operator opts in with
+//! the RID key `federate_host_names` ([`HostNameSource`](crate::HostNameSource)), an application that
+//! embeds the server also with
 //! [`RunningServer::set_federate_host_names`](crate::RunningServer::set_federate_host_names):
 //!
-//! * [`FederateHostNames::local`] names this computer for a session from the loopback interface, with
-//!   the name the system gives, at once, without any network request, thread or cache.
-//! * [`FederateHostNames::dns`] does the same, and asks the DNS for the name of another computer
+//! * [`FederateHostNames::local`] (`"local"`) names this computer for a session from the loopback
+//!   interface, with the name the system gives, at once, without any network request, thread or cache.
+//! * [`FederateHostNames::dns`] (`"dns"`) does the same, and asks the DNS for the name of another computer
 //!   ([`DnsHostNames`]): the reverse look-up of its address, kept only when the name leads back to the
 //!   address (the owner of an address chooses what its reverse zone says).
 //! * [`FederateHostNames::from_source`] asks a [`HostNames`] source of the application for every address.
