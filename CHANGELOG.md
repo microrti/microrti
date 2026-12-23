@@ -14,11 +14,24 @@ for what counts as a breaking change.
   before), the name of the computer of the RTI for the federates on it (`"local"`), or also the names that the
   DNS gives the other computers (`"dns"`). In the library: `HostNameSource`.
 
+- The connections of the `tls` and `wss` listeners that have not sent their first message, TLS handshakes
+  included, are bounded per address: 512 by default, set by the key `tls_handshakes_per_address` of the RID
+  file, the option `--tls-handshakes-per-address` of `microrti` or
+  `ServerConfig::tls_handshakes_per_address` of `microrti-fedpro`. Beyond it the new connection is served at
+  once and the oldest of the same address is dropped, so that a peer that opens connections and stalls no
+  longer piles them up, and makes no federate wait. An IPv6 network of 64 bits counts as one address.
+  Federates behind one address translation or proxy share the number: raise it if more of them than that may
+  connect at the same moment.
+
 ### Changed
 
-- **Breaking:** the structures `Rid` and `ServerSettings` of the library `microrti` have a new public field,
-  `federate_host_names`: code that builds one by naming every field, without `..Default::default()`, or that
-  takes one apart without `..`, no longer compiles. RID files and command lines keep their meaning.
+- **Breaking:** some public structures have new public fields: `Rid` and `ServerSettings` of the library
+  `microrti` (`federate_host_names` and `tls_handshakes_per_address`), `ServerConfig` of `microrti-fedpro`
+  (`tls_handshakes_per_address`). Code that builds one by naming every field, without
+  `..Default::default()`, or that takes one apart without `..`, no longer compiles. RID files and command
+  lines keep their meaning.
+- A ClientHello is held once in memory while the RTI reads it, no longer twice: about 64 KiB for a
+  connection that stalls after 60 KB of it, instead of about 130 KiB.
 
 ### Fixed
 

@@ -48,6 +48,7 @@ pub(crate) fn rows(settings: &ServerSettings, filter: &str, changed: bool) -> Ve
         ("tls_certificate_chain", chain),
         ("tls_private_key", key),
         ("tls_self_signed", Value::from(matches!(settings.tls, TlsSettings::SelfSigned))),
+        ("tls_handshakes_per_address", Value::from(settings.tls_handshakes_per_address)),
         ("rti_timeout_heart", Value::from(settings.rti_timeout_heart.as_secs_f64())),
         ("rti_timeout_purge", Value::from(settings.rti_timeout_purge.as_secs_f64())),
         ("max_message_size", Value::from(settings.max_message_size)),

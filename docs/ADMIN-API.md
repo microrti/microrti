@@ -448,7 +448,7 @@ Kinds, with the fields of their details:
 | `session_resumed` | info | `{transport, resent}` |
 | `session_lost` | warn | `{cause}` |
 | `connect_refused` | warn | `{reason, transport}`: authorization refused, unsupported protocol version… |
-| `tls_handshake_failed`, `protocol_error` | warn | `{transport, peer, error}` |
+| `tls_handshake_failed`, `protocol_error` | warn | `{transport, peer, error}`; also a connection dropped because its address has more than `tls_handshakes_per_address` in their handshakes |
 | `origin_refused` | warn | `{transport, peer, origin}`: a browser page whose origin is not in `websocket_allowed_origins` |
 | `federation_created` | info | `{time_representation, modules: [designator]}` |
 | `federation_destroyed` | info | `{by_admin}` |

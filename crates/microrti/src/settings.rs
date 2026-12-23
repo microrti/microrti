@@ -32,7 +32,8 @@ use std::time::Duration;
 use microrti_engine::RtiConfig;
 use microrti_fedpro::frame::DEFAULT_MAX_MESSAGE_SIZE;
 use microrti_fedpro::{
-    FedProError, ListenerConfig, RTI_TIMEOUT_HEART, RTI_TIMEOUT_PURGE, ServerConfig, ServerTls, TransportKind,
+    DEFAULT_TLS_HANDSHAKES_PER_ADDRESS, FedProError, ListenerConfig, RTI_TIMEOUT_HEART, RTI_TIMEOUT_PURGE,
+    ServerConfig, ServerTls, TransportKind,
 };
 use microrti_fom::{FomUrlPolicy, FomUrlReader};
 use serde::Deserialize;
@@ -59,7 +60,7 @@ pub const DEFAULT_SERVER_NAME: &str = "microrti";
 pub const MAX_SERVER_NAME: usize = 128;
 
 /// The top-level RID keys that belong to the server; every other accepted key belongs to the engine.
-const SERVER_KEYS: [&str; 21] = [
+const SERVER_KEYS: [&str; 22] = [
     "name",
     "admin",
     "listener",
@@ -67,6 +68,7 @@ const SERVER_KEYS: [&str; 21] = [
     "tls_certificate_chain",
     "tls_private_key",
     "tls_self_signed",
+    "tls_handshakes_per_address",
     "rti_timeout_heart",
     "RTI_TIMEOUT_HEART",
     "rti_timeout_purge",
@@ -517,6 +519,8 @@ pub struct Rid {
     pub tls_private_key: Option<PathBuf>,
     /// Generate an ephemeral self-signed certificate instead of reading one.
     pub tls_self_signed: Option<bool>,
+    /// Connections in their TLS handshakes one address may have on the `tls` and `wss` listeners.
+    pub tls_handshakes_per_address: Option<u64>,
     /// `RTI_TIMEOUT_HEART` in seconds (Table 31).
     #[serde(alias = "RTI_TIMEOUT_HEART")]
     pub rti_timeout_heart: Option<f64>,
@@ -635,6 +639,7 @@ impl Rid {
         take(&mut self.tls_certificate_chain, overrides.tls_certificate_chain);
         take(&mut self.tls_private_key, overrides.tls_private_key);
         take(&mut self.tls_self_signed, overrides.tls_self_signed);
+        take(&mut self.tls_handshakes_per_address, overrides.tls_handshakes_per_address);
         take(&mut self.rti_timeout_heart, overrides.rti_timeout_heart);
         take(&mut self.rti_timeout_purge, overrides.rti_timeout_purge);
         take(&mut self.max_message_size, overrides.max_message_size);
@@ -681,6 +686,7 @@ impl Rid {
         note("tls_certificate_chain", self.tls_certificate_chain.is_some());
         note("tls_private_key", self.tls_private_key.is_some());
         note("tls_self_signed", self.tls_self_signed.is_some());
+        note("tls_handshakes_per_address", self.tls_handshakes_per_address.is_some());
         note("rti_timeout_heart", self.rti_timeout_heart.is_some());
         note("rti_timeout_purge", self.rti_timeout_purge.is_some());
         note("max_message_size", self.max_message_size.is_some());
@@ -833,6 +839,10 @@ impl Rid {
             listeners,
             websocket_allowed_origins: self.websocket_allowed_origins.unwrap_or_default(),
             tls,
+            tls_handshakes_per_address: match self.tls_handshakes_per_address {
+                Some(count) => usize::try_from(count).unwrap_or(usize::MAX),
+                None => DEFAULT_TLS_HANDSHAKES_PER_ADDRESS,
+            },
             rti_timeout_heart: match self.rti_timeout_heart {
                 Some(seconds) => timeout("rti_timeout_heart", seconds)?,
                 None => RTI_TIMEOUT_HEART,
@@ -1163,6 +1173,11 @@ pub struct ServerSettings {
     pub listeners: Vec<ListenerSettings>,
     /// The certificate of the `tls` and `wss` listeners. Default: none.
     pub tls: TlsSettings,
+    /// Connections of the `tls` and `wss` listeners, all together, that one address may have before their
+    /// first message, TLS handshakes included; an IPv6 network of 64 bits counts as one address. One more
+    /// is served at once, and the oldest of that address is dropped: none waits. Default 512
+    /// ([`DEFAULT_TLS_HANDSHAKES_PER_ADDRESS`]).
+    pub tls_handshakes_per_address: usize,
     /// The browser origins allowed to connect to the `ws` and `wss` listeners, as a browser sends them in
     /// `Origin` (`scheme://host[:port]`). A WebSocket handshake from a page of another origin is refused
     /// with `403 Forbidden`; one without `Origin` (a federate that is not a browser) is accepted. Empty by
@@ -1223,6 +1238,7 @@ impl Default for ServerSettings {
             listeners: default_listeners(false),
             websocket_allowed_origins: Vec::new(),
             tls: TlsSettings::None,
+            tls_handshakes_per_address: DEFAULT_TLS_HANDSHAKES_PER_ADDRESS,
             rti_timeout_heart: RTI_TIMEOUT_HEART,
             rti_timeout_purge: RTI_TIMEOUT_PURGE,
             max_message_size: DEFAULT_MAX_MESSAGE_SIZE,
@@ -1399,6 +1415,12 @@ impl ServerSettings {
                 ),
             ));
         }
+        if self.tls_handshakes_per_address == 0 {
+            return Err(invalid(
+                "tls_handshakes_per_address",
+                "0 would let no federate in over TLS: give at least 1",
+            ));
+        }
         if self.tick_period < Duration::from_millis(1) || self.tick_period > Duration::from_secs(60) {
             return Err(invalid(
                 "tick_period_ms",
@@ -1423,6 +1445,7 @@ impl ServerSettings {
         config.rti_timeout_heart = self.rti_timeout_heart;
         config.rti_timeout_purge = self.rti_timeout_purge;
         config.max_message_size = self.max_message_size;
+        config.tls_handshakes_per_address = self.tls_handshakes_per_address;
         Ok((config, tls))
     }
 }
@@ -1503,6 +1526,7 @@ impl fmt::Display for ServerSettings {
             TlsSettings::Pem(_) => writeln!(f, "# TLS certificate and private key held in memory")?,
             TlsSettings::SelfSigned => writeln!(f, "tls_self_signed = true")?,
         }
+        writeln!(f, "tls_handshakes_per_address = {}", self.tls_handshakes_per_address)?;
         // Engine settings other than the authorization, which is shown without its password below.
         let mut engine = toml::Table::try_from(&self.engine).unwrap_or_default();
         engine.remove("authorization");
@@ -1579,6 +1603,18 @@ mod tests {
             }
             other => panic!("{text}: unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn the_tls_handshakes_of_one_address_are_bounded_by_the_rid() {
+        let default = ServerSettings::default();
+        assert_eq!(default.tls_handshakes_per_address, 512);
+        assert_eq!(default.fedpro_config().unwrap().tls_handshakes_per_address, 512);
+        let settings = ServerSettings::from_toml("tls_handshakes_per_address = 20").unwrap();
+        assert_eq!(settings.fedpro_config().unwrap().tls_handshakes_per_address, 20);
+        assert_eq!(settings.provenance.source("tls_handshakes_per_address"), SettingSource::Rid);
+        assert_eq!(ServerSettings::from_toml(&settings.to_string()), Ok(settings));
+        assert_invalid("tls_handshakes_per_address = 0", "tls_handshakes_per_address", "at least 1");
     }
 
     #[test]

@@ -423,7 +423,7 @@ enum Start {
 }
 
 /// Reads the start of a connection into `read` until it holds a whole ClientHello, and gives the groups it
-/// lists. Alert records before it go to rustls at once, on a connection with `every_group` (see
+/// lists. The ClientHello is counted in `read`, and parsed by rustls once whole. Alert records before it go to rustls at once, on a connection with `every_group` (see
 /// [`TlsAcceptor::accept`]), and leave `read`. Any other start is told as soon as it shows. rustls bounds
 /// what is read: it refuses a handshake message larger than it accepts.
 async fn read_start(
@@ -438,6 +438,7 @@ async fn read_start(
     let mut alerts: Option<rustls::ServerConnection> = None;
     // `read[..taken]` went to the acceptor; the alerts before the ClientHello left `read`.
     let (mut taken, mut in_hello) = (0, false);
+    let mut hello = HelloRecords::default();
     loop {
         while !in_hello && let Some(&kind) = read.first() {
             if rustls::ContentType::from(kind) != rustls::ContentType::Alert {
@@ -465,8 +466,13 @@ async fn read_start(
                 break;
             }
         }
+        // The acceptor keeps a copy of what it is given: nothing until the ClientHello is whole.
+        let waits = in_hello && taken == 0 && hello.is_partial(read);
         // Given to the acceptor a record or so at a time: what follows a whole ClientHello stays for rustls.
-        while in_hello && let Some(rest) = read.get(taken..).filter(|rest| !rest.is_empty()) {
+        while in_hello
+            && !waits
+            && let Some(rest) = read.get(taken..).filter(|rest| !rest.is_empty())
+        {
             match acceptor.read_tls(&mut &rest[..]) {
                 Ok(count) if count > 0 => taken += count,
                 _ => return Start::Other(None),
@@ -484,6 +490,58 @@ async fn read_start(
             Ok(0) => return Start::Other(None),
             Ok(_) => {}
             Err(error) => return Start::Other(Some(error)),
+        }
+    }
+}
+
+/// The records at the start of a connection, counted until they hold a whole ClientHello.
+#[derive(Default)]
+struct HelloRecords {
+    /// Where the first record not counted yet starts.
+    at: usize,
+    /// The bytes of the handshake message in the records counted, and the first four: its type and length.
+    held: usize,
+    header: [u8; 4],
+}
+
+impl HelloRecords {
+    /// `true` while `read`, which only grows from one call to the next, is the start of a ClientHello in
+    /// records rustls accepts, and not the whole. `false` for anything else, which is for rustls to judge.
+    fn is_partial(&mut self, read: &[u8]) -> bool {
+        // What rustls accepts of a handshake message (RFC 8446, 5.1, for a record). It bounds the bytes of
+        // the records it holds by the same number.
+        const MAX_MESSAGE: usize = 0xffff;
+        const MAX_RECORD: usize = 1 << 14;
+        const HANDSHAKE: u8 = 22;
+        const CLIENT_HELLO: u8 = 1;
+        if read.len() > MAX_MESSAGE {
+            return false;
+        }
+        loop {
+            let rest = read.get(self.at..).unwrap_or_default();
+            if rest.first().is_some_and(|kind| *kind != HANDSHAKE)
+                || rest.get(1).is_some_and(|major| *major != 3)
+            {
+                return false;
+            }
+            let Some(&[_, _, _, high, low]) = rest.get(..5) else { return true };
+            let len = usize::from(u16::from_be_bytes([high, low]));
+            if len == 0 || len > MAX_RECORD {
+                return false;
+            }
+            let Some(payload) = rest.get(5..5 + len) else { return true };
+            for (to, from) in self.header.iter_mut().skip(self.held).zip(payload) {
+                *to = *from;
+            }
+            self.held += len;
+            self.at += 5 + len;
+            if self.held >= 4 {
+                let [kind, high, middle, low] = self.header;
+                let message = u32::from_be_bytes([0, high, middle, low]) as usize;
+                if kind != CLIENT_HELLO || message > MAX_MESSAGE || self.held >= 4 + message {
+                    return false;
+                }
+            }
         }
     }
 }
@@ -1344,6 +1402,52 @@ mod tests {
             assert!(matches!(start, Start::Other(None)), "{bytes:?}");
             assert!(bytes.starts_with(&read) && !read.is_empty(), "{read:?}");
         }
+    }
+
+    /// The ClientHello in records of `size` bytes of it at most.
+    fn in_records(hello: &[u8], size: usize) -> Vec<u8> {
+        let mut records = Vec::new();
+        for piece in hello[5..].chunks(size) {
+            records.extend_from_slice(&[22, 3, 1]);
+            records.extend_from_slice(&u16::try_from(piece.len()).unwrap().to_be_bytes());
+            records.extend_from_slice(piece);
+        }
+        records
+    }
+
+    /// A ClientHello is held back from the parser of rustls, which would copy it, until its last byte,
+    /// whatever its records; and nothing else is held back.
+    #[tokio::test]
+    async fn the_client_hello_goes_to_rustls_once_whole() {
+        let hello = client_hello();
+        for size in [1, 2, 3, 5, 100, 1 << 14] {
+            let records = in_records(&hello, size);
+            // Counted once per byte received, as it goes, and in one look at any prefix.
+            let mut counted = HelloRecords::default();
+            for end in 1..=records.len() {
+                let partial = end < records.len();
+                assert_eq!(counted.is_partial(&records[..end]), partial, "{size}: {end} bytes");
+                assert_eq!(HelloRecords::default().is_partial(&records[..end]), partial, "{size}: {end}");
+            }
+            let (start, read) = start_read(vec![records.clone()]).await;
+            assert!(matches!(start, Start::Hello(_)) && read == records, "records of {size} bytes");
+        }
+        let long = [&[22, 3, 1, 0x40, 0, 1, 0, 0xff, 0xf0][..], &[0; (1 << 14) - 4]].concat();
+        assert!(HelloRecords::default().is_partial(&long));
+        for (bytes, what) in [
+            (&b"GET / HTTP/1.1"[..], "no TLS"),
+            (&[22, 2], "a version of SSL"),
+            (&[22, 3, 1, 0, 0], "an empty record"),
+            (&[22, 3, 1, 0x40, 1], "a record too long"),
+            (&[22, 3, 1, 0, 4, 2, 0, 0, 9], "another handshake message"),
+            (&[22, 3, 1, 0, 4, 1, 1, 0, 0], "a message too long"),
+            (&[22, 3, 1, 0, 4, 1, 0, 0, 9, 23], "another record inside"),
+        ] {
+            assert!(!HelloRecords::default().is_partial(bytes), "{what}");
+        }
+        let mut endless = in_records(&long[..1 << 14], 1);
+        endless.truncate(1 << 16);
+        assert!(!HelloRecords::default().is_partial(&endless), "more bytes than rustls holds");
     }
 
     #[test]

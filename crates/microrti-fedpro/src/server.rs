@@ -66,6 +66,7 @@ use crate::frame::{
     Frame, Message, MessageType, NO_SESSION_ID, NewSessionStatus, PROTOCOL_VERSION, ResumeStatus,
     decode_call_request, decode_callback_response, set_last_received,
 };
+use crate::handshakes::{Handshakes, Place};
 use crate::history::{HistoryBuffer, HistoryError};
 use crate::link::{Link, LinkEvent};
 use crate::seq::{SequenceCounter, SequenceNumber};
@@ -294,6 +295,7 @@ struct Shared {
     sessions: Mutex<BTreeMap<u64, Entry>>,
     shutdown: watch::Sender<bool>,
     random: &'static dyn rustls::crypto::SecureRandom,
+    handshakes: Arc<Handshakes>,
     handshake_failures: Mutex<HandshakeFailures>,
     events: broadcast::Sender<SessionEvent>,
 }
@@ -454,6 +456,7 @@ impl Server {
             sessions: Mutex::new(BTreeMap::new()),
             shutdown,
             random: crate::transport::crypto_provider().secure_random,
+            handshakes: Arc::default(),
             handshake_failures: Mutex::default(),
             events: broadcast::Sender::new(EVENT_CAPACITY),
         };
@@ -617,7 +620,12 @@ async fn accept_loop(listener: Listener, context: ServerContext) {
             () = shutdown_requested(&mut shutdown) => break,
             accepted = listener.accept() => match accepted {
                 Ok(incoming) => {
-                    tokio::spawn(handle_connection(incoming, context.clone()));
+                    let limit = context.config.tls_handshakes_per_address;
+                    let place = incoming
+                        .kind()
+                        .is_secure()
+                        .then(|| context.shared.handshakes.enter(incoming.peer_addr().ip(), limit));
+                    tokio::spawn(handle_connection(incoming, place, context.clone()));
                 }
                 Err(error) => {
                     warn!(%error, "accept failed");
@@ -628,8 +636,9 @@ async fn accept_loop(listener: Listener, context: ServerContext) {
     }
 }
 
-/// Figure 30, CON-HANDLING-1: read the first message and branch to session start-up or resume.
-async fn handle_connection(incoming: Incoming, context: ServerContext) {
+/// Figure 30, CON-HANDLING-1: read the first message and branch to session start-up or resume. `place` is
+/// that of a connection over TLS among those of its address, held until the first message.
+async fn handle_connection(incoming: Incoming, mut place: Option<Place>, context: ServerContext) {
     let peer = incoming.peer_addr();
     let transport = incoming.kind();
     let mut shutdown = context.shared.shutdown.subscribe();
@@ -639,10 +648,24 @@ async fn handle_connection(incoming: Incoming, context: ServerContext) {
         let frame = stream.recv().await?;
         Ok::<_, HandshakeError>((stream, frame))
     };
+    let pushed_out = async {
+        match &mut place {
+            Some(place) => place.lost().await,
+            None => std::future::pending().await,
+        }
+    };
     let outcome = tokio::select! {
         () = shutdown_requested(&mut shutdown) => return,
+        () = pushed_out => {
+            // Reported to the operator like a failed handshake: once a minute for an address.
+            let limit = context.config.tls_handshakes_per_address;
+            Ok(Err(HandshakeError::Tls(FedProError::Transport(format!(
+                "more than {limit} connections of this address in their handshakes: the oldest is dropped"
+            )))))
+        }
         outcome = tokio::time::timeout(context.config.handshake_timeout, first_message) => outcome,
     };
+    drop(place);
     let (stream, frame) = match outcome {
         Ok(Ok((stream, Some(frame)))) => (stream, frame),
         Ok(Ok((_, None))) => {

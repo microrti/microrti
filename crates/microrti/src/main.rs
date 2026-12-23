@@ -112,6 +112,11 @@ struct Options {
     #[arg(long, global = true, conflicts_with_all = ["tls_cert", "tls_key"])]
     tls_self_signed: bool,
 
+    /// Connections in their TLS handshakes that one address may have on the tls and wss listeners; one more
+    /// is served at once and the oldest of that address is dropped [default: 512]
+    #[arg(long, global = true, value_name = "COUNT")]
+    tls_handshakes_per_address: Option<u64>,
+
     /// RTI_TIMEOUT_HEART: a session whose federate was silent for this long becomes inactive and may
     /// be resumed [default: 180]
     #[arg(long, global = true, value_name = "SECONDS")]
@@ -217,6 +222,7 @@ impl Options {
             tls_certificate_chain: self.tls_cert,
             tls_private_key: self.tls_key,
             tls_self_signed: self.tls_self_signed.then_some(true),
+            tls_handshakes_per_address: self.tls_handshakes_per_address,
             rti_timeout_heart: self.rti_timeout_heart,
             rti_timeout_purge: self.rti_timeout_purge,
             max_message_size: self.max_message_size,

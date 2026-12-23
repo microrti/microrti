@@ -166,6 +166,16 @@
 # the RTI (federates cannot validate it; they must connect in their encryption-only mode):
 # tls_self_signed = true
 
+# Connections of the "tls" and "wss" listeners, all together, that one address may have before the first
+# message of their federate, TLS handshakes included (at least 1). A peer that opens connections and stalls
+# holds each for ten seconds, with up to about 64 KiB of memory. Beyond this number the new connection is
+# served at once and the oldest of the same address is dropped, which the log says once a minute: no federate
+# waits, and an address takes nothing from the others. An IPv6 network of 64 bits (/64) counts as one
+# address. Federates behind the same address translation or proxy share the number: raise it if more of them
+# than that may connect at the same moment. The number of addresses is not bounded: a flood from many
+# addresses is for a firewall.
+# tls_handshakes_per_address = 512
+
 # Browser origins (scheme://host[:port], as a browser sends them in the Origin header) allowed to connect
 # to the "ws" and "wss" listeners. A WebSocket handshake from a web page of another origin is refused with
 # 403 Forbidden, so that a page the user happens to open cannot reach the RTI through the browser. A

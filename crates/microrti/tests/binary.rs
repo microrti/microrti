@@ -66,6 +66,7 @@ fn the_example_rid_documents_every_setting_with_its_default() {
         "fom_urls",
         "fom_url_timeout",
         "federate_host_names",
+        "tls_handshakes_per_address",
         "authorizer",
         "name",
         "allowed_origins",
@@ -106,6 +107,16 @@ fn the_example_rid_documents_every_setting_with_its_default() {
     ] {
         assert!(example.contains(key), "the example does not mention {key}");
     }
+}
+
+#[test]
+fn the_command_line_bounds_the_tls_handshakes_of_an_address() {
+    let output = microrti(&["check-config", "--tls-handshakes-per-address", "2"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(stdout(&output).contains("\ntls_handshakes_per_address = 2\n"), "{}", stdout(&output));
+    let output = microrti(&["check-config", "--tls-handshakes-per-address", "0"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(stderr(&output).contains("invalid setting `tls_handshakes_per_address`"), "{}", stderr(&output));
 }
 
 #[test]
