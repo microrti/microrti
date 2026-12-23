@@ -212,7 +212,7 @@ deviations from their text.
 
 What has been checked, and how:
 
-* The test suite (more than 2 200 tests) drives the engine through its public API and the server over the
+* The test suite (more than 2 300 tests) drives the engine through its public API and the server over the
   four transports. Each clause was audited against the text of the standard, and the audit tests were
   then checked by breaking the engine on purpose.
 * A third-party open-source client of the Federate Protocol, written in Java, passes the scripted

@@ -7,6 +7,8 @@ for what counts as a breaking change.
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-23
+
 ### Added
 
 - The key `federate_host_names` of the RID file, and the option `--federate-host-names` of `microrti`, choose
