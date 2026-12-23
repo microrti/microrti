@@ -152,8 +152,11 @@ fn a_server_that_cannot_be_reached_gives_5() {
     let address = listener.local_addr().unwrap();
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
-            use std::io::Write;
+            use std::io::{Read, Write};
             let mut stream = stream;
+            // The request is read first: Windows resets a connection closed with data left to read, and the
+            // client may then lose the answer.
+            let _ = stream.read(&mut [0; 4096]);
             let _ = stream.write_all(b"\x00\x00\x00\x10not http at all\r\n\r\n");
         }
     });

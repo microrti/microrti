@@ -1,0 +1,3 @@
+# Every file is checked out with the bytes of the repository, on Windows too: the tests compare texts that
+# are compiled into them, and the IEEE files keep the line ends they came with.
+* -text

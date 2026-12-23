@@ -3,10 +3,14 @@
 
 use crate::common;
 
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
-use common::{Process, RESTAURANT, RtiProcess, TempFile, TestRti, WAIT, cli, run};
+#[cfg(unix)]
+use common::RtiProcess;
+use common::{Process, RESTAURANT, TempFile, TestRti, WAIT, cli, run};
 use microrti::{AdminListen, AdminToken, TransportKind};
+#[cfg(unix)]
 use microrti_examples::restaurant::{FlavorType, round_state};
 
 /// The number of rounds the demo reports.
@@ -75,6 +79,8 @@ fn the_demo_passes_through_a_server_on_every_transport() {
     assert_eq!(end.sessions_opened, 8, "two federates per demo");
 }
 
+// The guest is ended by a signal: Windows has none to send to another process.
+#[cfg(unix)]
 #[test]
 fn a_waiter_and_a_guest_in_two_processes_show_decoded_values() {
     let rti = TestRti::start();
@@ -220,6 +226,8 @@ fn a_waiter_resigned_by_the_rti_says_why_and_disconnects() {
     }
 }
 
+// The guest is ended by a signal: Windows has none to send to another process.
+#[cfg(unix)]
 #[test]
 fn the_objects_of_a_killed_waiter_are_removed_for_the_guest() {
     // The Restaurant FOM names no automatic resign action; the waiter sets its directive itself (10.45),
@@ -254,6 +262,8 @@ fn the_objects_of_a_killed_waiter_are_removed_for_the_guest() {
     assert_eq!((end.federates, end.federations.len()), (0, 0), "{end:?}");
 }
 
+// Signals: Windows has none to send to another process.
+#[cfg(unix)]
 #[test]
 fn a_second_signal_ends_a_demo_whose_rti_is_gone() {
     // The demo has no time limit for leaving: after a first signal it waits for an RTI that has vanished

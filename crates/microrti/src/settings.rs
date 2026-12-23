@@ -1664,17 +1664,21 @@ mod tests {
 
     #[test]
     fn relative_paths_of_a_rid_file_are_relative_to_its_directory() {
+        // On Windows a path without a drive is not absolute.
+        let absolute = if cfg!(windows) { "C:/abs/key.pem" } else { "/abs/key.pem" };
         let rid = TempFile::new(
             "rid.toml",
-            "tls_certificate_chain = \"certs/chain.pem\"\ntls_private_key = \"/abs/key.pem\"\n\
-             save_directory = \"saves\"\nfom_url_directory = \"foms\"\n\
-             fom_url_root_certificates = \"ca.pem\"\n\
-             [authorization]\npassword_file = \"password.txt\"\n",
+            &format!(
+                "tls_certificate_chain = \"certs/chain.pem\"\ntls_private_key = \"{absolute}\"\n\
+                 save_directory = \"saves\"\nfom_url_directory = \"foms\"\n\
+                 fom_url_root_certificates = \"ca.pem\"\n\
+                 [authorization]\npassword_file = \"password.txt\"\n"
+            ),
         );
         let directory = rid.0.parent().unwrap();
         let parsed = Rid::from_file(&rid.0).unwrap();
         assert_eq!(parsed.tls_certificate_chain, Some(directory.join("certs/chain.pem")));
-        assert_eq!(parsed.tls_private_key, Some(PathBuf::from("/abs/key.pem")));
+        assert_eq!(parsed.tls_private_key, Some(PathBuf::from(absolute)));
         assert_eq!(parsed.save_directory, Some(directory.join("saves")));
         assert_eq!(parsed.fom_url_directory, Some(directory.join("foms")));
         assert_eq!(parsed.fom_url_root_certificates, Some(directory.join("ca.pem")));
@@ -1928,15 +1932,19 @@ mod tests {
 
     #[test]
     fn overrides_replace_what_the_file_says() {
+        // On Windows a path without a drive is not absolute.
+        let saves = if cfg!(windows) { "C:/from/the/file" } else { "/from/the/file" };
         let rid = TempFile::new(
             "base.toml",
-            "log_level = \"warn\"\nrti_timeout_heart = 20\nsave_directory = \"/from/the/file\"\n\
-             [[listener]]\ntransport = \"tcp\"\naddress = \"127.0.0.1:1\"\n\
-             [authorization]\nenabled = true\npassword = \"from the file\"\n",
+            &format!(
+                "log_level = \"warn\"\nrti_timeout_heart = 20\nsave_directory = \"{saves}\"\n\
+                 [[listener]]\ntransport = \"tcp\"\naddress = \"127.0.0.1:1\"\n\
+                 [authorization]\nenabled = true\npassword = \"from the file\"\n"
+            ),
         );
         let unchanged = ServerSettings::load(Some(&rid.0), Rid::default()).unwrap();
         assert_eq!(unchanged.log_level, LogLevel::Warn);
-        assert_eq!(unchanged.save_directory, Some(PathBuf::from("/from/the/file")));
+        assert_eq!(unchanged.save_directory, Some(PathBuf::from(saves)));
         assert_eq!(unchanged.engine.authorization.password, "from the file");
 
         let password = TempFile::new("override-password", "from the command line\n");

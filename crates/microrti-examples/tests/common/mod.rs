@@ -349,6 +349,7 @@ impl Process {
         }
     }
 
+    #[cfg(unix)]
     fn signal(&self, signal: &str) {
         let pid = self.child.id().to_string();
         let sent = Command::new("kill").args([signal, &pid]).status().expect("run kill");
@@ -356,23 +357,26 @@ impl Process {
     }
 
     /// Sends SIGTERM: what Ctrl-C does to the tools, without a terminal.
+    #[cfg(unix)]
     pub fn terminate(&self) {
         self.signal("-TERM");
     }
 
     /// Sends SIGSTOP: the process and its connections stay, but it does nothing until [`Process::resume`].
+    #[cfg(unix)]
     pub fn pause(&self) {
         self.signal("-STOP");
     }
 
     /// Sends SIGCONT to a process stopped by [`Process::pause`].
+    #[cfg(unix)]
     pub fn resume(&self) {
         self.signal("-CONT");
     }
 
-    /// Sends SIGKILL: the process ends without a chance to say anything to the RTI.
+    /// Sends SIGKILL, or terminates the process on Windows: it ends without a chance to say anything to the RTI.
     pub fn kill(&mut self) {
-        self.signal("-KILL");
+        self.child.kill().expect("kill the child");
         let _ = self.wait();
     }
 
@@ -495,7 +499,15 @@ impl RtiProcess {
         found.unwrap_or_else(|| panic!("no {scheme} listener in {:?}", self.addresses)).clone()
     }
 
+    /// Stops the RTI with SIGTERM and checks that it ends in an orderly way. Windows has no such signal:
+    /// the process is ended.
+    #[cfg(not(unix))]
+    pub fn stop(mut self) {
+        self.process.kill();
+    }
+
     /// Stops the RTI with SIGTERM and checks that it ends in an orderly way.
+    #[cfg(unix)]
     pub fn stop(self) {
         self.process.terminate();
         let end = self.process.finish();

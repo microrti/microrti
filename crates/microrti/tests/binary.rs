@@ -107,6 +107,17 @@ fn the_example_rid_documents_every_setting_with_its_default() {
     }
 }
 
+/// The resolved path of `directory`, as an operator writes it: without the `\\?\` that Windows adds.
+fn resolved(directory: &std::path::Path) -> String {
+    let path = std::fs::canonicalize(directory).unwrap().display().to_string();
+    path.strip_prefix(r"\\?\").map(str::to_owned).unwrap_or(path)
+}
+
+/// `text` as `check-config` writes it: a literal string when it has backslashes, as the paths of Windows.
+fn toml_text(text: &str) -> String {
+    if text.contains('\\') { format!("'{text}'") } else { format!("\"{text}\"") }
+}
+
 #[test]
 fn check_config_refuses_an_administration_listener_it_cannot_secure() {
     // Other hosts can reach it, and nobody needs a token.
@@ -131,7 +142,7 @@ fn check_config_refuses_an_administration_listener_it_cannot_secure() {
     assert!(output.status.success(), "{}", stderr(&output));
     let shown = stdout(&output);
     assert!(shown.contains("[admin]\nlisten = \"https://0.0.0.0:15170\"\n"), "{shown}");
-    assert!(shown.contains(&format!("admin_token_file = \"{}\"", token.path_text())), "{shown}");
+    assert!(shown.contains(&format!("admin_token_file = {}", toml_text(&token.path_text()))), "{shown}");
     assert!(!shown.contains("check-config-secret"), "{shown}");
     // Over plain HTTP, the token of a listener other hosts reach travels in clear.
     assert!(!shown.contains("travel in clear"), "{shown}");
@@ -180,7 +191,7 @@ fn check_config_applies_the_command_line_over_the_file() {
     assert!(output.status.success(), "{}", stderr(&output));
     assert!(!base.path.exists(), "check-config creates nothing");
     let shown = stdout(&output);
-    let shown_saves = format!("save_directory = \"{saves}\"");
+    let shown_saves = format!("save_directory = {}", toml_text(&saves));
     for expected in [
         "log_level = \"debug\"",
         &shown_saves,
@@ -269,14 +280,13 @@ fn check_config_explains_what_is_wrong() {
 #[test]
 fn check_config_shows_which_modules_named_by_url_are_read() {
     let sources = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
-    let resolved = std::fs::canonicalize(sources).unwrap();
     let output = microrti(&["check-config", "--fom-url-directory", sources]);
     assert!(output.status.success(), "{}", stderr(&output));
     let shown = stdout(&output);
-    assert!(shown.contains(&format!("\nfom_url_directory = \"{sources}\"\n")), "{shown}");
+    assert!(shown.contains(&format!("\nfom_url_directory = {}\n", toml_text(sources))), "{shown}");
     let effective = format!(
         "\n# FOM modules and MIMs named by file: URL: only the regular files in {} are read\n",
-        resolved.display()
+        resolved(sources.as_ref())
     );
     assert!(shown.contains(&effective), "{shown}");
     assert!(!shown.contains("fom_urls"), "{shown}");
@@ -291,10 +301,9 @@ fn check_config_shows_which_modules_named_by_url_are_read() {
     let rid = TempFile::new("urls.toml", "fom_url_directory = \".\"\n");
     let output = microrti(&["check-config", rid.path.to_str().unwrap()]);
     assert!(output.status.success(), "{}", stderr(&output));
-    let directory = std::fs::canonicalize(rid.path.parent().unwrap()).unwrap();
     let effective = format!(
         "# FOM modules and MIMs named by file: URL: only the regular files in {} are read\n",
-        directory.display()
+        resolved(rid.path.parent().unwrap())
     );
     assert!(stdout(&output).contains(&effective), "{}", stdout(&output));
     // The command line replaces the directory of the RID with a policy, and the reverse.

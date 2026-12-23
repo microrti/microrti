@@ -3,12 +3,15 @@
 
 use crate::common;
 
-use std::time::{Duration, Instant};
+#[cfg(unix)]
+use std::time::Duration;
+use std::time::Instant;
 
 use common::{
     CHAT, Process, RtiProcess, TestCertificate, TestRti, WAIT, federation_executions, federation_members, run,
 };
 use microrti::{RtiConfig, TransportKind};
+#[cfg(unix)]
 use microrti_examples::session::LEAVE_GRACE;
 
 /// Starts a chat participant and waits until it is in the room and listening.
@@ -74,8 +77,11 @@ fn two_chat_processes_talk_through_the_real_microrti_binary() {
     let bob = bob.finish().success();
     assert_eq!(bob.stdout.last().map(String::as_str), Some("* left Lobby"), "{:?}", bob.stdout);
 
-    // Alice leaves on a signal, as with Ctrl-C; she is the last one and closes the room.
+    // Alice leaves on a signal, as with Ctrl-C (at the end of her input on Windows, which has no signal); she is the last one and closes the room.
+    #[cfg(unix)]
     alice.terminate();
+    #[cfg(not(unix))]
+    alice.close_input();
     let alice = alice.finish().success();
     assert_eq!(alice.stdout.last().map(String::as_str), Some("* left Lobby; the room is closed"));
     assert_eq!(alice.stderr, "");
@@ -167,6 +173,8 @@ fn a_chat_federate_killed_with_sigkill_is_removed_for_the_others() {
     rti.stop();
 }
 
+// Signals: Windows has none to send to another process.
+#[cfg(unix)]
 #[test]
 fn chat_quits_on_a_signal_when_the_rti_is_gone() {
     // The RTI vanishes without a word: the sessions of the participants wait to be resumed, and every
@@ -195,6 +203,8 @@ fn chat_quits_on_a_signal_when_the_rti_is_gone() {
     }
 }
 
+// Signals: Windows has none to send to another process.
+#[cfg(unix)]
 #[test]
 fn chat_leaves_in_order_after_a_signal_when_the_rti_answers_late() {
     // The RTI is there but slow (stopped here for longer than LEAVE_GRACE): the connections stay up and

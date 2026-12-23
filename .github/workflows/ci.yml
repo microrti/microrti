@@ -43,6 +43,28 @@ jobs:
       - name: Tests
         run: cargo test --workspace --all-features --locked --no-fail-fast
 
+  windows:
+    name: tests on Windows
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install the stable toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: windows-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: windows-${{ runner.os }}-
+      - name: Tests
+        run: cargo test --workspace --all-features --locked --no-fail-fast
+
   msrv:
     name: minimum supported Rust version
     runs-on: ubuntu-24.04

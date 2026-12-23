@@ -262,16 +262,18 @@ async fn heartbeats_keep_an_idle_session_alive() {
 /// there without an answer, and waiting for it never returned. The moment is short: the 100 rounds of
 /// the test caught it in about half of the executions before the correction;
 /// `MICRORTI_STRESS_ROUNDS=<n>` plays more rounds.
+/// The time limit is that of one round: where the threads that issue calls keep the processors for long (a
+/// time slice of Windows is enough for 400 000 calls), a hundred rounds together may exceed it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn calls_issued_while_the_session_fails_all_end() {
     use futures_util::FutureExt;
     type Wait = std::pin::Pin<Box<dyn Future<Output = Result<CallResponse, FedProError>> + Send>>;
-    bounded(async {
-        const SESSION: u64 = 0x5e55_1011;
-        const THREADS: usize = 4;
-        let rounds = std::env::var("MICRORTI_STRESS_ROUNDS").ok().and_then(|n| n.parse().ok()).unwrap_or(100);
-        let fake = FakeRti::bind().await;
-        for round in 0..rounds {
+    const SESSION: u64 = 0x5e55_1011;
+    const THREADS: usize = 4;
+    let rounds = std::env::var("MICRORTI_STRESS_ROUNDS").ok().and_then(|n| n.parse().ok()).unwrap_or(100);
+    let fake = FakeRti::bind().await;
+    for round in 0..rounds {
+        bounded(async {
             let connecting = tokio::spawn(ClientSession::connect(client_config(fake.endpoint())));
             let mut connection = fake.accept_session(SESSION).await;
             let (session, _callbacks) = connecting.await.expect("task").expect("connect");
@@ -318,9 +320,9 @@ async fn calls_issued_while_the_session_fails_all_end() {
                     assert_eq!(result, Err(reason.clone()), "round {round}");
                 }
             }
-        }
-    })
-    .await;
+        })
+        .await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
