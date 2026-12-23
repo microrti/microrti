@@ -307,6 +307,11 @@ async fn resume_is_refused_when_the_federate_history_is_insufficient() {
             .await;
         let pending: Vec<_> =
             (0..8).map(|index| session.start_call(&echo_request(&format!("offline-{index}")))).collect();
+        // The federate says what it still holds when it asks to resume. On a loaded machine it could ask
+        // before it has taken the calls: the RTI would accept, and the federate find out by itself, as in
+        // the second part. Three more refused attempts leave it the time to take them.
+        let attempts = proxy.accepted() + 3;
+        wait_until("three more reconnection attempts", || proxy.accepted() >= attempts).await;
         proxy.block(false);
         assert_eq!(session.closed().await, SessionState::Lost(expected.clone()));
         for call in pending {
