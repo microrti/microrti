@@ -7,6 +7,8 @@ for what counts as a breaking change.
 
 ## [Unreleased]
 
+## [0.7.3] - 2026-12-23
+
 ### Fixed
 
 - On Windows, a listener of the Federate Protocol has the exclusive use of its port. A second RTI could
