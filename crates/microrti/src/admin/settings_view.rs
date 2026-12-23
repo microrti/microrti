@@ -58,6 +58,7 @@ pub(crate) fn rows(settings: &ServerSettings, filter: &str, changed: bool) -> Ve
         ("fom_url_directory", fom_url_directory),
         ("fom_url_timeout", Value::from(settings.fom_url_timeout.as_secs_f64())),
         ("fom_url_root_certificates", optional_path(settings.fom_url_root_certificates.as_deref())),
+        ("federate_host_names", Value::from(settings.federate_host_names.as_str())),
         ("authorization.enabled", Value::from(authorization.enabled)),
         ("authorization.authorizer", Value::from(authorization.authorizer.clone())),
         ("authorization.password", secret(!authorization.password.is_empty())),

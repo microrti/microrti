@@ -459,6 +459,7 @@ listeners and serves on its own threads; `RunningServer` gives `local_addrs()`, 
   (PEM: the roots `https:` servers are verified against instead of the trust store of the system); together
   `ServerSettings::fom_url_reader`, used by `RtiServer::start` and `RtiServer::start_with_rti`, logged once
   at start, shown by `check-config`),
+  `federate_host_names` (`addresses`, the default, `local` or `dns`: what `HLAfederateHost` says, below),
   `log_level`, `[authorization]` (`enabled`,
   `authorizer`, `password` or `password_env` or `password_file`). Every other key the engine's
   `RtiConfig` serializes is accepted and handed to the engine; an unknown key is an error. Defaults: TCP
@@ -467,9 +468,10 @@ listeners and serves on its own threads; `RunningServer` gives `local_addrs()`, 
 * Sessions and the engine (`service`): a session is one engine connection, opened with what MOM
   `HLAfederateHost` (Table 19) says of its federate, found before the engine lock is taken
   (`host_names.rs`): by default the address of the peer (`CallbackSender::peer_addr`), the loopback address
-  included, since every federate may read it. `RunningServer::set_federate_host_names` opts in to the name
-  of this computer for a session from the loopback interface (at once, no look-up), to `DnsHostNames`
-  (reverse look-up confirmed by the forward one) or to a `HostNames` source of the application. A source is
+  included, since every federate may read it. The RID key `federate_host_names` opts in to the name
+  of this computer for a session from the loopback interface (`local`: at once, no look-up) and to
+  `DnsHostNames` for the others (`dns`: reverse look-up confirmed by the forward one);
+  `RunningServer::set_federate_host_names` also takes a `HostNames` source of the application. A source is
   asked on a thread of its own, four at most at once; only the session that starts the look-up of an
   address waits for it, one second at most, every other session gets an answer already known or its
   address at once. Answers are kept ten minutes, for 4096 addresses, the oldest going first. Each call locks the engine,

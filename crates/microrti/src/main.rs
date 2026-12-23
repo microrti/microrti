@@ -159,6 +159,12 @@ struct Options {
     #[arg(long, global = true, value_name = "FILE")]
     fom_url_root_certificates: Option<PathBuf>,
 
+    /// What the MOM attribute HLAfederateHost, which every federate may read, says of the federates:
+    /// addresses (the address of every federate), local (the name of this computer for the federates on
+    /// it) or dns (also the names that the DNS gives the other computers) [default: addresses]
+    #[arg(long, global = true, value_name = "addresses|local|dns")]
+    federate_host_names: Option<String>,
+
     /// Require authorization (the HLAauthorizer with a global password) or switch it off
     #[arg(long, global = true, value_name = "true|false")]
     authorization: Option<bool>,
@@ -220,6 +226,7 @@ impl Options {
             fom_url_directory: self.fom_url_directory,
             fom_url_timeout: self.fom_url_timeout,
             fom_url_root_certificates: self.fom_url_root_certificates,
+            federate_host_names: self.federate_host_names,
             log_level: self.log_level,
             authorization: RidAuthorization {
                 enabled: self.authorization,

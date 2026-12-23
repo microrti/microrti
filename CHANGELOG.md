@@ -7,6 +7,19 @@ for what counts as a breaking change.
 
 ## [Unreleased]
 
+### Added
+
+- The key `federate_host_names` of the RID file, and the option `--federate-host-names` of `microrti`, choose
+  what the MOM attribute `HLAfederateHost` says of each federate: its address (`"addresses"`, the default, as
+  before), the name of the computer of the RTI for the federates on it (`"local"`), or also the names that the
+  DNS gives the other computers (`"dns"`). In the library: `HostNameSource`.
+
+### Changed
+
+- **Breaking:** the structures `Rid` and `ServerSettings` of the library `microrti` have a new public field,
+  `federate_host_names`: code that builds one by naming every field, without `..Default::default()`, or that
+  takes one apart without `..`, no longer compiles. RID files and command lines keep their meaning.
+
 ### Fixed
 
 - The listener of the administration API has the exclusive use of its port on Windows and macOS, as those of

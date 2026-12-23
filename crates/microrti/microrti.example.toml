@@ -119,6 +119,19 @@
 #
 # The RTI says in its log at start which modules named by URL it reads.
 
+# What the MOM attribute HLAfederateHost (Table 19) says of the computer of each federate. Every federate
+# may read it.
+#   "addresses"  the IP address the session of the federate comes from, 127.0.0.1 included (the default);
+#   "local"      the name of this computer for the federates on it (sessions from the loopback interface),
+#                at once and without any network request; the address for the others;
+#   "dns"        the same, and for the federates on other computers the name the DNS gives their address,
+#                kept only when the name leads back to the address; a request to the DNS for each new
+#                address, whose first session waits for the answer one second at most, then shows the
+#                address. Answers are kept ten minutes.
+# A name tells every federate more than an address does, and the DNS names an address, not a computer: with
+# address translation or a proxy, several computers have the same.
+# federate_host_names = "addresses"
+
 # Largest Federate Protocol message accepted from a federate, in bytes, header included
 # (1024 to 4294967295). The default is 64 MiB. A larger service call (a Create Federation Execution
 # with large FOM modules, for example) is read to its end without being kept and answered with

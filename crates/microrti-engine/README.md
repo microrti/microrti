@@ -735,9 +735,9 @@ Not conforming, or a choice of this implementation:
 * `HLAfederateHost` is what the host of the engine gave `Rti::open_connection_from`, which the engine
   stores without any I/O. The server gives by default the IP address of the peer that created the
   session, the loopback address included, not a host name: every federate may read it, and the name of a
-  computer is something the operator did not choose to show. An application that embeds the server opts
-  in to names (`microrti::FederateHostNames`: this computer, the DNS, a source of its own), found before
-  the engine lock is taken. The value does not follow a session that is resumed from another address.
+  computer is something the operator did not choose to show. The operator opts in to names with the RID
+  key `federate_host_names` (this computer, the DNS), an application that embeds the server also with
+  `microrti::FederateHostNames` (a source of its own); they are found before the engine lock is taken. The value does not follow a session that is resumed from another address.
   The embedded link gives the name of its computer: its federates are in the process.
 * `HLAreportServiceFile` has the update type of the MIM document (Conditional); Table 8 of clause 11
   says Static. Its designator is the choice of the `ServiceReportLog` port (`memory:...` by default, a

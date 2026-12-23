@@ -37,6 +37,8 @@ use microrti_fedpro::{
 use microrti_fom::{FomUrlPolicy, FomUrlReader};
 use serde::Deserialize;
 
+use crate::host_names::FederateHostNames;
+
 /// Default period of the engine tick.
 pub const DEFAULT_TICK_PERIOD: Duration = Duration::from_millis(100);
 
@@ -57,7 +59,7 @@ pub const DEFAULT_SERVER_NAME: &str = "microrti";
 pub const MAX_SERVER_NAME: usize = 128;
 
 /// The top-level RID keys that belong to the server; every other accepted key belongs to the engine.
-const SERVER_KEYS: [&str; 20] = [
+const SERVER_KEYS: [&str; 21] = [
     "name",
     "admin",
     "listener",
@@ -77,6 +79,7 @@ const SERVER_KEYS: [&str; 20] = [
     "fom_url_directory",
     "fom_url_timeout",
     "fom_url_root_certificates",
+    "federate_host_names",
     "log_level",
 ];
 
@@ -85,7 +88,7 @@ const PASSWORD_SOURCE_KEYS: [&str; 2] = ["password_env", "password_file"];
 
 /// The keys of the server, in whichever table, that take a string; those of the engine are found in its
 /// settings, those of `[admin]` in [`admin::ADMIN_STRING_KEYS`].
-const SERVER_STRING_KEYS: [&str; 13] = [
+const SERVER_STRING_KEYS: [&str; 14] = [
     "name",
     "transport",
     "address",
@@ -96,6 +99,7 @@ const SERVER_STRING_KEYS: [&str; 13] = [
     "fom_urls",
     "fom_url_directory",
     "fom_url_root_certificates",
+    "federate_host_names",
     "log_level",
     "password_env",
     "password_file",
@@ -205,6 +209,68 @@ pub enum FomUrls {
     /// ([`FomUrlPolicy::directory`]): `fom_url_directory`. Nothing outside it is read, also through `..`
     /// or a symbolic link, and `http:` and `https:` URLs are refused.
     Directory(PathBuf),
+}
+
+/// What the MOM attribute `HLAfederateHost` (Table 19) says of the federates: the RID key
+/// `federate_host_names`. Every federate may read it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HostNameSource {
+    /// The address of the peer, the loopback address included ([`FederateHostNames::addresses`]):
+    /// `federate_host_names = "addresses"`, the default.
+    #[default]
+    Addresses,
+    /// The name of this computer for a federate on it, the address of the peer for the others
+    /// ([`FederateHostNames::local`]): `federate_host_names = "local"`.
+    Local,
+    /// The same, and for a federate on another computer the name the DNS gives its address
+    /// ([`FederateHostNames::dns`]): `federate_host_names = "dns"`.
+    Dns,
+}
+
+impl HostNameSource {
+    /// The value as written in the RID.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            HostNameSource::Addresses => "addresses",
+            HostNameSource::Local => "local",
+            HostNameSource::Dns => "dns",
+        }
+    }
+}
+
+impl fmt::Display for HostNameSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for HostNameSource {
+    type Err = SettingsError;
+
+    fn from_str(text: &str) -> Result<Self, SettingsError> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "addresses" => Ok(HostNameSource::Addresses),
+            "local" => Ok(HostNameSource::Local),
+            "dns" => Ok(HostNameSource::Dns),
+            _ => Err(invalid(
+                "federate_host_names",
+                format!(
+                    "`{text}` is not accepted: addresses (the address of every federate), local (the name of \
+                     this computer for the federates on it) or dns (also the DNS names of the other computers)"
+                ),
+            )),
+        }
+    }
+}
+
+impl From<HostNameSource> for FederateHostNames {
+    fn from(source: HostNameSource) -> Self {
+        match source {
+            HostNameSource::Addresses => FederateHostNames::addresses(),
+            HostNameSource::Local => FederateHostNames::local(),
+            HostNameSource::Dns => FederateHostNames::dns(),
+        }
+    }
 }
 
 /// One listening address of the RTI.
@@ -475,6 +541,8 @@ pub struct Rid {
     /// PEM file of the certificates `https:` servers are verified against, instead of the trust store
     /// of the system.
     pub fom_url_root_certificates: Option<PathBuf>,
+    /// `addresses`, `local` or `dns`: what the MOM attribute `HLAfederateHost` says of the federates.
+    pub federate_host_names: Option<String>,
     /// `error`, `warn`, `info`, `debug` or `trace`.
     pub log_level: Option<String>,
     /// The `[authorization]` table.
@@ -583,6 +651,7 @@ impl Rid {
         take(&mut self.fom_url_directory, overrides.fom_url_directory);
         take(&mut self.fom_url_timeout, overrides.fom_url_timeout);
         take(&mut self.fom_url_root_certificates, overrides.fom_url_root_certificates);
+        take(&mut self.federate_host_names, overrides.federate_host_names);
         take(&mut self.log_level, overrides.log_level);
         take(&mut self.name, overrides.name);
         self.admin.merge(overrides.admin);
@@ -622,6 +691,7 @@ impl Rid {
         note("fom_url_directory", self.fom_url_directory.is_some());
         note("fom_url_timeout", self.fom_url_timeout.is_some());
         note("fom_url_root_certificates", self.fom_url_root_certificates.is_some());
+        note("federate_host_names", self.federate_host_names.is_some());
         note("log_level", self.log_level.is_some());
         note("authorization.enabled", self.authorization.enabled.is_some());
         note("authorization.authorizer", self.authorization.authorizer.is_some());
@@ -786,6 +856,10 @@ impl Rid {
                 None => FomUrlReader::DEFAULT_TIMEOUT,
             },
             fom_url_root_certificates: self.fom_url_root_certificates,
+            federate_host_names: match self.federate_host_names {
+                Some(source) => source.parse()?,
+                None => HostNameSource::default(),
+            },
             log_level: match self.log_level {
                 Some(level) => level.parse()?,
                 None => LogLevel::default(),
@@ -1127,6 +1201,10 @@ pub struct ServerSettings {
     /// A PEM file of the certificates `https:` servers are verified against, instead of the trust store
     /// of the system (a network with a certificate authority of its own). Default: none.
     pub fom_url_root_certificates: Option<PathBuf>,
+    /// What the MOM attribute `HLAfederateHost` (Table 19), which every federate may read, says of the
+    /// federates. Default: [`HostNameSource::Addresses`], their addresses. An application may give a
+    /// source of its own once the server runs ([`crate::RunningServer::set_federate_host_names`]).
+    pub federate_host_names: HostNameSource,
     /// Verbosity of the log of the `microrti` binary. Default `info`.
     pub log_level: LogLevel,
     /// The settings of the engine, authorization included, with the password already fetched.
@@ -1154,6 +1232,7 @@ impl Default for ServerSettings {
             fom_urls: FomUrls::All,
             fom_url_timeout: FomUrlReader::DEFAULT_TIMEOUT,
             fom_url_root_certificates: None,
+            federate_host_names: HostNameSource::default(),
             log_level: LogLevel::default(),
             engine: RtiConfig::default(),
             name: DEFAULT_SERVER_NAME.to_owned(),
@@ -1408,6 +1487,7 @@ impl fmt::Display for ServerSettings {
                  system"
             )?,
         }
+        writeln!(f, "federate_host_names = {}", quoted(self.federate_host_names.as_str()))?;
         let origins: Vec<String> =
             self.websocket_allowed_origins.iter().map(|origin| quoted(origin)).collect();
         writeln!(f, "websocket_allowed_origins = [{}]", origins.join(", "))?;
@@ -1499,6 +1579,23 @@ mod tests {
             }
             other => panic!("{text}: unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn federate_host_names_are_addresses_unless_the_rid_says_otherwise() {
+        assert_eq!(ServerSettings::default().federate_host_names, HostNameSource::Addresses);
+        for (value, source) in [
+            ("addresses", HostNameSource::Addresses),
+            ("local", HostNameSource::Local),
+            ("DNS", HostNameSource::Dns),
+        ] {
+            let settings = ServerSettings::from_toml(&format!("federate_host_names = \"{value}\"")).unwrap();
+            assert_eq!(settings.federate_host_names, source);
+            assert_eq!(settings.provenance.source("federate_host_names"), SettingSource::Rid);
+            assert_eq!(ServerSettings::from_toml(&settings.to_string()), Ok(settings));
+        }
+        assert_invalid("federate_host_names = \"names\"", "federate_host_names", "`names` is not accepted");
+        assert_invalid("federate_host_names = \"\"", "federate_host_names", "is not accepted");
     }
 
     #[test]

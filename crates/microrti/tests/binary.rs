@@ -65,6 +65,7 @@ fn the_example_rid_documents_every_setting_with_its_default() {
         "rti_timeout_purge",
         "fom_urls",
         "fom_url_timeout",
+        "federate_host_names",
         "authorizer",
         "name",
         "allowed_origins",
@@ -105,6 +106,20 @@ fn the_example_rid_documents_every_setting_with_its_default() {
     ] {
         assert!(example.contains(key), "the example does not mention {key}");
     }
+}
+
+#[test]
+fn the_command_line_chooses_what_the_host_of_a_federate_says() {
+    let output = microrti(&["check-config", "--federate-host-names", "local"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(stdout(&output).contains("\nfederate_host_names = \"local\"\n"), "{}", stdout(&output));
+    let output = microrti(&["check-config", "--federate-host-names", "names"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        stderr(&output).contains("invalid setting `federate_host_names`: `names`"),
+        "{}",
+        stderr(&output)
+    );
 }
 
 /// The resolved path of `directory`, as an operator writes it: without the `\\?\` that Windows adds.

@@ -112,8 +112,7 @@ fn host_over(server: &TestRti, transport: TransportKind, federation: &str) -> St
 }
 
 /// HLAfederateHost (Table 19) by default: the address of the peer for every session, the loopback address
-/// included, as every federate may read it and the binary has no setting yet to show names. A server
-/// whose application opts in names this computer for a federate on it, over every transport, without any
+/// included, as every federate may read it. A server whose application opts in names this computer for a federate on it, over every transport, without any
 /// look-up; an RTI embedded in the federate always does, its federates being in its process.
 #[test]
 fn the_host_of_a_federate_is_its_address_unless_the_application_names_computers() {
@@ -133,6 +132,20 @@ fn the_host_of_a_federate_is_its_address_unless_the_application_names_computers(
     let federate = Connect::to("").connect_with(embedded.ambassador()).unwrap();
     assert_eq!(host_seen_by(&federate, "Host embedded"), name);
     federate.disconnect();
+}
+
+/// The setting `federate_host_names` of the RID decides from the first session on: names of this computer
+/// for `local` and `dns` (no request to the DNS for the loopback interface), addresses for `addresses`.
+#[test]
+fn the_host_of_a_federate_follows_the_setting_of_the_rid() {
+    let name = microrti::local_host_name().expect("the system names this computer");
+    for (value, host) in [("local", name.as_str()), ("dns", name.as_str()), ("addresses", "127.0.0.1")] {
+        let rid = microrti::Rid::from_toml(&format!("federate_host_names = \"{value}\"")).unwrap();
+        let source = rid.resolve().unwrap().federate_host_names;
+        let server = TestRti::with(|settings| settings.federate_host_names = source);
+        assert_eq!(host_over(&server, TransportKind::Tcp, &format!("Setting {value}")), host, "{value}");
+        server.shutdown();
+    }
 }
 
 /// Names of the computers of the federates, from a table: a test double of the DNS.
