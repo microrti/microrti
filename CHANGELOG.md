@@ -7,6 +7,16 @@ for what counts as a breaking change.
 
 ## [Unreleased]
 
+### Fixed
+
+- On Windows, a listener of the Federate Protocol has the exclusive use of its port. A second RTI could
+  listen on `127.0.0.1` with the port another one served on `0.0.0.0`, or the reverse, without an error,
+  and take part of its connections; it is now refused, as on Linux and macOS.
+
+### Changed
+
+- The CI runs the whole test suite on Windows x86-64 too.
+
 ## [0.7.2] - 2026-12-22
 
 ### Added

@@ -65,6 +65,8 @@ rustls-pemfile = "2"
 rustix = { version = "1", default-features = false, features = ["std", "system", "process", "param"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
+# The exclusive use of a listening port, without `unsafe` (Windows only): `set_exclusive_address` came with 0.6.7.
+socket2 = { version = "0.6.7", features = ["all"] }
 # Tests only: counts the allocations of a test binary (no `unsafe` may be written here, see AGENTS.md).
 stats_alloc = "0.1"
 thiserror = "2"

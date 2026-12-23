@@ -28,6 +28,9 @@ tokio-rustls.workspace = true
 tokio-tungstenite.workspace = true
 tracing.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+socket2.workspace = true
+
 [dev-dependencies]
 rcgen.workspace = true
 

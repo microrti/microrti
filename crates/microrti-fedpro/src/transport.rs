@@ -803,7 +803,7 @@ impl Listener {
             None
         };
         refuse_shared_port(config.addr)?;
-        let tcp = TcpListener::bind(config.addr)
+        let tcp = listen(config.addr)
             .await
             .map_err(|error| FedProError::Transport(format!("cannot listen on {}: {error}", config.addr)))?;
         let local_addr = tcp.local_addr().map_err(|error| FedProError::transport("local address", error))?;
@@ -844,6 +844,29 @@ impl Listener {
     }
 }
 
+/// Listens on `addr`, as tokio does.
+#[cfg(not(windows))]
+async fn listen(addr: SocketAddr) -> std::io::Result<TcpListener> {
+    TcpListener::bind(addr).await
+}
+
+/// Listens on `addr` with the exclusive use of its port (`SO_EXCLUSIVEADDRUSE`).
+///
+/// Without that option Windows lets a second socket listen on a specific address while another listens on
+/// the wildcard address of the same port, or the reverse, without an error: a second RTI would silently
+/// take part of the connections.
+#[cfg(windows)]
+async fn listen(addr: SocketAddr) -> std::io::Result<TcpListener> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
+    socket.set_exclusive_address(true)?;
+    socket.set_nonblocking(true)?;
+    socket.bind(&addr.into())?;
+    // The length of the queue that tokio asks for.
+    socket.listen(1024)?;
+    TcpListener::from_std(socket.into())
+}
+
 /// Fails when another socket already listens on an address that covers `addr` or that `addr` covers,
 /// with the same port.
 ///
@@ -855,7 +878,8 @@ impl Listener {
 /// way). Covered: a specific address under a wildcard one, the IPv4 wildcard under the IPv6 one (which
 /// accepts IPv4 too), and a wildcard address over a loopback one. A wildcard address over another
 /// specific address is not detected. Other systems are not probed: Linux refuses such a bind by itself,
-/// since a listening socket conflicts there with every overlapping address, `SO_REUSEADDR` or not.
+/// since a listening socket conflicts there with every overlapping address, `SO_REUSEADDR` or not, and so
+/// does Windows for a socket with the exclusive use of its port (see [`listen`]).
 fn refuse_shared_port(addr: SocketAddr) -> Result<(), FedProError> {
     for other in overlapping_addresses(addr) {
         let socket = match other {
