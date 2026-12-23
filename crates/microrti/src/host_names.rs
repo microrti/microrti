@@ -9,8 +9,8 @@
 //! embeds the server also with
 //! [`RunningServer::set_federate_host_names`](crate::RunningServer::set_federate_host_names):
 //!
-//! * [`FederateHostNames::local`] (`"local"`) names this computer for a session from the loopback interface, with
-//!   the name the system gives, at once, without any network request, thread or cache.
+//! * [`FederateHostNames::local`] (`"local"`) names this computer for a session from the loopback
+//!   interface, with the name the system gives, at once, without any network request, thread or cache.
 //! * [`FederateHostNames::dns`] (`"dns"`) does the same, and asks the DNS for the name of another computer
 //!   ([`DnsHostNames`]): the reverse look-up of its address, kept only when the name leads back to the
 //!   address (the owner of an address chooses what its reverse zone says).

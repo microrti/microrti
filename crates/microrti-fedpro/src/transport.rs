@@ -423,9 +423,10 @@ enum Start {
 }
 
 /// Reads the start of a connection into `read` until it holds a whole ClientHello, and gives the groups it
-/// lists. The ClientHello is counted in `read`, and parsed by rustls once whole. Alert records before it go to rustls at once, on a connection with `every_group` (see
-/// [`TlsAcceptor::accept`]), and leave `read`. Any other start is told as soon as it shows. rustls bounds
-/// what is read: it refuses a handshake message larger than it accepts.
+/// lists. The ClientHello is counted in `read`, and parsed by rustls once whole. Alert records before it go
+/// to rustls at once, on a connection with `every_group` (see [`TlsAcceptor::accept`]), and leave `read`.
+/// Any other start is told as soon as it shows. rustls bounds what is read: it refuses a handshake message
+/// larger than it accepts.
 async fn read_start(
     tcp: &mut TcpStream,
     read: &mut Vec<u8>,
@@ -948,8 +949,8 @@ pub fn listen_alone(addr: SocketAddr) -> std::io::Result<std::net::TcpListener> 
 /// Fails when another socket already listens on an address that covers `addr` or that `addr` covers,
 /// with the same port.
 ///
-/// tokio, as the standard library, sets `SO_REUSEADDR` on a listening socket, so that a restarted RTI can bind its port while the
-/// connections of the previous one are in TIME_WAIT. On macOS the same option also lets one socket listen
+/// tokio, as the standard library, sets `SO_REUSEADDR` on a listening socket, so that a restarted RTI can
+/// bind its port while the connections of the previous one are in TIME_WAIT. On macOS the same option also lets one socket listen
 /// on a specific address while another listens on the wildcard address of the same port, without an
 /// error: a second RTI would silently take part of the connections. A trial bind of the other address,
 /// with `SO_REUSEADDR` too, finds a socket bound to exactly that address (connections never get in the
