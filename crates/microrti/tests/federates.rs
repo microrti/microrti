@@ -793,6 +793,9 @@ fn a_server_shutdown_is_a_lost_connection_for_its_federates() {
     let error = federate.rti.normalize_service_group(ServiceGroup::FederationManagement).unwrap_err();
     assert_eq!(error.kind, ExceptionKind::NotConnected);
     assert!(!federate.rti.is_connected());
+    // The loss is known before the callback is evoked: it is delivered all the same.
+    let error = evoked.rti.normalize_service_group(ServiceGroup::FederationManagement).unwrap_err();
+    assert_eq!(error.kind, ExceptionKind::NotConnected);
     evoked.wait_for("Connection Lost", |callback| matches!(callback, Callback::ConnectionLost { .. }));
     assert!(!evoked.rti.is_connected());
     // Disconnect after the loss has nothing left to do and succeeds.

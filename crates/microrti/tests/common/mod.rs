@@ -351,7 +351,7 @@ impl Connect {
             )?,
             None => rti.connect_with_configuration(ambassador, self.model, &configuration)?,
         };
-        Ok(Federate { rti, received })
+        Ok(Federate { rti, received, model: self.model })
     }
 }
 
@@ -359,6 +359,9 @@ impl Connect {
 pub struct Federate {
     pub rti: RtiAmbassador,
     received: Arc<Mutex<Vec<Callback>>>,
+    /// Kept here: the ambassador has none any more once it knows the connection is lost, while Connection
+    /// Lost is still to be evoked.
+    model: CallbackModel,
 }
 
 impl Federate {
@@ -385,7 +388,7 @@ impl Federate {
                 return found.clone();
             }
             assert!(Instant::now() < deadline, "timed out waiting for {what}; got {:?}", self.callbacks());
-            if self.rti.callback_model() == Some(CallbackModel::Evoked) {
+            if self.model == CallbackModel::Evoked {
                 let _ =
                     self.rti.evoke_multiple_callbacks(Duration::from_millis(5), Duration::from_millis(50));
             } else {
