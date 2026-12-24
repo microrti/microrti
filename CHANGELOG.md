@@ -7,6 +7,12 @@ for what counts as a breaking change.
 
 ## [Unreleased]
 
+### Fixed
+
+- Client library: threads that evoke the callbacks of one RTI ambassador take turns. A thread that invoked
+  Evoke Callback or Evoke Multiple Callbacks in a loop could keep every other thread that evoked the same
+  ambassador, or disconnected it, waiting for as long as the loop lasted.
+
 ## [0.8.0] - 2026-12-23
 
 ### Added

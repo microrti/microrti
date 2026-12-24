@@ -1152,3 +1152,34 @@ fn without_a_connection_an_evoke_still_waits_its_time() {
     assert_eq!(pending, Ok(false));
     assert!(start.elapsed() >= Duration::from_millis(100), "{:?}", start.elapsed());
 }
+
+/// Threads that evoke one ambassador take turns (12.8): one that evokes it again and again does not keep
+/// the others waiting.
+#[test]
+fn a_thread_that_evokes_in_a_loop_leaves_their_turn_to_the_others() {
+    let rti = RtiAmbassador::with_link(MockLink::new());
+    rti.connect(NullFederateAmbassador, CallbackModel::Evoked).unwrap();
+    let served = AtomicBool::new(false);
+    let (looping, begun) = mpsc::channel();
+    let turns = thread::scope(|scope| {
+        let looper = scope.spawn(|| {
+            // Every turn holds the delivery for its whole minimum time.
+            let mut turns = 0;
+            while turns < 500 && !served.load(Ordering::SeqCst) {
+                rti.evoke_callback(Duration::from_millis(5)).unwrap();
+                turns += 1;
+                if turns == 1 {
+                    looping.send(()).unwrap();
+                }
+            }
+            turns
+        });
+        begun.recv().unwrap();
+        for _ in 0..20 {
+            rti.evoke_callback(Duration::ZERO).unwrap();
+        }
+        served.store(true, Ordering::SeqCst);
+        looper.join().unwrap()
+    });
+    assert!(turns < 500, "the other thread was only served once the loop was over");
+}

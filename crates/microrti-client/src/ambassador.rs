@@ -279,8 +279,13 @@ struct Shared {
     /// Signalled on every change of `state` a waiting thread may care about.
     changed: Condvar,
     /// The federate ambassador. Its mutex is the delivery lock: whoever holds it is the only one pulling
-    /// callbacks from the link and invoking the federate (12.8). Always taken before `state`.
+    /// callbacks from the link and invoking the federate (12.8). Always taken before `state`, and only
+    /// through `Shared::lock_federate`.
     federate: Mutex<Option<BoxedFederate>>,
+    /// Held while waiting for `federate`, and only then. A mutex may go again and again to a thread that
+    /// releases it and takes it back at once, as one that evokes in a loop does: with this one before it,
+    /// such a thread queues behind the thread that is already waiting.
+    next: Mutex<()>,
 }
 
 impl Shared {
@@ -308,6 +313,7 @@ impl Shared {
             }),
             changed: Condvar::new(),
             federate: Mutex::new(None),
+            next: Mutex::new(()),
         }
     }
 
@@ -315,7 +321,9 @@ impl Shared {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Takes the delivery lock, in turn with the other threads that want it.
     fn lock_federate(&self) -> MutexGuard<'_, Option<BoxedFederate>> {
+        let _next = self.next.lock().unwrap_or_else(PoisonError::into_inner);
         self.federate.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
