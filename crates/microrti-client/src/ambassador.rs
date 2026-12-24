@@ -963,8 +963,7 @@ impl RtiAmbassador {
                 ExceptionKind::CouldNotCreateLogicalTimeFactory,
                 format!(
                     "the federation execution uses logical time implementation {name:?}, which this API does \
-                     not provide: its times are the bytes of RtiAmbassador::call_raw and of the raw federate \
-                     ambassador"
+                     not provide: its times are only available as bytes"
                 ),
             )),
         }

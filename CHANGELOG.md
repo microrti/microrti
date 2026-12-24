@@ -7,11 +7,18 @@ for what counts as a breaking change.
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-24
+
 ### Fixed
 
 - Client library: threads that evoke the callbacks of one RTI ambassador take turns. A thread that invoked
   Evoke Callback or Evoke Multiple Callbacks in a loop could keep every other thread that evoked the same
   ambassador, or disconnected it, waiting for as long as the loop lasted.
+- The help of `microrti-cli` says that `ping --fedpro` does not verify the certificate of a `tls://` or
+  `wss://` server without `--tls-trust-anchors`, that the `count` of a `dropped` record is a string, and that
+  `federation watch` shows no record of the instances a resign action deletes.
+- The errors about logical times of another implementation no longer name methods of the Rust client: the
+  Python client shows them too.
 
 ## [0.8.0] - 2026-12-23
 

@@ -722,7 +722,7 @@ Kinds, with the fields of their details:
 
 - Records come from the calls the engine accepted (Update Attribute Values, Send Interaction, Send
   Directed Interaction, Register, Delete), taken after the call returns, and only while a stream reads
-  them.
+  them. The instances that the resign action of a federate deletes give no `delete` record.
 - Class names are qualified from the root (`HLAobjectRoot.Food.Drink.Soda`), as everywhere in the API;
   `class=` takes them with or without the root. Every record also carries `federation`.
 - The traffic is not kept: the stream takes no `since`.

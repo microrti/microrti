@@ -96,7 +96,7 @@ impl WireCx {
 fn foreign_time(name: &str, what: &str) -> RtiError {
     RtiError::internal(format!(
         "the federation execution uses logical time implementation {name:?}, whose {what} this API cannot \
-         decode: they travel as bytes with RtiAmbassador::call_raw and a raw federate ambassador"
+         decode: they are only available as bytes, to a federate that joined for raw logical times"
     ))
 }
 

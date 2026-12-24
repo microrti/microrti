@@ -73,8 +73,8 @@
 # limit for all of them, fom_url_timeout. The RTI reads for at most 8 such calls at once, on threads of
 # its own, and a call keeps its reader until it has been executed: at most 8 x 16 MiB = 128 MiB read by
 # URL wait in memory. The others wait in turn within their time limit. A federate that sends
-# its modules by content never waits for a download. One federate can keep the 8 readers busy (slow or
-# silent servers) and make the URL reads of the others wait until their time limit: there is no limit per
+# its modules by content never waits for a download. Eight connections, which one program can open, are
+# enough to keep the 8 readers busy (slow or silent servers) and make the URL reads of the others wait until their time limit: there is no limit per
 # address (address translation would defeat it); send the content, or restrict, where that matters.
 # A federate that terminates its session while its call waits for its modules gets RTIinternalError
 # (abandoned, not executed) when the execution has not begun, and the true response otherwise.

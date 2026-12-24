@@ -540,7 +540,7 @@ pub struct Rid {
     pub fom_urls: Option<String>,
     /// The only directory from which FOM modules and MIMs named by `file:` URL are read.
     pub fom_url_directory: Option<PathBuf>,
-    /// Time limit for one module named by an `http:` or `https:` URL, in seconds.
+    /// Time limit for all the modules one call names by URL, together, in seconds.
     pub fom_url_timeout: Option<f64>,
     /// PEM file of the certificates `https:` servers are verified against, instead of the trust store
     /// of the system.

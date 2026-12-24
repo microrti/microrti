@@ -77,7 +77,7 @@ STREAMS. `events --follow`, `federation watch` and `federate trace` stream; `fed
 --follow` and `federate perf --follow` poll every --interval seconds. They stop after --seconds N,
 after --count N records, at the end of the stream, or on Ctrl-C (or SIGTERM, SIGHUP), with exit
 status 0. Without a bound they run until Ctrl-C. A second signal quits at once. Records the server
-dropped because the reader was too slow are reported as {\"kind\": \"dropped\", \"count\": n}.
+dropped because the reader was too slow are reported as {\"kind\": \"dropped\", \"count\": \"n\"}.
 
 SECURITY. The server wants a bearer token: the reader token reads, the admin token also acts. The
 token comes from --token-file FILE, else from the environment variable MICRORTI_TOKEN (the token
@@ -158,7 +158,8 @@ What the federates of a federation execution send, live, as the server accepted 
 /v1/federations/{f}/traffic/stream): Update Attribute Values, Send Interaction, Register Object
 Instance and Delete Object Instance. The server decodes the values by the data types of the FOM;
 the text output shows them decoded, --json prints the records as the server sends them, values as
-{\"raw\", \"decoded\", \"error\"}.
+{\"raw\", \"decoded\", \"error\"}. An instance deleted by the resign action of a federate, not by
+Delete Object Instance, gives no record.
 
 This replaces the old `monitor`: nothing joins the federation, nothing subscribes, and a slow
 reader loses records (reported as dropped) instead of slowing the federation down.";
@@ -197,7 +198,8 @@ pub struct Global {
     pub timeout: f64,
 
     /// PEM file with the certificates the certificate of the server must chain to (https://, and
-    /// tls:// or wss:// with ping --fedpro) [default: the trust store of the system]
+    /// tls:// or wss:// with ping --fedpro) [default: the trust store of the system for https://; with
+    /// ping --fedpro the certificate is not verified]
     #[arg(long, global = true, value_name = "FILE", conflicts_with = "tls_insecure")]
     pub tls_trust_anchors: Option<PathBuf>,
 
