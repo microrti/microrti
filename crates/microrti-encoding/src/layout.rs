@@ -28,9 +28,12 @@ use crate::extendable;
 
 /// A container of this crate: its parts can be placed by what other elements of its datatype say.
 pub(crate) trait Constructed {
-    /// The octet boundary, if nothing said elsewhere can move the container or a part of it: `None` with a
-    /// variant record in it.
+    /// The octet boundary, if nothing said elsewhere can move the container or a part of it, and the elements
+    /// of its arrays have that of their prototype: `None` with a variant record in it.
     fn settled(&self) -> Option<usize>;
+
+    /// The same for a container that is known to be settled: by its prototypes alone.
+    fn settled_boundary(&self) -> usize;
 
     /// All the container says of its datatype.
     fn describe(&self) -> Layout;
@@ -38,11 +41,12 @@ pub(crate) trait Constructed {
     /// True if the container says nothing that `layout` does not. May be false when it does not.
     fn covered(&self, layout: &Layout) -> bool;
 
-    /// Encodes the container, whose place the writer has reached.
-    fn write(&self, layout: &Layout, writer: &mut ByteWriter<'_>) -> Result<(), EncoderError>;
+    /// Encodes the container, whose place the writer has reached. `layout` is `None` for one that is settled:
+    /// so are its parts, and each has its place by itself.
+    fn write(&self, layout: Option<&Layout>, writer: &mut ByteWriter<'_>) -> Result<(), EncoderError>;
 
     /// Decodes the container, whose place the reader has reached.
-    fn read(&mut self, layout: &Layout, reader: &mut ByteReader<'_>) -> Result<(), DecoderError>;
+    fn read(&mut self, layout: Option<&Layout>, reader: &mut ByteReader<'_>) -> Result<(), DecoderError>;
 }
 
 macro_rules! containers {
@@ -67,6 +71,34 @@ macro_rules! containers {
 
 containers!(HLAfixedRecord, HLAfixedArray, HLAvariableArray, HLAvariantRecord, HLAextendableVariantRecord);
 
+/// Encodes a container as the outermost one, or in an element of the federate: by what it says itself.
+pub(crate) fn write_outermost(
+    container: &impl Constructed,
+    writer: &mut ByteWriter<'_>,
+) -> Result<(), EncoderError> {
+    if let Some(boundary) = container.settled() {
+        writer.align(boundary);
+        return container.write(None, writer);
+    }
+    let layout = container.describe();
+    writer.align(layout.boundary);
+    container.write(Some(&layout), writer)
+}
+
+/// Decodes a container as [`write_outermost`] encodes it.
+pub(crate) fn read_outermost(
+    container: &mut impl Constructed,
+    reader: &mut ByteReader<'_>,
+) -> Result<(), DecoderError> {
+    if let Some(boundary) = container.settled() {
+        reader.align(boundary)?;
+        return container.read(None, reader);
+    }
+    let layout = container.describe();
+    reader.align(layout.boundary)?;
+    container.read(Some(&layout), reader)
+}
+
 /// Encodes one part of a container at its place. `layout` may say more than the part does.
 pub(crate) fn write_part(
     part: &DynElement,
@@ -76,7 +108,8 @@ pub(crate) fn write_part(
     match constructed(part) {
         Some(container) => {
             writer.align(layout.boundary);
-            container.write(layout, writer)
+            let settled = layout.is_value() && container.settled().is_some();
+            container.write((!settled).then_some(layout), writer)
         }
         None => part.encode_into(writer),
     }
@@ -90,7 +123,41 @@ pub(crate) fn read_part(
 ) -> Result<(), DecoderError> {
     if let Some(container) = constructed_mut(part) {
         reader.align(layout.boundary)?;
-        return container.read(layout, reader);
+        let settled = layout.is_value() && container.settled().is_some();
+        return container.read((!settled).then_some(layout), reader);
+    }
+    part.decode_from(reader)
+}
+
+/// Encodes one part of a settled container.
+pub(crate) fn write_settled(part: &DynElement, writer: &mut ByteWriter<'_>) -> Result<(), EncoderError> {
+    match constructed(part) {
+        Some(container) => {
+            writer.align(container.settled_boundary());
+            container.write(None, writer)
+        }
+        None => part.encode_into(writer),
+    }
+}
+
+/// Encodes the elements of a settled array.
+pub(crate) fn write_settled_elements(
+    prototype: &DynElement,
+    elements: &[Box<DynElement>],
+    writer: &mut ByteWriter<'_>,
+) -> Result<(), EncoderError> {
+    // Most arrays are of one class without parts: it is looked up once.
+    if constructed(prototype).is_none() {
+        return elements.iter().try_for_each(|element| element.encode_into(writer));
+    }
+    elements.iter().try_for_each(|element| write_settled(&**element, writer))
+}
+
+/// Decodes one part of a settled container.
+pub(crate) fn read_settled(part: &mut DynElement, reader: &mut ByteReader<'_>) -> Result<(), DecoderError> {
+    if let Some(container) = constructed_mut(part) {
+        reader.align(container.settled_boundary())?;
+        return container.read(None, reader);
     }
     part.decode_from(reader)
 }
@@ -101,6 +168,25 @@ pub(crate) fn settled(element: &DynElement) -> Option<usize> {
         Some(container) => container.settled(),
         None => Some(element.octet_boundary().max(1)),
     }
+}
+
+/// The octet boundary of a part of a settled container.
+pub(crate) fn settled_boundary(part: &DynElement) -> usize {
+    constructed(part).map_or_else(|| part.octet_boundary().max(1), |container| container.settled_boundary())
+}
+
+/// The octet boundary of the elements of an array, if they and the prototype settle it.
+pub(crate) fn settled_alike(prototype: &DynElement, elements: &[Box<DynElement>]) -> Option<usize> {
+    let boundary = settled(prototype)?;
+    let plain = constructed(prototype).is_none().then(|| Any::type_id(prototype));
+    let alike = |element: &DynElement| {
+        if plain == Some(Any::type_id(element)) {
+            element.octet_boundary().max(1) == boundary
+        } else {
+            settled(element) == Some(boundary)
+        }
+    };
+    elements.iter().all(|element| alike(&**element)).then_some(boundary)
 }
 
 /// Why the place of an element is not known.
@@ -339,13 +425,9 @@ impl Layout {
         Ok(said.map(Cow::Borrowed).or_else(|| value.map(|value| Cow::Owned(Self::of(value)))))
     }
 
-    /// The same in an extendable record, whose alternatives have their place in any case: one that is not known
-    /// says itself where its parts are.
-    pub(crate) fn extendable_alternative(&self, key: &[u8], value: &DynElement) -> Cow<'_, Layout> {
-        match self.alternatives.registered.get(key) {
-            Some(Some(known)) => Cow::Borrowed(known),
-            _ => Cow::Owned(Self::of(value)),
-        }
+    /// The layout of the alternative registered with the discriminant `key`, if this has it.
+    pub(crate) fn registered(&self, key: &[u8]) -> Option<&Layout> {
+        self.alternatives.registered.get(key)?.as_ref()
     }
 
     /// This with what `elements` say besides, `None` if they add nothing. One that contradicts it is left aside.

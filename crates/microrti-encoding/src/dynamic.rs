@@ -122,6 +122,10 @@ impl Constructed for HLAfixedRecord {
         self.iter().try_fold(1, |boundary, field| Some(layout::settled(field)?.max(boundary)))
     }
 
+    fn settled_boundary(&self) -> usize {
+        self.iter().map(layout::settled_boundary).max().unwrap_or(1)
+    }
+
     fn describe(&self) -> Layout {
         Layout::record(self.iter())
     }
@@ -130,7 +134,10 @@ impl Constructed for HLAfixedRecord {
         layout.covers_record(&self.fields)
     }
 
-    fn write(&self, layout: &Layout, writer: &mut ByteWriter<'_>) -> Result<(), EncoderError> {
+    fn write(&self, layout: Option<&Layout>, writer: &mut ByteWriter<'_>) -> Result<(), EncoderError> {
+        let Some(layout) = layout else {
+            return self.iter().try_for_each(|field| layout::write_settled(field, writer));
+        };
         for (index, field) in self.fields.iter().enumerate() {
             let known = known_or_said(layout.part(index), &**field);
             // The first field is where the record is, whatever its octet boundary.
@@ -142,7 +149,10 @@ impl Constructed for HLAfixedRecord {
         Ok(())
     }
 
-    fn read(&mut self, layout: &Layout, reader: &mut ByteReader<'_>) -> Result<(), DecoderError> {
+    fn read(&mut self, layout: Option<&Layout>, reader: &mut ByteReader<'_>) -> Result<(), DecoderError> {
+        let Some(layout) = layout else {
+            return self.fields.iter_mut().try_for_each(|field| layout::read_settled(&mut **field, reader));
+        };
         for (index, field) in self.fields.iter_mut().enumerate() {
             let known = known_or_said(layout.part(index), &**field);
             if let Some(problem) = known.problem().filter(|_| index > 0) {
@@ -169,13 +179,12 @@ fn refused<'a>(
 macro_rules! placed_by_itself {
     () => {
         fn encode_into(&self, writer: &mut ByteWriter<'_>) -> Result<(), EncoderError> {
-            layout::write_part(self, &Layout::of(self), writer)?;
+            layout::write_outermost(self, writer)?;
             writer.status()
         }
 
         fn decode_from(&mut self, reader: &mut ByteReader<'_>) -> Result<(), DecoderError> {
-            let layout = Layout::of(self);
-            layout::read_part(self, &layout, reader)
+            layout::read_outermost(self, reader)
         }
     };
 }
@@ -266,12 +275,6 @@ macro_rules! array_accessors {
                 Ok(array)
             }
 
-            /// The octet boundary of the elements, if the prototype and they settle it.
-            fn settled_element(&self) -> Option<usize> {
-                let boundary = layout::settled(&*self.prototype)?;
-                self.iter().all(|element| layout::settled(element) == Some(boundary)).then_some(boundary)
-            }
-
             /// How the elements are placed, by the layout of the array.
             fn element_layout<'a>(&self, layout: &'a Layout) -> Cow<'a, Layout> {
                 layout.part(0).map_or_else(|| Cow::Owned(self.said()), Cow::Borrowed)
@@ -331,7 +334,11 @@ impl HLAfixedArray {
 
 impl Constructed for HLAfixedArray {
     fn settled(&self) -> Option<usize> {
-        self.settled_element()
+        layout::settled_alike(&*self.prototype, &self.elements)
+    }
+
+    fn settled_boundary(&self) -> usize {
+        layout::settled_boundary(&*self.prototype)
     }
 
     fn describe(&self) -> Layout {
@@ -342,7 +349,10 @@ impl Constructed for HLAfixedArray {
         self.dropped.is_none() && layout.covers_array(1, &*self.prototype, &self.elements)
     }
 
-    fn write(&self, layout: &Layout, writer: &mut ByteWriter<'_>) -> Result<(), EncoderError> {
+    fn write(&self, layout: Option<&Layout>, writer: &mut ByteWriter<'_>) -> Result<(), EncoderError> {
+        let Some(layout) = layout else {
+            return layout::write_settled_elements(&*self.prototype, &self.elements, writer);
+        };
         let element = self.element_layout(layout);
         // The first element is where the array is, whatever its octet boundary.
         if let Some(problem) = element.problem().filter(|_| self.len() > 1) {
@@ -351,14 +361,17 @@ impl Constructed for HLAfixedArray {
         self.iter().try_for_each(|member| layout::write_part(member, &element, writer))
     }
 
-    fn read(&mut self, layout: &Layout, reader: &mut ByteReader<'_>) -> Result<(), DecoderError> {
-        let element = self.element_layout(layout);
-        if let Some(problem) = element.problem().filter(|_| self.len() > 1) {
+    fn read(&mut self, layout: Option<&Layout>, reader: &mut ByteReader<'_>) -> Result<(), DecoderError> {
+        let element = layout.map(|layout| self.element_layout(layout));
+        if let Some(problem) = element.as_ref().and_then(|known| known.problem()).filter(|_| self.len() > 1) {
             return Err(problem.into());
         }
         for member in &mut self.elements {
             let start = reader.position();
-            layout::read_part(&mut **member, &element, reader)?;
+            match &element {
+                Some(known) => layout::read_part(&mut **member, known, reader)?,
+                None => layout::read_settled(&mut **member, reader)?,
+            }
             reader.count_element(start)?;
         }
         Ok(())
@@ -448,7 +461,11 @@ impl HLAvariableArray {
 
 impl Constructed for HLAvariableArray {
     fn settled(&self) -> Option<usize> {
-        self.settled_element().map(|boundary| boundary.max(COUNT_BOUNDARY))
+        layout::settled_alike(&*self.prototype, &self.elements).map(|boundary| boundary.max(COUNT_BOUNDARY))
+    }
+
+    fn settled_boundary(&self) -> usize {
+        layout::settled_boundary(&*self.prototype).max(COUNT_BOUNDARY)
     }
 
     fn describe(&self) -> Layout {
@@ -459,8 +476,11 @@ impl Constructed for HLAvariableArray {
         self.dropped.is_none() && layout.covers_array(COUNT_BOUNDARY, &*self.prototype, &self.elements)
     }
 
-    fn write(&self, layout: &Layout, writer: &mut ByteWriter<'_>) -> Result<(), EncoderError> {
+    fn write(&self, layout: Option<&Layout>, writer: &mut ByteWriter<'_>) -> Result<(), EncoderError> {
         writer.put_count(self.len());
+        let Some(layout) = layout else {
+            return layout::write_settled_elements(&*self.prototype, &self.elements, writer);
+        };
         if self.is_empty() {
             return Ok(());
         }
@@ -471,26 +491,31 @@ impl Constructed for HLAvariableArray {
         self.iter().try_for_each(|member| layout::write_part(member, &element, writer))
     }
 
-    fn read(&mut self, layout: &Layout, reader: &mut ByteReader<'_>) -> Result<(), DecoderError> {
+    fn read(&mut self, layout: Option<&Layout>, reader: &mut ByteReader<'_>) -> Result<(), DecoderError> {
         let count = reader.read_count()?;
         let remaining = reader.remaining();
         if count == 0 {
             self.clear();
             return Ok(());
         }
-        let element = self.element_layout(layout);
+        let element = layout.map(|layout| self.element_layout(layout));
         self.clear();
-        if let Some(problem) = element.problem() {
-            return Err(problem.into());
-        }
-        if !element.covers(&*self.prototype) {
-            return Err(Problem::Conflict.into());
+        if let Some(known) = &element {
+            if let Some(problem) = known.problem() {
+                return Err(problem.into());
+            }
+            if !known.covers(&*self.prototype) {
+                return Err(Problem::Conflict.into());
+            }
         }
         for _ in 0..count {
             let mut member = self.prototype.clone();
             let start = reader.position();
-            layout::read_part(&mut *member, &element, reader)
-                .map_err(|error| dishonest_count(error, count, remaining))?;
+            match &element {
+                Some(known) => layout::read_part(&mut *member, known, reader),
+                None => layout::read_settled(&mut *member, reader),
+            }
+            .map_err(|error| dishonest_count(error, count, remaining))?;
             reader.count_element(start)?;
             self.elements.push(member);
         }
@@ -723,7 +748,7 @@ impl HLAvariantRecord {
     /// Fails with [`EncoderError::NoVariantForDiscriminant`] when the active discriminant has no
     /// alternative data.
     pub fn value(&self) -> Result<&DynElement, EncoderError> {
-        self.active()?.ok_or(EncoderError::NoVariantForDiscriminant)
+        self.active(self.table.active_index())?.ok_or(EncoderError::NoVariantForDiscriminant)
     }
 
     /// The alternative of the active discriminant, mutable.
@@ -736,8 +761,9 @@ impl HLAvariantRecord {
     }
 
     /// `Ok(None)` for a registered discriminant without data, `Err` for an unmapped discriminant.
-    fn active(&self) -> Result<Option<&DynElement>, EncoderError> {
-        match self.table.active_index() {
+    /// `index` is that of the active discriminant.
+    fn active(&self, index: Option<usize>) -> Result<Option<&DynElement>, EncoderError> {
+        match index {
             Some(index) => Ok(self.table.variants[index].value.as_deref()),
             None => self.other.as_deref().map(Some).ok_or(EncoderError::NoVariantForDiscriminant),
         }
@@ -749,8 +775,8 @@ impl HLAvariantRecord {
     }
 
     /// A layout that is only an octet boundary does not have the alternatives: the record says them itself.
-    fn with_alternatives<'a>(&self, layout: &'a Layout) -> Cow<'a, Layout> {
-        if layout.is_value() { Cow::Owned(self.describe()) } else { Cow::Borrowed(layout) }
+    fn with_alternatives<'a>(&self, layout: Option<&'a Layout>) -> Cow<'a, Layout> {
+        layout.filter(|known| !known.is_value()).map_or_else(|| Cow::Owned(self.describe()), Cow::Borrowed)
     }
 
     fn selection_changed(&mut self) {}
@@ -759,6 +785,10 @@ impl HLAvariantRecord {
 impl Constructed for HLAvariantRecord {
     fn settled(&self) -> Option<usize> {
         None
+    }
+
+    fn settled_boundary(&self) -> usize {
+        self.octet_boundary()
     }
 
     fn describe(&self) -> Layout {
@@ -771,12 +801,13 @@ impl Constructed for HLAvariantRecord {
         layout.covers_variants(own, self.table.registered(), self.other.as_deref())
     }
 
-    fn write(&self, layout: &Layout, writer: &mut ByteWriter<'_>) -> Result<(), EncoderError> {
+    fn write(&self, layout: Option<&Layout>, writer: &mut ByteWriter<'_>) -> Result<(), EncoderError> {
         let layout = self.with_alternatives(layout);
-        let value = self.active()?;
         let key = self.table.discriminant.to_bytes()?;
+        let index = self.table.position(&key);
+        let value = self.active(index)?;
         let known = layout
-            .alternative(&key, self.table.position(&key).is_some(), value)
+            .alternative(&key, index.is_some(), value)
             .map_err(|Missing| EncoderError::NoVariantForDiscriminant)?;
         self.table.discriminant.encode_into(writer)?;
         if let (Some(value), Some(known)) = (value, known) {
@@ -789,7 +820,7 @@ impl Constructed for HLAvariantRecord {
         Ok(())
     }
 
-    fn read(&mut self, layout: &Layout, reader: &mut ByteReader<'_>) -> Result<(), DecoderError> {
+    fn read(&mut self, layout: Option<&Layout>, reader: &mut ByteReader<'_>) -> Result<(), DecoderError> {
         let layout = self.with_alternatives(layout);
         let mut discriminant = self.table.prototype.clone();
         discriminant.decode_from(reader)?;
@@ -865,7 +896,7 @@ impl HLAextendableVariantRecord {
     /// Fails with [`EncoderError::NoVariantForDiscriminant`] when the active discriminant has no
     /// association or no alternative data.
     pub fn value(&self) -> Result<&DynElement, EncoderError> {
-        self.active()?.ok_or(EncoderError::NoVariantForDiscriminant)
+        self.active(self.table.active_index())?.ok_or(EncoderError::NoVariantForDiscriminant)
     }
 
     /// The alternative of the active discriminant, mutable.
@@ -882,8 +913,9 @@ impl HLAextendableVariantRecord {
     }
 
     /// `Ok(None)` for a registered discriminant without data, `Err` for an unmapped discriminant.
-    fn active(&self) -> Result<Option<&DynElement>, EncoderError> {
-        let index = self.table.active_index().ok_or(EncoderError::NoVariantForDiscriminant)?;
+    /// `index` is that of the active discriminant.
+    fn active(&self, index: Option<usize>) -> Result<Option<&DynElement>, EncoderError> {
+        let index = index.ok_or(EncoderError::NoVariantForDiscriminant)?;
         Ok(self.table.variants[index].value.as_deref())
     }
 
@@ -897,6 +929,10 @@ impl Constructed for HLAextendableVariantRecord {
         None
     }
 
+    fn settled_boundary(&self) -> usize {
+        self.octet_boundary()
+    }
+
     fn describe(&self) -> Layout {
         Layout::extendable(self.table.describe(None))
     }
@@ -905,10 +941,13 @@ impl Constructed for HLAextendableVariantRecord {
         layout.covers_variants(extendable::OCTET_BOUNDARY, self.table.registered(), None)
     }
 
-    fn write(&self, layout: &Layout, writer: &mut ByteWriter<'_>) -> Result<(), EncoderError> {
-        let value = self.active()?;
+    fn write(&self, layout: Option<&Layout>, writer: &mut ByteWriter<'_>) -> Result<(), EncoderError> {
         let key = self.table.discriminant.to_bytes()?;
-        let value = value.map(|value| (value, layout.extendable_alternative(&key, value)));
+        let value = self.active(self.table.position(&key))?;
+        let value = value.map(|value| {
+            let known = layout.and_then(|layout| layout.registered(&key));
+            (value, known_or_said(known, value))
+        });
         if value.as_ref().is_some_and(|(_, known)| known.boundary() > extendable::ALTERNATIVE_BOUNDARY) {
             return Err(mismatch("an HLAextendableVariantRecord alternative has an octet boundary above 8"));
         }
@@ -934,7 +973,7 @@ impl Constructed for HLAextendableVariantRecord {
         Ok(())
     }
 
-    fn read(&mut self, layout: &Layout, reader: &mut ByteReader<'_>) -> Result<(), DecoderError> {
+    fn read(&mut self, layout: Option<&Layout>, reader: &mut ByteReader<'_>) -> Result<(), DecoderError> {
         extendable::begin_decode(reader)?;
         let mut discriminant = self.table.prototype.clone();
         discriminant.decode_from(reader)?;
@@ -943,7 +982,7 @@ impl Constructed for HLAextendableVariantRecord {
         let key = discriminant.to_bytes().unwrap_or_default();
         match self.table.position(&key).map(|index| self.table.variants[index].value.as_deref_mut()) {
             Some(Some(value)) => {
-                let known = layout.extendable_alternative(&key, value);
+                let known = known_or_said(layout.and_then(|layout| layout.registered(&key)), value);
                 layout::read_part(value, &known, alternative.reader())?;
                 reader.rejoin(alternative.reader());
                 alternative.finish()?;
