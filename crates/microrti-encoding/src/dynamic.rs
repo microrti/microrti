@@ -142,7 +142,7 @@ impl Constructed for HLAfixedRecord {
             let known = known_or_said(layout.part(index), &**field);
             // The first field is where the record is, whatever its octet boundary.
             if let Some(problem) = known.problem().filter(|_| index > 0) {
-                return Err(refused([&**field], &known, problem));
+                return Err(refused([&**field], problem));
             }
             layout::write_part(&**field, &known, writer)?;
         }
@@ -165,21 +165,10 @@ impl Constructed for HLAfixedRecord {
 }
 
 /// Why `parts` cannot be encoded: what is wrong with one of them, or else that their place is not known.
-fn refused<'a>(
-    parts: impl IntoIterator<Item = &'a DynElement>,
-    layout: &Layout,
-    problem: Problem,
-) -> EncoderError {
-    let mut counter = ByteWriter::counter();
-    let wrong = |part: &DynElement| {
-        let encoded = match problem {
-            Problem::Undescribed => layout::write_part(part, layout, &mut counter),
-            // Elements that are not of one datatype have no layout in common.
-            Problem::Conflict => part.encode_into(&mut counter),
-        };
-        encoded.err().filter(|error| *error != Problem::Undescribed.into())
-    };
-    parts.into_iter().find_map(wrong).unwrap_or(problem.into())
+fn refused<'a>(parts: impl IntoIterator<Item = &'a DynElement>, problem: Problem) -> EncoderError {
+    let undescribed = Problem::Undescribed.into();
+    let wrong = |part: &DynElement| part.encode_into(&mut ByteWriter::counter()).err();
+    parts.into_iter().filter_map(wrong).find(|error| *error != undescribed).unwrap_or(problem.into())
 }
 
 /// The methods of `DataElement` that place a container: as the outermost one, by what it says itself.
@@ -363,7 +352,7 @@ impl Constructed for HLAfixedArray {
         let element = self.element_layout(layout);
         // The first element is where the array is, whatever its octet boundary.
         if let Some(problem) = element.problem().filter(|_| self.len() > 1) {
-            return Err(refused(self.iter(), &element, problem));
+            return Err(refused(self.iter(), problem));
         }
         self.iter().try_for_each(|member| layout::write_part(member, &element, writer))
     }
@@ -493,7 +482,7 @@ impl Constructed for HLAvariableArray {
         }
         let element = self.element_layout(layout);
         if let Some(problem) = element.problem() {
-            return Err(refused(self.iter(), &element, problem));
+            return Err(refused(self.iter(), problem));
         }
         self.iter().try_for_each(|member| layout::write_part(member, &element, writer))
     }
@@ -814,7 +803,7 @@ impl Constructed for HLAvariantRecord {
         self.table.discriminant.encode_into(writer)?;
         if let (Some(value), Some(known)) = (value, known) {
             if let Some(problem) = layout.problem() {
-                return Err(refused([value], known, problem));
+                return Err(refused([value], problem));
             }
             writer.align(layout.alternative_boundary());
             layout::write_part(value, known, writer)?;

@@ -303,14 +303,19 @@ fn the_alternative_of_the_other_discriminants_describes_too() {
     assert_eq!(expected.len(), 8 + 8 + 16 + 16 + 1);
     assert_eq!(octets(&framed(in_place(text_alone(""), &[text_alone("a"), other.clone()]))), expected);
     assert_eq!(octets(&framed(in_place(bare(), &[text_alone("a"), other.clone()]))), expected);
-    // It is not for a discriminant that has its own in another element.
+    // It is not for a discriminant that an element says has no data.
+    let mut without = other.clone();
+    without.set_empty_variant(HLAinteger32BE(NOTHING)).unwrap();
+    without.set_discriminant(HLAinteger32BE(NOTHING)).unwrap();
+    let nothing = octets(&framed(array(without.clone(), [without.clone()])));
+    assert_eq!(nothing.len(), 8 + 8 + 4 + 1);
+    assert_eq!(octets(&framed(in_place(other.clone(), &[without.clone()]))), nothing);
+    // Nor for one that has its own in another element.
     let mut wrong = with_other(bare());
     wrong.set_discriminant(HLAinteger32BE(TEXT)).unwrap();
     let error = Err(EncoderError::NoVariantForDiscriminant);
     assert_eq!(in_place(other.clone(), &[wrong.clone(), whole("a")]).to_bytes(), error);
     // Nor for one that another element says has no data.
-    let mut without = other.clone();
-    without.set_empty_variant(HLAinteger32BE(NOTHING)).unwrap();
     wrong.set_discriminant(HLAinteger32BE(NOTHING)).unwrap();
     assert_eq!(octets(&wrong).len(), 16);
     assert_eq!(in_place(other.clone(), &[wrong, without]).to_bytes(), error);
