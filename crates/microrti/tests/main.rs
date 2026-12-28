@@ -23,6 +23,7 @@ mod audit_c9;
 mod binary;
 mod close;
 mod connect;
+mod ends;
 mod federates;
 mod fom_urls;
 mod key_exchange;

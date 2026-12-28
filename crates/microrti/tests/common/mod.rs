@@ -438,6 +438,7 @@ pub fn basic_scenario(federate: &Federate) {
 struct ProxyState {
     target: SocketAddr,
     blocked: AtomicBool,
+    stalled: AtomicBool,
     stopped: AtomicBool,
     accepted: AtomicUsize,
     /// Both sockets of every connection that is being relayed, by relay number.
@@ -468,6 +469,7 @@ impl TcpProxy {
         let state = Arc::new(ProxyState {
             target,
             blocked: AtomicBool::new(false),
+            stalled: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
             accepted: AtomicUsize::new(0),
             sockets: Mutex::new(BTreeMap::new()),
@@ -506,6 +508,11 @@ impl TcpProxy {
                     match from.read(&mut buffer) {
                         Ok(0) | Err(_) => break,
                         Ok(count) => {
+                            while state.stalled.load(Ordering::SeqCst)
+                                && !state.stopped.load(Ordering::SeqCst)
+                            {
+                                std::thread::sleep(Duration::from_millis(5));
+                            }
                             if to.write_all(&buffer[..count]).is_err() {
                                 break;
                             }
@@ -538,6 +545,11 @@ impl TcpProxy {
     pub fn block(&self) {
         self.state.blocked.store(true, Ordering::SeqCst);
         self.state.kill();
+    }
+
+    /// Keeps the connections open and relays nothing more: the RTI looks frozen.
+    pub fn stall(&self) {
+        self.state.stalled.store(true, Ordering::SeqCst);
     }
 
     /// Relays new connections again.
