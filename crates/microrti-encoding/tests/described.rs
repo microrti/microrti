@@ -409,19 +409,18 @@ fn elements_that_contradicted_each_other_are_forgotten_when_they_leave() {
     let good = || array(small(), [small()]);
     let contradictory = || in_place(small(), &[small(), large()]);
     let row = |inner| HLAfixedRecord::new().with(text("")).with(inner);
-    let choice = |inner: HLAvariableArray| {
-        let mut choice = HLAvariantRecord::new(HLAoctet(0));
-        choice.set_variant(HLAoctet(1), inner).unwrap();
-        choice
-    };
+    let mut choice = HLAvariantRecord::new(HLAoctet(0));
+    choice.set_variant(HLAoctet(1), good()).unwrap();
+    let mut more = choice.clone();
+    more.set_variant(HLAoctet(2), contradictory()).unwrap();
     let mut rows = in_place(row(good()), &[row(contradictory())]);
-    let mut choices = in_place(choice(good()), &[choice(contradictory())]);
+    let mut choices = in_place(choice.clone(), &[more]);
     assert!(not_encoded(&framed(rows.clone())).contains(NOT_ONE_DATATYPE));
     assert!(not_encoded(&framed(choices.clone())).contains(NOT_ONE_DATATYPE));
     rows.set(0, row(good())).unwrap();
-    choices.set(0, choice(good())).unwrap();
+    choices.set(0, choice.clone()).unwrap();
     assert_eq!(octets(&framed(rows)), octets(&framed(array(row(good()), [row(good())]))));
-    assert_eq!(octets(&framed(choices)), octets(&framed(array(choice(good()), [choice(good())]))));
+    assert_eq!(octets(&framed(choices)), octets(&framed(array(choice.clone(), [choice]))));
 }
 
 // ---- Descriptions that are not of one datatype
@@ -458,6 +457,12 @@ fn elements_that_describe_different_datatypes_are_refused() {
         choice.set_variant(HLAoctet(1), alternative).unwrap();
         choice
     }
+    let idle = |alternative: HLAvariantRecord| {
+        let mut idle = choice(HLAoctet(1));
+        idle.set_variant(HLAoctet(2), alternative).unwrap();
+        idle.set_discriminant(HLAoctet(1)).unwrap();
+        idle
+    };
     let mut wide = HLAvariantRecord::new(HLAinteger64BE(0));
     wide.set_variant(HLAinteger64BE(1), HLAoctet(1)).unwrap();
     let mut open = HLAextendableVariantRecord::new(HLAinteger64BE(0));
@@ -467,7 +472,9 @@ fn elements_that_describe_different_datatypes_are_refused() {
     for pair in [
         [choice(text("")), several.clone()],
         [several, single],
-        [choice(wide), choice(open)],
+        [choice(wide.clone()), choice(open.clone())],
+        [choice(open), choice(wide)],
+        [idle(text("")), idle(HLAvariantRecord::new(HLAoctet(0)))],
         [choice(text("")), choice(HLAoctet(1))],
         [choice(HLAoctet(1)), choice(text(""))],
     ] {
@@ -600,8 +607,11 @@ fn a_prototype_of_the_federate_leaves_the_rest_to_the_elements() {
         reading.set_variant(HLAinteger32BE(NUMBER), row).unwrap();
         reading
     };
-    let elements = HLAvariableArray::from_elements(Eight, [row(&partial), row(&whole)]).unwrap();
-    assert_eq!(octets(&elements), octets(&array(row(&whole), [row(&whole), row(&whole)])));
+    let mut elements = HLAvariableArray::from_elements(Eight, [row(&partial), row(&whole)]).unwrap();
+    let both = octets(&array(row(&whole), [row(&whole), row(&whole)]));
+    assert_eq!(octets(&elements), both);
+    elements.set(1, row(&partial)).unwrap();
+    assert_eq!(octets(&elements), both);
 
     // An extendable record has its place whatever its alternatives are: one of them cannot be encoded at all.
     #[derive(Debug, Clone, PartialEq)]

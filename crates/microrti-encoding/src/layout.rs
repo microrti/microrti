@@ -14,7 +14,6 @@
 //! word: its octet boundary is all there is to say.
 
 use std::any::{Any, TypeId};
-use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 
@@ -99,7 +98,7 @@ pub(crate) fn read_outermost(
     container.read(Some(&layout), reader)
 }
 
-/// Encodes one part of a container at its place. `layout` may say more than the part does.
+/// Encodes one part of a container at its place. `layout` says all the part does, and may say more.
 pub(crate) fn write_part(
     part: &DynElement,
     layout: &Layout,
@@ -108,8 +107,7 @@ pub(crate) fn write_part(
     match constructed(part) {
         Some(container) => {
             writer.align(layout.boundary);
-            let settled = layout.is_value() && container.settled().is_some();
-            container.write((!settled).then_some(layout), writer)
+            container.write((!layout.is_value()).then_some(layout), writer)
         }
         None => part.encode_into(writer),
     }
@@ -123,8 +121,7 @@ pub(crate) fn read_part(
 ) -> Result<(), DecoderError> {
     if let Some(container) = constructed_mut(part) {
         reader.align(layout.boundary)?;
-        let settled = layout.is_value() && container.settled().is_some();
-        return container.read((!settled).then_some(layout), reader);
+        return container.read((!layout.is_value()).then_some(layout), reader);
     }
     part.decode_from(reader)
 }
@@ -404,23 +401,21 @@ impl Layout {
         self.parts.get(index)
     }
 
-    /// The layout of `value`, which a variant record has for the discriminant `key`: registered with it, or as
-    /// the alternative of every discriminant that is not. `None` without a value.
+    /// The layout of what a variant record has for the discriminant `key`: registered with it, or as the
+    /// alternative of every discriminant that is not. `None` for one that carries no data. The record has data
+    /// for it if `data`, which is [`Missing`] if the datatype says otherwise.
     pub(crate) fn alternative(
         &self,
         key: &[u8],
         registered: bool,
-        value: Option<&DynElement>,
-    ) -> Result<Option<Cow<'_, Layout>>, Missing> {
-        let known = self.alternatives.registered.get(key);
-        let said = match (known, value) {
-            (Some(Some(_)), None) => return Err(Missing),
-            (Some(_), Some(_)) if !registered => return Err(Missing),
-            _ if registered => self.registered(key),
-            _ => self.alternatives.other.as_deref(),
+        data: bool,
+    ) -> Result<Option<&Layout>, Missing> {
+        let said = match self.alternatives.registered.get(key) {
+            Some(known) if registered => known.as_ref(),
+            Some(_) => None,
+            None => self.alternatives.other.as_deref(),
         };
-        let Some(value) = value else { return Ok(None) };
-        Ok(Some(said.map_or_else(|| Cow::Owned(Self::of(value)), Cow::Borrowed)))
+        if said.is_some() == data { Ok(said) } else { Err(Missing) }
     }
 
     /// The layout of the alternative registered with the discriminant `key`, if this has it.

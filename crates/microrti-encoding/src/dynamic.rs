@@ -171,8 +171,15 @@ fn refused<'a>(
     problem: Problem,
 ) -> EncoderError {
     let mut counter = ByteWriter::counter();
-    let encoded = parts.into_iter().try_for_each(|part| layout::write_part(part, layout, &mut counter));
-    encoded.err().unwrap_or(problem.into())
+    let wrong = |part: &DynElement| {
+        let encoded = match problem {
+            Problem::Undescribed => layout::write_part(part, layout, &mut counter),
+            // Elements that are not of one datatype have no layout in common.
+            Problem::Conflict => part.encode_into(&mut counter),
+        };
+        encoded.err().filter(|error| *error != Problem::Undescribed.into())
+    };
+    parts.into_iter().find_map(wrong).unwrap_or(problem.into())
 }
 
 /// The methods of `DataElement` that place a container: as the outermost one, by what it says itself.
@@ -288,7 +295,7 @@ macro_rules! array_accessors {
 
             /// Keeps what elements that leave the array said and the prototype does not.
             fn keep_said(&mut self, gone: &[Box<DynElement>]) {
-                if gone.is_empty() || layout::settled(&*self.prototype).is_some() {
+                if gone.is_empty() || layout::settled_alike(&*self.prototype, gone).is_some() {
                     return;
                 }
                 let more = match &self.dropped {
@@ -802,15 +809,15 @@ impl Constructed for HLAvariantRecord {
         let index = self.table.position(&key);
         let value = self.active(index)?;
         let known = layout
-            .alternative(&key, index.is_some(), value)
+            .alternative(&key, index.is_some(), value.is_some())
             .map_err(|Missing| EncoderError::NoVariantForDiscriminant)?;
         self.table.discriminant.encode_into(writer)?;
         if let (Some(value), Some(known)) = (value, known) {
             if let Some(problem) = layout.problem() {
-                return Err(refused([value], &known, problem));
+                return Err(refused([value], known, problem));
             }
             writer.align(layout.alternative_boundary());
-            layout::write_part(value, &known, writer)?;
+            layout::write_part(value, known, writer)?;
         }
         Ok(())
     }
@@ -829,13 +836,13 @@ impl Constructed for HLAvariantRecord {
             Some(index) => self.table.variants[index].value.as_deref_mut(),
             None => Some(self.other.as_deref_mut().ok_or(Missing).map_err(unknown)?),
         };
-        let known = layout.alternative(&key, index.is_some(), value.as_deref()).map_err(unknown)?;
+        let known = layout.alternative(&key, index.is_some(), value.is_some()).map_err(unknown)?;
         if let (Some(value), Some(known)) = (value, known) {
             if let Some(problem) = layout.problem() {
                 return Err(problem.into());
             }
             reader.align(layout.alternative_boundary())?;
-            layout::read_part(value, &known, reader)?;
+            layout::read_part(value, known, reader)?;
         }
         self.table.discriminant = discriminant;
         Ok(())
