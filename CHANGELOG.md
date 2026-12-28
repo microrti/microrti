@@ -7,6 +7,15 @@ for what counts as a breaking change.
 
 ## [Unreleased]
 
+### Fixed
+
+- Client library, over the network: Evoke Callback and Evoke Multiple Callbacks no longer wait a millisecond
+  or two more than asked. Every invocation did, also with a minimum time of zero and after each callback
+  delivered, which limited a federate of the EVOKED model to less than a thousand callbacks a second. A
+  minimum time of zero now returns at once when nothing is there: a loop that relied on that wait to leave
+  the processor alone has to give a minimum time. The pending callback indicator (10.57, 10.58) counts every
+  callback the library has received.
+
 ## [0.8.1] - 2026-12-24
 
 ### Fixed

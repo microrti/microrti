@@ -24,6 +24,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -153,6 +154,7 @@ impl ClientSession {
         let (command_tx, command_rx) = mpsc::unbounded_channel();
         let (answer_tx, answer_rx) = mpsc::unbounded_channel();
         let (callback_tx, callback_rx) = mpsc::unbounded_channel();
+        let progress = Arc::new(CallbackProgress::default());
         let (state_tx, state_rx) = watch::channel(SessionState::Connected);
         let (event_tx, _) = broadcast::channel(64);
         let now = Instant::now();
@@ -165,6 +167,7 @@ impl ClientSession {
             answers: answer_rx,
             answers_tx: answer_tx,
             callbacks: Some(callback_tx),
+            progress: progress.clone(),
             state: state_tx,
             events: event_tx.clone(),
             counter,
@@ -181,7 +184,8 @@ impl ClientSession {
         };
         tokio::spawn(actor.run());
         let inner = Inner { session_id, commands: command_tx, state: state_rx, events: event_tx };
-        Ok((ClientSession { inner: Arc::new(inner) }, CallbackStream { receiver: callback_rx }))
+        let callbacks = CallbackStream { receiver: callback_rx, taken: 0, progress };
+        Ok((ClientSession { inner: Arc::new(inner) }, callbacks))
     }
 
     /// The session identifier the RTI assigned.
@@ -322,6 +326,17 @@ impl PendingCall {
     }
 }
 
+/// How far a session is with its callbacks. The session task hands over one callback at a time and needs a
+/// moment to do it after the answer to the previous one: these counts, which only grow, tell a consumer that
+/// has no time to wait whether a callback is on its way to the stream or there is none.
+#[derive(Debug, Default)]
+struct CallbackProgress {
+    /// Callbacks the session received, each counted before it can reach the stream.
+    received: AtomicU64,
+    /// Callbacks answered, each counted before its answer reaches the session task.
+    answered: AtomicU64,
+}
+
 /// The callback requests of a session, in the order the RTI sent them.
 ///
 /// The session delivers one callback at a time: the next one becomes available once the previous one was
@@ -329,17 +344,43 @@ impl PendingCall {
 #[derive(Debug)]
 pub struct CallbackStream {
     receiver: mpsc::UnboundedReceiver<Callback>,
+    /// Callbacks taken from this stream.
+    taken: u64,
+    progress: Arc<CallbackProgress>,
 }
 
 impl CallbackStream {
     /// The next callback request; `None` when the session is over.
     pub async fn next(&mut self) -> Option<Callback> {
-        self.receiver.recv().await
+        std::future::poll_fn(|context| self.poll_take(context)).await
     }
 
     /// The next callback request if one is ready.
     pub fn try_next(&mut self) -> Option<Callback> {
-        self.receiver.try_recv().ok()
+        self.try_take().ok()
+    }
+
+    /// [`CallbackStream::try_next`] that tells a stream without a callback from one that ended.
+    pub(crate) fn try_take(&mut self) -> Result<Callback, mpsc::error::TryRecvError> {
+        let callback = self.receiver.try_recv()?;
+        self.taken += 1;
+        Ok(callback)
+    }
+
+    /// Whether [`CallbackStream::next`] is certain to end without anything more from the RTI: the session
+    /// received a callback that was not taken yet, and nothing but its own task keeps it from the stream,
+    /// since every callback taken was answered.
+    pub(crate) fn is_next_on_its_way(&self) -> bool {
+        self.progress.received.load(Ordering::Acquire) > self.taken
+            && self.progress.answered.load(Ordering::Acquire) == self.taken
+    }
+
+    fn poll_take(&mut self, context: &mut Context<'_>) -> Poll<Option<Callback>> {
+        let next = self.receiver.poll_recv(context);
+        if let Poll::Ready(Some(_)) = &next {
+            self.taken += 1;
+        }
+        next
     }
 }
 
@@ -347,7 +388,7 @@ impl futures_util::Stream for CallbackStream {
     type Item = Callback;
 
     fn poll_next(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<Callback>> {
-        self.receiver.poll_recv(context)
+        self.poll_take(context)
     }
 }
 
@@ -383,6 +424,7 @@ impl Callback {
 pub struct CallbackResponder {
     in_response_to: SequenceNumber,
     answers: Option<mpsc::UnboundedSender<Answer>>,
+    progress: Arc<CallbackProgress>,
 }
 
 impl CallbackResponder {
@@ -413,6 +455,7 @@ impl CallbackResponder {
 
     fn send(&mut self, response: CallbackResponse) {
         if let Some(answers) = self.answers.take() {
+            self.progress.answered.fetch_add(1, Ordering::Release);
             let _ = answers.send(Answer { in_response_to: self.in_response_to, response });
         }
     }
@@ -552,6 +595,7 @@ struct Actor {
     answers: mpsc::UnboundedReceiver<Answer>,
     answers_tx: mpsc::UnboundedSender<Answer>,
     callbacks: Option<mpsc::UnboundedSender<Callback>>,
+    progress: Arc<CallbackProgress>,
     state: watch::Sender<SessionState>,
     events: broadcast::Sender<SessionState>,
     counter: SequenceCounter,
@@ -790,8 +834,11 @@ impl Actor {
         }
         let Some((sequence_number, request)) = self.callback_queue.pop_front() else { return };
         self.callback_outstanding = Some(sequence_number);
-        let responder =
-            CallbackResponder { in_response_to: sequence_number, answers: Some(self.answers_tx.clone()) };
+        let responder = CallbackResponder {
+            in_response_to: sequence_number,
+            answers: Some(self.answers_tx.clone()),
+            progress: self.progress.clone(),
+        };
         let callback = Callback { request, responder };
         // When nobody consumes the stream the callback is dropped here, which answers it with a failure.
         if let Some(callbacks) = &self.callbacks {
@@ -926,6 +973,7 @@ impl Actor {
                 let request = decode_callback_request(&payload)?;
                 self.accept_hla(sequence_number, "HLA_CALLBACK_REQUEST")?;
                 if !terminating {
+                    self.progress.received.fetch_add(1, Ordering::Release);
                     self.callback_queue.push_back((sequence_number, request));
                     self.deliver_callback();
                 }
