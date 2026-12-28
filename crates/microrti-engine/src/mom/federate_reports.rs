@@ -299,13 +299,9 @@ impl Federation {
     /// `HLAreportObjectInstancesUpdated` or `HLAreportObjectInstancesReflected`: the object instances
     /// the federate has updated or reflected, counted by registered class.
     fn report_instance_counts(&mut self, subject: FederateHandle, report: &str, updated: bool) {
-        let mut counts: BTreeMap<ObjectClassHandle, u64> = BTreeMap::new();
-        if let Some(record) = self.mom_federates.get(subject) {
-            let instances = if updated { &record.instances_updated } else { &record.instances_reflected };
-            for class in instances.values() {
-                *counts.entry(*class).or_default() += 1;
-            }
-        }
+        let counts = self.mom_federates.get(subject).map_or_else(BTreeMap::new, |record| {
+            if updated { record.instances_updated.by_class() } else { record.instances_reflected.by_class() }
+        });
         let values = vec![("HLAobjectInstanceCounts", CLASS_COUNTS, class_counts(counts))];
         self.send_federate_report(report, subject, None, values);
     }

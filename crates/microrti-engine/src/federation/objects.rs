@@ -583,6 +583,7 @@ impl Federation {
         if !scheduled {
             self.objects.remove(instance);
             self.ddm_object_deleted(instance);
+            self.mom_federates.instance_departed(instance);
             for federate in self.federates.values_mut() {
                 federate.known.remove(instance);
             }
@@ -636,6 +637,7 @@ impl Federation {
     pub(super) fn remove_orphan(&mut self, orphan: ObjectInstanceHandle) {
         self.objects.remove(orphan);
         self.ddm_object_deleted(orphan);
+        self.mom_federates.instance_departed(orphan);
     }
 }
 

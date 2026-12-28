@@ -404,7 +404,7 @@ pub(crate) fn federate_lost(rti: &mut Rti, federation: &str, federate: FederateH
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::BTreeSet;
 
     use super::discovery::DiscoveryScope;
