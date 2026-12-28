@@ -20,6 +20,10 @@ endif ()
 
 add_executable(interop-federate ../src/main.cpp ../src/harness.cpp ../src/scenario.cpp)
 set_target_properties(interop-federate PROPERTIES CXX_STANDARD 14 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
-target_compile_options(interop-federate PRIVATE -Wall -Wextra -Werror)
+if (MSVC)
+   target_compile_options(interop-federate PRIVATE /W4 /WX /utf-8)
+else ()
+   target_compile_options(interop-federate PRIVATE -Wall -Wextra -Werror)
+endif ()
 target_link_libraries(interop-federate PRIVATE
    MicroRTI::rti MicroRTI::fedtime MicroRTI::authorizer Threads::Threads)

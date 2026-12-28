@@ -177,7 +177,10 @@ Checked on 2026-12-28 with a checkout of `microrti-cpp` before its first release
 0.8.1, on macOS (arm64, Apple clang 21): 37 and 72 steps on each of `tcp`, `ws`, `tls`, `wss`, `tls-auth`,
 `wss-auth` and `embedded`, with `HLA_EVOKED` and with `--immediate`; the mixed federation below in both orders
 and both callback models. With a trust anchor that did not sign the certificate of the server, connect fails
-(`invalid peer certificate`). Not tried on Linux.
+(`invalid peer certificate`). The same day, with the archives of a trial release and the released server 0.8.1:
+the same 28 runs on Ubuntu 24.04 (x86-64, GCC 13.3), and on Windows (x86-64, Visual Studio 2022) the federate
+built with `microrti-cpp/CMakeLists.txt` and started by hand, since the scripts need a POSIX shell: 37 and 72
+steps on `tcp`, `ws`, `tls`, `wss` (both with a trust anchor) and `embedded`, with both callback models.
 
 ## Scenario
 

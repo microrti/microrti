@@ -7,7 +7,12 @@
 #include <iostream>
 #include <sstream>
 #include <thread>
+
+#ifdef _WIN32
+#include <io.h>
+#else
 #include <unistd.h>
+#endif
 
 namespace interop
 {
@@ -163,6 +168,17 @@ namespace interop
    namespace
    {
       FILE * output = stdout;
+
+      // The descriptors 1 and 2 are the standard output and the standard error on every system.
+#ifdef _WIN32
+      int duplicate(int descriptor) { return _dup(descriptor); }
+      bool replace(int descriptor, int with) { return _dup2(with, descriptor) == 0; }
+      FILE * streamOf(int descriptor) { return _fdopen(descriptor, "w"); }
+#else
+      int duplicate(int descriptor) { return dup(descriptor); }
+      bool replace(int descriptor, int with) { return dup2(with, descriptor) >= 0; }
+      FILE * streamOf(int descriptor) { return fdopen(descriptor, "w"); }
+#endif
    }
 
    void separateOutput()
@@ -170,12 +186,12 @@ namespace interop
       // The client library writes its log to the standard output. The lines of the harness keep the
       // original standard output; descriptor 1 becomes the standard error for everything else.
       std::fflush(stdout);
-      int original = dup(STDOUT_FILENO);
+      int original = duplicate(1);
       if (original < 0) {
          return;
       }
-      FILE * stream = fdopen(original, "w");
-      if (stream == nullptr || dup2(STDERR_FILENO, STDOUT_FILENO) < 0) {
+      FILE * stream = streamOf(original);
+      if (stream == nullptr || !replace(1, 2)) {
          return;
       }
       output = stream;
@@ -239,7 +255,7 @@ namespace interop
             line("RESULT FAIL ok=" + std::to_string(_ok) + " failed=" + std::to_string(_failed) + " skipped="
                  + std::to_string(_skipped) + " aborted=timeout");
             std::fflush(nullptr);
-            _exit(3);
+            std::_Exit(3);
          }
       }
    }
