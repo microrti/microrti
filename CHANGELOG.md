@@ -19,8 +19,8 @@ for what counts as a breaking change.
   succeeds on another thread at the same moment, which left a connection whose callbacks reached nobody.
 - Client library: with the EVOKED callback model, `close` and `disconnect` return after the federate
   ambassador is dropped also when the thread that evoked the last callback drops it, as documented.
-- Client library: an RTI ambassador or an embedded RTI can be dropped while its thread or the process is
-  ending, after the thread's local data is gone; it panicked there.
+- Client library: an RTI ambassador connected to an embedded RTI, and the embedded RTI itself, can be used and
+  dropped by a thread that is ending, after its thread-local data is gone; they panicked there.
 
 ## [0.8.1] - 2026-12-24
 
