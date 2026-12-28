@@ -62,6 +62,9 @@ pub(crate) mod update_rate;
 pub(crate) mod advisories;
 pub(crate) mod directed;
 
+#[cfg(test)]
+mod visits;
+
 use std::collections::BTreeMap;
 
 use microrti_core::{ExceptionKind, RtiError, RtiResult, TimeKind};

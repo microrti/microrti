@@ -245,42 +245,51 @@ impl Federation {
     /// This only computes: [`Federation::evaluate_discovery`] also performs the discoveries.
     pub(crate) fn route_discovery(&self, scope: DiscoveryScope) -> Vec<Discovery> {
         let mut discoveries = Vec::new();
-        let only_instance = match scope {
-            DiscoveryScope::Instance(instance) => Some(instance),
-            _ => None,
-        };
-        let only_federate = match scope {
-            DiscoveryScope::Federate(federate) => Some(federate),
-            _ => None,
-        };
-        for object in self.objects.iter() {
-            if only_instance.is_some_and(|instance| instance != object.handle()) {
-                continue;
-            }
-            // Time management: an instance whose deletion is scheduled is not discovered (6.16.4 c).
-            if self.deletion_scheduled(object.handle()) {
-                continue;
-            }
-            for federate in self.federates.values() {
-                if only_federate.is_some_and(|handle| handle != federate.handle()) {
-                    continue;
+        match scope {
+            DiscoveryScope::All => {
+                for object in self.objects.iter() {
+                    discoveries.extend(self.discoveries_due(object, self.federates.values()));
                 }
-                if federate.known.contains(object.handle()) {
-                    continue;
+            }
+            // One lookup: a registration must not cost more in a federation execution with more objects.
+            DiscoveryScope::Instance(instance) => {
+                if let Some(object) = self.objects.get(instance) {
+                    discoveries.extend(self.discoveries_due(object, self.federates.values()));
                 }
-                let Some(class) = self.candidate_discovery_class(federate, object.class()) else { continue };
-                let discovers = object.attributes.iter().any(|(attribute, state)| {
-                    self.is_offered_by_another_owner(*attribute, &state.ownership, federate.handle())
-                        && update_overlaps_subscription(self, object, *attribute, federate, class)
-                });
-                if discovers {
-                    let discovery =
-                        Discovery { federate: federate.handle(), instance: object.handle(), class };
-                    discoveries.push(discovery);
+            }
+            DiscoveryScope::Federate(federate) => {
+                if let Some(federate) = self.federates.get(&federate) {
+                    for object in self.objects.iter() {
+                        discoveries.extend(self.discoveries_due(object, [federate]));
+                    }
                 }
             }
         }
         discoveries
+    }
+
+    /// The federates among `federates` that must discover this object instance, in the order given.
+    fn discoveries_due<'a>(
+        &self,
+        object: &ObjectInstance,
+        federates: impl IntoIterator<Item = &'a Federate>,
+    ) -> Vec<Discovery> {
+        // Time management: an instance whose deletion is scheduled is not discovered (6.16.4 c).
+        if self.deletion_scheduled(object.handle()) {
+            return Vec::new();
+        }
+        let due = |federate: &Federate| {
+            if federate.known.contains(object.handle()) {
+                return None;
+            }
+            let class = self.candidate_discovery_class(federate, object.class())?;
+            let discovers = object.attributes.iter().any(|(attribute, state)| {
+                self.is_offered_by_another_owner(*attribute, &state.ownership, federate.handle())
+                    && update_overlaps_subscription(self, object, *attribute, federate, class)
+            });
+            discovers.then(|| Discovery { federate: federate.handle(), instance: object.handle(), class })
+        };
+        federates.into_iter().filter_map(due).collect()
     }
 
     /// Who is told that an object instance was removed (6.17): every federate that knows it, except

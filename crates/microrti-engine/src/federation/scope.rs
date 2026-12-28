@@ -54,7 +54,7 @@ use super::Federation;
 use super::delivery::DeliveryClass;
 use super::discovery::DiscoveryScope;
 use super::federate::Federate;
-use super::objects::ObjectInstance;
+use super::objects::{ObjectInstance, visited};
 use crate::convert;
 use crate::handles::{
     AttributeHandle, FederateHandle, ObjectClassHandle, ObjectInstanceHandle, RegionHandle,
@@ -96,6 +96,30 @@ impl ScopeState {
             }
         }
         all
+    }
+
+    /// The pairs of federate and object instance `scope` covers that have something in scope.
+    fn pairs(&self, scope: DiscoveryScope) -> Vec<(FederateHandle, ObjectInstanceHandle)> {
+        let all_of = |(federate, instances): (&FederateHandle, &InstanceAttributes)| {
+            let federate = *federate;
+            instances
+                .keys()
+                .inspect(|_| visited())
+                .map(move |instance| (federate, *instance))
+                .collect::<Vec<_>>()
+        };
+        match scope {
+            DiscoveryScope::All => self.in_scope.iter().flat_map(all_of).collect(),
+            DiscoveryScope::Instance(instance) => self
+                .in_scope
+                .iter()
+                .filter(|(_, instances)| instances.contains_key(&instance))
+                .map(|(federate, _)| (*federate, instance))
+                .collect(),
+            DiscoveryScope::Federate(federate) => {
+                self.in_scope.get_key_value(&federate).map(all_of).unwrap_or_default()
+            }
+        }
     }
 
     /// The federate does not know the object instance any more (6.18): nothing of it is in scope, and
@@ -242,32 +266,37 @@ impl Federation {
     /// out-of-scope situations of 10.1.2.1), nor when it does not know the object instance any more
     /// (6.16 to 6.18).
     pub(crate) fn evaluate_scope(&mut self, scope: DiscoveryScope) -> InstanceAttributes {
-        let covers = |federate: FederateHandle, instance: ObjectInstanceHandle| match scope {
-            DiscoveryScope::All => true,
-            DiscoveryScope::Instance(only) => only == instance,
-            DiscoveryScope::Federate(only) => only == federate,
-        };
         // What is in scope now ...
         let mut current: BTreeMap<(FederateHandle, ObjectInstanceHandle), BTreeSet<AttributeHandle>> =
             BTreeMap::new();
-        for federate in self.federates.values() {
-            for instance in federate.known.handles() {
-                if !covers(federate.handle(), instance) {
-                    continue;
-                }
-                let Some(object) = self.objects.get(instance) else { continue };
+        let mut look_at = |federate: &Federate, instance: ObjectInstanceHandle| {
+            if let Some(object) = self.objects.get(instance) {
                 current.insert((federate.handle(), instance), self.attributes_in_scope(federate, object));
+            }
+        };
+        match scope {
+            DiscoveryScope::All => {
+                for federate in self.federates.values() {
+                    federate.known.handles().for_each(|instance| look_at(federate, instance));
+                }
+            }
+            // One lookup for each federate: a registration or a deletion must not cost more in a
+            // federation execution with more objects.
+            DiscoveryScope::Instance(instance) => {
+                for federate in self.federates.values().filter(|f| f.known.contains(instance)) {
+                    look_at(federate, instance);
+                }
+            }
+            DiscoveryScope::Federate(federate) => {
+                if let Some(federate) = self.federates.get(&federate) {
+                    federate.known.handles().for_each(|instance| look_at(federate, instance));
+                }
             }
         }
         // ... and the pairs that had something in scope and may have nothing left.
-        for (federate, instances) in &self.scope.in_scope {
-            for instance in instances.keys() {
-                if covers(*federate, *instance) {
-                    current.entry((*federate, *instance)).or_default();
-                }
-            }
+        for pair in self.scope.pairs(scope) {
+            current.entry(pair).or_default();
         }
-
         let mut entered = InstanceAttributes::new();
         let mut advisories = Vec::new();
         for ((federate, instance), now) in current {
@@ -371,7 +400,7 @@ impl Federation {
         match scope {
             DiscoveryScope::All => self.forget_resigned_federates(),
             DiscoveryScope::Instance(instance) if self.objects.get(instance).is_none() => {
-                self.update_rates.retain(|_, delivered| delivered != instance);
+                self.update_rates.forget_instance(instance);
             }
             _ => {}
         }
