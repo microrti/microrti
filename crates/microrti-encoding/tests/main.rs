@@ -7,6 +7,7 @@ mod fuzz;
 
 mod basic;
 mod constructed;
+mod described;
 mod extendable;
 mod fom_codec;
 mod fom_value;

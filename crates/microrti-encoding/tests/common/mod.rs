@@ -5,6 +5,8 @@ use std::fmt::Debug;
 
 use microrti_encoding::{DataElement, Decode, decode_from_slice_strict, encode_to_vec};
 
+pub mod values;
+
 /// Checks a typed value against its byte-exact encoding: encoding, length, strict decoding, and the same
 /// through the dynamic `DataElement` view of the value.
 pub fn check<T>(value: T, expected: &[u8])
