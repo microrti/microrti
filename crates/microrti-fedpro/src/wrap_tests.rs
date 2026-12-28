@@ -31,26 +31,26 @@ const MAX: u32 = 0x7fff_ffff;
 const SESSION: u64 = 0x1122_3344_5566_7788;
 const PATIENCE: Duration = Duration::from_secs(5);
 
-fn seq(value: u32) -> SequenceNumber {
+pub(crate) fn seq(value: u32) -> SequenceNumber {
     SequenceNumber::new(value).expect("valid sequence number")
 }
 
-fn encode(number: u32, session_id: u64, last_received: Option<u32>, message: Message) -> Bytes {
+pub(crate) fn encode(number: u32, session_id: u64, last_received: Option<u32>, message: Message) -> Bytes {
     Frame::new(seq(number), session_id, last_received.map(seq), message).encode().expect("encodable")
 }
 
-fn echo_request(name: &str) -> CallRequest {
+pub(crate) fn echo_request(name: &str) -> CallRequest {
     let request = GetObjectClassHandleRequest { object_class_name: name.to_owned() };
     CallRequest { call_request: Some(call_request::CallRequest::GetObjectClassHandleRequest(request)) }
 }
 
-fn echo_response(name: &str) -> CallResponse {
+pub(crate) fn echo_response(name: &str) -> CallResponse {
     let handle = ObjectClassHandle { data: Bytes::from(name.as_bytes().to_vec()) };
     let response = GetObjectClassHandleResponse { result: Some(handle) };
     CallResponse { call_response: Some(call_response::CallResponse::GetObjectClassHandleResponse(response)) }
 }
 
-fn named_callback(name: &str) -> CallbackRequest {
+pub(crate) fn named_callback(name: &str) -> CallbackRequest {
     let callback = ObjectInstanceNameReservationSucceeded { object_instance_name: name.to_owned() };
     CallbackRequest {
         callback_request: Some(callback_request::CallbackRequest::ObjectInstanceNameReservationSucceeded(
@@ -59,7 +59,7 @@ fn named_callback(name: &str) -> CallbackRequest {
     }
 }
 
-fn loopback() -> std::net::SocketAddr {
+pub(crate) fn loopback() -> std::net::SocketAddr {
     std::net::SocketAddr::from(([127, 0, 0, 1], 0))
 }
 
@@ -71,7 +71,7 @@ async fn recv(stream: &mut MessageStream) -> Frame {
 }
 
 /// Receives the next message and checks its type, session and sequence number.
-async fn expect(
+pub(crate) async fn expect(
     stream: &mut MessageStream,
     message_type: MessageType,
     session_id: u64,

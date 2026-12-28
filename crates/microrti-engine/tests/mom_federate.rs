@@ -537,6 +537,93 @@ fn object_instances_updated_reflected_and_deletable_are_counted_by_registered_cl
     expect_reports(&manager, &c, &[report("HLAreportObjectInstancesThatCanBeDeleted", &[])]);
 }
 
+/// What reaches a saving federate waits for the end of the save (4.1.1), and the object instance may be
+/// deleted meanwhile by a federate that is not instructed to save yet (4.20: `c`, time-constrained, is only
+/// in the Time Advancing state). The reflection leaves afterwards: it counts, for the class of its
+/// instance, and the instance counts once; the same when a restore brings the waiting callbacks back.
+#[test]
+fn a_reflection_that_waited_for_a_save_counts_although_its_instance_was_deleted_meanwhile() {
+    let rti = TestRti::new();
+    let [manager, b, c] = federation(&rti);
+    manage(
+        &manager,
+        &["HLArequestObjectInstancesUpdated", "HLArequestObjectInstancesReflected", "HLArequestUpdatesSent"],
+        &["HLAreportObjectInstancesUpdated", "HLAreportObjectInstancesReflected"],
+    );
+    manage(&manager, &["HLArequestReflectionsReceived"], &["HLAreportReflectionsReceived"]);
+    let depot = c.publish("Depot", &["Stock"]);
+    b.subscribe("Depot", &["Stock"]);
+    let stock = c.attribute(depot, "Stock");
+    let (deleted, kept) = (c.register("Depot"), c.register("Depot"));
+    c.update(deleted, &[(stock, "1")], "");
+    c.update(kept, &[(stock, "1")], "");
+    c.call_ok(proto::EnableTimeConstrainedRequest {});
+    for federate in [&b, &c] {
+        federate.callbacks();
+    }
+
+    let check = |reflections: i32| {
+        ask(&manager, "HLArequestObjectInstancesUpdated", &c);
+        let depots = |n| class_counts(&manager, &[("Depot", n)]);
+        let updated = ("HLAreportObjectInstancesUpdated", vec![("HLAobjectInstanceCounts", depots(2))]);
+        expect_reports(&manager, &c, &[updated]);
+        ask(&manager, "HLArequestObjectInstancesReflected", &b);
+        let reflected = ("HLAreportObjectInstancesReflected", vec![("HLAobjectInstanceCounts", depots(2))]);
+        expect_reports(&manager, &b, &[reflected]);
+        ask(&manager, "HLArequestReflectionsReceived", &b);
+        let expected = per_transportation(
+            &manager,
+            "HLAreportReflectionsReceived",
+            "HLAreflectCounts",
+            depots(reflections),
+            array(&[]),
+        );
+        expect_reports(&manager, &b, &expected);
+    };
+    check(2);
+
+    manager.call_ok(proto::RequestFederationSaveRequest { label: "s".to_owned() });
+    b.expect::<proto::InitiateFederateSave>();
+    c.expect_no_callbacks();
+    c.update(deleted, &[(stock, "2")], "");
+    c.delete(deleted, "");
+    c.update(kept, &[(stock, "2")], "");
+    b.expect_no_callbacks();
+    c.call_ok(proto::TimeAdvanceRequestRequest { time: Some(time_f64(1.0)) });
+    let everybody = [&manager, &b, &c];
+    for federate in everybody {
+        federate.call_ok(proto::FederateSaveBegunRequest {});
+        federate.call_ok(proto::FederateSaveCompleteRequest {});
+    }
+    // What waited leaves behind the callback that ends the state.
+    let expect_what_waited = |leading: usize| {
+        let callbacks = b.callbacks();
+        let of = |instance: &Option<proto::ObjectInstanceHandle>| instance_of(instance) == deleted;
+        let waited: Vec<_> = callbacks[leading..]
+            .iter()
+            .map(|callback| match callback {
+                Callback::ReflectAttributeValues(message) => ("reflect", of(&message.object_instance)),
+                Callback::RemoveObjectInstance(message) => ("remove", of(&message.object_instance)),
+                other => panic!("unexpected callback: {other:#?}"),
+            })
+            .collect();
+        assert_eq!(waited, [("reflect", true), ("remove", true), ("reflect", false)]);
+        for federate in [&manager, &c] {
+            federate.callbacks();
+        }
+    };
+    expect_what_waited(1);
+    check(4);
+
+    // The save was taken with the two reflections waiting.
+    manager.call_ok(proto::RequestFederationRestoreRequest { label: "s".to_owned() });
+    for federate in everybody {
+        federate.call_ok(proto::FederateRestoreCompleteRequest {});
+    }
+    expect_what_waited(3);
+    check(4);
+}
+
 #[test]
 fn interactions_and_directed_interactions_are_counted_by_class_and_transportation_type() {
     let rti = TestRti::new();

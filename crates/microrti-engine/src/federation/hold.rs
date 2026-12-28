@@ -44,7 +44,6 @@ pub(crate) struct Hold {
 
 impl Hold {
     /// Number of callbacks waiting for a federate.
-    #[cfg_attr(not(test), allow(dead_code))] // read by MOM (clause 11) and by the tests
     pub(crate) fn waiting(&self, federate: FederateHandle) -> usize {
         self.queues.get(&federate).map_or(0, Vec::len)
     }

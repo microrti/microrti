@@ -316,6 +316,9 @@ offers `call(CallRequest) -> CallResponse` plus a stream of `CallbackRequest`.
   the RTI may answer in any order, and `blocking::ClientSession::call_timeout` can give up waiting: the
   response that arrives afterwards is dropped, never handed to another call. `Endpoint` parses `tcp://`, `tls://`, `ws://`, `wss://` and bare `host[:port]`;
   `TlsMode` selects encryption only or validation against trust anchors (12.13.5.1).
+  `blocking::ClientSession::next_callback` waits on the calling thread, without the timer of the runtime
+  (which counts in milliseconds); without time to wait it answers for what the session has received, the
+  callback that its task has still to hand over included.
 * Message size: the standard sets no limit (12.13.4.5); each side has a `max_message_size`. A larger HLA
   service message is read to its end without being kept (`frame::Message::Oversized`), so the stream stays
   in step: the RTI answers an oversized call with `RTIinternalError`, the federate fails the call whose

@@ -175,6 +175,7 @@ impl Federation {
     ) {
         self.rebase_mom_report_periods(running.wall_clock());
         self.mom_service.logs = running.mom_service.logs.renamed(&takeovers.iter().copied().collect());
+        self.mom_federates.compare_all_instances();
     }
 
     /// One service report goes to the log of the federate instead of its subscribers (11.5.2): the

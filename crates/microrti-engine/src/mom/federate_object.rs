@@ -19,6 +19,9 @@
 //! for delivery (`TimeHooks::prepare_delivery`), the one point that still has the sent class. A message
 //! that waits in a queue is not counted yet. All of it
 //! is [`FederateObjects`], a field of `Federation` and with it part of a snapshot.
+//!
+//! The object instances a federate has updated or reflected are kept one by one while they exist, and as a
+//! number per class afterwards (`touched.rs`, [`Federation::forget_departed_instances`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -30,6 +33,7 @@ use microrti_proto::callback_request::CallbackRequest as Callback;
 use serde::{Deserialize, Serialize};
 
 use super::objects::MomObject;
+use super::touched::TouchedInstances;
 use crate::federation::Federation;
 use crate::federation::switches::FederateSwitches;
 use crate::handles::{
@@ -111,13 +115,13 @@ pub(super) struct FederateRecord {
     /// Successful Update Attribute Values invocations, and per transportation type and registered class.
     pub(super) updates_sent: u64,
     pub(super) updates_by: CountsBy<ObjectClassHandle>,
-    /// The object instances the federate has updated, with their registered class.
-    pub(super) instances_updated: BTreeMap<ObjectInstanceHandle, ObjectClassHandle>,
+    /// The object instances the federate has updated.
+    pub(super) instances_updated: TouchedInstances,
     /// Reflect Attribute Values † invocations, and per transportation type and registered class.
     pub(super) reflections_received: u64,
     pub(super) reflections_by: CountsBy<ObjectClassHandle>,
-    /// The object instances the federate has reflected, with their registered class.
-    pub(super) instances_reflected: BTreeMap<ObjectInstanceHandle, ObjectClassHandle>,
+    /// The object instances the federate has reflected.
+    pub(super) instances_reflected: TouchedInstances,
     /// Interactions per transportation type and sent class.
     pub(super) interactions_sent: CountsBy<InteractionClassHandle>,
     pub(super) interactions_received: CountsBy<InteractionClassHandle>,
@@ -147,6 +151,12 @@ pub(crate) struct FederateObjects {
     /// What the running service performed, counted when its callbacks are committed.
     #[serde(skip)]
     staged: Vec<Sent>,
+    /// The object instances that left the federation execution since the last commit.
+    #[serde(skip)]
+    departed: Vec<ObjectInstanceHandle>,
+    /// The federates whose tables may name object instances that left the federation execution earlier.
+    #[serde(skip)]
+    behind: BTreeSet<FederateHandle>,
 }
 
 /// Something a federate did that a counter follows. It is staged like the callbacks of the service: a
@@ -211,6 +221,17 @@ impl FederateObjects {
         transportations: BTreeSet<TransportationTypeHandle>,
     ) {
         self.staged.push(Sent::Update { sender, instance, class, transportations });
+    }
+
+    /// An object instance left the federation execution: after the running service it is only counted.
+    pub(crate) fn instance_departed(&mut self, instance: ObjectInstanceHandle) {
+        self.departed.push(instance);
+    }
+
+    /// Federation restore: the tables are the ones of the save, written by an RTI that may have kept the
+    /// object instances that were gone.
+    pub(super) fn compare_all_instances(&mut self) {
+        self.behind = self.records.keys().copied().collect();
     }
 
     /// Send Interaction, with or without regions (6.12, 9.12), is performed.
@@ -403,8 +424,8 @@ pub(super) fn attribute_value(
         "HLAdirectedInteractionsReceived" => count(total(&record.directed_received)),
         "HLAdirectedInteractionsSent" => count(total(&record.directed_sent)),
         "HLAobjectInstancesThatCanBeDeleted" => count(federation.deletable_instances(subject).values().sum()),
-        "HLAobjectInstancesUpdated" => count(record.instances_updated.len() as u64),
-        "HLAobjectInstancesReflected" => count(record.instances_reflected.len() as u64),
+        "HLAobjectInstancesUpdated" => count(record.instances_updated.count()),
+        "HLAobjectInstancesReflected" => count(record.instances_reflected.count()),
         "HLAobjectInstancesDeleted" => count(record.deleted),
         "HLAobjectInstancesRemoved" => count(record.removed),
         "HLAobjectInstancesRegistered" => count(record.registered),
@@ -430,8 +451,8 @@ impl Federation {
             directed_interactions_received: total(&record.directed_received),
             objects_registered: record.registered,
             objects_discovered: record.discovered,
-            objects_updated: record.instances_updated.len() as u64,
-            objects_reflected: record.instances_reflected.len() as u64,
+            objects_updated: record.instances_updated.count(),
+            objects_reflected: record.instances_reflected.count(),
             objects_deleted: record.deleted,
             objects_removed: record.removed,
             objects_deletable: self.deletable_instances(federate).values().sum(),
@@ -487,8 +508,8 @@ impl Federation {
             record.reflections_received += 1;
             let Some(instance) = ObjectInstanceHandle::from_proto(instance.as_ref()) else { continue };
             // The registered class is remembered: the instance may be gone when a held callback leaves.
-            let class = match record.instances_reflected.get(&instance) {
-                Some(class) => *class,
+            let class = match record.instances_reflected.class_of(instance) {
+                Some(class) => class,
                 None => {
                     let Some(object) = self.objects.get(instance) else { continue };
                     record.instances_reflected.insert(instance, object.class());
@@ -499,6 +520,37 @@ impl Federation {
                 *record.reflections_by.entry((transportation, class)).or_default() += 1;
             }
         }
+        self.forget_departed_instances();
+    }
+
+    /// The object instances that left the federation execution become a number per class in what is kept
+    /// about each federate. No service updates them any more, and time management delivers a queued
+    /// reflection only to a federate that knows its object instance; the reflections that wait for the end
+    /// of a save or of a restore were let through before, though, and leave afterwards all the same
+    /// (`hold.rs`). A federate for which something waits there keeps its tables until nothing does.
+    fn forget_departed_instances(&mut self) {
+        let departed = std::mem::take(&mut self.mom_federates.departed);
+        let FederateObjects { records, behind, .. } = &mut self.mom_federates;
+        if departed.is_empty() && behind.is_empty() {
+            return;
+        }
+        for (federate, record) in records.iter_mut() {
+            let tables = [&mut record.instances_updated, &mut record.instances_reflected];
+            if self.hold.waiting(*federate) > 0 {
+                if !departed.is_empty() {
+                    behind.insert(*federate);
+                }
+            } else if behind.remove(federate) {
+                for table in tables {
+                    table.forget_unless(|instance| self.objects.get(instance).is_some());
+                }
+            } else {
+                for table in tables {
+                    departed.iter().for_each(|instance| table.forget(*instance));
+                }
+            }
+        }
+        behind.retain(|federate| records.contains_key(federate));
     }
 
     fn mom_conditional(&self, federate: FederateHandle) -> Option<Conditional> {
@@ -620,6 +672,69 @@ mod tests {
     use microrti_fom::Fdd;
 
     use super::*;
+    use crate::federation::tests::{attributes, class, registered, restaurant};
+
+    /// Federate `a` registers and updates that many Sodas, which `b` reflects.
+    fn sodas(f: &mut Federation, [a, b]: [FederateHandle; 2], count: usize) -> Vec<ObjectInstanceHandle> {
+        let soda = class(f, "Food.Drink.Soda");
+        let cups = attributes(f, soda, &["NumberCups"]);
+        f.subscribe_object_class_attributes(b, soda, &cups, true, None).expect("subscribe");
+        let values = cups.iter().map(|cups| (*cups, bytes::Bytes::from_static(b"3"))).collect();
+        let register = |_| {
+            let instance = registered(f, a, "Food.Drink.Soda", &["NumberCups"]);
+            f.update_attribute_values(a, instance, &values, &bytes::Bytes::new(), None);
+            f.take_staged_deliveries();
+            instance
+        };
+        (0..count).map(register).collect()
+    }
+
+    /// What is kept one by one and what is counted, of the updates of `a` and of the reflections of `b`.
+    fn tables(f: &Federation, [a, b]: [FederateHandle; 2]) -> [(usize, u64); 2] {
+        let of = |table: &TouchedInstances| (table.kept(), table.count());
+        let record = |federate| f.mom_federates.get(federate).expect("counted");
+        [of(&record(a).instances_updated), of(&record(b).instances_reflected)]
+    }
+
+    #[test]
+    fn what_is_kept_about_updated_and_reflected_instances_is_bounded_by_the_ones_that_exist() {
+        let (mut f, [a, b, _]) = restaurant();
+        let instances = sodas(&mut f, [a, b], 20);
+        assert_eq!(tables(&f, [a, b]), [(20, 20); 2]);
+        for (deleted, instance) in (1..).zip(&instances[..17]) {
+            f.delete_object_instance(*instance, Some(a), &bytes::Bytes::new(), None);
+            f.take_staged_deliveries();
+            assert_eq!(tables(&f, [a, b]), [(20 - deleted, 20); 2]);
+        }
+    }
+
+    /// 0.8.1 and before kept every object instance and saved them so: the format is the same.
+    #[test]
+    fn a_save_that_names_deleted_instances_is_restored_with_the_same_counts() {
+        let (mut f, [a, b, _]) = restaurant();
+        let instances = sodas(&mut f, [a, b], 5);
+        for instance in &instances[..3] {
+            f.delete_object_instance(*instance, Some(a), &bytes::Bytes::new(), None);
+        }
+        f.take_staged_deliveries();
+        assert_eq!(tables(&f, [a, b]), [(2, 5); 2]);
+        let class = class(&f, "Food.Drink.Soda");
+        for federate in [a, b] {
+            let record = f.mom_federates.record(federate);
+            for table in [&mut record.instances_updated, &mut record.instances_reflected] {
+                if table.count() > 0 {
+                    *table = TouchedInstances::default();
+                    instances.iter().for_each(|instance| table.insert(*instance, class));
+                }
+            }
+        }
+        let bytes = postcard::to_stdvec(&f).expect("serialize");
+        let mut restored: Federation = postcard::from_bytes(&bytes).expect("deserialize");
+        assert_eq!(tables(&restored, [a, b]), [(5, 5); 2], "as it was saved");
+        restored.keep_mom_of(&f, &[(a, a), (b, b)]);
+        restored.take_staged_deliveries();
+        assert_eq!(tables(&restored, [a, b]), [(2, 5); 2]);
+    }
 
     #[test]
     fn a_snapshot_keeps_the_counters_and_drops_the_transient_parts() {

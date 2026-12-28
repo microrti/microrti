@@ -21,6 +21,22 @@ for what counts as a breaking change.
   ambassador is dropped also when the thread that evoked the last callback drops it, as documented.
 - Client library: an RTI ambassador connected to an embedded RTI, and the embedded RTI itself, can be used and
   dropped by a thread that is ending, after its thread-local data is gone; they panicked there.
+- Client library, over the network: Evoke Callback and Evoke Multiple Callbacks no longer wait a millisecond
+  or two more than asked. Every invocation did, also with a minimum time of zero and after each callback
+  delivered, which limited a federate of the EVOKED model to less than a thousand callbacks a second. A
+  minimum time of zero now returns at once when nothing is there: a loop that relied on that wait to leave
+  the processor alone has to give a minimum time. The pending callback indicator (10.57, 10.58) counts every
+  callback the library has received.
+- RTI: registering an object instance, transferring the ownership of its attributes, associating regions with
+  it and deleting it, in receive or in timestamp order, no longer take a time proportional to the number of
+  object instances of the federation execution, nor does each instance that a resign action deletes. With
+  10,000 instances a registration took about 0.3 ms, with 40,000 about 2.5 ms; both now take a few
+  microseconds. The order of the callbacks and the saved state are the same.
+- RTI: the memory kept about a joined federate no longer grows with each object instance it updates or
+  reflects once the instance is deleted, about 30 bytes for each federate and instance until now. The MOM
+  attributes `HLAobjectInstancesUpdated` and `HLAobjectInstancesReflected` and the reports by class count the
+  same as before. The format of the federation saves does not change: this version restores the saves of
+  0.8.1, and 0.8.1 the saves of this version, in which a deleted instance takes about 10 bytes instead of 4.
 
 ## [0.8.1] - 2026-12-24
 
