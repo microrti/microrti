@@ -441,16 +441,33 @@ namespace interop
    {
       _steps.step(f.prefix + "connect", [&] {
          f.rti = hla::RTIambassadorFactory().createRTIambassador();
-         std::string settings = "FedPro.connect.protocol=" + _options.protocol + ",FedPro.connect.timeout="
-                                + std::to_string(_options.connectTimeout);
-         if (_options.trace) {
-            settings += ",FedPro.log.console.level=trace";
-         }
-         if (!_options.settings.empty()) {
-            settings += "," + _options.settings;
+         // The form of the RTI address and of the additional settings belongs to each client library
+         // (4.2 leaves both to the implementation).
+         std::string address = _options.address;
+         std::string settings;
+         if (_options.addressScheme) {
+            // The transport is the scheme of the address; the settings are KEY=VALUE lines.
+            if (!_options.embedded()) {
+               address = _options.scheme() + "://" + address;
+            }
+            settings = "FED_TIMEOUT_CONNECT=" + std::to_string(_options.connectTimeout);
+            if (!_options.settings.empty()) {
+               std::string more = _options.settings;
+               std::replace(more.begin(), more.end(), ',', '\n');
+               settings += "\n" + more;
+            }
+         } else {
+            settings = "FedPro.connect.protocol=" + _options.protocol + ",FedPro.connect.timeout="
+                       + std::to_string(_options.connectTimeout);
+            if (_options.trace) {
+               settings += ",FedPro.log.console.level=trace";
+            }
+            if (!_options.settings.empty()) {
+               settings += "," + _options.settings;
+            }
          }
          hla::RtiConfiguration configuration = hla::RtiConfiguration::createConfiguration()
-               .withRtiAddress(widen(_options.address))
+               .withRtiAddress(widen(address))
                .withAdditionalSettings(widen(settings));
          hla::ConfigurationResult result = f.rti->connect(
                f.ambassador, _options.immediate ? hla::HLA_IMMEDIATE : hla::HLA_EVOKED, configuration);

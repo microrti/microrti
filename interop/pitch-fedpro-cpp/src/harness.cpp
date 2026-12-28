@@ -214,15 +214,24 @@ namespace interop
 
    Steps::Steps(bool strict, double stepTimeoutSeconds) : _strict(strict), _stepTimeout(stepTimeoutSeconds)
    {
-      std::thread([this] { watch(); }).detach();
+      _watcher = std::thread([this] { watch(); });
+   }
+
+   Steps::~Steps()
+   {
+      {
+         std::lock_guard<std::mutex> lock(_mutex);
+         _over = true;
+      }
+      _overChanged.notify_all();
+      _watcher.join();
    }
 
    void Steps::watch()
    {
       // A call whose response never comes blocks its thread for good: the run is abandoned from here.
-      for (;;) {
-         std::this_thread::sleep_for(std::chrono::milliseconds(100));
-         std::unique_lock<std::mutex> lock(_mutex);
+      std::unique_lock<std::mutex> lock(_mutex);
+      while (!_overChanged.wait_for(lock, std::chrono::milliseconds(100), [this] { return _over; })) {
          if (!_current.empty() && secondsSince(_started) > _stepTimeout) {
             ++_failed;
             line("STEP " + _current + " FAIL TimeoutException: the step did not end within "

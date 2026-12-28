@@ -1,4 +1,5 @@
-// Test federate for a third-party Federate Protocol client library with the HLA 4 C++ API.
+// Test federate for a Federate Protocol client library with the HLA 4 C++ API: the third-party one, or
+// MicroRTI for C++ with --address-scheme.
 //
 //   interop-federate <rti-host:port> <fom-module-path> <single|pair|chat> [options]
 //
@@ -26,11 +27,17 @@ namespace
          "                        default argument of the API\n"
          "  --protocol P          tcp (default), tls, websocket, websocketsecure\n"
          "  --settings K=V,...    more settings for the connect call\n"
+         "  --address-scheme      for a client library that takes the transport from the scheme of the RTI\n"
+         "                        address and its settings as KEY=VALUE lines (MicroRTI for C++): the address\n"
+         "                        becomes tcp://, tls://, ws:// or wss://<host>:<port> after --protocol, the\n"
+         "                        settings FED_TIMEOUT_CONNECT=<--connect-timeout> and those of --settings,\n"
+         "                        one per line; the address `embedded:` (the RTI inside the process) stays\n"
          "  --evoke-seconds S     length of the evokeCallbacks step (default 1)\n"
          "  --wait-seconds S      how long to wait for an expected callback (default 10)\n"
          "  --step-timeout S      limit for one step, then the run is abandoned (default 30)\n"
-         "  --connect-timeout S   connect.timeout of the client library (default 10)\n"
-         "  --trace               log of the client library at level trace\n"
+         "  --connect-timeout S   connect.timeout of the client library (default 10); with\n"
+         "                        --address-scheme, FED_TIMEOUT_CONNECT\n"
+         "  --trace               log of the client library at level trace (nothing with --address-scheme)\n"
          "  chat mode: --name NAME (default cpp), --peer NAME, --say TEXT, --expect TEXT\n";
 
    [[noreturn]] void usage(const std::string & problem)
@@ -96,6 +103,8 @@ namespace
             options.protocol = value();
          } else if (option == "--settings") {
             options.settings = value();
+         } else if (option == "--address-scheme") {
+            options.addressScheme = true;
          } else if (option == "--evoke-seconds") {
             options.evokeSeconds = real();
          } else if (option == "--wait-seconds") {
@@ -118,6 +127,9 @@ namespace
       }
       if (options.mode == "chat" && (options.peer.empty() || options.federation.empty())) {
          usage("chat mode needs --federation and --peer");
+      }
+      if (options.addressScheme && options.scheme().empty()) {
+         usage("--protocol: unknown transport '" + options.protocol + "'");
       }
       if (options.mode != "pair" && options.ownership) {
          usage("--ownership needs two federates: use pair mode");

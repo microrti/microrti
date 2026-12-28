@@ -19,6 +19,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -81,6 +82,8 @@ namespace interop
       std::string logicalTime = "HLAfloat64Time";
       std::string protocol = "tcp";
       std::string settings;
+      /** For a client library that takes the transport from the scheme of the RTI address: see scheme(). */
+      bool addressScheme = false;
       double evokeSeconds = 1;
       double waitSeconds = 10;
       double stepTimeout = 30;
@@ -92,6 +95,18 @@ namespace interop
       std::string expect;
 
       bool integerTime() const { return logicalTime == "HLAinteger64Time"; }
+
+      /** The RTI inside the process, which has no host, port or transport (with addressScheme only). */
+      bool embedded() const { return address == "embedded:"; }
+
+      /** The scheme of the RTI address for the transport `protocol` names; empty: there is none. */
+      std::string scheme() const
+      {
+         return protocol == "tcp" || protocol == "tls" ? protocol
+                : protocol == "websocket"              ? "ws"
+                : protocol == "websocketsecure"        ? "wss"
+                                                       : "";
+      }
    };
 
    // ---------------------------------------------------------------------------------------------
@@ -129,6 +144,7 @@ namespace interop
    {
    public:
       Steps(bool strict, double stepTimeoutSeconds);
+      ~Steps();
 
       /** Runs one step and prints its line; false when it did not pass. */
       bool step(const std::string & name, const std::function<void()> & body);
@@ -150,6 +166,9 @@ namespace interop
       int _ok = 0;
       int _failed = 0;
       int _skipped = 0;
+      bool _over = false;
+      std::condition_variable _overChanged;
+      std::thread _watcher; // last: it uses the members above
    };
 
    // ---------------------------------------------------------------------------------------------
