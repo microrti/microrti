@@ -505,3 +505,93 @@ fn a_federate_ambassador_may_connect_again_while_it_is_dropped() {
         assert!(links.lock().unwrap()[1].is_closed());
     }
 }
+
+/// The federate ambassador of an ended connection is dropped by the thread of its last callback. Who ended
+/// the connection waits for that, so that a circle may go through the drop.
+#[test]
+fn a_federate_ambassador_dropped_in_a_circle_may_close_the_other_ambassador() {
+    struct Closing {
+        inside: Option<Action>,
+        other: WeakRtiAmbassador,
+        dropped: mpsc::Sender<()>,
+    }
+    impl FederateAmbassador for Closing {
+        fn handle_callback(&mut self, _: Callback) -> CallbackResult {
+            if let Some(inside) = self.inside.take() {
+                inside();
+            }
+            Ok(())
+        }
+    }
+    impl Drop for Closing {
+        fn drop(&mut self) {
+            self.other.upgrade().expect("the other ambassador").close();
+            let _ = self.dropped.send(());
+        }
+    }
+    for &model in CallbackModel::ALL {
+        let (first, second) = (MockLink::new(), MockLink::new());
+        let (one, other) =
+            (RtiAmbassador::with_link(first.clone()), RtiAmbassador::with_link(second.clone()));
+        let inside = Arc::new(Barrier::new(2));
+        let (dropped, drops) = mpsc::channel();
+        // Its callback goes on until the other one has ended its connection.
+        let waiting = {
+            let (inside, link) = (inside.clone(), first.clone());
+            move || {
+                inside.wait();
+                assert!(wait_until(LONG, || link.is_closed()));
+            }
+        };
+        let closing = {
+            let one = one.clone();
+            move || {
+                inside.wait();
+                one.close();
+            }
+        };
+        one.connect(Closing { inside: Some(Box::new(waiting)), other: other.downgrade(), dropped }, model)
+            .unwrap();
+        let received = Arc::new(AtomicUsize::new(0));
+        let federate =
+            Acting { action: Some(Box::new(closing)), received: received.clone(), dropped: Arc::default() };
+        other.connect(federate, model).unwrap();
+        for (rti, link) in [(&one, &first), (&other, &second)] {
+            link.push_callback(announce("first"));
+            link.push_callback(announce("second"));
+            if model == CallbackModel::Evoked {
+                let rti = rti.clone();
+                thread::spawn(move || rti.evoke_callback(LONG));
+            }
+        }
+        assert_eq!(drops.recv_timeout(LONG), Ok(()), "{model:?}: the drop waits for ever");
+        assert!(second.is_closed());
+        other.close();
+        assert_eq!(received.load(Ordering::SeqCst), 1, "{model:?}: a callback after the end");
+    }
+}
+
+/// Close of a connection in the IMMEDIATE model returns when its thread has ended, not only its callback.
+#[test]
+fn the_delivery_thread_has_ended_when_close_returns() {
+    struct Last(Arc<AtomicBool>);
+    impl Drop for Last {
+        fn drop(&mut self) {
+            thread::sleep(Duration::from_millis(100));
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+    thread_local!(static LAST: std::cell::RefCell<Option<Last>> = const { std::cell::RefCell::new(None) });
+    let link = MockLink::new();
+    let rti = RtiAmbassador::with_link(link.clone());
+    let ended = Arc::new(AtomicBool::new(false));
+    let last = Last(ended.clone());
+    let action: Action = Box::new(move || LAST.with(|slot| *slot.borrow_mut() = Some(last)));
+    let federate = Acting { action: Some(action), received: Arc::default(), dropped: Arc::default() };
+    rti.connect(federate, CallbackModel::Immediate).unwrap();
+    link.push_callback(announce("first"));
+    assert!(link.wait_for_callback_responses(1, LONG));
+    assert!(!ended.load(Ordering::SeqCst));
+    rti.close();
+    assert!(ended.load(Ordering::SeqCst), "the thread still runs");
+}
