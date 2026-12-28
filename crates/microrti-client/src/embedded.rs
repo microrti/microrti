@@ -40,6 +40,7 @@ use crate::ambassador::RtiAmbassador;
 use crate::link::{LinkError, LinkFactory, RtiLink};
 use crate::local::{LocalRti, LocalRtiHub, OutsideWork};
 use crate::types::RtiConfiguration;
+use crate::waiting::ThreadMark;
 
 /// Default period of the background thread that calls [`Rti::tick`].
 pub const DEFAULT_TICK_PERIOD: Duration = Duration::from_millis(100);
@@ -136,6 +137,8 @@ struct Inner {
     hub: LocalRtiHub<Engine>,
     stop: Arc<StopSignal>,
     ticker: Mutex<Option<JoinHandle<()>>>,
+    /// Which thread the tick thread is, once it runs.
+    ticker_mark: Arc<OnceLock<ThreadMark>>,
     /// Tells this RTI apart from the others among the process-wide connectors; never reused.
     id: u64,
 }
@@ -149,7 +152,7 @@ impl Drop for Inner {
         self.stop.wake.notify_all();
         let ticker = self.ticker.lock().unwrap_or_else(PoisonError::into_inner).take();
         if let Some(ticker) = ticker
-            && ticker.thread().id() != thread::current().id()
+            && self.ticker_mark.get() != Some(&ThreadMark::current())
         {
             let _ = ticker.join();
         }
@@ -190,10 +193,13 @@ impl EmbeddedRti {
         let hub = LocalRtiHub::new(Engine { rti, fom_urls: Arc::new(FomUrlReader::default()) });
         let stop = Arc::new(StopSignal { stopped: Mutex::new(false), wake: Condvar::new() });
         let period = tick_period.max(Duration::from_millis(1));
+        let ticker_mark = Arc::new(OnceLock::new());
         let ticker = {
             let hub = hub.clone();
             let stop = Arc::clone(&stop);
+            let mark = Arc::clone(&ticker_mark);
             thread::Builder::new().name("microrti-embedded-tick".to_owned()).spawn(move || {
+                let _ = mark.set(ThreadMark::current());
                 let mut stopped = stop.stopped.lock().unwrap_or_else(PoisonError::into_inner);
                 while !*stopped {
                     stopped =
@@ -212,7 +218,7 @@ impl EmbeddedRti {
             }
         };
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        EmbeddedRti { inner: Arc::new(Inner { hub, stop, ticker: Mutex::new(ticker), id }) }
+        EmbeddedRti { inner: Arc::new(Inner { hub, stop, ticker: Mutex::new(ticker), ticker_mark, id }) }
     }
 
     /// Opens a connection on the RTI and returns its link, for
