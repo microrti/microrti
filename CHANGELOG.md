@@ -7,6 +7,21 @@ for what counts as a breaking change.
 
 ## [Unreleased]
 
+### Fixed
+
+- `microrti-encoding`: an `HLAvariableArray` or `HLAfixedArray` of the dynamic layer whose prototype holds an
+  `HLAvariantRecord` without variants, or with fewer than an element that was given one in place, could be
+  misplaced behind another field, and so could what follows it: wrong octets, or a value decoded wrong,
+  without an error. The elements are now placed by all the variants that the prototype and the elements have
+  together. Where nobody gave any, encoding and decoding are refused, but for an array that comes first or
+  alone and has no elements: **give the prototype every variant of its datatype**. The typed layer and the
+  codec driven by the FOM were not affected.
+- `microrti-encoding`: `HLAvariableArray::of`, given `HLAfixedRecord` elements, takes its prototype from the
+  first one. It took the default record, which has no fields: the array could be misplaced behind another
+  field, and it decoded elements without fields.
+- `microrti-encoding`: elements of a dynamic array that were changed in place into another datatype than one
+  another are refused by the encoding, when their octet boundaries tell.
+
 ## [0.8.1] - 2026-12-24
 
 ### Fixed
