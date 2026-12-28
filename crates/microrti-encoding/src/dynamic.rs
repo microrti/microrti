@@ -774,11 +774,6 @@ impl HLAvariantRecord {
         self.table.alternative_boundary().max(other)
     }
 
-    /// A layout that is only an octet boundary does not have the alternatives: the record says them itself.
-    fn with_alternatives<'a>(&self, layout: Option<&'a Layout>) -> Cow<'a, Layout> {
-        layout.filter(|known| !known.is_value()).map_or_else(|| Cow::Owned(self.describe()), Cow::Borrowed)
-    }
-
     fn selection_changed(&mut self) {}
 }
 
@@ -798,11 +793,11 @@ impl Constructed for HLAvariantRecord {
 
     fn covered(&self, layout: &Layout) -> bool {
         let own = self.table.prototype.octet_boundary();
-        layout.covers_variants(own, self.table.registered(), self.other.as_deref())
+        layout.covers_variants(false, own, self.table.registered(), self.other.as_deref())
     }
 
     fn write(&self, layout: Option<&Layout>, writer: &mut ByteWriter<'_>) -> Result<(), EncoderError> {
-        let layout = self.with_alternatives(layout);
+        let layout = known_or_said(layout, self);
         let key = self.table.discriminant.to_bytes()?;
         let index = self.table.position(&key);
         let value = self.active(index)?;
@@ -821,7 +816,7 @@ impl Constructed for HLAvariantRecord {
     }
 
     fn read(&mut self, layout: Option<&Layout>, reader: &mut ByteReader<'_>) -> Result<(), DecoderError> {
-        let layout = self.with_alternatives(layout);
+        let layout = known_or_said(layout, self);
         let mut discriminant = self.table.prototype.clone();
         discriminant.decode_from(reader)?;
         let unknown = |_| DecoderError::UnknownDiscriminant {
@@ -938,7 +933,7 @@ impl Constructed for HLAextendableVariantRecord {
     }
 
     fn covered(&self, layout: &Layout) -> bool {
-        layout.covers_variants(extendable::OCTET_BOUNDARY, self.table.registered(), None)
+        layout.covers_variants(true, extendable::OCTET_BOUNDARY, self.table.registered(), None)
     }
 
     fn write(&self, layout: Option<&Layout>, writer: &mut ByteWriter<'_>) -> Result<(), EncoderError> {
@@ -958,7 +953,6 @@ impl Constructed for HLAextendableVariantRecord {
             Some((value, known)) => {
                 let mut counter = ByteWriter::counter();
                 layout::write_part(*value, known, &mut counter)?;
-                counter.status()?;
                 counter.position()
             }
             None => passed_on.len(),

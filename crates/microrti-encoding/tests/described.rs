@@ -10,9 +10,9 @@
 //! boundary moves everything.
 
 use microrti_encoding::{
-    ByteReader, ByteWriter, DataElement, DecoderError, DynElement, EncoderError, HLAextendableVariantRecord,
-    HLAfixedArray, HLAfixedRecord, HLAfloat64BE, HLAinteger32BE, HLAoctet, HLAunicodeString,
-    HLAvariableArray, HLAvariantRecord,
+    ByteReader, ByteWriter, DataElement, Decode, DecoderError, DynElement, Encode, EncoderError,
+    HLAextendableVariantRecord, HLAfixedArray, HLAfixedRecord, HLAfloat64BE, HLAinteger32BE, HLAinteger64BE,
+    HLAoctet, HLAunicodeString, HLAvariableArray, HLAvariantRecord,
 };
 
 use crate::common::XorShift;
@@ -212,6 +212,9 @@ fn records_of_discriminants_without_data_are_described() {
 
     let undescribed = in_place(bare(), &[nothing.clone(), nothing.clone()]);
     assert!(not_encoded(&undescribed).contains(UNKNOWN_PLACE));
+    let empty = [HLAvariableArray::new(bare())];
+    let undescribed = in_place(HLAvariableArray::new(nothing.clone()), &empty);
+    assert!(not_encoded(&framed(undescribed)).contains(UNKNOWN_PLACE));
     let told = in_place(bare(), &[nothing, number(1.5)]);
     assert_eq!(octets(&told), octets(&array(text(""), [reading(NOTHING, "", 0.0), number(1.5)])));
 }
@@ -305,6 +308,12 @@ fn the_alternative_of_the_other_discriminants_describes_too() {
     wrong.set_discriminant(HLAinteger32BE(TEXT)).unwrap();
     let error = Err(EncoderError::NoVariantForDiscriminant);
     assert_eq!(in_place(other.clone(), &[wrong.clone(), whole("a")]).to_bytes(), error);
+    // Nor for one that another element says has no data.
+    let mut without = other.clone();
+    without.set_empty_variant(HLAinteger32BE(NOTHING)).unwrap();
+    wrong.set_discriminant(HLAinteger32BE(NOTHING)).unwrap();
+    assert_eq!(octets(&wrong).len(), 16);
+    assert_eq!(in_place(other.clone(), &[wrong, without]).to_bytes(), error);
     let mut fixed = HLAfixedArray::new(with_other(bare()), 2);
     put(fixed.get_mut(1), &whole("a"));
     let texts = HLAfixedArray::from_elements(other.clone(), [whole("a"), whole("b")]).unwrap();
@@ -368,13 +377,20 @@ fn an_array_keeps_what_the_elements_that_leave_it_said() {
     let mut fixed = HLAfixedArray::new(text_alone("a"), 2);
     put(fixed.get_mut(0), &number(1.5));
     fixed.set(0, text_alone("a")).unwrap();
-    assert_eq!(octets(&framed(fixed)), octets(&framed(HLAfixedArray::new(text("a"), 2))));
+    assert_eq!(octets(&framed(fixed.clone())), octets(&framed(HLAfixedArray::new(text("a"), 2))));
+
+    let outer = in_place(HLAfixedArray::new(text_alone("a"), 2), &[fixed.clone()]);
+    let whole = HLAfixedArray::new(text("a"), 2);
+    assert_eq!(octets(&framed(outer)), octets(&framed(array(whole.clone(), [whole]))));
 
     // One after the other, each says a part; one that contradicts them is forgotten.
     let mut third = bare();
     third.set_variant(HLAinteger32BE(4), HLAunicodeString::new("")).unwrap();
     let mut other = bare();
     other.set_variant(HLAinteger32BE(TEXT), HLAfloat64BE(1.0)).unwrap();
+    let mut together = in_place(text_alone(""), &[number_alone(1.0), other.clone()]);
+    together.clear();
+    assert_eq!(together.octet_boundary(), 8);
     let mut array = HLAvariableArray::new(text_alone(""));
     for element in [number_alone(1.0), third, other] {
         array.resize(1);
@@ -383,6 +399,29 @@ fn an_array_keeps_what_the_elements_that_leave_it_said() {
         assert_eq!(array.octet_boundary(), 8);
     }
     assert_eq!(octets(&framed(array)), no_reading());
+}
+
+/// The elements of an array in an element that leaves another array do not count any more either.
+#[test]
+fn elements_that_contradicted_each_other_are_forgotten_when_they_leave() {
+    let small = || HLAfixedRecord::new().with(HLAoctet(1));
+    let large = || small().with(HLAfloat64BE(1.0));
+    let good = || array(small(), [small()]);
+    let contradictory = || in_place(small(), &[small(), large()]);
+    let row = |inner| HLAfixedRecord::new().with(text("")).with(inner);
+    let choice = |inner: HLAvariableArray| {
+        let mut choice = HLAvariantRecord::new(HLAoctet(0));
+        choice.set_variant(HLAoctet(1), inner).unwrap();
+        choice
+    };
+    let mut rows = in_place(row(good()), &[row(contradictory())]);
+    let mut choices = in_place(choice(good()), &[choice(contradictory())]);
+    assert!(not_encoded(&framed(rows.clone())).contains(NOT_ONE_DATATYPE));
+    assert!(not_encoded(&framed(choices.clone())).contains(NOT_ONE_DATATYPE));
+    rows.set(0, row(good())).unwrap();
+    choices.set(0, choice(good())).unwrap();
+    assert_eq!(octets(&framed(rows)), octets(&framed(array(row(good()), [row(good())]))));
+    assert_eq!(octets(&framed(choices)), octets(&framed(array(choice(good()), [choice(good())]))));
 }
 
 // ---- Descriptions that are not of one datatype
@@ -414,23 +453,30 @@ fn elements_that_describe_different_datatypes_are_refused() {
         assert!(not_encoded(&fixed).contains(NOT_ONE_DATATYPE));
         assert!(not_decoded(fixed, &[0; 64]).contains(NOT_ONE_DATATYPE));
     }
-    let choice = |element: Box<dyn Fn(&mut HLAvariantRecord)>| {
+    fn choice(alternative: impl DataElement) -> HLAvariantRecord {
         let mut choice = HLAvariantRecord::new(HLAoctet(0));
-        element(&mut choice);
+        choice.set_variant(HLAoctet(1), alternative).unwrap();
         choice
-    };
-    let one = choice(Box::new(|choice| {
-        choice.set_variant(HLAoctet(1), text("")).unwrap();
-    }));
-    let several = choice(Box::new(|choice| {
-        choice.set_variant(HLAoctet(1), HLAvariableArray::new(text(""))).unwrap();
-    }));
-    assert!(not_encoded(&in_place(one.clone(), &[one, several])).contains(NOT_ONE_DATATYPE));
+    }
+    let mut wide = HLAvariantRecord::new(HLAinteger64BE(0));
+    wide.set_variant(HLAinteger64BE(1), HLAoctet(1)).unwrap();
+    let mut open = HLAextendableVariantRecord::new(HLAinteger64BE(0));
+    open.set_variant(HLAinteger64BE(1), HLAoctet(1)).unwrap();
+    let several = choice(array(text(""), [text("")]));
+    let single = choice(HLAfixedArray::new(text(""), 1));
+    for pair in [
+        [choice(text("")), several.clone()],
+        [several, single],
+        [choice(wide), choice(open)],
+        [choice(text("")), choice(HLAoctet(1))],
+        [choice(HLAoctet(1)), choice(text(""))],
+    ] {
+        assert!(not_encoded(&in_place(pair[0].clone(), &pair)).contains(NOT_ONE_DATATYPE), "{pair:?}");
+    }
 
     // Without variant records, by the octet boundary alone.
-    let fields = |last: Box<dyn Fn(HLAfixedRecord) -> HLAfixedRecord>| last(HLAfixedRecord::new());
-    let short = fields(Box::new(|record| record.with(HLAoctet(1))));
-    let long = fields(Box::new(|record| record.with(HLAoctet(1)).with(HLAfloat64BE(1.0))));
+    let short = HLAfixedRecord::new().with(HLAoctet(1));
+    let long = short.clone().with(HLAfloat64BE(1.0));
     assert!(not_encoded(&in_place(short.clone(), &[short, long])).contains(NOT_ONE_DATATYPE));
 }
 
@@ -444,6 +490,20 @@ fn elements_that_are_all_changed_to_another_datatype_are_not_those_of_the_protot
     assert_eq!(octets(&changed), octets(&whole));
     assert_eq!(octets(&framed(changed.clone())), octets(&framed(whole.clone())));
     assert!(not_decoded(changed, &octets(&whole)).contains("that of its prototype"));
+
+    // Without variant records, in an array and in the elements of another.
+    let small = || HLAfixedRecord::new().with(HLAoctet(1));
+    let large = || HLAfixedRecord::new().with(HLAfloat64BE(1.5));
+    let shrunk = in_place(large(), &[small(), small()]);
+    assert_eq!(octets(&framed(shrunk)), octets(&framed(array(small(), [small(), small()]))));
+    let mut grown = HLAfixedArray::new(small(), 1);
+    put(grown.get_mut(0), &large());
+    let row = |inner: HLAfixedArray| HLAfixedRecord::new().with(HLAoctet(1)).with(inner);
+    let mut rows = framed(HLAfixedArray::new(row(grown), 2));
+    let whole = framed(HLAfixedArray::new(row(HLAfixedArray::new(large(), 1)), 2));
+    assert_eq!(octets(&rows), octets(&whole));
+    rows.decode_slice_strict(&octets(&whole)).unwrap();
+    assert_eq!(octets(&rows), octets(&whole));
 }
 
 // ---- Other elements
@@ -498,6 +558,70 @@ fn an_element_of_the_federate_is_taken_at_its_word() {
     // Two that say different octet boundaries are not of one datatype.
     let partly = array(Wrapped(text("")), [Wrapped(text_alone("ab")), Wrapped(number(1.5))]);
     assert!(not_encoded(&partly).contains(NOT_ONE_DATATYPE));
+}
+
+/// One that has the octet boundary 8 whatever is in it, and takes any variant record for its datatype.
+#[derive(Debug, Clone)]
+struct Eight;
+
+impl DataElement for Eight {
+    fn octet_boundary(&self) -> usize {
+        8
+    }
+
+    fn encode_into(&self, writer: &mut ByteWriter<'_>) -> Result<(), EncoderError> {
+        writer.align(8);
+        writer.status()
+    }
+
+    fn decode_from(&mut self, reader: &mut ByteReader<'_>) -> Result<(), DecoderError> {
+        reader.align(8)
+    }
+
+    fn clone_element(&self) -> Box<DynElement> {
+        Box::new(self.clone())
+    }
+
+    fn is_same_type_as(&self, other: &DynElement) -> bool {
+        other.is::<HLAvariantRecord>()
+    }
+}
+
+#[test]
+fn a_prototype_of_the_federate_leaves_the_rest_to_the_elements() {
+    let mut partial = HLAvariantRecord::new(HLAoctet(0));
+    partial.set_variant(HLAoctet(1), HLAoctet(5)).unwrap();
+    let mut whole = partial.clone();
+    whole.set_variant(HLAoctet(2), HLAfloat64BE(0.0)).unwrap();
+    whole.set_discriminant(HLAoctet(1)).unwrap();
+    let row = |inner: &HLAvariantRecord| {
+        let mut reading = bare();
+        let row = HLAfixedRecord::new().with(HLAfloat64BE(1.0)).with(HLAoctet(2)).with(inner.clone());
+        reading.set_variant(HLAinteger32BE(NUMBER), row).unwrap();
+        reading
+    };
+    let elements = HLAvariableArray::from_elements(Eight, [row(&partial), row(&whole)]).unwrap();
+    assert_eq!(octets(&elements), octets(&array(row(&whole), [row(&whole), row(&whole)])));
+
+    // An extendable record has its place whatever its alternatives are: one of them cannot be encoded at all.
+    #[derive(Debug, Clone, PartialEq)]
+    struct Sixteen;
+    impl Encode for Sixteen {
+        const OCTET_BOUNDARY: usize = 16;
+        fn encode(&self, writer: &mut ByteWriter<'_>) {
+            writer.align(16);
+        }
+    }
+    impl Decode for Sixteen {
+        fn decode(reader: &mut ByteReader<'_>) -> Result<Self, DecoderError> {
+            reader.align(16).map(|()| Self)
+        }
+    }
+    let mut extendable = HLAextendableVariantRecord::new(HLAoctet(0));
+    extendable.set_variant(HLAoctet(1), Sixteen).unwrap();
+    assert!(not_encoded(&framed(extendable.clone())).contains("octet boundary above 8"));
+    extendable.set_empty_variant(HLAoctet(2)).unwrap();
+    assert_eq!(octets(&framed(extendable)), [7, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 9]);
 }
 
 // ---- Any datatype

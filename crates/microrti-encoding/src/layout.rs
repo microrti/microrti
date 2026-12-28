@@ -166,13 +166,13 @@ pub(crate) fn read_settled(part: &mut DynElement, reader: &mut ByteReader<'_>) -
 pub(crate) fn settled(element: &DynElement) -> Option<usize> {
     match constructed(element) {
         Some(container) => container.settled(),
-        None => Some(element.octet_boundary().max(1)),
+        None => Some(element.octet_boundary()),
     }
 }
 
 /// The octet boundary of a part of a settled container.
 pub(crate) fn settled_boundary(part: &DynElement) -> usize {
-    constructed(part).map_or_else(|| part.octet_boundary().max(1), |container| container.settled_boundary())
+    constructed(part).map_or_else(|| part.octet_boundary(), |container| container.settled_boundary())
 }
 
 /// The octet boundary of the elements of an array, if they and the prototype settle it.
@@ -181,7 +181,7 @@ pub(crate) fn settled_alike(prototype: &DynElement, elements: &[Box<DynElement>]
     let plain = constructed(prototype).is_none().then(|| Any::type_id(prototype));
     let alike = |element: &DynElement| {
         if plain == Some(Any::type_id(element)) {
-            element.octet_boundary().max(1) == boundary
+            element.octet_boundary() == boundary
         } else {
             settled(element) == Some(boundary)
         }
@@ -239,7 +239,7 @@ enum Kind {
     Value,
     Record,
     Array,
-    /// `bare` if one of the elements that say this had nothing registered.
+    /// `bare` if one of the elements that say this had no discriminant registered.
     Variants {
         bare: bool,
     },
@@ -322,7 +322,7 @@ impl Layout {
     }
 
     fn value(boundary: usize) -> Self {
-        Self::new(Kind::Value, boundary.max(1), Vec::new(), Alternatives::default())
+        Self::new(Kind::Value, boundary, Vec::new(), Alternatives::default())
     }
 
     /// All an element says of its datatype.
@@ -346,7 +346,7 @@ impl Layout {
     }
 
     pub(crate) fn variants(discriminant: usize, alternatives: Alternatives) -> Self {
-        let bare = alternatives.registered.is_empty() && alternatives.other.is_none();
+        let bare = alternatives.registered.is_empty();
         Self::new(Kind::Variants { bare }, discriminant.max(1), Vec::new(), alternatives)
     }
 
@@ -367,7 +367,6 @@ impl Layout {
         let mut said: Option<Self> = None;
         for element in elements {
             said = match said {
-                Some(said) if said.covers(&**element) => Some(said),
                 Some(said) => match said.with(Self::of(&**element)) {
                     Some(both) => Some(both),
                     None => return Self::conflict(),
@@ -417,12 +416,11 @@ impl Layout {
         let said = match (known, value) {
             (Some(Some(_)), None) => return Err(Missing),
             (Some(_), Some(_)) if !registered => return Err(Missing),
-            (_, None) => return Ok(None),
-            (Some(known), Some(_)) => known.as_ref(),
-            (None, Some(_)) if registered => None,
-            (None, Some(_)) => self.alternatives.other.as_deref(),
+            _ if registered => self.registered(key),
+            _ => self.alternatives.other.as_deref(),
         };
-        Ok(said.map(Cow::Borrowed).or_else(|| value.map(|value| Cow::Owned(Self::of(value)))))
+        let Some(value) = value else { return Ok(None) };
+        Ok(Some(said.map_or_else(|| Cow::Owned(Self::of(value)), Cow::Borrowed)))
     }
 
     /// The layout of the alternative registered with the discriminant `key`, if this has it.
@@ -496,17 +494,22 @@ impl Layout {
             })
     }
 
-    /// For a variant record, extendable or not, with the octet boundary `own` without its alternatives.
+    /// For a variant record, `extendable` or not, with the octet boundary `own` without its alternatives.
     pub(crate) fn covers_variants<'a>(
         &self,
+        extendable: bool,
         own: usize,
         mut registered: impl Iterator<Item = (&'a [u8], Option<&'a DynElement>)>,
         other: Option<&DynElement>,
     ) -> bool {
         // One with nothing registered says that there is more, which counts where no alternative is known.
-        let mut bare = other.is_none();
-        matches!(self.kind, Kind::Variants { .. } | Kind::Extendable)
-            && self.own == own
+        let mut bare = true;
+        let kind = match self.kind {
+            Kind::Variants { .. } => !extendable,
+            Kind::Extendable => extendable,
+            _ => false,
+        };
+        kind && self.own == own
             && registered.all(|(key, value)| {
                 bare = false;
                 match (self.alternatives.registered.get(key), value) {
