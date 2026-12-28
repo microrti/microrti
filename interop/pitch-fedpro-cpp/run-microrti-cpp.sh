@@ -9,7 +9,7 @@
 # The library is one of
 #   MICRORTI_CPP_PREFIX  an installed package or an unpacked release archive (find_package(MicroRTI));
 #   MICRORTI_CPP_SOURCE  a checkout of microrti-cpp, built here: with cargo, or with the core that
-#                        MICRORTI_CPP_CORE names (an absolute path to its static library).
+#                        MICRORTI_CPP_CORE names (its static library).
 # The build lives in the cache directory ($MICRORTI_INTEROP_CACHE, default ~/.cache/microrti-interop);
 # MICRORTI_INTEROP_JOBS bounds its parallelism. Nothing is installed system-wide and nothing is written into
 # this repository. See README.md for the options and the output format.
@@ -45,9 +45,12 @@ elif [ -n "${MICRORTI_CPP_SOURCE:-}" ]; then
   library="$(cd "$MICRORTI_CPP_SOURCE" 2>/dev/null && pwd)" ||
     die "MICRORTI_CPP_SOURCE: no directory '$MICRORTI_CPP_SOURCE'"
   [ -f "$library/include/RTI/RTI1516.h" ] || die "MICRORTI_CPP_SOURCE: $library is no checkout of microrti-cpp"
-  [ -z "${MICRORTI_CPP_CORE:-}" ] || [ -f "$MICRORTI_CPP_CORE" ] ||
-    die "MICRORTI_CPP_CORE: '$MICRORTI_CPP_CORE' not found"
-  arguments=("-DMICRORTI_CPP_SOURCE=$library" "-DMICRORTI_CORE_LIBRARY=${MICRORTI_CPP_CORE:-}")
+  core="${MICRORTI_CPP_CORE:-}"
+  if [ -n "$core" ]; then
+    [ -f "$core" ] || die "MICRORTI_CPP_CORE: '$core' not found"
+    core="$(cd "$(dirname "$core")" && pwd)/$(basename "$core")"
+  fi
+  arguments=("-DMICRORTI_CPP_SOURCE=$library" "-DMICRORTI_CORE_LIBRARY=$core")
   build="$OUT/source"
 else
   die "no library: set MICRORTI_CPP_PREFIX (an installed package) or MICRORTI_CPP_SOURCE (a checkout)"

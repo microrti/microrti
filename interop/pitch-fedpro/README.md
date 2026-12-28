@@ -142,8 +142,8 @@ pair --strict --time --sync --mom --mom-ext --objects --ownership --ddm --save -
 ```
 
 The same two runs are made with MicroRTI for Java, the newest release on Maven Central, in one job per
-transport (`tcp`, `ws`, `tls`, `wss`, and `tls-auth`, see "MicroRTI for Java"). The C++ harness runs in a
-job of its own (see [`../pitch-fedpro-cpp`](../pitch-fedpro-cpp)). A failed step fails the job, the first
+transport (`tcp`, `ws`, `tls`, `wss`, and `tls-auth`, see "MicroRTI for Java"). The C++ harness runs in
+jobs of its own (see [`../pitch-fedpro-cpp`](../pitch-fedpro-cpp)). A failed step fails the job, the first
 `STEP ... FAIL` line becomes an error annotation, every `RESULT` line goes to the summary of the run, and
 the output and the server log of a failed job are kept as the artifact `interop-logs-<client>-<transport>`
 (`java` or `microrti-java`).

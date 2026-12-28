@@ -1,10 +1,11 @@
 name: Interoperability
 
 # The two interoperability harnesses, interop/pitch-fedpro (Java) and interop/pitch-fedpro-cpp (C++): a
-# third-party Federate Protocol client against a fresh microrti server built from this commit, and the
-# scenario of the Java one with MicroRTI for Java, the newest release on Maven Central. Every week and by
-# hand, never on pull requests: the harnesses download and run third-party code. Each run is one call of
-# interop/ci.sh, which does the same on a workstation.
+# third-party Federate Protocol client against a fresh microrti server built from this commit, the scenario of
+# the Java one with MicroRTI for Java, the newest release on Maven Central, and that of the C++ one with
+# MicroRTI for C++ (turned off until it has a release). Every week and by hand, never on pull requests: the
+# harnesses download and run third-party code. Each run is one call of interop/ci.sh, which does the same on a
+# workstation.
 on:
   schedule:
     - cron: "17 4 * * 1" # Mondays, 04:17 UTC
@@ -150,7 +151,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
-  # The C++ client implements plain TCP only.
+  # The third-party C++ client implements plain TCP only.
   cpp:
     name: C++ client, tcp
     needs: server
@@ -196,6 +197,64 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: interop-logs-cpp-tcp
+          path: ${{ runner.temp }}/interop-logs
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # MicroRTI for C++, the project's own C++ client, through the scenario of the C++ harness: the newest release
+  # on GitHub, checked against the SHA-256 published with it. tls-auth gives the client the certificate of the
+  # server as its trust anchor; embedded is the RTI inside the process of the federates.
+  # Turned off: microrti/microrti-cpp has no release yet. With the first one, check the names of the archive and
+  # of its SHA-256 file below against that release, then remove the condition (until then, the repository
+  # variable MICRORTI_CPP_INTEROP set to true turns the job on).
+  microrti-cpp:
+    name: MicroRTI for C++, ${{ matrix.transport }}
+    if: ${{ vars.MICRORTI_CPP_INTEROP == 'true' }}
+    needs: server
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        transport: [tcp, ws, tls, wss, tls-auth, embedded]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: microrti-server
+          path: target/debug
+      - name: Prepare the server and the log directory
+        run: |
+          chmod +x target/debug/microrti
+          echo "MICRORTI_INTEROP_LOGS=$RUNNER_TEMP/interop-logs" >> "$GITHUB_ENV"
+      - name: Fetch the newest release of the client
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir "$RUNNER_TEMP/microrti-cpp"
+          cd "$RUNNER_TEMP/microrti-cpp"
+          gh release download --repo microrti/microrti-cpp --pattern 'microrti-cpp-*-linux-x86_64.tar.gz*'
+          sha256sum --check --strict ./*.sha256
+          mkdir package
+          tar -xzf ./*.tar.gz -C package --strip-components 1
+          echo "MICRORTI_CPP_PREFIX=$PWD/package" >> "$GITHUB_ENV"
+          c++ --version | head -n 1
+      - name: single
+        id: single
+        run: interop/ci.sh microrti-cpp ${{ matrix.transport }} single
+      - name: pair
+        if: ${{ !cancelled() && steps.single.outcome != 'skipped' }}
+        run: interop/ci.sh microrti-cpp ${{ matrix.transport }} pair
+      - name: pair, HLA_IMMEDIATE
+        if: ${{ !cancelled() && steps.single.outcome != 'skipped' }}
+        run: |
+          MICRORTI_INTEROP_LOGS="$MICRORTI_INTEROP_LOGS/immediate" \
+            interop/ci.sh microrti-cpp ${{ matrix.transport }} pair --immediate
+      - name: Keep the logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: interop-logs-microrti-cpp-${{ matrix.transport }}
           path: ${{ runner.temp }}/interop-logs
           if-no-files-found: ignore
           retention-days: 14

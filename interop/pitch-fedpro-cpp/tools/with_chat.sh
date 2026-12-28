@@ -1,16 +1,17 @@
 #!/usr/bin/env bash
-# Mixed federation: the C++ test federate (third-party client library) and the `chat` example of this
-# repository (microrti-client) in one federation execution, on a fresh loopback microrti server.
+# Mixed federation: the C++ test federate (third-party client library, or MicroRTI for C++) and the `chat`
+# example of this repository (microrti-client) in one federation execution, on a fresh loopback microrti server.
 #
 #   with_chat.sh [rust-first|cpp-first] [harness options]
 #
 # rust-first (default): the chat example creates the federation execution, the C++ federate joins it.
-# cpp-first: the C++ federate creates it through the third-party client, the chat example joins.
+# cpp-first: the C++ federate creates it through its client library, the chat example joins.
 # Each side must discover the other, read its name and receive one line from it. The exit status is 0
 # when the C++ federate passed and the chat example printed what was expected.
 #
 # Environment: MICRORTI_BIN and MICRORTI_CHAT_BIN (default: target/debug/microrti and target/debug/chat
-# of this checkout: cargo build -p microrti -p microrti-examples --bins).
+# of this checkout: cargo build -p microrti -p microrti-examples --bins); MICRORTI_INTEROP_CLIENT, cpp (default:
+# the third-party client) or microrti-cpp (MicroRTI for C++, see run-microrti-cpp.sh).
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -24,6 +25,11 @@ CPP_SAYS="hello from the C++ federate"
 order=rust-first
 case "${1:-}" in
   rust-first|cpp-first) order="$1"; shift ;;
+esac
+case "${MICRORTI_INTEROP_CLIENT:-cpp}" in
+  cpp) runner="$HERE/../run.sh" ;;
+  microrti-cpp) runner="$HERE/../run-microrti-cpp.sh" ;;
+  *) echo "error: unknown client '$MICRORTI_INTEROP_CLIENT' (cpp or microrti-cpp)" >&2; exit 2 ;;
 esac
 [ -x "$BIN" ] || { echo "error: $BIN not found (cargo build -p microrti)" >&2; exit 2; }
 [ -x "$CHAT" ] || { echo "error: $CHAT not found (cargo build -p microrti-examples --bin chat)" >&2; exit 2; }
@@ -65,7 +71,7 @@ start_chat() {
   exec 3>"$work/chat.in"
 }
 start_cpp() {
-  "$HERE/../run.sh" "127.0.0.1:$port" "$FOM" chat --federation "$room" --name cpp --peer rust \
+  "$runner" "127.0.0.1:$port" "$FOM" chat --federation "$room" --name cpp --peer rust \
     --say "$CPP_SAYS" --expect "$RUST_SAYS" --wait-seconds 30 --step-timeout 60 "$@" >"$work/cpp.out" &
   cpp_pid=$!
 }

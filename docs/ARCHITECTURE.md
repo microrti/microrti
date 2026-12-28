@@ -611,10 +611,12 @@ clients of `interop/`, the Java one (`interop/pitch-fedpro`) in `single` and `pa
 WebSocket, TLS and secure WebSocket, the C++ one (`interop/pitch-fedpro-cpp`) in both modes over TCP, its
 only transport. The scenario of the Java one also runs with MicroRTI for Java, the project's own Java
 client (newest release on Maven Central), over the same four transports and once more over TLS with the
-certificate of the server checked against a trust anchor. Each run uses every option group of its harness
+certificate of the server checked against a trust anchor. The scenario of the C++ one runs in the same way
+with MicroRTI for C++, the project's own C++ client, and also on the RTI inside the process; its job in the
+workflow is turned off until that client has a release. Each run uses every option group of its harness
 and stops at the first failed step; a failed step fails the job and is named in an annotation, and the
 output of the harness and the server log are kept as an artifact of the run.
-`interop/ci.sh <java|microrti-java|cpp> <transport> <single|pair>` makes one of these runs on a
+`interop/ci.sh <java|microrti-java|cpp|microrti-cpp> <transport> <single|pair>` makes one of these runs on a
 workstation, the same way. Actions are pinned by commit SHA in every workflow.
 
 ### Hostile input

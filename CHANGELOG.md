@@ -7,6 +7,20 @@ for what counts as a breaking change.
 
 ## [Unreleased]
 
+### Added
+
+- The interoperability scenario of `interop/pitch-fedpro-cpp` also runs with MicroRTI for C++ (`microrti-cpp`,
+  the project's C++ client): its option `--address-scheme` gives the RTI address and the additional settings
+  in the form that client takes, `run-microrti-cpp.sh` builds the scenario against an installed package or a
+  checkout, and `interop/ci.sh microrti-cpp <transport> <single|pair>` makes the runs of the third-party C++
+  client (37 and 72 steps) on `tcp`, `ws`, `tls`, `wss`, `tls-auth`, `wss-auth` and `embedded`, the RTI inside
+  the process. The job of the weekly `Interoperability` workflow waits for the first release of that client.
+
+### Fixed
+
+- The watchdog thread of the C++ interoperability scenario ends before the object it reads: a process slow to
+  end could abort after a passing run.
+
 ## [0.8.3] - 2026-12-29
 
 ### Fixed

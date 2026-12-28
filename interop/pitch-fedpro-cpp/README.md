@@ -5,7 +5,8 @@ A scripted HLA 4 federate that reaches the RTI through the **C++** client librar
 implementation of the Federate Protocol (IEEE Std 1516.1-2025, clause 12.13). The federate is written
 against the standard C++ API only (headers `RTI/...`, namespace `rti1516_2025`); everything below that API
 is Pitch code. The harness for the Java client of the same repository, a separate code base, is in
-[`../pitch-fedpro`](../pitch-fedpro).
+[`../pitch-fedpro`](../pitch-fedpro). The same federate also runs with this project's own C++ client (see
+"MicroRTI for C++").
 
 ## What it proves, and what not
 
@@ -110,11 +111,12 @@ port chosen by the system (`cargo build -p microrti` first), runs the harness an
 | `--logical-time NAME` | `HLAfloat64Time` (default), `HLAinteger64Time`, or `default`: do not name one |
 | `--protocol P` | `tcp` (default); `tls`, `websocket`, `websocketsecure` are refused by the client |
 | `--settings K=V,...` | more settings for the connect call; FedProClient's own carry the prefix `FedPro.` |
+| `--address-scheme` | the form of address and settings of MicroRTI for C++ (see "MicroRTI for C++"); `run-microrti-cpp.sh` adds it |
 | `--evoke-seconds S` | length of the `evokeCallbacks` step (default 1) |
 | `--wait-seconds S` | how long to wait for an expected callback (default 10) |
 | `--step-timeout S` | limit for one step, then the run is abandoned (default 30) |
-| `--connect-timeout S` | FedProClient `connect.timeout` (default 10) |
-| `--trace` | log of the client library at level `trace`, on standard error |
+| `--connect-timeout S` | FedProClient `connect.timeout` (default 10); with `--address-scheme`, `FED_TIMEOUT_CONNECT` |
+| `--trace` | log of the client library at level `trace`, on standard error (nothing with `--address-scheme`) |
 
 ### Weekly run
 
@@ -132,6 +134,50 @@ pair --strict --time --sync --ownership --mom
 (`cargo build -p microrti` first). The output and the server log of a failed job are kept as the artifact
 `interop-logs-cpp-tcp`. A run that starts without the cache also builds protobuf and the client library
 before the first step.
+
+The workflow also has a job that runs the newest release of MicroRTI for C++. It is turned off until that
+client has a release.
+
+## MicroRTI for C++
+
+The same test federate also runs with MicroRTI for C++ (repository
+[microrti/microrti-cpp](https://github.com/microrti/microrti-cpp)), the project's own implementation of the
+standard C++ API, in place of FedProClient. It is not an independent implementation of the Federate Protocol,
+since that library calls the Rust client of this repository: these runs check the C++ library (the API, its
+callbacks, its logical times and encoders) against the server.
+
+`run-microrti-cpp.sh` takes the arguments of `run.sh`, builds the test federate against that library alone
+(`microrti-cpp/CMakeLists.txt`) and adds `--address-scheme`. That client takes the transport from the scheme of
+the RTI address (`tcp://`, `tls://`, `ws://`, `wss://`) and its additional settings as `KEY=VALUE` lines
+(`FED_TIMEOUT_CONNECT`, `TLS_TRUST_ANCHORS`, ...), where FedProClient takes `FedPro.` settings separated by
+commas; the standard leaves the form of both to each implementation (1516.1 4.2). The option builds the
+address from `--protocol` and the lines from `--connect-timeout` and `--settings`. The library is
+
+- the installed package or unpacked release archive that `$MICRORTI_CPP_PREFIX` names;
+- or the checkout of `microrti-cpp` that `$MICRORTI_CPP_SOURCE` names, built in the cache directory. That
+  needs `cargo`, unless `$MICRORTI_CPP_CORE` names the core of that library, already built.
+
+`interop/ci.sh microrti-cpp <transport> <single|pair>` makes the runs of the FedProClient job, with the same
+groups and the same step counts (37 and 72), on `tcp`, `ws`, `tls` and `wss`, and on three more:
+
+- `tls-auth` and `wss-auth` make a certificate for `127.0.0.1` with `openssl`, give it to the server and to the
+  client as its trust anchor (`TLS_TRUST_ANCHORS`), and fail unless every connect reports that setting
+  applied. On `tls` and `wss` the client encrypts without checking the certificate of the server;
+- `embedded` starts no server: the RTI is inside the process (`embedded:` as the RTI address), and both
+  federates of the pair reach the same one.
+
+```sh
+export MICRORTI_CPP_SOURCE=../microrti-cpp
+interop/ci.sh microrti-cpp wss pair
+interop/ci.sh microrti-cpp embedded pair --immediate
+MICRORTI_INTEROP_CLIENT=microrti-cpp interop/pitch-fedpro-cpp/tools/with_chat.sh cpp-first
+```
+
+Checked on 2026-12-28 with a checkout of `microrti-cpp` before its first release and the `microrti` server
+0.8.1, on macOS (arm64, Apple clang 21): 37 and 72 steps on each of `tcp`, `ws`, `tls`, `wss`, `tls-auth`,
+`wss-auth` and `embedded`, with `HLA_EVOKED` and with `--immediate`; the mixed federation below in both orders
+and both callback models. With a trust anchor that did not sign the certificate of the server, connect fails
+(`invalid peer certificate`). Not tried on Linux.
 
 ## Scenario
 
@@ -176,7 +222,7 @@ name, registers its participant, discovers the other one by name, asks for its `
 decodes it, sends one line and waits for the line of the other (14 steps). The script then checks the
 output of the `chat` example: it must have seen the C++ participant join, say its line and leave
 (`PEERCHECK OK|FAIL`). The chat mode takes `--federation`, `--peer`, and optionally `--name`, `--say` and
-`--expect`.
+`--expect`. With `MICRORTI_INTEROP_CLIENT=microrti-cpp`, the C++ federate uses MicroRTI for C++.
 
 ## Output
 
@@ -244,9 +290,10 @@ also holds GoogleTest and the unit tests of the client; the harness does not bui
 |---|---|
 | `run.sh` | fetch, verify, build, run |
 | `CMakeLists.txt` | builds the client library from its own source list, and the test federate |
+| `run-microrti-cpp.sh`, `microrti-cpp/CMakeLists.txt` | the same test federate with MicroRTI for C++ (installed package or checkout) |
 | `checksums.sha256` | SHA-256 of the licence files at the pinned commit |
 | `src/main.cpp`, `src/scenario.*` | options; the scenarios (our code, standard API only) |
 | `src/harness.*` | output lines, steps, the callback log |
-| `tools/with_server.sh` | a fresh loopback `microrti` for one run of the harness |
+| `tools/with_server.sh` | a fresh loopback `microrti` for one run of the harness (`MICRORTI_INTEROP_CLIENT` chooses `run.sh` or `run-microrti-cpp.sh`) |
 | `tools/with_chat.sh` | the mixed federation with the `chat` example |
 | `NOTES.md` | behaviour of the client, and the runs behind it |
