@@ -41,7 +41,7 @@ use serde::{Deserialize, Serialize};
 
 use super::Federation;
 use super::federate::Federate;
-use super::objects::ObjectInstance;
+use super::objects::{ObjectInstance, visited};
 use super::scope::subscriptions_for_update;
 use crate::handles::{AttributeHandle, FederateHandle, ObjectInstanceHandle, TransportationTypeHandle};
 use crate::regions::SentRegions;
@@ -103,11 +103,22 @@ impl UpdateRateState {
         }
     }
 
+    /// The object instance left the federation execution (6.16): nothing is kept about it.
+    pub(crate) fn forget_instance(&mut self, instance: ObjectInstanceHandle) {
+        self.last_delivery.retain(|_, instances| {
+            instances.remove(&instance);
+            !instances.is_empty()
+        });
+    }
+
     /// Keeps what was delivered to the federates about the object instances for which `keep` answers
-    /// true: a deleted object instance (6.16) and a resigned federate leave nothing behind.
+    /// true: a resigned federate leaves nothing behind.
     pub(crate) fn retain(&mut self, keep: impl Fn(FederateHandle, ObjectInstanceHandle) -> bool) {
         for (federate, instances) in &mut self.last_delivery {
-            instances.retain(|instance, _| keep(*federate, *instance));
+            instances.retain(|instance, _| {
+                visited();
+                keep(*federate, *instance)
+            });
         }
         self.last_delivery.retain(|_, instances| !instances.is_empty());
     }
@@ -317,7 +328,7 @@ mod tests {
         state.forget_known(b, one);
         assert_eq!(state.last(b, one, AttributeHandle(7)), None);
         assert_eq!(state.last(b, two, AttributeHandle(7)), Some(Duration::ZERO));
-        state.retain(|_, instance| instance != one);
+        state.forget_instance(one);
         assert!(!state.last_delivery.contains_key(&c));
         state.retain(|federate, _| federate != b);
         assert_eq!(state, UpdateRateState::default());

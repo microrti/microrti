@@ -124,6 +124,14 @@ pub(crate) struct KnownObject {
     pub(crate) class: ObjectClassHandle,
 }
 
+/// Called for each object instance a scan of the federation state goes through. The tests count them
+/// (`visits.rs`): what a service does about one instance must not go through the others.
+#[inline]
+pub(super) fn visited() {
+    #[cfg(test)]
+    super::visits::count();
+}
+
 /// The object instances one federate knows: the ones it registered and the ones it discovered.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct KnownObjects {
@@ -153,7 +161,7 @@ impl KnownObjects {
 
     /// The known instances, ascending.
     pub(crate) fn handles(&self) -> impl Iterator<Item = ObjectInstanceHandle> + '_ {
-        self.objects.keys().copied()
+        self.objects.keys().copied().inspect(|_| visited())
     }
 
     /// The known instances whose known class is exactly `class`, ascending.
@@ -161,7 +169,11 @@ impl KnownObjects {
         &self,
         class: ObjectClassHandle,
     ) -> impl Iterator<Item = ObjectInstanceHandle> + '_ {
-        self.objects.iter().filter(move |(_, known)| known.class == class).map(|(instance, _)| *instance)
+        self.objects
+            .iter()
+            .inspect(|_| visited())
+            .filter(move |(_, known)| known.class == class)
+            .map(|(instance, _)| *instance)
     }
 }
 
@@ -192,12 +204,12 @@ impl ObjectTable {
 
     /// The existing object instances in the order of their handles (the order of registration).
     pub(crate) fn iter(&self) -> impl Iterator<Item = &ObjectInstance> {
-        self.instances.values()
+        self.instances.values().inspect(|_| visited())
     }
 
     /// The existing object instances, mutable.
     pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = &mut ObjectInstance> {
-        self.instances.values_mut()
+        self.instances.values_mut().inspect(|_| visited())
     }
 
     /// Number of existing object instances.
@@ -571,6 +583,7 @@ impl Federation {
         if !scheduled {
             self.objects.remove(instance);
             self.ddm_object_deleted(instance);
+            self.mom_federates.instance_departed(instance);
             for federate in self.federates.values_mut() {
                 federate.known.remove(instance);
             }
@@ -599,23 +612,32 @@ impl Federation {
         retraction
     }
 
+    /// Whether a joined federate knows the object instance.
+    pub(crate) fn is_known_to_a_federate(&self, instance: ObjectInstanceHandle) -> bool {
+        self.federates.values().any(|federate| federate.known.contains(instance))
+    }
+
     /// Deletes the orphan object instances (6.1.6): the ones no joined federate knows and of which no
     /// attribute is owned. Nobody can be told. Call it after federates stop knowing instances (resign,
-    /// later Local Delete Object Instance). Returns the deleted instances.
+    /// Local Delete Object Instance). Returns the deleted instances.
     pub(crate) fn purge_orphans(&mut self) -> Vec<ObjectInstanceHandle> {
-        let known: BTreeSet<ObjectInstanceHandle> =
-            self.federates.values().flat_map(|federate| federate.known.handles()).collect();
         let orphans: Vec<ObjectInstanceHandle> = self
             .objects
             .iter()
-            .filter(|object| object.is_unowned() && !known.contains(&object.handle()))
+            .filter(|object| object.is_unowned() && !self.is_known_to_a_federate(object.handle()))
             .map(ObjectInstance::handle)
             .collect();
         for orphan in &orphans {
-            self.objects.remove(*orphan);
-            self.ddm_object_deleted(*orphan);
+            self.remove_orphan(*orphan);
         }
         orphans
+    }
+
+    /// Takes an object instance that no federate knows or owns out of the federation execution.
+    pub(super) fn remove_orphan(&mut self, orphan: ObjectInstanceHandle) {
+        self.objects.remove(orphan);
+        self.ddm_object_deleted(orphan);
+        self.mom_federates.instance_departed(orphan);
     }
 }
 

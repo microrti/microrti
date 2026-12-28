@@ -3,11 +3,14 @@
 //! [`ClientSession`] owns a small tokio runtime with one background thread that performs all the I/O;
 //! its methods block the calling thread. They must not be called from inside an asynchronous task.
 
-use std::sync::{Mutex, PoisonError};
-use std::time::Duration;
+use std::pin::pin;
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::task::{Context, Poll, Wake, Waker};
+use std::time::{Duration, Instant};
 
 use microrti_proto::{CallRequest, CallResponse};
 use tokio::runtime::Runtime;
+use tokio::sync::mpsc::error::TryRecvError;
 
 use crate::client::{self, Callback, CallbackStream, PendingCall, SessionState, StateEvents};
 use crate::config::ClientConfig;
@@ -86,19 +89,40 @@ impl ClientSession {
     /// `Ok(None)` means that no callback arrived in time. Once the session is over the call fails with
     /// [`FedProError::Closed`] after a termination, or with the cause of the loss. The next callback only
     /// becomes available after the previous one was answered.
+    ///
+    /// A zero `timeout` asks for what the session has now, and does not wait for the RTI: the next callback
+    /// when it was received and the previous one was answered, the end of the session when it is over.
     pub fn next_callback(&self, timeout: Duration) -> Result<Option<Callback>, FedProError> {
-        let runtime = self.runtime()?;
         let mut callbacks = self.callbacks.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(callback) = callbacks.try_next() {
-            return Ok(Some(callback));
+        match callbacks.try_take() {
+            Ok(callback) => return Ok(Some(callback)),
+            Err(TryRecvError::Disconnected) => return Err(self.end_of_session()),
+            Err(TryRecvError::Empty) => {}
         }
-        match runtime.block_on(async { tokio::time::timeout(timeout, callbacks.next()).await }) {
-            Ok(Some(callback)) => Ok(Some(callback)),
-            Ok(None) => Err(match self.session.state() {
-                SessionState::Lost(reason) => reason,
-                _ => FedProError::Closed,
-            }),
-            Err(_) => Ok(None),
+        // What the session knows already and its task is about to put in the stream is waited for, whatever
+        // the timeout: that task alone is in the way, not the RTI. It is the next callback, handed over once
+        // the task has seen the answer to the previous one, or the end of the stream, which follows the
+        // final state.
+        let on_its_way = callbacks.is_next_on_its_way() || !self.session.state().is_active();
+        let deadline = if on_its_way {
+            None
+        } else if timeout.is_zero() {
+            return Ok(None);
+        } else {
+            Instant::now().checked_add(timeout)
+        };
+        match block_until(deadline, callbacks.next()) {
+            Some(Some(callback)) => Ok(Some(callback)),
+            Some(None) => Err(self.end_of_session()),
+            None => Ok(None),
+        }
+    }
+
+    /// Why the stream of callbacks ended.
+    fn end_of_session(&self) -> FedProError {
+        match self.session.state() {
+            SessionState::Lost(reason) => reason,
+            _ => FedProError::Closed,
         }
     }
 
@@ -149,6 +173,66 @@ impl ClientSession {
     }
 }
 
+/// Runs `future` on the calling thread, which sleeps in between, until it is ready or `deadline` has passed;
+/// `None` in the latter case. Without a deadline it waits as long as it takes.
+///
+/// For the futures that need nothing of the runtime, such as the receivers of its channels. The timer of
+/// the runtime counts in whole milliseconds and is served by the thread that performs the I/O: a wait
+/// bounded by it ends one to two milliseconds late, which is much for a wait shorter than that.
+fn block_until<F: Future>(deadline: Option<Instant>, future: F) -> Option<F::Output> {
+    let mut future = pin!(future);
+    let sleeper = Arc::new(Sleeper::default());
+    let waker = Waker::from(sleeper.clone());
+    let mut context = Context::from_waker(&waker);
+    loop {
+        if let Poll::Ready(output) = future.as_mut().poll(&mut context) {
+            return Some(output);
+        }
+        if !sleeper.sleep_until(deadline) {
+            return None;
+        }
+    }
+}
+
+/// A thread that sleeps until its future is worth polling again.
+#[derive(Default)]
+struct Sleeper {
+    woken: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl Sleeper {
+    /// Sleeps until the next wake-up, which may already have come; `false` when `deadline` passed first.
+    fn sleep_until(&self, deadline: Option<Instant>) -> bool {
+        let mut woken = self.woken.lock().unwrap_or_else(PoisonError::into_inner);
+        while !*woken {
+            woken = match deadline {
+                Some(deadline) => {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return false;
+                    }
+                    self.changed.wait_timeout(woken, left).unwrap_or_else(PoisonError::into_inner).0
+                }
+                None => self.changed.wait(woken).unwrap_or_else(PoisonError::into_inner),
+            };
+        }
+        *woken = false;
+        true
+    }
+}
+
+impl Wake for Sleeper {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        *self.woken.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        self.changed.notify_one();
+    }
+}
+
 impl Drop for ClientSession {
     fn drop(&mut self) {
         let Some(runtime) = self.runtime.take() else { return };
@@ -179,3 +263,6 @@ impl StateWatcher<'_> {
             .flatten()
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -15,6 +15,7 @@ mod parameters;
 mod report_log;
 pub(crate) mod service;
 mod service_report;
+mod touched;
 
 pub use report_log::{MemoryServiceReportLog, ServiceReportLog};
 pub(crate) use report_log::{Origin, open_logs};

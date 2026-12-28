@@ -865,22 +865,18 @@ impl Federation {
         if self.time.scheduled_deletions.is_empty() {
             return;
         }
-        let known: BTreeSet<ObjectInstanceHandle> =
-            self.federates.values().flat_map(|federate| federate.known.handles()).collect();
-        let mut finished = false;
-        for instance in self.time.scheduled_deletions.keys() {
-            if known.contains(instance) {
-                continue;
-            }
-            finished = true;
-            if let Some(object) = self.objects.get_mut(*instance) {
-                for state in object.attributes.values_mut() {
-                    state.ownership.set_owner(Owner::Unowned);
-                }
-            }
-        }
-        if finished {
-            self.purge_orphans();
+        // Looked up one by one: this is done at every commit while a deletion is scheduled. The instances
+        // found are the only orphans (6.1.6) there can be here: the other operations that make a federate
+        // stop knowing an instance, resignation and Local Delete, purge theirs themselves.
+        let finished: Vec<ObjectInstanceHandle> = self
+            .time
+            .scheduled_deletions
+            .keys()
+            .copied()
+            .filter(|instance| !self.is_known_to_a_federate(*instance))
+            .collect();
+        for instance in finished {
+            self.remove_orphan(instance);
         }
         let objects = &self.objects;
         self.time.scheduled_deletions.retain(|instance, _| objects.get(*instance).is_some());
