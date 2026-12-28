@@ -124,6 +124,7 @@ pub mod extendable;
 #[cfg(feature = "fom")]
 pub mod fom;
 mod handles;
+mod layout;
 mod macros;
 mod strings;
 mod time;
