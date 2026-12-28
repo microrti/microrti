@@ -28,7 +28,7 @@ import xml.etree.ElementTree as ET
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # The reference material is outside the repository: by default in its parent directory.
 REFERENCE = os.environ.get("MICRORTI_REFERENCE", os.path.dirname(ROOT))
-CATALOGUE = f"{REFERENCE}/microhla.org/research/hla4-services.json"
+CATALOGUE = f"{REFERENCE}/spec/notes/hla4-services.json"
 INDEX = f"{REFERENCE}/spec/INDEX.md"
 JAVA = f"{REFERENCE}/spec/api/java/hla/rti1516_2025/FederateAmbassador.java"
 OUTPUT = f"{ROOT}/docs/COMPLIANCE.md"

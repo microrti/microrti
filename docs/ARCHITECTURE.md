@@ -48,7 +48,7 @@ flowchart TB
 | Official Java, C++ APIs | `../spec/api/java`, `../spec/api/cpp` |
 | Official protobuf files | `proto/` in this repository |
 | Standard MIM, XSD schemas, Restaurant sample FOM | `fom/` in this repository |
-| Earlier research notes (public sources only) | `../microhla.org/research/*.md` and `*.json` |
+| Earlier research notes (public sources only) | `../spec/notes/*.md` and `*.json` |
 
 The standard text is a licensed copy: never copy its prose into this repository (code, comments, docs or
 tests). Refer to it by clause number ("see 8.8"). Names of services, arguments, exceptions and enumerators

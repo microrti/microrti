@@ -35,7 +35,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # The reference material is outside the repository: by default in its parent directory.
 REFERENCE = os.environ.get("MICRORTI_REFERENCE", os.path.dirname(ROOT))
 DEFAULT_JAVA = os.path.join(REFERENCE, "spec/api/java/hla/rti1516_2025/RTIambassador.java")
-DEFAULT_JSON = os.path.join(REFERENCE, "microhla.org/research/hla4-services.json")
+DEFAULT_JSON = os.path.join(REFERENCE, "spec/notes/hla4-services.json")
 DEFAULT_INDEX = os.path.join(REFERENCE, "spec/INDEX.md")
 ENGINE = os.path.join(ROOT, "crates/microrti-engine")
 
