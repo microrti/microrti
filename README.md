@@ -228,6 +228,10 @@ What has been checked, and how:
   of this project) passes the same scenarios of `interop/pitch-fedpro`, all optional groups included, on
   TCP, TLS, WebSocket and secure WebSocket, also with the certificate of the server checked against a
   trust anchor; the weekly `Interoperability` workflow runs its newest release.
+* [MicroRTI for C++](https://github.com/microrti/microrti-cpp) (the C++ client of this project) passes the
+  same scenarios of `interop/pitch-fedpro-cpp`, all optional groups included, on TCP, TLS, WebSocket and
+  secure WebSocket, also with a trust anchor, and on the RTI inside the process; the same workflow runs its
+  newest release.
 * The Rust client of this repository passes the 24 steps of `interop/other-rti` (connect to destroy,
   with ownership, time management, a synchronization point, save and restore and data distribution
   management) against MicroRTI, and against Pitch pRTI Free 5.5.10 through its Federate Protocol server,

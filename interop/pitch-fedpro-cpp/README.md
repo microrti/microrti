@@ -135,8 +135,7 @@ pair --strict --time --sync --ownership --mom
 `interop-logs-cpp-tcp`. A run that starts without the cache also builds protobuf and the client library
 before the first step.
 
-The workflow also has a job that runs the newest release of MicroRTI for C++. It is turned off until that
-client has a release.
+The workflow also has a job that runs the newest release of MicroRTI for C++.
 
 ## MicroRTI for C++
 

@@ -3,7 +3,7 @@ name: Interoperability
 # The two interoperability harnesses, interop/pitch-fedpro (Java) and interop/pitch-fedpro-cpp (C++): a
 # third-party Federate Protocol client against a fresh microrti server built from this commit, the scenario of
 # the Java one with MicroRTI for Java, the newest release on Maven Central, and that of the C++ one with
-# MicroRTI for C++ (turned off until it has a release). Every week and by hand, never on pull requests: the
+# MicroRTI for C++, its newest release on GitHub. Every week and by hand, never on pull requests: the
 # harnesses download and run third-party code. Each run is one call of interop/ci.sh, which does the same on a
 # workstation.
 on:
@@ -204,12 +204,8 @@ jobs:
   # MicroRTI for C++, the project's own C++ client, through the scenario of the C++ harness: the newest release
   # on GitHub, checked against the SHA-256 published with it. tls-auth gives the client the certificate of the
   # server as its trust anchor; embedded is the RTI inside the process of the federates.
-  # Turned off: microrti/microrti-cpp has no release yet. With the first one, check the names of the archive and
-  # of its SHA-256 file below against that release, then remove the condition (until then, the repository
-  # variable MICRORTI_CPP_INTEROP set to true turns the job on).
   microrti-cpp:
     name: MicroRTI for C++, ${{ matrix.transport }}
-    if: ${{ vars.MICRORTI_CPP_INTEROP == 'true' }}
     needs: server
     runs-on: ubuntu-24.04
     timeout-minutes: 30

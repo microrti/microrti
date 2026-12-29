@@ -14,8 +14,8 @@ for what counts as a breaking change.
   in the form that client takes, `run-microrti-cpp.sh` builds the scenario against an installed package or a
   checkout, and `interop/ci.sh microrti-cpp <transport> <single|pair>` makes the runs of the third-party C++
   client (37 and 72 steps) on `tcp`, `ws`, `tls`, `wss`, `tls-auth`, `wss-auth` and `embedded`, the RTI inside
-  the process. The scenario also builds with Visual Studio. The job of the weekly `Interoperability` workflow
-  waits for the first release of that client.
+  the process. The scenario also builds with Visual Studio. The weekly `Interoperability` workflow runs the
+  newest release of that client.
 
 ### Fixed
 

@@ -10,7 +10,7 @@ This document is the contract between the crates. Change it only together with t
 ```mermaid
 flowchart TB
   subgraph federate["Federate process"]
-    code["<b>Federate code</b><br/>Rust, or Python via microrti-python"]
+    code["<b>Federate code</b><br/>Rust, or Python, Java or C++ through their clients"]
     client["<b>microrti-client</b><br/>RtiAmbassador: one method per service<br/>FederateAmbassador: one per callback"]
     fedprolink["<b>FedProLink</b>, default feature<br/>a microrti-fedpro session, with resume"]
     embedded["<b>EmbeddedRti</b>, feature embedded<br/>microrti-engine inside the federate"]
@@ -612,8 +612,8 @@ WebSocket, TLS and secure WebSocket, the C++ one (`interop/pitch-fedpro-cpp`) in
 only transport. The scenario of the Java one also runs with MicroRTI for Java, the project's own Java
 client (newest release on Maven Central), over the same four transports and once more over TLS with the
 certificate of the server checked against a trust anchor. The scenario of the C++ one runs in the same way
-with MicroRTI for C++, the project's own C++ client, and also on the RTI inside the process; its job in the
-workflow is turned off until that client has a release. Each run uses every option group of its harness
+with MicroRTI for C++, the project's own C++ client (newest release on GitHub), and also on the RTI inside
+the process. Each run uses every option group of its harness
 and stops at the first failed step; a failed step fails the job and is named in an annotation, and the
 output of the harness and the server log are kept as an artifact of the run.
 `interop/ci.sh <java|microrti-java|cpp|microrti-cpp> <transport> <single|pair>` makes one of these runs on a
