@@ -1035,7 +1035,7 @@ fn blocking_facade() {
 }
 
 /// A session kept in a thread-local variable ends with its thread, once the runtime has lost its own data of
-/// that thread: dropped as it is, or used once more and terminated by what owns it.
+/// that thread, all or the last made: dropped as it is, or used once more and terminated by what owns it.
 #[test]
 fn a_blocking_session_ends_with_the_thread_that_keeps_it() {
     struct Owner {
@@ -1065,32 +1065,35 @@ fn a_blocking_session_ends_with_the_thread_that_keeps_it() {
     }
     let runtime =
         tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("runtime");
-    let server = runtime.block_on(TestServer::start(tcp_server_config()));
-    let (sender, last_acts) = std::sync::mpsc::channel();
-    for sender in [None, Some(sender)] {
+    for (runtime_first, used) in [(false, false), (true, false), (false, true), (true, true)] {
+        let server = runtime.block_on(TestServer::start(tcp_server_config()));
         let config = client_config(server.endpoint());
+        let (sender, last_acts) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            // Used before the session is made: destroyed after what the runtime keeps for this thread.
+            // What the runtime knows of this thread: made before the variable, and destroyed after it, unlike what
+            // the runtime waits with. So it is on the threads of `spawn_blocking`.
+            if runtime_first {
+                assert!(tokio::runtime::Handle::try_current().is_err());
+            }
+            // Used before the session is made: destroyed after what the runtime makes for it on this thread.
             KEPT.with(|kept| assert!(kept.borrow().is_none()));
             let session = blocking::ClientSession::connect(config).expect("connect");
             assert_eq!(session.call(echo_request("kept")), Ok(echo_response("kept")));
-            KEPT.with(|kept| *kept.borrow_mut() = Some(Owner { session, last_acts: sender }));
+            KEPT.with(|kept| *kept.borrow_mut() = Some(Owner { session, last_acts: used.then_some(sender) }));
         })
         .join()
         .expect("the thread");
-    }
-    assert_eq!(
-        last_acts.recv(),
-        Ok(LastActs {
+        let expected = LastActs {
             call: Ok(echo_response("call")),
             in_time: Ok(Some(echo_response("in time"))),
             too_late: Ok(None),
             terminated: Ok(()),
-        })
-    );
-    let service = runtime.block_on(server.stop());
-    assert_eq!(service.close_reasons(), vec![CloseReason::Terminated; 2]);
-    assert_eq!(service.violations(), Vec::<String>::new());
+        };
+        assert_eq!(last_acts.recv().ok(), used.then_some(expected), "the runtime first: {runtime_first}");
+        let service = runtime.block_on(server.stop());
+        assert_eq!(service.close_reasons(), vec![CloseReason::Terminated]);
+        assert_eq!(service.violations(), Vec::<String>::new());
+    }
 }
 
 #[test]

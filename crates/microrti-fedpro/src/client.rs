@@ -37,7 +37,6 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tracing::{debug, warn};
 
-use crate::blocking;
 use crate::config::ClientConfig;
 use crate::error::FedProError;
 use crate::frame::{
@@ -320,12 +319,10 @@ impl PendingCall {
 
     /// Waits for the response on the current thread. Must not be used inside an asynchronous task.
     pub fn wait_blocking(self) -> Result<CallResponse, FedProError> {
-        let result = if blocking::thread_is_ending() {
-            blocking::block_until(None, self.receiver).and_then(Result::ok)
-        } else {
-            self.receiver.blocking_recv().ok()
-        };
-        result.unwrap_or_else(|| Err(PendingCall::interrupted(&self.state)))
+        match self.receiver.blocking_recv() {
+            Ok(result) => result,
+            Err(_) => Err(PendingCall::interrupted(&self.state)),
+        }
     }
 }
 

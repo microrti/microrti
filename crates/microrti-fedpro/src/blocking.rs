@@ -56,7 +56,7 @@ impl ClientSession {
     /// Performs one HLA service call and blocks until its response arrives or the session ends; see
     /// [`client::ClientSession::call`].
     pub fn call(&self, request: CallRequest) -> Result<CallResponse, FedProError> {
-        self.session.start_call(&request).wait_blocking()
+        block_until(None, self.session.start_call(&request).wait()).unwrap_or(Err(FedProError::Closed))
     }
 
     /// [`ClientSession::call`] that waits at most `timeout` for the response: `Ok(None)` when it has not
@@ -70,16 +70,9 @@ impl ClientSession {
         request: CallRequest,
         timeout: Duration,
     ) -> Result<Option<CallResponse>, FedProError> {
-        let runtime = self.runtime()?;
+        self.runtime()?;
         let pending = self.session.start_call(&request);
-        if thread_is_ending() {
-            return block_until(Instant::now().checked_add(timeout), pending.wait()).transpose();
-        }
-        // The timer is made inside the runtime, which drives it.
-        match runtime.block_on(async { tokio::time::timeout(timeout, pending.wait()).await }) {
-            Ok(result) => result.map(Some),
-            Err(_) => Ok(None),
-        }
+        block_until(Instant::now().checked_add(timeout), pending.wait()).transpose()
     }
 
     /// Sends one HLA service call without waiting; [`PendingCall::wait_blocking`] collects the response.
@@ -132,11 +125,8 @@ impl ClientSession {
     /// Terminates the session and blocks until the RTI confirmed it; see
     /// [`client::ClientSession::terminate`].
     pub fn terminate(&self) -> Result<(), FedProError> {
-        let runtime = self.runtime()?;
-        if thread_is_ending() {
-            return block_until(None, self.session.terminate()).unwrap_or(Err(FedProError::Closed));
-        }
-        runtime.block_on(self.session.terminate())
+        self.runtime()?;
+        block_until(None, self.session.terminate()).unwrap_or(Err(FedProError::Closed))
     }
 
     /// The current state of the session.
@@ -180,13 +170,6 @@ impl ClientSession {
     }
 }
 
-/// Whether the calling thread is ending and the runtime has lost its data of it already. To wait on the runtime
-/// panics there: a session kept in a thread-local variable, which ends with its thread, waits with
-/// [`block_until`].
-pub(crate) fn thread_is_ending() -> bool {
-    tokio::runtime::Handle::try_current().is_err_and(|error| error.is_thread_local_destroyed())
-}
-
 /// Runs `future` on the calling thread, which sleeps in between, until it is ready or `deadline` has passed;
 /// `None` in the latter case. Without a deadline it waits as long as it takes.
 ///
@@ -194,8 +177,10 @@ pub(crate) fn thread_is_ending() -> bool {
 /// the runtime counts in whole milliseconds and is served by the thread that performs the I/O: a wait
 /// bounded by it ends one to two milliseconds late, which is much for a wait shorter than that.
 ///
-/// It needs no thread-local data either: it also waits on a thread that is ending ([`thread_is_ending`]).
-pub(crate) fn block_until<F: Future>(deadline: Option<Instant>, future: F) -> Option<F::Output> {
+/// It needs no thread-local data either. To wait on the runtime panics on a thread that is ending, once either
+/// of the two the runtime has there is destroyed, and it tells of one alone: a session kept in a thread-local
+/// variable is used and dropped there.
+fn block_until<F: Future>(deadline: Option<Instant>, future: F) -> Option<F::Output> {
     let mut future = pin!(future);
     let sleeper = Arc::new(Sleeper::default());
     let waker = Waker::from(sleeper.clone());
