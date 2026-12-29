@@ -1510,6 +1510,10 @@ impl RtiAmbassador {
     /// it returns when that callback has returned, as Disconnect does. A Connect in progress on another
     /// thread is not interrupted. Dropping the last clone of the ambassador does the same as `close`.
     ///
+    /// On Windows, an ambassador kept in a thread-local variable of the main thread has to be closed before
+    /// `main` returns: the system ends the other threads before it drops the variables of that one, and the
+    /// drop of a connected ambassador then panics or never returns.
+    ///
     /// One case cannot wait: a callback that ends the connection of another ambassador, whose callback in
     /// progress waits for the first one, directly or through others (two callbacks that close the
     /// ambassador of each other). The last to call then returns at once. The connection is ended all the

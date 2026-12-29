@@ -25,8 +25,11 @@ for what counts as a breaking change.
   dropped by a thread that is ending, after its thread-local data is gone; they panicked there.
 - Client library, over the network: an RTI ambassador kept in a thread-local variable can be used and dropped
   when its thread ends. The process aborted when the variable was older than the connection, and the federate
-  stayed joined. A service invoked inside an asynchronous task, which the documentation rules out, now blocks the
-  thread of that task until the RTI answers; it panicked.
+  stayed joined. This does not hold for the main thread on Windows, over the network as with an embedded RTI:
+  the system has ended the other threads by the time the variables of that thread are dropped, and the process
+  then stops on a panic or does not end. Close the ambassador (`close`) before `main` returns. A service
+  invoked inside an asynchronous task, which the documentation rules out, now blocks the thread of that task
+  until the RTI answers; it panicked.
 - Client library, over the network: Evoke Callback and Evoke Multiple Callbacks no longer wait a millisecond
   or two more than asked. Every invocation did, also with a minimum time of zero and after each callback
   delivered, which limited a federate of the EVOKED model to less than a thousand callbacks a second. A
