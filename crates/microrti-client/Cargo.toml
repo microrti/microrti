@@ -52,5 +52,10 @@ tokio.workspace = true
 name = "integration"
 path = "tests/main.rs"
 
+# Holds back every wait of the process that begins in a callback: alone in its executable.
+[[test]]
+name = "overtaken_waits"
+path = "tests/overtaken_waits.rs"
+
 [lints]
 workspace = true

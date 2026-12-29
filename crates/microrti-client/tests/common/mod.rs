@@ -5,6 +5,8 @@
 //! conversions under test.
 #![allow(dead_code, unused_imports)]
 
+pub mod acting;
+
 pub use std::collections::{BTreeMap, BTreeSet};
 pub use std::sync::{Arc, Mutex};
 pub use std::time::{Duration, Instant};

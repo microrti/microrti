@@ -17,7 +17,7 @@ mod generated_services;
 mod services;
 
 /// The files of `tests/` with an executable of their own (see `Cargo.toml`).
-const OWN_EXECUTABLE: &[&str] = &[];
+const OWN_EXECUTABLE: &[&str] = &["overtaken_waits"];
 
 /// Cargo does not build the files of `tests/` on its own (`autotests = false`): a file missing from the
 /// list above would never run.

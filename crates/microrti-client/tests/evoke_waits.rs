@@ -8,84 +8,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread;
 
+use common::acting::*;
 use common::*;
 
 const LONG: Duration = Duration::from_secs(20);
 /// For a thread that has just said what it is about to do to be doing it. When this is not enough, a test
 /// may miss a fault, but does not fail without one.
 const MOMENT: Duration = Duration::from_millis(100);
-
-type Action = Box<dyn FnOnce() + Send>;
-
-/// A scripted link that acts when the ambassador closes it: its connection has ended, and what is left of it
-/// is not gone yet.
-struct ActingLink {
-    inner: Arc<MockLink>,
-    when_closed: Mutex<Option<Action>>,
-}
-
-impl RtiLink for ActingLink {
-    fn call(&self, request: proto::CallRequest) -> Result<proto::CallResponse, LinkError> {
-        self.inner.call(request)
-    }
-
-    fn next_callback(&self, timeout: Option<Duration>) -> Result<Option<LinkCallback>, LinkError> {
-        self.inner.next_callback(timeout)
-    }
-
-    fn respond(&self, id: u64, response: proto::CallbackResponse) -> Result<(), LinkError> {
-        self.inner.respond(id, response)
-    }
-
-    fn state(&self) -> LinkState {
-        self.inner.state()
-    }
-
-    fn close(&self) {
-        let action = self.when_closed.lock().unwrap().take();
-        if let Some(action) = action {
-            action();
-        }
-        self.inner.close();
-    }
-}
-
-/// An ambassador whose Connect uses these links, one after the other, and tells each time.
-fn ambassador(links: Vec<Arc<ActingLink>>) -> (RtiAmbassador, mpsc::Receiver<()>) {
-    let links = Mutex::new(links.into_iter());
-    let (opening, opens) = mpsc::channel();
-    let connector = move |_: &RtiConfiguration| -> Result<Arc<dyn RtiLink>, LinkError> {
-        let link = links.lock().unwrap().next().expect("a link");
-        let _ = opening.send(());
-        Ok(link)
-    };
-    (RtiAmbassador::with_connector(connector), opens)
-}
-
-fn links(count: usize) -> Vec<Arc<ActingLink>> {
-    (0..count)
-        .map(|_| Arc::new(ActingLink { inner: MockLink::new(), when_closed: Mutex::default() }))
-        .collect()
-}
-
-fn announce() -> WireCallback {
-    WireCallback::AnnounceSynchronizationPoint(proto::AnnounceSynchronizationPoint {
-        synchronization_point_label: "point".to_owned(),
-        user_supplied_tag: Vec::new().into(),
-    })
-}
-
-/// Runs an action inside its first callback.
-struct Acting(Option<Action>);
-
-impl FederateAmbassador for Acting {
-    fn handle_callback(&mut self, _: Callback) -> CallbackResult {
-        if let Some(action) = self.0.take() {
-            action();
-        }
-        Ok(())
-    }
-}
 
 /// [`Acting`] that also acts when it is dropped.
 struct Leaving(Acting, Option<Action>);
@@ -383,51 +312,58 @@ fn the_end_of_a_connection_waits_for_nothing_of_the_next_one() {
     }
 }
 
-/// The federate ambassador of a connection takes its time to be dropped while Close waits for that. The next
-/// connection is lost meanwhile, with its callbacks disabled: an Evoke waits for them to be enabled, and has
-/// Connection Lost to deliver then.
+/// Close takes its time: the federate ambassador is slow to be dropped, or the link to close. The next connection
+/// is lost meanwhile, with its callbacks disabled: an Evoke waits for them to be enabled, and has Connection Lost
+/// to deliver then.
 #[test]
 fn an_evoke_of_the_next_connection_keeps_its_minimum_time_while_the_last_one_ends() {
-    let links = links(2);
-    let (rti, _) = ambassador(links.clone());
-    let (inside, enters) = mpsc::channel();
-    let (go, goes) = mpsc::channel::<()>();
-    let (leaving, leaves) = mpsc::channel();
-    let (free, frees) = mpsc::channel::<()>();
-    let callback: Action = Box::new(move || {
-        inside.send(()).unwrap();
-        goes.recv().unwrap();
-    });
-    let last: Action = Box::new(move || {
-        leaving.send(()).unwrap();
-        frees.recv().unwrap();
-    });
-    rti.connect(Leaving(Acting(Some(callback)), Some(last)), CallbackModel::Immediate).unwrap();
-    links[0].inner.push_callback(announce());
-    enters.recv_timeout(LONG).expect("the callback begins");
-    let (closing, closes) = mpsc::channel();
-    *links[0].when_closed.lock().unwrap() = Some(Box::new(move || closing.send(()).unwrap()));
-    let ending = rti.clone();
-    let close = thread::spawn(move || ending.close());
-    closes.recv_timeout(LONG).expect("Close begins");
-    go.send(()).unwrap();
-    leaves.recv_timeout(LONG).expect("the federate ambassador is being dropped");
+    for slow_link in [false, true] {
+        let links = links(2);
+        let (rti, _) = ambassador(links.clone());
+        let (inside, enters) = mpsc::channel();
+        let (go, goes) = mpsc::channel::<()>();
+        let (slow, slows) = mpsc::channel();
+        let (free, frees) = mpsc::channel::<()>();
+        let callback: Action = Box::new(move || {
+            inside.send(()).unwrap();
+            goes.recv().unwrap();
+        });
+        let takes_long: Action = Box::new(move || {
+            slow.send(()).unwrap();
+            frees.recv().unwrap();
+        });
+        let (closing, closes) = mpsc::channel();
+        let told: Action = Box::new(move || closing.send(()).unwrap());
+        let (last, when_closed) = if slow_link { (None, takes_long) } else { (Some(takes_long), told) };
+        rti.connect(Leaving(Acting(Some(callback)), last), CallbackModel::Immediate).unwrap();
+        links[0].inner.push_callback(announce());
+        enters.recv_timeout(LONG).expect("the callback begins");
+        *links[0].when_closed.lock().unwrap() = Some(when_closed);
+        let ending = rti.clone();
+        let close = thread::spawn(move || ending.close());
+        if !slow_link {
+            closes.recv_timeout(LONG).expect("Close begins");
+        }
+        go.send(()).unwrap();
+        slows.recv_timeout(LONG).expect("Close takes its time");
 
-    rti.connect(NullFederateAmbassador, CallbackModel::Evoked).unwrap();
-    rti.disable_callbacks().unwrap();
-    let (evoked, evokes) = mpsc::channel();
-    let evoking = rti.clone();
-    thread::spawn(move || evoked.send(evoking.evoke_callback_counted(Duration::MAX)).unwrap());
-    thread::sleep(MOMENT);
-    links[1].inner.lose_connection("cut");
-    assert!(!rti.is_connected());
-    assert!(evokes.recv_timeout(MOMENT).is_err(), "the Evoke gave up its minimum time");
-    assert!(!close.is_finished(), "Close waits for the drop");
-    rti.enable_callbacks().unwrap();
-    let outcome = evokes.recv_timeout(LONG).expect("the Evoke has Connection Lost to deliver").unwrap();
-    assert_eq!(outcome.delivered, 1);
-    free.send(()).unwrap();
-    close.join().unwrap();
+        rti.connect(NullFederateAmbassador, CallbackModel::Evoked).unwrap();
+        rti.disable_callbacks().unwrap();
+        let (evoked, evokes) = mpsc::channel();
+        let evoking = rti.clone();
+        thread::spawn(move || evoked.send(evoking.evoke_callback_counted(Duration::MAX)).unwrap());
+        thread::sleep(MOMENT);
+        links[1].inner.lose_connection("cut");
+        assert!(!rti.is_connected());
+        let early = evokes.recv_timeout(MOMENT);
+        assert!(early.is_err(), "slow link: {slow_link}: the Evoke gave up its minimum time");
+        assert!(!close.is_finished(), "Close is not over");
+        rti.enable_callbacks().unwrap();
+        let outcome = evokes.recv_timeout(LONG).expect("the Evoke has Connection Lost to deliver").unwrap();
+        assert_eq!(outcome.delivered, 1);
+        free.send(()).unwrap();
+        close.join().unwrap();
+    }
 }
 
 /// The callback of `x` closes `a` and waits there for the federate ambassador of `a` to be dropped. Another

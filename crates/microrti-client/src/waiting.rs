@@ -93,6 +93,11 @@ impl Wait {
     /// must then go on without waiting. The thread that closes a circle is the last one to begin, so it finds
     /// the waits of all the others.
     ///
+    /// What is announced has to hold as long as the caller waits. The callback in progress is always one of the last
+    /// connection: who announces a wait up to a given connection ([`Until::Dropped`], [`Until::Replaced`]) stops
+    /// waiting for it, or announces another wait, as soon as that connection is no longer the last one. The drops of
+    /// the federate ambassadors of that connection and of those before it may still be waited for.
+    ///
     /// Never called, nor the result dropped, with a lock held that [`Awaited::busy_threads`] takes.
     pub(crate) fn begin<A: Awaited + 'static>(awaited: &Arc<A>, until: Until) -> Option<Self> {
         if CALLBACKS.try_with(Cell::get).unwrap_or(0) == 0 {
@@ -108,7 +113,7 @@ impl Wait {
     }
 
     /// Goes on with [`Until::Returned`] alone. Fewer threads keep the calling one waiting than before, so this
-    /// closes no circle.
+    /// closes no circle, provided that there has been no connection since the ones it was told of.
     pub(crate) fn no_longer_for_the_drop(&self) {
         let Some(thread) = self.thread else { return };
         if let Some(entry) = waits().iter_mut().rev().find(|entry| entry.waiting == thread) {
