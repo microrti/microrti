@@ -1512,7 +1512,8 @@ impl RtiAmbassador {
     ///
     /// On Windows, an ambassador kept in a thread-local variable of the main thread has to be closed before
     /// `main` returns: the system ends the other threads before it drops the variables of that one, and the
-    /// drop of a connected ambassador then panics or never returns.
+    /// drop of a connected ambassador then panics or never returns. In a program built with a Rust older than
+    /// 1.98 the same goes for the variables of any thread: that thread may not end.
     ///
     /// One case cannot wait: a callback that ends the connection of another ambassador, whose callback in
     /// progress waits for the first one, directly or through others (two callbacks that close the
