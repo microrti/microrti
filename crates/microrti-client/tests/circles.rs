@@ -412,6 +412,95 @@ fn connect_after_a_loss_drops_a_federate_ambassador_that_uses_the_ambassador() {
     }
 }
 
+/// The callback in progress of a connection is over when its federate ambassador is dropped, however long that
+/// takes. A callback of the next connection that closes the ambassador whose callback drops it is in no circle:
+/// it waits for that callback.
+#[test]
+fn a_federate_ambassador_that_takes_long_to_drop_is_in_no_circle() {
+    struct Slow {
+        dropping: mpsc::Sender<()>,
+        closing: mpsc::Receiver<()>,
+        closed: mpsc::Receiver<()>,
+    }
+    impl FederateAmbassador for Slow {}
+    impl Drop for Slow {
+        fn drop(&mut self) {
+            let _ = self.dropping.send(());
+            let _ = self.closing.recv_timeout(LONG);
+            // Nothing comes, since Close waits for the callback this is part of.
+            let _ = self.closed.recv_timeout(Duration::from_millis(300));
+        }
+    }
+    // Dropped by the Connect that follows a lost connection, or by Close.
+    for by_connect in [true, false] {
+        let links: Arc<Mutex<Vec<Arc<MockLink>>>> = Arc::default();
+        let opened = links.clone();
+        let one = RtiAmbassador::with_connector(
+            move |_: &RtiConfiguration| -> Result<Arc<dyn RtiLink>, LinkError> {
+                let link = MockLink::new();
+                let mut opened = opened.lock().unwrap();
+                if !opened.is_empty() {
+                    link.push_callback(announce("next"));
+                }
+                opened.push(link.clone());
+                Ok(link)
+            },
+        );
+        let link = MockLink::new();
+        let other = RtiAmbassador::with_link(link.clone());
+        let (dropping, dropped) = mpsc::channel();
+        let (closing, close_begins) = mpsc::channel();
+        let (closed, close_ends) = mpsc::channel();
+        let (outcome, over_after_close) = mpsc::channel();
+        let over = Arc::new(AtomicBool::new(false));
+        one.connect(Slow { dropping, closing: close_begins, closed: close_ends }, CallbackModel::Immediate)
+            .unwrap();
+        let inside_one: Action = {
+            let (other, over) = (other.clone(), over.clone());
+            Box::new(move || {
+                closing.send(()).unwrap();
+                other.close();
+                outcome.send(over.load(Ordering::SeqCst)).unwrap();
+                let _ = closed.send(());
+            })
+        };
+        let next = Acting { action: Some(inside_one), received: Arc::default(), dropped: Arc::default() };
+        let mut next = Some(next);
+        let inside_other: Action = {
+            let one = one.clone();
+            let next = if by_connect { next.take() } else { None };
+            Box::new(move || {
+                match next {
+                    Some(next) => drop(one.connect(next, CallbackModel::Immediate).unwrap()),
+                    None => one.close(),
+                }
+                over.store(true, Ordering::SeqCst);
+            })
+        };
+        other
+            .connect(
+                Acting { action: Some(inside_other), received: Arc::default(), dropped: Arc::default() },
+                CallbackModel::Immediate,
+            )
+            .unwrap();
+        if by_connect {
+            links.lock().unwrap()[0].lose_connection("cut");
+            assert!(wait_until(LONG, || !one.is_connected()));
+        }
+        link.push_callback(announce("first"));
+        dropped.recv_timeout(LONG).expect("the federate ambassador is being dropped");
+        if let Some(next) = next {
+            one.connect(next, CallbackModel::Immediate).unwrap();
+        }
+        assert_eq!(
+            over_after_close.recv_timeout(LONG),
+            Ok(true),
+            "by Connect: {by_connect}; Close returned while the callback was in progress"
+        );
+        one.close();
+    }
+}
+
 /// A Connect that succeeds while another thread ends the last connection has a federate ambassador.
 #[test]
 fn close_does_not_take_the_federate_ambassador_of_the_next_connection() {

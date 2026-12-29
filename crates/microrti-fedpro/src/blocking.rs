@@ -129,7 +129,8 @@ impl ClientSession {
     /// Terminates the session and blocks until the RTI confirmed it; see
     /// [`client::ClientSession::terminate`].
     pub fn terminate(&self) -> Result<(), FedProError> {
-        self.runtime()?.block_on(self.session.terminate())
+        self.runtime()?;
+        block_until(None, self.session.terminate()).unwrap_or(Err(FedProError::Closed))
     }
 
     /// The current state of the session.
@@ -179,6 +180,9 @@ impl ClientSession {
 /// For the futures that need nothing of the runtime, such as the receivers of its channels. The timer of
 /// the runtime counts in whole milliseconds and is served by the thread that performs the I/O: a wait
 /// bounded by it ends one to two milliseconds late, which is much for a wait shorter than that.
+///
+/// It needs no thread-local data either, where the runtime panics once those of the thread are destroyed: a
+/// session kept in a thread-local variable ends there, with its thread.
 fn block_until<F: Future>(deadline: Option<Instant>, future: F) -> Option<F::Output> {
     let mut future = pin!(future);
     let sleeper = Arc::new(Sleeper::default());
@@ -238,9 +242,7 @@ impl Drop for ClientSession {
         let Some(runtime) = self.runtime.take() else { return };
         // Best effort: tell the RTI when the session is still connected, without blocking for long.
         if self.session.state().is_connected() && tokio::runtime::Handle::try_current().is_err() {
-            let _ = runtime.block_on(async {
-                tokio::time::timeout(Duration::from_secs(1), self.session.terminate()).await
-            });
+            let _ = block_until(Some(Instant::now() + Duration::from_secs(1)), self.session.terminate());
         }
         runtime.shutdown_background();
     }

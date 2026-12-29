@@ -405,7 +405,7 @@ impl Shared {
         if within_callback {
             return;
         }
-        let Some(_wait) = Wait::begin(self) else { return };
+        let Some(wait) = Wait::begin(self) else { return };
         if let Some(thread) = thread {
             thread.join();
         }
@@ -415,10 +415,14 @@ impl Shared {
             // connection.
             if self.lock().connections == connection { federate.take() } else { None }
         };
+        // Over before the federate ambassador is dropped, which may take long: a callback of a new connection
+        // that ends the one of the calling thread meanwhile closes no circle.
+        drop(wait);
         drop(federate);
         // The thread that evoked the last callback may be dropping the federate ambassador. Only who ended the
         // connection waits for that: the drop may itself be waiting for a thread that calls Close again.
         if ends {
+            let Some(_wait) = Wait::begin(self) else { return };
             let current = ThreadMark::current();
             let mut state = self.lock();
             while state.connections == connection && state.retiring.iter().any(|thread| *thread != current) {
@@ -1298,7 +1302,7 @@ impl RtiAmbassador {
         };
         allowed(&shared.lock())?;
         // The last callback of the previous connection may still be in progress.
-        let Some(_wait) = Wait::begin(shared) else {
+        let Some(wait) = Wait::begin(shared) else {
             return Err(RtiError::internal(
                 "the callback in progress of the previous connection waits for the one that invokes Connect",
             ));
@@ -1318,6 +1322,9 @@ impl RtiAmbassador {
         }
         let opened = self.open(configuration, credentials);
         let mut federate_slot = shared.lock_federate();
+        // No callback is in progress any more. The next ones are those of the new connection, for which nobody
+        // waits here, not even while the previous federate ambassador is dropped.
+        drop(wait);
         let mut state = shared.lock();
         state.connecting = false;
         let (link, result) = match opened {
