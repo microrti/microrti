@@ -183,6 +183,7 @@ mod services;
 #[cfg(feature = "test-util")]
 pub mod testing;
 mod types;
+mod waiting;
 mod wire;
 
 pub use ambassador::{EvokeOutcome, RtiAmbassador, WeakRtiAmbassador, is_call_timeout};

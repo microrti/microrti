@@ -7,6 +7,7 @@ mod common;
 mod bindings;
 mod call_timeout;
 mod callback_models;
+mod circles;
 mod close;
 mod connect;
 mod foreign_times;

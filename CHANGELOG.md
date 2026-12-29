@@ -9,6 +9,18 @@ for what counts as a breaking change.
 
 ### Fixed
 
+- Client library: callbacks in progress on several threads that close, disconnect or drop the RTI ambassador
+  of each other, disable or evoke each other's callbacks no longer wait for each other for ever, nor panic on
+  macOS. The call that would close the circle does not wait; what it asks for is done all the same. In that
+  one place Connect, after a lost connection, fails with `RTIinternalError` instead of blocking.
+- Client library: Connect after a lost connection no longer blocks when the federate ambassador of the lost
+  connection uses its RTI ambassador while it is dropped.
+- Client library: `close` on one thread no longer takes away the federate ambassador of a Connect that
+  succeeds on another thread at the same moment, which left a connection whose callbacks reached nobody.
+- Client library: with the EVOKED callback model, `close` and `disconnect` return after the federate
+  ambassador is dropped also when the thread that evoked the last callback drops it, as documented.
+- Client library: an RTI ambassador connected to an embedded RTI, and the embedded RTI itself, can be used and
+  dropped by a thread that is ending, after its thread-local data is gone; they panicked there.
 - Client library, over the network: Evoke Callback and Evoke Multiple Callbacks no longer wait a millisecond
   or two more than asked. Every invocation did, also with a minimum time of zero and after each callback
   delivered, which limited a federate of the EVOKED model to less than a thousand callbacks a second. A
