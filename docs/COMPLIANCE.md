@@ -30,16 +30,16 @@ the standards leave room and its known deviations are in [CONFORMANCE.md](CONFOR
 
 | Clause | Service | Kind | Alternative | Engine | Client | Engine tests | End-to-end | Exceptions |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| 4.2 | Connect | service | `ConnectRequest`<br>`ConnectWithCredentialsRequest`<br>`ConnectWithConfigurationRequest`<br>`ConnectWithConfigurationAndCredentialsRequest` | implemented<br>implemented<br>implemented<br>implemented | method<br>method<br>method<br>method | 11 / 29<br>7 / 15<br>5 / 8<br>4 / 5 | 14 / 26<br>1 / 1<br>4 / 2<br>3 / 2 | 4/5<br>5/6<br>4/5<br>5/6 |
-| 4.3 | Disconnect | service | `DisconnectRequest` | implemented | method | 8 / 12 | 28 / 83 | 2/2 |
+| 4.2 | Connect | service | `ConnectRequest`<br>`ConnectWithCredentialsRequest`<br>`ConnectWithConfigurationRequest`<br>`ConnectWithConfigurationAndCredentialsRequest` | implemented<br>implemented<br>implemented<br>implemented | method<br>method<br>method<br>method | 12 / 29<br>7 / 15<br>5 / 8<br>4 / 5 | 15 / 28<br>1 / 1<br>5 / 2<br>3 / 2 | 4/5<br>5/6<br>4/5<br>5/6 |
+| 4.3 | Disconnect | service | `DisconnectRequest` | implemented | method | 8 / 12 | 29 / 85 | 2/2 |
 | 4.4 | Connection Lost | callback † | `ConnectionLost` | emitted | handled | 6 / 8 | 7 / 6 | - |
-| 4.5 | Create Federation Execution | service | `CreateFederationExecutionRequest`<br>`CreateFederationExecutionWithTimeRequest`<br>`CreateFederationExecutionWithModulesRequest`<br>`CreateFederationExecutionWithModulesAndTimeRequest`<br>`CreateFederationExecutionWithMIMRequest`<br>`CreateFederationExecutionWithMIMAndTimeRequest` | implemented<br>implemented<br>implemented<br>implemented<br>implemented<br>implemented | method<br>method<br>method<br>method<br>method<br>method | 4 / 8<br>5 / 7<br>7 / 4<br>8 / 5<br>4 / 4<br>4 / 3 | 20 / 50<br>5 / 4<br>6 / 11<br>1 / 1<br>2 / 7<br>1 / 1 | 6/6<br>7/7<br>6/6<br>7/7<br>10/10<br>11/11 |
+| 4.5 | Create Federation Execution | service | `CreateFederationExecutionRequest`<br>`CreateFederationExecutionWithTimeRequest`<br>`CreateFederationExecutionWithModulesRequest`<br>`CreateFederationExecutionWithModulesAndTimeRequest`<br>`CreateFederationExecutionWithMIMRequest`<br>`CreateFederationExecutionWithMIMAndTimeRequest` | implemented<br>implemented<br>implemented<br>implemented<br>implemented<br>implemented | method<br>method<br>method<br>method<br>method<br>method | 5 / 8<br>5 / 7<br>7 / 4<br>8 / 5<br>4 / 4<br>4 / 3 | 20 / 50<br>5 / 4<br>6 / 11<br>1 / 1<br>2 / 7<br>1 / 1 | 6/6<br>7/7<br>6/6<br>7/7<br>10/10<br>11/11 |
 | 4.6 | Destroy Federation Execution | service | `DestroyFederationExecutionRequest` | implemented | method | 7 / 13 | 21 / 42 | 3/3 |
-| 4.7 | List Federation Executions | service | `ListFederationExecutionsRequest` | implemented | method | 5 / 8 | 3 / 5 | - |
-| 4.8 | Report Federation Executions | callback † | `ReportFederationExecutions` | emitted | handled | 6 / 1 | 1 / 3 | - |
+| 4.7 | List Federation Executions | service | `ListFederationExecutionsRequest` | implemented | method | 5 / 8 | 4 / 5 | - |
+| 4.8 | Report Federation Executions | callback † | `ReportFederationExecutions` | emitted | handled | 6 / 1 | 2 / 3 | - |
 | 4.9 | List Federation Execution Members | service | `ListFederationExecutionMembersRequest` | implemented | method | 3 / 4 | 1 / 1 | - |
 | 4.10 | Report Federation Execution Members | callback † | `ReportFederationExecutionMembers`<br>`ReportFederationExecutionDoesNotExist` | emitted<br>emitted | handled<br>handled | 5 / 2<br>4 / 2 | 1 / 1<br>1 / 1 | -<br>- |
-| 4.11 | Join Federation Execution | service | `JoinFederationExecutionRequest`<br>`JoinFederationExecutionWithModulesRequest`<br>`JoinFederationExecutionWithNameRequest`<br>`JoinFederationExecutionWithNameAndModulesRequest` | implemented<br>implemented<br>implemented<br>implemented | method<br>method<br>method<br>method | 6 / 10<br>5 / 3<br>8 / 8<br>9 / 12 | 4 / 7<br>2 / 7<br>25 / 41<br>3 / 4 | 5/5<br>9/9<br>6/6<br>10/10 |
+| 4.11 | Join Federation Execution | service | `JoinFederationExecutionRequest`<br>`JoinFederationExecutionWithModulesRequest`<br>`JoinFederationExecutionWithNameRequest`<br>`JoinFederationExecutionWithNameAndModulesRequest` | implemented<br>implemented<br>implemented<br>implemented | method<br>method<br>method<br>method | 7 / 10<br>5 / 3<br>8 / 8<br>9 / 12 | 4 / 7<br>2 / 7<br>25 / 41<br>3 / 4 | 5/5<br>9/9<br>6/6<br>10/10 |
 | 4.12 | Resign Federation Execution | service | `ResignFederationExecutionRequest` | implemented | method | 11 / 12 | 24 / 43 | 4/4 |
 | 4.13 | Federate Resigned | callback † | `FederateResigned` | emitted | handled | 4 / 8 | 2 / 3 | - |
 | 4.14 | Register Federation Synchronization Point | service | `RegisterFederationSynchronizationPointRequest`<br>`RegisterFederationSynchronizationPointWithSetRequest` | implemented<br>implemented | method<br>method | 8 / 11<br>3 / 2 | 5 / 6<br>1 / 1 | -<br>1/1 |
@@ -47,19 +47,19 @@ the standards leave room and its known deviations are in [CONFORMANCE.md](CONFOR
 | 4.16 | Announce Synchronization Point | callback † | `AnnounceSynchronizationPoint` | emitted | handled | 9 / 6 | 3 / 2 | - |
 | 4.17 | Synchronization Point Achieved | service | `SynchronizationPointAchievedRequest` | implemented | method | 4 / 6 | 3 / 3 | 1/1 |
 | 4.18 | Federation Synchronized | callback † | `FederationSynchronized` | emitted | handled | 9 / 5 | 1 / 1 | - |
-| 4.19 | Request Federation Save | service | `RequestFederationSaveRequest`<br>`RequestFederationSaveWithTimeRequest` | implemented<br>implemented | method<br>method | 19 / 26<br>8 / 13 | 7 / 7<br>1 / 1 | -<br>3/3 |
-| 4.20 | Initiate Federate Save | callback † | `InitiateFederateSave`<br>`InitiateFederateSaveWithTime` | emitted<br>emitted | handled<br>handled | 18 / 15<br>10 / 4 | 6 / 6<br>1 / 1 | -<br>- |
-| 4.21 | Federate Save Begun | service | `FederateSaveBegunRequest` | implemented | method | 18 / 33 | 7 / 7 | 1/1 |
-| 4.22 | Federate Save Complete | service | `FederateSaveCompleteRequest`<br>`FederateSaveNotCompleteRequest` | implemented<br>implemented | method<br>method | 18 / 31<br>3 / 7 | 7 / 7<br>2 / 2 | 1/1<br>1/1 |
+| 4.19 | Request Federation Save | service | `RequestFederationSaveRequest`<br>`RequestFederationSaveWithTimeRequest` | implemented<br>implemented | method<br>method | 19 / 27<br>8 / 13 | 7 / 7<br>1 / 1 | -<br>3/3 |
+| 4.20 | Initiate Federate Save | callback † | `InitiateFederateSave`<br>`InitiateFederateSaveWithTime` | emitted<br>emitted | handled<br>handled | 18 / 16<br>10 / 4 | 6 / 6<br>1 / 1 | -<br>- |
+| 4.21 | Federate Save Begun | service | `FederateSaveBegunRequest` | implemented | method | 18 / 34 | 7 / 7 | 1/1 |
+| 4.22 | Federate Save Complete | service | `FederateSaveCompleteRequest`<br>`FederateSaveNotCompleteRequest` | implemented<br>implemented | method<br>method | 18 / 32<br>3 / 7 | 7 / 7<br>2 / 2 | 1/1<br>1/1 |
 | 4.23 | Federation Saved | callback † | `FederationSaved`<br>`FederationNotSaved` | emitted<br>emitted | handled<br>handled | 18 / 22<br>15 / 10 | 6 / 10<br>2 / 1 | -<br>- |
 | 4.24 | Abort Federation Save | service | `AbortFederationSaveRequest` | implemented | method | 6 / 14 | 1 / 1 | 1/1 |
 | 4.25 | Query Federation Save Status | service | `QueryFederationSaveStatusRequest` | implemented | method | 3 / 2 | 1 / 1 | - |
 | 4.26 | Federation Save Status Response | callback † | `FederationSaveStatusResponse` | emitted | handled | 7 / 2 | 1 / 1 | - |
-| 4.27 | Request Federation Restore | service | `RequestFederationRestoreRequest` | implemented | method | 15 / 18 | 6 / 5 | - |
+| 4.27 | Request Federation Restore | service | `RequestFederationRestoreRequest` | implemented | method | 16 / 19 | 6 / 5 | - |
 | 4.28 | Confirm Federation Restoration Request | callback † | `RequestFederationRestoreSucceeded`<br>`RequestFederationRestoreFailed` | emitted<br>emitted | handled<br>handled | 16 / 6<br>8 / 4 | 4 / 1<br>4 / 1 | -<br>- |
 | 4.29 | Federation Restore Begun | callback † | `FederationRestoreBegun` | emitted | handled | 13 / 8 | 2 / 2 | - |
 | 4.30 | Initiate Federate Restore | callback † | `InitiateFederateRestore` | emitted | handled | 16 / 6 | 6 / 5 | - |
-| 4.31 | Federate Restore Complete | service | `FederateRestoreCompleteRequest`<br>`FederateRestoreNotCompleteRequest` | implemented<br>implemented | method<br>method | 13 / 28<br>2 / 5 | 6 / 4<br>2 / 2 | 1/1<br>1/1 |
+| 4.31 | Federate Restore Complete | service | `FederateRestoreCompleteRequest`<br>`FederateRestoreNotCompleteRequest` | implemented<br>implemented | method<br>method | 14 / 29<br>2 / 5 | 6 / 4<br>2 / 2 | 1/1<br>1/1 |
 | 4.32 | Federation Restored | callback † | `FederationRestored`<br>`FederationNotRestored` | emitted<br>emitted | handled<br>handled | 19 / 16<br>9 / 4 | 5 / 2<br>3 / 2 | -<br>- |
 | 4.33 | Abort Federation Restore | service | `AbortFederationRestoreRequest` | implemented | method | 2 / 5 | 2 / 3 | 1/1 |
 | 4.34 | Query Federation Restore Status | service | `QueryFederationRestoreStatusRequest` | implemented | method | 2 / 2 | 1 / 1 | - |
@@ -69,13 +69,13 @@ the standards leave room and its known deviations are in [CONFORMANCE.md](CONFOR
 
 | Clause | Service | Kind | Alternative | Engine | Client | Engine tests | End-to-end | Exceptions |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| 5.2 | Publish Object Class Attributes | service | `PublishObjectClassAttributesRequest` | implemented | method | 5 / 7 | 14 / 16 | 2/2 |
+| 5.2 | Publish Object Class Attributes | service | `PublishObjectClassAttributesRequest` | implemented | method | 6 / 7 | 14 / 16 | 2/2 |
 | 5.3 | Unpublish Object Class Attributes | service | `UnpublishObjectClassRequest`<br>`UnpublishObjectClassAttributesRequest` | implemented<br>implemented | method<br>method | 8 / 12<br>9 / 14 | **none**<br>1 / 1 | 2/2<br>3/3 |
 | 5.4 | Publish Interaction Class | service | `PublishInteractionClassRequest` | implemented | method | 5 / 8 | 9 / 10 | 1/1 |
 | 5.5 | Unpublish Interaction Class | service | `UnpublishInteractionClassRequest` | implemented | method | 6 / 8 | **none** | 1/1 |
 | 5.6 | Publish Object Class Directed Interactions | service | `PublishObjectClassDirectedInteractionsRequest` | implemented | method | 8 / 11 | 1 / 1 | 2/2 |
 | 5.7 | Unpublish Object Class Directed Interactions | service | `UnpublishObjectClassDirectedInteractionsRequest`<br>`UnpublishObjectClassDirectedInteractionsWithSetRequest` | implemented<br>implemented | method<br>method | 3 / 3<br>2 / 4 | **none**<br>**none** | 1/1<br>2/2 |
-| 5.8 | Subscribe Object Class Attributes | service | `SubscribeObjectClassAttributesRequest`<br>`SubscribeObjectClassAttributesWithRateRequest`<br>`SubscribeObjectClassAttributesPassivelyRequest`<br>`SubscribeObjectClassAttributesPassivelyWithRateRequest` | implemented<br>implemented<br>implemented<br>implemented | method<br>method<br>method<br>method | 6 / 7<br>6 / 7<br>6 / 6<br>6 / 6 | 11 / 9<br>**none**<br>**none**<br>**none** | 2/2<br>3/3<br>2/2<br>3/3 |
+| 5.8 | Subscribe Object Class Attributes | service | `SubscribeObjectClassAttributesRequest`<br>`SubscribeObjectClassAttributesWithRateRequest`<br>`SubscribeObjectClassAttributesPassivelyRequest`<br>`SubscribeObjectClassAttributesPassivelyWithRateRequest` | implemented<br>implemented<br>implemented<br>implemented | method<br>method<br>method<br>method | 7 / 8<br>7 / 7<br>6 / 6<br>6 / 6 | 11 / 9<br>**none**<br>**none**<br>**none** | 2/2<br>3/3<br>2/2<br>3/3 |
 | 5.9 | Unsubscribe Object Class Attributes | service | `UnsubscribeObjectClassRequest`<br>`UnsubscribeObjectClassAttributesRequest` | implemented<br>implemented | method<br>method | 10 / 9<br>7 / 7 | **none**<br>1 / 1 | 1/1<br>2/2 |
 | 5.10 | Subscribe Interaction Class | service | `SubscribeInteractionClassRequest`<br>`SubscribeInteractionClassPassivelyRequest` | implemented<br>implemented | method<br>method | 6 / 8<br>6 / 7 | 7 / 7<br>**none** | 2/2<br>2/2 |
 | 5.11 | Unsubscribe Interaction Class | service | `UnsubscribeInteractionClassRequest` | implemented | method | 8 / 12 | **none** | 1/1 |
@@ -96,16 +96,16 @@ the standards leave room and its known deviations are in [CONFORMANCE.md](CONFOR
 | 6.5 | Reserve Multiple Object Instance Names | service | `ReserveMultipleObjectInstanceNamesRequest` | implemented | method | 3 / 3 | **none** | 2/2 |
 | 6.6 | Multiple Object Instance Names Reserved | callback † | `MultipleObjectInstanceNameReservationSucceeded`<br>`MultipleObjectInstanceNameReservationFailed` | emitted<br>emitted | handled<br>handled | 4 / 8<br>4 / 4 | **none**<br>**none** | -<br>- |
 | 6.7 | Release Multiple Object Instance Names | service | `ReleaseMultipleObjectInstanceNamesRequest` | implemented | method | 2 / 1 | **none** | 1/1 |
-| 6.8 | Register Object Instance | service | `RegisterObjectInstanceRequest`<br>`RegisterObjectInstanceWithNameRequest` | implemented<br>implemented | method<br>method | 8 / 8<br>4 / 3 | 11 / 15<br>3 / 1 | 2/2<br>4/4 |
-| 6.9 | Discover Object Instance | callback † | `DiscoverObjectInstance` | emitted | handled | 38 / 82 | 11 / 8 | - |
-| 6.10 | Update Attribute Values | service | `UpdateAttributeValuesRequest`<br>`UpdateAttributeValuesWithTimeRequest` | implemented<br>implemented | method<br>method | 10 / 14<br>9 / 6 | 9 / 13<br>3 / 3 | 3/3<br>4/4 |
-| 6.11 | Reflect Attribute Values | callback † | `ReflectAttributeValues`<br>`ReflectAttributeValuesWithTime` | emitted<br>emitted | handled<br>handled | 26 / 40<br>12 / 14 | 5 / 3<br>2 / 2 | -<br>- |
+| 6.8 | Register Object Instance | service | `RegisterObjectInstanceRequest`<br>`RegisterObjectInstanceWithNameRequest` | implemented<br>implemented | method<br>method | 9 / 8<br>4 / 3 | 11 / 15<br>3 / 1 | 2/2<br>4/4 |
+| 6.9 | Discover Object Instance | callback † | `DiscoverObjectInstance` | emitted | handled | 39 / 83 | 11 / 8 | - |
+| 6.10 | Update Attribute Values | service | `UpdateAttributeValuesRequest`<br>`UpdateAttributeValuesWithTimeRequest` | implemented<br>implemented | method<br>method | 11 / 14<br>9 / 6 | 9 / 13<br>3 / 3 | 3/3<br>4/4 |
+| 6.11 | Reflect Attribute Values | callback † | `ReflectAttributeValues`<br>`ReflectAttributeValuesWithTime` | emitted<br>emitted | handled<br>handled | 27 / 42<br>12 / 14 | 5 / 3<br>2 / 2 | -<br>- |
 | 6.12 | Send Interaction | service | `SendInteractionRequest`<br>`SendInteractionWithTimeRequest` | implemented<br>implemented | method<br>method | 8 / 17<br>8 / 11 | 8 / 8<br>3 / 3 | 3/3<br>4/4 |
 | 6.13 | Receive Interaction | callback † | `ReceiveInteraction`<br>`ReceiveInteractionWithTime` | emitted<br>emitted | handled<br>handled | 23 / 48<br>10 / 13 | 7 / 4<br>4 / 3 | -<br>- |
 | 6.14 | Send Directed Interaction | service | `SendDirectedInteractionRequest`<br>`SendDirectedInteractionWithTimeRequest` | implemented<br>implemented | method<br>method | 6 / 6<br>3 / 6 | 1 / 1<br>**none** | 4/4<br>5/5 |
 | 6.15 | Receive Directed Interaction | callback † | `ReceiveDirectedInteraction`<br>`ReceiveDirectedInteractionWithTime` | emitted<br>emitted | handled<br>handled | 8 / 8<br>6 / 5 | 1 / 1<br>**none** | -<br>- |
-| 6.16 | Delete Object Instance | service | `DeleteObjectInstanceRequest`<br>`DeleteObjectInstanceWithTimeRequest` | implemented<br>implemented | method<br>method | 6 / 6<br>7 / 3 | 4 / 6<br>1 / 0 | 2/2<br>3/3 |
-| 6.17 | Remove Object Instance | callback † | `RemoveObjectInstance`<br>`RemoveObjectInstanceWithTime` | emitted<br>emitted | handled<br>handled | 24 / 27<br>11 / 12 | 6 / 4<br>1 / 0 | -<br>- |
+| 6.16 | Delete Object Instance | service | `DeleteObjectInstanceRequest`<br>`DeleteObjectInstanceWithTimeRequest` | implemented<br>implemented | method<br>method | 7 / 7<br>8 / 4 | 4 / 6<br>1 / 0 | 2/2<br>3/3 |
+| 6.17 | Remove Object Instance | callback † | `RemoveObjectInstance`<br>`RemoveObjectInstanceWithTime` | emitted<br>emitted | handled<br>handled | 26 / 29<br>12 / 13 | 6 / 4<br>1 / 0 | -<br>- |
 | 6.18 | Local Delete Object Instance | service | `LocalDeleteObjectInstanceRequest` | implemented | method | 6 / 5 | 1 / 1 | 3/3 |
 | 6.19 | Attributes In Scope | callback † | `AttributesInScope` | emitted | handled | 6 / 2 | **none** | - |
 | 6.20 | Attributes Out Of Scope | callback † | `AttributesOutOfScope` | emitted | handled | 6 / 2 | **none** | - |
@@ -127,14 +127,14 @@ the standards leave room and its known deviations are in [CONFORMANCE.md](CONFOR
 
 | Clause | Service | Kind | Alternative | Engine | Client | Engine tests | End-to-end | Exceptions |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| 7.2 | Unconditional Attribute Ownership Divestiture | service | `UnconditionalAttributeOwnershipDivestitureRequest` | implemented | method | 6 / 18 | 2 / 2 | 3/3 |
+| 7.2 | Unconditional Attribute Ownership Divestiture | service | `UnconditionalAttributeOwnershipDivestitureRequest` | implemented | method | 7 / 19 | 2 / 2 | 3/3 |
 | 7.3 | Negotiated Attribute Ownership Divestiture | service | `NegotiatedAttributeOwnershipDivestitureRequest` | implemented | method | 4 / 23 | 2 / 2 | 4/4 |
 | 7.4 | Request Attribute Ownership Assumption | callback † | `RequestAttributeOwnershipAssumption` | emitted | handled | 9 / 35 | 1 / 1 | - |
 | 7.5 | Request Divestiture Confirmation | callback † | `RequestDivestitureConfirmation` | emitted | handled | 7 / 13 | 1 / 1 | - |
 | 7.6 | Confirm Divestiture | service | `ConfirmDivestitureRequest` | implemented | method | 3 / 8 | 2 / 2 | 5/5 |
-| 7.7 | Attribute Ownership Acquisition Notification | callback † | `AttributeOwnershipAcquisitionNotification` | emitted | handled | 14 / 42 | 3 / 3 | - |
+| 7.7 | Attribute Ownership Acquisition Notification | callback † | `AttributeOwnershipAcquisitionNotification` | emitted | handled | 15 / 43 | 3 / 3 | - |
 | 7.8 | Attribute Ownership Acquisition | service | `AttributeOwnershipAcquisitionRequest` | implemented | method | 8 / 47 | 3 / 3 | 5/5 |
-| 7.9 | Attribute Ownership Acquisition If Available | service | `AttributeOwnershipAcquisitionIfAvailableRequest` | implemented | method | 9 / 20 | 2 / 2 | 6/6 |
+| 7.9 | Attribute Ownership Acquisition If Available | service | `AttributeOwnershipAcquisitionIfAvailableRequest` | implemented | method | 10 / 21 | 2 / 2 | 6/6 |
 | 7.10 | Attribute Ownership Unavailable | callback † | `AttributeOwnershipUnavailable` | emitted | handled | 7 / 8 | 2 / 2 | - |
 | 7.11 | Request Attribute Ownership Release | callback † | `RequestAttributeOwnershipRelease` | emitted | handled | 13 / 39 | 2 / 2 | - |
 | 7.12 | Attribute Ownership Release Denied | service | `AttributeOwnershipReleaseDeniedRequest` | implemented | method | 3 / 4 | 1 / 1 | 3/3 |
@@ -150,13 +150,13 @@ the standards leave room and its known deviations are in [CONFORMANCE.md](CONFOR
 
 | Clause | Service | Kind | Alternative | Engine | Client | Engine tests | End-to-end | Exceptions |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| 8.2 | Enable Time Regulation | service | `EnableTimeRegulationRequest` | implemented | method | 12 / 27 | 6 / 6 | 4/4 |
+| 8.2 | Enable Time Regulation | service | `EnableTimeRegulationRequest` | implemented | method | 13 / 28 | 6 / 6 | 4/4 |
 | 8.3 | Time Regulation Enabled | callback † | `TimeRegulationEnabled` | emitted | handled | 15 / 14 | 6 / 6 | - |
 | 8.4 | Disable Time Regulation | service | `DisableTimeRegulationRequest` | implemented | method | 4 / 15 | 1 / 1 | 1/1 |
-| 8.5 | Enable Time Constrained | service | `EnableTimeConstrainedRequest` | implemented | method | 10 / 23 | 4 / 4 | 3/3 |
+| 8.5 | Enable Time Constrained | service | `EnableTimeConstrainedRequest` | implemented | method | 11 / 25 | 4 / 4 | 3/3 |
 | 8.6 | Time Constrained Enabled | callback † | `TimeConstrainedEnabled` | emitted | handled | 12 / 14 | 4 / 4 | - |
 | 8.7 | Disable Time Constrained | service | `DisableTimeConstrainedRequest` | implemented | method | 4 / 11 | 1 / 1 | 1/1 |
-| 8.8 | Time Advance Request | service | `TimeAdvanceRequestRequest` | implemented | method | 9 / 30 | 9 / 9 | 5/5 |
+| 8.8 | Time Advance Request | service | `TimeAdvanceRequestRequest` | implemented | method | 10 / 32 | 9 / 9 | 5/5 |
 | 8.9 | Time Advance Request Available | service | `TimeAdvanceRequestAvailableRequest` | implemented | method | 2 / 2 | 2 / 2 | 5/5 |
 | 8.10 | Next Message Request | service | `NextMessageRequestRequest` | implemented | method | 5 / 9 | 1 / 1 | 5/5 |
 | 8.11 | Next Message Request Available | service | `NextMessageRequestAvailableRequest` | implemented | method | 4 / 4 | 1 / 1 | 5/5 |
@@ -180,11 +180,11 @@ the standards leave room and its known deviations are in [CONFORMANCE.md](CONFOR
 
 | Clause | Service | Kind | Alternative | Engine | Client | Engine tests | End-to-end | Exceptions |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| 9.2 | Create Region | service | `CreateRegionRequest` | implemented | method | 7 / 4 | 2 / 2 | 1/1 |
-| 9.3 | Commit Region Modifications | service | `CommitRegionModificationsRequest` | implemented | method | 6 / 4 | 2 / 2 | 2/2 |
+| 9.2 | Create Region | service | `CreateRegionRequest` | implemented | method | 8 / 5 | 2 / 2 | 1/1 |
+| 9.3 | Commit Region Modifications | service | `CommitRegionModificationsRequest` | implemented | method | 7 / 5 | 2 / 2 | 2/2 |
 | 9.4 | Delete Region | service | `DeleteRegionRequest` | implemented | method | 5 / 12 | 1 / 1 | 3/3 |
-| 9.5 | Register Object Instance With Regions | service | `RegisterObjectInstanceWithRegionsRequest`<br>`RegisterObjectInstanceWithNameAndRegionsRequest` | implemented<br>implemented | method<br>method | 6 / 14<br>2 / 3 | 1 / 1<br>1 / 1 | 7/7<br>9/9 |
-| 9.6 | Associate Regions For Updates | service | `AssociateRegionsForUpdatesRequest` | implemented | method | 3 / 4 | 2 / 2 | 5/5 |
+| 9.5 | Register Object Instance With Regions | service | `RegisterObjectInstanceWithRegionsRequest`<br>`RegisterObjectInstanceWithNameAndRegionsRequest` | implemented<br>implemented | method<br>method | 7 / 15<br>2 / 3 | 1 / 1<br>1 / 1 | 7/7<br>9/9 |
+| 9.6 | Associate Regions For Updates | service | `AssociateRegionsForUpdatesRequest` | implemented | method | 4 / 5 | 2 / 2 | 5/5 |
 | 9.7 | Unassociate Regions For Updates | service | `UnassociateRegionsForUpdatesRequest` | implemented | method | 3 / 5 | 1 / 1 | 4/4 |
 | 9.8 | Subscribe Object Class Attributes With Regions | service | `SubscribeObjectClassAttributesWithRegionsRequest`<br>`SubscribeObjectClassAttributesWithRegionsAndRateRequest` | implemented<br>implemented | method<br>method | 7 / 6<br>5 / 6 | 2 / 2<br>1 / 1 | 5/5<br>6/6 |
 | 9.9 | Unsubscribe Object Class Attributes With Regions | service | `UnsubscribeObjectClassAttributesWithRegionsRequest` | implemented | method | 4 / 5 | 1 / 1 | 4/4 |
@@ -199,12 +199,12 @@ the standards leave room and its known deviations are in [CONFORMANCE.md](CONFOR
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | 10.2 | Get Federate Handle | service | `GetFederateHandleRequest` | implemented | method | 6 / 9 | 4 / 5 | 1/1 |
 | 10.3 | Get Federate Name | service | `GetFederateNameRequest` | implemented | method | 6 / 7 | 3 / 2 | 2/2 |
-| 10.4 | Get Object Class Handle | service | `GetObjectClassHandleRequest` | implemented | method | 7 / 7 | 17 / 25 | 1/1 |
+| 10.4 | Get Object Class Handle | service | `GetObjectClassHandleRequest` | implemented | method | 8 / 7 | 17 / 25 | 1/1 |
 | 10.5 | Get Object Class Name | service | `GetObjectClassNameRequest` | implemented | method | 2 / 2 | 1 / 1 | 1/1 |
 | 10.6 | Get Known Object Class Handle | service | `GetKnownObjectClassHandleRequest` | implemented | method | 12 / 10 | 1 / 1 | 1/1 |
 | 10.7 | Get Object Instance Handle | service | `GetObjectInstanceHandleRequest` | implemented | method | 6 / 9 | 3 / 3 | 1/1 |
 | 10.8 | Get Object Instance Name | service | `GetObjectInstanceNameRequest` | implemented | method | 10 / 19 | 3 / 5 | 1/1 |
-| 10.9 | Get Attribute Handle | service | `GetAttributeHandleRequest` | implemented | method | 3 / 3 | 14 / 16 | 2/2 |
+| 10.9 | Get Attribute Handle | service | `GetAttributeHandleRequest` | implemented | method | 4 / 3 | 14 / 16 | 2/2 |
 | 10.10 | Get Attribute Name | service | `GetAttributeNameRequest` | implemented | method | 3 / 4 | 1 / 1 | 3/3 |
 | 10.11 | Get Update Rate Value | service | `GetUpdateRateValueRequest` | implemented | method | 3 / 3 | 1 / 1 | 1/1 |
 | 10.12 | Get Update Rate Value For Attribute | service | `GetUpdateRateValueForAttributeRequest` | implemented | method | 6 / 6 | 1 / 2 | 2/2 |
@@ -218,12 +218,12 @@ the standards leave room and its known deviations are in [CONFORMANCE.md](CONFOR
 | 10.20 | Get Transportation Type Name | service | `GetTransportationTypeNameRequest` | implemented | method | 2 / 1 | 1 / 1 | 1/1 |
 | 10.21 | Get Available Dimensions For Object Class | service | `GetAvailableDimensionsForObjectClassRequest` | implemented | method | 2 / 2 | 1 / 1 | 1/1 |
 | 10.22 | Get Available Dimensions For Interaction Class | service | `GetAvailableDimensionsForInteractionClassRequest` | implemented | method | 3 / 3 | 1 / 1 | 1/1 |
-| 10.23 | Get Dimension Handle | service | `GetDimensionHandleRequest` | implemented | method | 10 / 7 | 2 / 3 | 1/1 |
+| 10.23 | Get Dimension Handle | service | `GetDimensionHandleRequest` | implemented | method | 11 / 8 | 2 / 3 | 1/1 |
 | 10.24 | Get Dimension Name | service | `GetDimensionNameRequest` | implemented | method | 2 / 1 | 1 / 1 | 1/1 |
 | 10.25 | Get Dimension Upper Bound | service | `GetDimensionUpperBoundRequest` | implemented | method | 2 / 2 | 1 / 1 | 1/1 |
 | 10.26 | Get Dimension Handle Set | service | `GetDimensionHandleSetRequest` | implemented | method | 4 / 5 | 1 / 1 | 1/1 |
 | 10.27 | Get Range Bounds | service | `GetRangeBoundsRequest` | implemented | method | 4 / 2 | 1 / 1 | 2/2 |
-| 10.28 | Set Range Bounds | service | `SetRangeBoundsRequest` | implemented | method | 8 / 3 | 2 / 2 | 4/4 |
+| 10.28 | Set Range Bounds | service | `SetRangeBoundsRequest` | implemented | method | 9 / 4 | 2 / 2 | 4/4 |
 | 10.29 | Normalize Service Group | service | `NormalizeServiceGroupRequest` | implemented | method | 2 / 3 | 4 / 7 | 1/1 |
 | 10.30 | Normalize Federate Handle | service | `NormalizeFederateHandleRequest` | implemented | method | 5 / 7 | 1 / 1 | 1/1 |
 | 10.31 | Normalize Object Class Handle | service | `NormalizeObjectClassHandleRequest` | implemented | method | 2 / 2 | 1 / 1 | 1/1 |
@@ -252,10 +252,10 @@ the standards leave room and its known deviations are in [CONFORMANCE.md](CONFOR
 | 10.54 | Get Advisories Use Known Class Switch | service | `GetAdvisoriesUseKnownClassSwitchRequest` | implemented | method | 3 / 3 | 1 / 1 | - |
 | 10.55 | Get Allow Relaxed DDM Switch | service | `GetAllowRelaxedDDMSwitchRequest` | implemented | method | 4 / 3 | 1 / 1 | - |
 | 10.56 | Get Non Regulated Grant Switch | service | `GetNonRegulatedGrantSwitchRequest` | implemented | method | 4 / 3 | 1 / 1 | - |
-| 10.57 | Evoke Callback | service (client) | (no message) | client-side | method | 6 / 27 | 2 / 2 | - |
-| 10.58 | Evoke Multiple Callbacks | service (client) | (no message) | client-side | method | 4 / 13 | 3 / 1 | - |
-| 10.59 | Enable Callbacks | service (client) | (no message) | client-side | method | 3 / 6 | 1 / 1 | - |
-| 10.60 | Disable Callbacks | service (client) | (no message) | client-side | method | 3 / 6 | 1 / 1 | - |
+| 10.57 | Evoke Callback | service (client) | (no message) | client-side | method | 7 / 34 | 3 / 3 | - |
+| 10.58 | Evoke Multiple Callbacks | service (client) | (no message) | client-side | method | 4 / 13 | 4 / 2 | - |
+| 10.59 | Enable Callbacks | service (client) | (no message) | client-side | method | 4 / 7 | 2 / 2 | - |
+| 10.60 | Disable Callbacks | service (client) | (no message) | client-side | method | 4 / 8 | 2 / 2 | - |
 
 ## Clause 11: Management object model (MOM)
 
@@ -279,7 +279,7 @@ References to each session message type in `crates/microrti-fedpro`, outside and
 
 | Message type | Searched as | Code references | Test references |
 | --- | --- | --- | --- |
-| `CTRL_NEW_SESSION` (1) | `MessageType::NewSession` | 8 | 6 |
+| `CTRL_NEW_SESSION` (1) | `MessageType::NewSession` | 8 | 7 |
 | `CTRL_NEW_SESSION_STATUS` (2) | `MessageType::NewSessionStatus` | 7 | 1 |
 | `CTRL_HEARTBEAT` (3) | `MessageType::Heartbeat` | 8 | 7 |
 | `CTRL_HEARTBEAT_RESPONSE` (4) | `MessageType::HeartbeatResponse` | 7 | 10 |
@@ -287,10 +287,10 @@ References to each session message type in `crates/microrti-fedpro`, outside and
 | `CTRL_SESSION_TERMINATED` (6) | `MessageType::SessionTerminated` | 7 | 2 |
 | `CTRL_RESUME_REQUEST` (10) | `MessageType::ResumeRequest` | 8 | 13 |
 | `CTRL_RESUME_STATUS` (11) | `MessageType::ResumeStatus` | 7 | 15 |
-| `HLA_CALL_REQUEST` (20) | `MessageType::CallRequest` | 11 | 24 |
+| `HLA_CALL_REQUEST` (20) | `MessageType::CallRequest` | 11 | 25 |
 | `HLA_CALL_RESPONSE` (21) | `MessageType::CallResponse` | 12 | 14 |
 | `HLA_CALLBACK_REQUEST` (22) | `MessageType::CallbackRequest` | 12 | 11 |
-| `HLA_CALLBACK_RESPONSE` (23) | `MessageType::CallbackResponse` | 12 | 10 |
+| `HLA_CALLBACK_RESPONSE` (23) | `MessageType::CallbackResponse` | 12 | 11 |
 
 Transports declared by `enum TransportKind`: Tcp, Tls, WebSocket, WebSocketSecure.
 
