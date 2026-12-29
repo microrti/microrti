@@ -168,8 +168,9 @@ struct State {
     joins_started: u64,
     /// The thread that is executing a callback right now.
     in_callback: Option<ThreadMark>,
-    /// The threads that are dropping the federate ambassador of a connection that has ended.
-    retiring: Vec<ThreadMark>,
+    /// The threads that are dropping the federate ambassador of a connection that has ended, each with the
+    /// number of that connection.
+    retiring: Vec<(ThreadMark, u64)>,
     /// Fault description of a lost connection the federate has not been told about yet.
     lost: Option<String>,
     /// Callbacks pulled from the link and not delivered yet, oldest first.
@@ -180,6 +181,12 @@ struct State {
     connections: u64,
     /// The last connection has not been released yet; still true once it is lost.
     unreleased: bool,
+    /// The turns of the threads that want the delivery lock, in the order they get it. A mutex may go again and
+    /// again to a thread that releases it and takes it back at once, as one that evokes in a loop does: such a
+    /// thread queues behind those that are already waiting.
+    queue: VecDeque<u64>,
+    /// Number of turns given so far.
+    turns: u64,
     save_in_progress: bool,
     restore_in_progress: bool,
 }
@@ -310,13 +317,10 @@ struct Shared {
     /// Signalled on every change of `state` a waiting thread may care about.
     changed: Condvar,
     /// The federate ambassador. Its mutex is the delivery lock: whoever holds it is the only one pulling
-    /// callbacks from the link and invoking the federate (12.8). Always taken before `state`, and only
-    /// through `Shared::lock_federate`.
+    /// callbacks from the link and invoking the federate (12.8). Never waited for with `state` held, and only
+    /// taken through `Shared::lock_federate`, `lock_federate_unless` and `try_lock_federate`, which give it with
+    /// what tells the threads in the queue that it is free again.
     federate: Mutex<Option<BoxedFederate>>,
-    /// Held while waiting for `federate`, and only then. A mutex may go again and again to a thread that
-    /// releases it and takes it back at once, as one that evokes in a loop does: with this one before it,
-    /// such a thread queues behind the thread that is already waiting.
-    next: Mutex<()>,
 }
 
 impl Shared {
@@ -343,12 +347,13 @@ impl Shared {
                 thread: None,
                 connections: 0,
                 unreleased: false,
+                queue: VecDeque::new(),
+                turns: 0,
                 save_in_progress: false,
                 restore_in_progress: false,
             }),
             changed: Condvar::new(),
             federate: Mutex::new(None),
-            next: Mutex::new(()),
         }
     }
 
@@ -357,9 +362,48 @@ impl Shared {
     }
 
     /// Takes the delivery lock, in turn with the other threads that want it.
-    fn lock_federate(&self) -> MutexGuard<'_, Option<BoxedFederate>> {
-        let _next = self.next.lock().unwrap_or_else(PoisonError::into_inner);
-        self.federate.lock().unwrap_or_else(PoisonError::into_inner)
+    fn lock_federate(&self) -> Delivery<'_> {
+        loop {
+            if let Some(delivery) = self.lock_federate_unless(|_| false) {
+                return delivery;
+            }
+        }
+    }
+
+    /// [`Shared::lock_federate`], unless there is no reason to wait for it, or none any more: `None` once `over`.
+    /// Whoever makes it so signals `changed`.
+    fn lock_federate_unless(&self, over: impl Fn(&State) -> bool) -> Option<Delivery<'_>> {
+        let mut state = self.lock();
+        let turn = state.turns;
+        state.turns += 1;
+        state.queue.push_back(turn);
+        let delivery = loop {
+            if over(&state) {
+                break None;
+            }
+            if state.queue.front() == Some(&turn)
+                && let Some(delivery) = self.try_lock_federate()
+            {
+                break Some(delivery);
+            }
+            state = self.changed.wait(state).unwrap_or_else(PoisonError::into_inner);
+        };
+        state.queue.retain(|other| *other != turn);
+        if delivery.is_none() && !state.queue.is_empty() {
+            // It may have been the turn of the calling thread.
+            self.changed.notify_all();
+        }
+        delivery
+    }
+
+    /// Takes the delivery lock if it is free, whoever waits for it.
+    fn try_lock_federate(&self) -> Option<Delivery<'_>> {
+        let federate = match self.federate.try_lock() {
+            Ok(federate) => federate,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => return None,
+        };
+        Some(Delivery { federate, _free: Free(self) })
     }
 
     /// The link reported a fault: enter the Not Connected state and remember that the federate has to be
@@ -395,7 +439,8 @@ impl Shared {
     ///
     /// Waits for the callback in progress, unless that callback waits for the calling thread
     /// ([`Wait::begin`]): it then drops the federate ambassador once it has returned, as it does when it has
-    /// ended the connection itself (`Shared::deliver`). Waits for no Evoke that has nothing to deliver.
+    /// ended the connection itself (`Shared::deliver`). Waits for no Evoke that has nothing to deliver, nor for
+    /// anything of a connection that another thread makes meanwhile.
     fn release(self: &Arc<Self>) {
         let (link, thread, connection, ends, ending) = {
             let mut state = self.lock();
@@ -417,17 +462,17 @@ impl Shared {
         }
         // Within a callback, the delivery lock is the caller's.
         let Some(ending) = ending else { return };
-        let Some(wait) = Wait::begin(self, Until::Dropped) else { return };
+        let Some(wait) = Wait::begin(self, Until::Dropped(connection)) else { return };
+        // Another thread may connect meanwhile: the federate ambassador is then the one of its connection.
+        let federate = self
+            .lock_federate_unless(|state| state.connections != connection)
+            .and_then(|mut delivery| delivery.federate.take());
+        // Before the thread is waited for, which may be dropping the federate ambassador: that may take long, and
+        // needs no delivery lock.
+        drop(ending);
         if let Some(thread) = thread {
             thread.join();
         }
-        let federate = {
-            let mut federate = self.lock_federate();
-            // Another thread may have connected meanwhile: the federate ambassador is then the one of its
-            // connection.
-            if self.lock().connections == connection { federate.take() } else { None }
-        };
-        drop(ending);
         // Over before the federate ambassador is dropped, which may take long: a callback of a new connection
         // that ends the one of the calling thread meanwhile closes no circle.
         drop(wait);
@@ -435,10 +480,12 @@ impl Shared {
         // The thread that evoked the last callback may be dropping the federate ambassador. Only who ended the
         // connection waits for that: the drop may itself be waiting for a thread that calls Close again.
         if ends {
-            let Some(_wait) = Wait::begin(self, Until::Dropped) else { return };
+            let Some(_wait) = Wait::begin(self, Until::Dropped(connection)) else { return };
             let current = ThreadMark::current();
             let mut state = self.lock();
-            while state.connections == connection && state.retiring.iter().any(|thread| *thread != current) {
+            while state.connections == connection
+                && state.retiring.iter().any(|(thread, _)| *thread != current)
+            {
                 state = self.changed.wait(state).unwrap_or_else(PoisonError::into_inner);
             }
         }
@@ -566,11 +613,7 @@ impl Shared {
     /// holds the delivery lock (a callback in progress, an Evoke, the thread of the IMMEDIATE model, which
     /// take the callbacks themselves as they arrive), and for no longer than `POLL_INTERVAL`.
     fn take_waiting_callbacks(&self) {
-        let _delivery = match self.federate.try_lock() {
-            Ok(guard) => guard,
-            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-            Err(TryLockError::WouldBlock) => return,
-        };
+        let Some(_delivery) = self.try_lock_federate() else { return };
         let deadline = Instant::now() + POLL_INTERVAL;
         while Instant::now() < deadline {
             let (link, generation, joins) = {
@@ -662,7 +705,9 @@ impl Shared {
             return None;
         }
         let federate = federate.take()?;
-        state.retiring.push(ThreadMark::current());
+        // The delivery lock is held: there has been no Connect since.
+        let connection = state.connections;
+        state.retiring.push((ThreadMark::current(), connection));
         Some(Retired { _federate: federate, _retiring: Retiring { shared: self, _in_callback: in_callback } })
     }
 
@@ -767,11 +812,35 @@ impl Shared {
 impl Awaited for Shared {
     fn busy_threads(&self, until: Until) -> Vec<ThreadMark> {
         let state = self.lock();
-        if matches!(until, Until::Replaced(connections) if connections != state.connections) {
-            return Vec::new();
+        let connections = match until {
+            Until::Returned => u64::MAX,
+            Until::Dropped(connections) | Until::Replaced(connections) => connections,
+        };
+        // The callback in progress is one of the last connection: a Connect needs the delivery lock.
+        let callback = state.in_callback.filter(|_| state.connections <= connections);
+        let drops = matches!(until, Until::Dropped(_));
+        let retiring = state.retiring.iter().filter(|(_, connection)| drops && *connection <= connections);
+        callback.into_iter().chain(retiring.map(|(thread, _)| *thread)).collect()
+    }
+}
+
+/// The delivery lock, held.
+struct Delivery<'a> {
+    // Released first, then the threads in the queue are told: in the order of the fields.
+    federate: MutexGuard<'a, Option<BoxedFederate>>,
+    _free: Free<'a>,
+}
+
+/// Tells the threads in the queue that the delivery lock is free, when this is dropped. Never dropped with `state`
+/// held.
+struct Free<'a>(&'a Shared);
+
+impl Drop for Free<'_> {
+    fn drop(&mut self) {
+        // A thread that found the lock taken waits by the time `state` can be locked: it cannot miss this.
+        if !self.0.lock().queue.is_empty() {
+            self.0.changed.notify_all();
         }
-        let retiring = if until == Until::Dropped { &state.retiring[..] } else { &[] };
-        state.in_callback.iter().chain(retiring).copied().collect()
     }
 }
 
@@ -794,7 +863,7 @@ impl Drop for Retiring<'_> {
     fn drop(&mut self) {
         let current = ThreadMark::current();
         let mut state = self.shared.lock();
-        if let Some(last) = state.retiring.iter().rposition(|thread| *thread == current) {
+        if let Some(last) = state.retiring.iter().rposition(|(thread, _)| *thread == current) {
             state.retiring.remove(last);
         }
         self.shared.changed.notify_all();
@@ -823,17 +892,12 @@ fn run_raw(
 
 /// Body of the delivery thread of the IMMEDIATE callback model.
 fn immediate_loop(shared: &Shared, generation: u64) {
-    loop {
-        {
-            let state = shared.lock();
-            if state.generation != generation || (state.link.is_none() && state.lost.is_none()) {
-                return;
-            }
-        }
-        let mut federate = shared.lock_federate();
+    let over =
+        |state: &State| state.generation != generation || (state.link.is_none() && state.lost.is_none());
+    while let Some(mut delivery) = shared.lock_federate_unless(over) {
         if let Some(item) = shared.take_deliverable(generation, POLL_INTERVAL) {
-            let retired = shared.deliver(&mut federate, item, generation);
-            drop(federate);
+            let retired = shared.deliver(&mut delivery.federate, item, generation);
+            drop(delivery);
             drop(retired);
         }
     }
@@ -1365,7 +1429,7 @@ impl RtiAmbassador {
             let until = {
                 let state = shared.lock();
                 allowed(&state)?;
-                if state.thread.is_some() { Until::Dropped } else { Until::Returned }
+                if state.thread.is_some() { Until::Dropped(state.connections) } else { Until::Returned }
             };
             let Some(wait) = Wait::begin(shared, until) else {
                 return Err(RtiError::internal(
@@ -1390,7 +1454,7 @@ impl RtiAmbassador {
         // What is left to wait for is the delivery lock, which nobody holds who drops a federate ambassador.
         wait.no_longer_for_the_drop();
         let opened = self.open(configuration, credentials);
-        let mut federate_slot = shared.lock_federate();
+        let mut delivery = shared.lock_federate();
         // No callback is in progress any more. The next ones are those of the new connection, for which nobody
         // waits here, not even while the previous federate ambassador is dropped.
         drop(wait);
@@ -1431,11 +1495,11 @@ impl RtiAmbassador {
         state.raw_federate = matches!(federate, BoxedFederate::Raw(_));
         state.connections += 1;
         state.unreleased = true;
-        let previous = federate_slot.replace(federate);
+        let previous = delivery.federate.replace(federate);
         shared.changed.notify_all();
         // The federate ambassador of a connection that was lost may use this ambassador while it is dropped.
         drop(state);
-        drop(federate_slot);
+        drop(delivery);
         drop(previous);
         Ok(result)
     }
@@ -1951,7 +2015,7 @@ impl RtiAmbassador {
         let passed = |deadline: Option<Instant>| deadline.is_some_and(|deadline| Instant::now() >= deadline);
         let mut delivered = 0;
         let mut retired = None;
-        let mut federate = {
+        let mut delivery = {
             let Some(_wait) = Wait::begin(shared, Until::Returned) else {
                 return Ok(EvokeOutcome::default());
             };
@@ -1962,7 +2026,7 @@ impl RtiAmbassador {
                 let wait = minimum_deadline
                     .map_or(Duration::MAX, |deadline| deadline.saturating_duration_since(Instant::now()));
                 if let Some(item) = shared.take_deliverable(generation, wait) {
-                    retired = shared.deliver(&mut federate, item, generation);
+                    retired = shared.deliver(&mut delivery.federate, item, generation);
                     delivered += 1;
                 }
             }
@@ -1973,7 +2037,7 @@ impl RtiAmbassador {
                         .map_or(Duration::MAX, |deadline| deadline.saturating_duration_since(Instant::now()));
                     match shared.take_deliverable(generation, wait) {
                         Some(item) => {
-                            retired = retired.or(shared.deliver(&mut federate, item, generation));
+                            retired = retired.or(shared.deliver(&mut delivery.federate, item, generation));
                             delivered += 1;
                         }
                         None => {
@@ -1990,7 +2054,7 @@ impl RtiAmbassador {
         }
         let pending = shared.has_pending(generation);
         // The delivery lock first: dropping a released federate ambassador may take it (`Shared::deliver`).
-        drop(federate);
+        drop(delivery);
         drop(retired);
         Ok(EvokeOutcome { delivered, pending })
     }

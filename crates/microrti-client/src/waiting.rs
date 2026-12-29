@@ -50,9 +50,10 @@ impl Drop for InCallback {
 pub(crate) enum Until {
     /// The callback in progress has returned.
     Returned,
-    /// It has, and the federate ambassador it leaves behind when its connection has ended is dropped: also
-    /// code of the federate, which may wait in turn.
-    Dropped,
+    /// The callback in progress has returned, if it is one of the connections made so far, as many as told, and
+    /// the federate ambassadors that those connections leave behind when they have ended are dropped: also code of
+    /// the federate, which may wait in turn.
+    Dropped(u64),
     /// The callback in progress has returned, if it is one of the connections made so far, as many as told:
     /// none of a later one is waited for.
     Replaced(u64),
@@ -156,7 +157,7 @@ mod tests {
 
     impl Awaited for Busy {
         fn busy_threads(&self, until: Until) -> Vec<ThreadMark> {
-            let dropping = if until == Until::Dropped { &self.1[..] } else { &[] };
+            let dropping = if matches!(until, Until::Dropped(_)) { &self.1[..] } else { &[] };
             self.0.iter().chain(dropping).copied().collect()
         }
     }
@@ -209,10 +210,10 @@ mod tests {
         let dropped_by_2 = || Busy(Vec::new(), marks(&[2]));
         // Thread 2 drops the federate ambassador, and waits for thread 1 there.
         let dropping = waits(&[(2, &[1])]);
-        assert!(closes_circle(&dropping, one, &dropped_by_2(), Until::Dropped));
+        assert!(closes_circle(&dropping, one, &dropped_by_2(), Until::Dropped(1)));
         assert!(!closes_circle(&dropping, one, &dropped_by_2(), Until::Returned));
         // The same for a wait further on: thread 3 waits for what thread 2 has to drop, or no longer.
-        for (until, circle) in [(Until::Dropped, true), (Until::Returned, false)] {
+        for (until, circle) in [(Until::Dropped(1), true), (Until::Returned, false)] {
             let mut waits = waits(&[(2, &[1])]);
             waits.push(Entry { waiting: ThreadMark(3), awaited: Arc::new(dropped_by_2()), until });
             assert_eq!(closes(&waits, &[3]), circle, "{until:?}");

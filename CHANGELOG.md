@@ -15,6 +15,8 @@ for what counts as a breaking change.
   that another thread began at the same moment and that finds no connection. They lasted as long as its
   minimum time, and had no end when it had none, until another Connect: a federate with a thread that evokes
   in a loop met it now and then.
+- Client library: `close` and `disconnect` no longer wait for the callback or the Evoke in progress of the next
+  connection, when another thread connects again before they have returned.
 - Client library: a callback that evokes another RTI ambassador, while that one connects again after a loss and
   waits for a callback which in turn waits for the first, no longer waits until the end of the minimum time of
   the Evoke, for ever when it has none.

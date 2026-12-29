@@ -1,5 +1,6 @@
 //! An Evoke that has no connection waits for one (10.57 has no precondition). It holds back neither the end of
-//! a connection nor a Connect meanwhile, on another thread or inside a callback of another ambassador.
+//! a connection nor a Connect meanwhile, on another thread or inside a callback of another ambassador. Nor does
+//! what serves the next connection hold back the end of the last one, or the reverse.
 
 use crate::common;
 
@@ -83,6 +84,23 @@ impl FederateAmbassador for Acting {
             action();
         }
         Ok(())
+    }
+}
+
+/// [`Acting`] that also acts when it is dropped.
+struct Leaving(Acting, Option<Action>);
+
+impl FederateAmbassador for Leaving {
+    fn handle_callback(&mut self, callback: Callback) -> CallbackResult {
+        self.0.handle_callback(callback)
+    }
+}
+
+impl Drop for Leaving {
+    fn drop(&mut self) {
+        if let Some(action) = self.1.take() {
+            action();
+        }
     }
 }
 
@@ -311,5 +329,171 @@ fn an_evoke_that_waits_for_a_connection_waits_for_none_of_its_callbacks() {
         });
         a.connect(Acting(Some(callback_of_a)), CallbackModel::Immediate).unwrap();
         assert_eq!(tells.recv_timeout(LONG), Ok(true), "round {round}: Close did not wait");
+    }
+}
+
+/// Another thread connects again before Close or Disconnect has got the delivery lock, and that connection is
+/// being served: a callback in progress, an Evoke without end, a second one in line behind it. All that belongs to
+/// the next connection.
+#[test]
+fn the_end_of_a_connection_waits_for_nothing_of_the_next_one() {
+    for (end, model) in [End::Close, End::Disconnect]
+        .into_iter()
+        .flat_map(|end| CallbackModel::ALL.iter().map(move |model| (end, *model)))
+    {
+        // The next connection: a callback that does not return, or as many threads that evoke without end.
+        for evoking in [None, Some(1), Some(2)] {
+            let what = format!("{end:?}, {model:?}, threads that evoke the next connection: {evoking:?}");
+            let links = links(2);
+            let (rti, _) = ambassador(links.clone());
+            rti.connect(NullFederateAmbassador, model).unwrap();
+            let (go, goes) = mpsc::channel::<()>();
+            let (again, next) = (rti.clone(), links[1].inner.clone());
+            *links[0].when_closed.lock().unwrap() = Some(Box::new(move || {
+                let (inside, enters) = mpsc::channel();
+                let callback: Action = Box::new(move || {
+                    inside.send(()).unwrap();
+                    if evoking.is_none() {
+                        let _ = goes.recv();
+                    }
+                });
+                let next_model =
+                    if evoking.is_none() { CallbackModel::Immediate } else { CallbackModel::Evoked };
+                again.connect(Acting(Some(callback)), next_model).unwrap();
+                next.push_callback(announce());
+                for _ in 0..evoking.unwrap_or(0) {
+                    let evoking = again.clone();
+                    thread::spawn(move || evoking.evoke_multiple_callbacks(Duration::MAX, Duration::MAX));
+                }
+                enters.recv_timeout(LONG).expect("the next connection is served");
+                thread::sleep(MOMENT);
+            }));
+
+            let (ended, ends) = mpsc::channel();
+            let ending = rti.clone();
+            thread::spawn(move || {
+                end.run(&ending);
+                ended.send(()).unwrap();
+            });
+            assert!(ends.recv_timeout(LONG).is_ok(), "{what}: waits for the next connection");
+            assert!(rti.is_connected(), "{what}: the next connection goes on");
+            drop(go);
+            rti.close();
+        }
+    }
+}
+
+/// The federate ambassador of a connection takes its time to be dropped while Close waits for that. The next
+/// connection is lost meanwhile, with its callbacks disabled: an Evoke waits for them to be enabled, and has
+/// Connection Lost to deliver then.
+#[test]
+fn an_evoke_of_the_next_connection_keeps_its_minimum_time_while_the_last_one_ends() {
+    let links = links(2);
+    let (rti, _) = ambassador(links.clone());
+    let (inside, enters) = mpsc::channel();
+    let (go, goes) = mpsc::channel::<()>();
+    let (leaving, leaves) = mpsc::channel();
+    let (free, frees) = mpsc::channel::<()>();
+    let callback: Action = Box::new(move || {
+        inside.send(()).unwrap();
+        goes.recv().unwrap();
+    });
+    let last: Action = Box::new(move || {
+        leaving.send(()).unwrap();
+        frees.recv().unwrap();
+    });
+    rti.connect(Leaving(Acting(Some(callback)), Some(last)), CallbackModel::Immediate).unwrap();
+    links[0].inner.push_callback(announce());
+    enters.recv_timeout(LONG).expect("the callback begins");
+    let (closing, closes) = mpsc::channel();
+    *links[0].when_closed.lock().unwrap() = Some(Box::new(move || closing.send(()).unwrap()));
+    let ending = rti.clone();
+    let close = thread::spawn(move || ending.close());
+    closes.recv_timeout(LONG).expect("Close begins");
+    go.send(()).unwrap();
+    leaves.recv_timeout(LONG).expect("the federate ambassador is being dropped");
+
+    rti.connect(NullFederateAmbassador, CallbackModel::Evoked).unwrap();
+    rti.disable_callbacks().unwrap();
+    let (evoked, evokes) = mpsc::channel();
+    let evoking = rti.clone();
+    thread::spawn(move || evoked.send(evoking.evoke_callback_counted(Duration::MAX)).unwrap());
+    thread::sleep(MOMENT);
+    links[1].inner.lose_connection("cut");
+    assert!(!rti.is_connected());
+    assert!(evokes.recv_timeout(MOMENT).is_err(), "the Evoke gave up its minimum time");
+    assert!(!close.is_finished(), "Close waits for the drop");
+    rti.enable_callbacks().unwrap();
+    let outcome = evokes.recv_timeout(LONG).expect("the Evoke has Connection Lost to deliver").unwrap();
+    assert_eq!(outcome.delivered, 1);
+    free.send(()).unwrap();
+    close.join().unwrap();
+}
+
+/// The callback of `x` closes `a` and waits there for the federate ambassador of `a` to be dropped. Another
+/// thread connects `a` again, and that connection closes `x`, in a callback or while its own federate ambassador
+/// is dropped. The callback of `x` waits for nothing of that connection: this is no circle, and Close waits for
+/// the callback of `x`.
+#[test]
+fn who_ends_a_connection_is_in_no_circle_with_the_next_one() {
+    for in_the_drop in [false, true] {
+        let (links_of_a, links_of_x) = (links(2), links(1));
+        let (a, _) = ambassador(links_of_a.clone());
+        let (x, _) = ambassador(links_of_x.clone());
+
+        // The first connection of `a`: its callback returns when it is told to, and so does its drop.
+        let (inside, enters) = mpsc::channel();
+        let (go, goes) = mpsc::channel::<()>();
+        let (leaving, leaves) = mpsc::channel();
+        let (free, frees) = mpsc::channel::<()>();
+        let entered = inside.clone();
+        let callback: Action = Box::new(move || {
+            entered.send(()).unwrap();
+            goes.recv().unwrap();
+        });
+        let last: Action = Box::new(move || {
+            leaving.send(()).unwrap();
+            frees.recv().unwrap();
+        });
+        a.connect(Leaving(Acting(Some(callback)), Some(last)), CallbackModel::Immediate).unwrap();
+        links_of_a[0].inner.push_callback(announce());
+        enters.recv_timeout(LONG).expect("the callback of `a` begins");
+
+        // The callback of `x` closes `a`.
+        let (closing, closes) = mpsc::channel();
+        *links_of_a[0].when_closed.lock().unwrap() = Some(Box::new(move || closing.send(()).unwrap()));
+        let x_returns = Arc::new(AtomicBool::new(false));
+        let (closed, returns) = (a.clone(), x_returns.clone());
+        let callback_of_x: Action = Box::new(move || {
+            closed.close();
+            returns.store(true, Ordering::SeqCst);
+        });
+        x.connect(Acting(Some(callback_of_x)), CallbackModel::Immediate).unwrap();
+        links_of_x[0].inner.push_callback(announce());
+        closes.recv_timeout(LONG).expect("the callback of `x` closes `a`");
+        go.send(()).unwrap();
+        leaves.recv_timeout(LONG).expect("the federate ambassador of `a` is being dropped");
+
+        // The next connection of `a` closes `x`.
+        let (told, tells) = mpsc::channel();
+        let (ended, returns) = (x.clone(), x_returns.clone());
+        let close_x: Action = Box::new(move || {
+            told.send(true).unwrap();
+            ended.close();
+            told.send(returns.load(Ordering::SeqCst)).unwrap();
+        });
+        let next = if in_the_drop {
+            let own = a.clone();
+            Leaving(Acting(Some(Box::new(move || own.close()))), Some(close_x))
+        } else {
+            Leaving(Acting(Some(close_x)), None)
+        };
+        a.connect(next, CallbackModel::Immediate).unwrap();
+        links_of_a[1].inner.push_callback(announce());
+        assert_eq!(tells.recv_timeout(LONG), Ok(true));
+        let early = tells.recv_timeout(MOMENT);
+        assert!(early.is_err(), "in the drop: {in_the_drop}: Close did not wait");
+        free.send(()).unwrap();
+        assert_eq!(tells.recv_timeout(LONG), Ok(true), "in the drop: {in_the_drop}");
     }
 }
