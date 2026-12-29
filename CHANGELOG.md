@@ -23,9 +23,9 @@ for what counts as a breaking change.
   ambassador is dropped also when the thread that evoked the last callback drops it, as documented.
 - Client library: an RTI ambassador connected to an embedded RTI, and the embedded RTI itself, can be used and
   dropped by a thread that is ending, after its thread-local data is gone; they panicked there.
-- Client library, over the network: a thread that ends with an RTI ambassador still connected in a thread-local
-  variable closes the connection. The process aborted when the variable was older than the connection, and the
-  federate stayed joined.
+- Client library, over the network: an RTI ambassador kept in a thread-local variable can be used and dropped
+  when its thread ends. The process aborted when the variable was older than the connection, and the federate
+  stayed joined.
 - Client library, over the network: Evoke Callback and Evoke Multiple Callbacks no longer wait a millisecond
   or two more than asked. Every invocation did, also with a minimum time of zero and after each callback
   delivered, which limited a federate of the EVOKED model to less than a thousand callbacks a second. A

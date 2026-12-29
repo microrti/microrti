@@ -1035,18 +1035,29 @@ fn blocking_facade() {
 }
 
 /// A session kept in a thread-local variable ends with its thread, once the runtime has lost its own data of
-/// that thread: dropped as it is, or terminated first by what owns it.
+/// that thread: dropped as it is, or used once more and terminated by what owns it.
 #[test]
 fn a_blocking_session_ends_with_the_thread_that_keeps_it() {
     struct Owner {
         session: blocking::ClientSession,
-        terminated: Option<std::sync::mpsc::Sender<Result<(), FedProError>>>,
+        last_acts: Option<std::sync::mpsc::Sender<LastActs>>,
+    }
+    #[derive(Debug, PartialEq)]
+    struct LastActs {
+        call: Result<CallResponse, FedProError>,
+        in_time: Result<Option<CallResponse>, FedProError>,
+        too_late: Result<Option<CallResponse>, FedProError>,
+        terminated: Result<(), FedProError>,
     }
     impl Drop for Owner {
         fn drop(&mut self) {
-            if let Some(terminated) = &self.terminated {
-                let _ = terminated.send(self.session.terminate());
-            }
+            let Some(last_acts) = &self.last_acts else { return };
+            let _ = last_acts.send(LastActs {
+                call: self.session.call(echo_request("call")),
+                in_time: self.session.call_timeout(echo_request("in time"), Duration::from_secs(20)),
+                too_late: self.session.call_timeout(echo_request("later:never"), Duration::from_millis(20)),
+                terminated: self.session.terminate(),
+            });
         }
     }
     thread_local! {
@@ -1055,7 +1066,7 @@ fn a_blocking_session_ends_with_the_thread_that_keeps_it() {
     let runtime =
         tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("runtime");
     let server = runtime.block_on(TestServer::start(tcp_server_config()));
-    let (sender, terminated) = std::sync::mpsc::channel();
+    let (sender, last_acts) = std::sync::mpsc::channel();
     for sender in [None, Some(sender)] {
         let config = client_config(server.endpoint());
         std::thread::spawn(move || {
@@ -1063,12 +1074,20 @@ fn a_blocking_session_ends_with_the_thread_that_keeps_it() {
             KEPT.with(|kept| assert!(kept.borrow().is_none()));
             let session = blocking::ClientSession::connect(config).expect("connect");
             assert_eq!(session.call(echo_request("kept")), Ok(echo_response("kept")));
-            KEPT.with(|kept| *kept.borrow_mut() = Some(Owner { session, terminated: sender }));
+            KEPT.with(|kept| *kept.borrow_mut() = Some(Owner { session, last_acts: sender }));
         })
         .join()
         .expect("the thread");
     }
-    assert_eq!(terminated.recv(), Ok(Ok(())));
+    assert_eq!(
+        last_acts.recv(),
+        Ok(LastActs {
+            call: Ok(echo_response("call")),
+            in_time: Ok(Some(echo_response("in time"))),
+            too_late: Ok(None),
+            terminated: Ok(()),
+        })
+    );
     let service = runtime.block_on(server.stop());
     assert_eq!(service.close_reasons(), vec![CloseReason::Terminated; 2]);
     assert_eq!(service.violations(), Vec::<String>::new());

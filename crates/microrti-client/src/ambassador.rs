@@ -26,7 +26,7 @@ use crate::types::{
     CallbackModel, ConfigurationResult, Credentials, FomModule, JoinResult, RawJoinResult, ResignAction,
     RtiConfiguration,
 };
-use crate::waiting::{Awaited, InCallback, ThreadMark, Wait};
+use crate::waiting::{Awaited, InCallback, ThreadMark, Until, Wait};
 use crate::wire::{FromWire, JoinedTime, ToWire, WireCx, malformed};
 
 /// Defines one service method of [`RtiAmbassador`]: build the request message from the arguments, exchange
@@ -405,7 +405,7 @@ impl Shared {
         if within_callback {
             return;
         }
-        let Some(wait) = Wait::begin(self) else { return };
+        let Some(wait) = Wait::begin(self, Until::Dropped) else { return };
         if let Some(thread) = thread {
             thread.join();
         }
@@ -422,7 +422,7 @@ impl Shared {
         // The thread that evoked the last callback may be dropping the federate ambassador. Only who ended the
         // connection waits for that: the drop may itself be waiting for a thread that calls Close again.
         if ends {
-            let Some(_wait) = Wait::begin(self) else { return };
+            let Some(_wait) = Wait::begin(self, Until::Dropped) else { return };
             let current = ThreadMark::current();
             let mut state = self.lock();
             while state.connections == connection && state.retiring.iter().any(|thread| *thread != current) {
@@ -720,9 +720,10 @@ impl Shared {
 }
 
 impl Awaited for Shared {
-    fn busy_threads(&self) -> Vec<ThreadMark> {
+    fn busy_threads(&self, until: Until) -> Vec<ThreadMark> {
         let state = self.lock();
-        state.in_callback.iter().chain(&state.retiring).copied().collect()
+        let retiring = if until == Until::Dropped { &state.retiring[..] } else { &[] };
+        state.in_callback.iter().chain(retiring).copied().collect()
     }
 }
 
@@ -1300,26 +1301,36 @@ impl RtiAmbassador {
             }
             Ok(())
         };
-        allowed(&shared.lock())?;
-        // The last callback of the previous connection may still be in progress.
-        let Some(wait) = Wait::begin(shared) else {
-            return Err(RtiError::internal(
-                "the callback in progress of the previous connection waits for the one that invokes Connect",
-            ));
-        };
-        let stale_thread = {
+        // The last callback of the previous connection may still be in progress; and the delivery thread of a
+        // connection that was lost, which has nothing left to do, may be dropping its federate ambassador.
+        let (wait, stale_thread) = loop {
+            let until = {
+                let state = shared.lock();
+                allowed(&state)?;
+                if state.thread.is_some() { Until::Dropped } else { Until::Returned }
+            };
+            let Some(wait) = Wait::begin(shared, until) else {
+                return Err(RtiError::internal(
+                    "the callback in progress of the previous connection waits for the one that invokes Connect",
+                ));
+            };
             let mut state = shared.lock();
             allowed(&state)?;
+            if state.thread.is_some() && until == Until::Returned {
+                // Another thread connected meanwhile, and that connection was lost.
+                continue;
+            }
             state.connecting = true;
             state.lost = None;
             // An Evoke waiting without a connection holds the delivery lock this Connect needs: wake it.
             shared.changed.notify_all();
-            state.thread.take()
+            break (wait, state.thread.take());
         };
-        // The delivery thread of a connection that was lost earlier has nothing left to do.
         if let Some(thread) = stale_thread {
             thread.join();
         }
+        // What is left to wait for is the delivery lock, which nobody holds who drops a federate ambassador.
+        wait.no_longer_for_the_drop();
         let opened = self.open(configuration, credentials);
         let mut federate_slot = shared.lock_federate();
         // No callback is in progress any more. The next ones are those of the new connection, for which nobody
@@ -1891,7 +1902,7 @@ impl RtiAmbassador {
         let mut delivered = 0;
         let mut retired = None;
         let mut federate = {
-            let Some(_wait) = Wait::begin(shared) else {
+            let Some(_wait) = Wait::begin(shared, Until::Returned) else {
                 return Ok(EvokeOutcome::default());
             };
             shared.lock_federate()
@@ -1965,7 +1976,7 @@ impl RtiAmbassador {
                 return Ok(());
             }
         }
-        let Some(_wait) = Wait::begin(shared) else { return Ok(()) };
+        let Some(_wait) = Wait::begin(shared, Until::Returned) else { return Ok(()) };
         let mut state = shared.lock();
         while state.in_callback.is_some_and(|busy| busy != current) {
             state = shared.changed.wait(state).unwrap_or_else(PoisonError::into_inner);

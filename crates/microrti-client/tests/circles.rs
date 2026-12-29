@@ -501,6 +501,130 @@ fn a_federate_ambassador_that_takes_long_to_drop_is_in_no_circle() {
     }
 }
 
+/// Disable Callbacks, Evoke Callback and Connect wait for the callback in progress, not for the drop of the
+/// federate ambassador that an ended connection leaves behind: a drop that waits for the callback that invokes
+/// them is in no circle.
+#[test]
+fn what_does_not_wait_for_the_drop_of_a_federate_ambassador_is_in_no_circle() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum By {
+        Disable,
+        Evoke,
+        Connect,
+    }
+    /// Ends its own connection in its callback, and the one of `other` while it is dropped.
+    struct Leaving {
+        own: WeakRtiAmbassador,
+        other: RtiAmbassador,
+        over: Arc<AtomicBool>,
+        dropping: mpsc::Sender<()>,
+        calling: mpsc::Receiver<()>,
+        outcome: mpsc::Sender<bool>,
+    }
+    impl FederateAmbassador for Leaving {
+        fn handle_callback(&mut self, _: Callback) -> CallbackResult {
+            self.own.upgrade().expect("the ambassador").close();
+            Ok(())
+        }
+    }
+    impl Drop for Leaving {
+        fn drop(&mut self) {
+            let _ = self.dropping.send(());
+            // The callback of `other` is about to wait: nothing tells when it does.
+            let _ = self.calling.recv_timeout(LONG);
+            thread::sleep(Duration::from_millis(100));
+            self.other.close();
+            let _ = self.outcome.send(self.over.load(Ordering::SeqCst));
+        }
+    }
+    for by in [By::Disable, By::Evoke, By::Connect] {
+        let model = if by == By::Evoke { CallbackModel::Evoked } else { CallbackModel::Immediate };
+        // Keeps waiting who invokes one of the three: a network that takes its time, or a callback in progress of
+        // the next connection.
+        let released = Arc::new(AtomicBool::new(false));
+        let hold = {
+            let released = released.clone();
+            move || assert!(wait_until(LONG, || released.load(Ordering::SeqCst)))
+        };
+        let links: Arc<Mutex<Vec<Arc<MockLink>>>> = Arc::default();
+        let (opened, slow) = (links.clone(), hold.clone());
+        let one = RtiAmbassador::with_connector(
+            move |_: &RtiConfiguration| -> Result<Arc<dyn RtiLink>, LinkError> {
+                if by == By::Connect && !opened.lock().unwrap().is_empty() {
+                    slow();
+                }
+                let link = MockLink::new();
+                opened.lock().unwrap().push(link.clone());
+                Ok(link)
+            },
+        );
+        let evoke = || {
+            if model == CallbackModel::Evoked {
+                let one = one.clone();
+                thread::spawn(move || one.evoke_callback(LONG));
+            }
+        };
+        let link = MockLink::new();
+        let other = RtiAmbassador::with_link(link.clone());
+        let over = Arc::new(AtomicBool::new(false));
+        let (dropping, dropped) = mpsc::channel();
+        let (call, calling) = mpsc::channel();
+        let (outcome, over_after_close) = mpsc::channel();
+        let leaving = Leaving {
+            own: one.downgrade(),
+            other: other.clone(),
+            over: over.clone(),
+            dropping,
+            calling,
+            outcome,
+        };
+        one.connect(leaving, model).unwrap();
+        links.lock().unwrap()[0].push_callback(announce("last"));
+        evoke();
+        dropped.recv_timeout(LONG).expect("the federate ambassador is being dropped");
+        if by != By::Connect {
+            let (entered, entries) = mpsc::channel();
+            let action: Action = Box::new(move || {
+                entered.send(()).unwrap();
+                hold();
+            });
+            one.connect(
+                Acting { action: Some(action), received: Arc::default(), dropped: Arc::default() },
+                model,
+            )
+            .unwrap();
+            links.lock().unwrap()[1].push_callback(announce("next"));
+            evoke();
+            entries.recv_timeout(LONG).expect("the callback of the next connection began");
+        }
+        let inside_other: Action = {
+            let one = one.clone();
+            Box::new(move || {
+                call.send(()).unwrap();
+                match by {
+                    By::Disable => one.disable_callbacks().unwrap(),
+                    By::Evoke => drop(one.evoke_callback(Duration::ZERO).unwrap()),
+                    By::Connect => drop(one.connect(NullFederateAmbassador, model).unwrap()),
+                }
+                over.store(true, Ordering::SeqCst);
+            })
+        };
+        other
+            .connect(
+                Acting { action: Some(inside_other), received: Arc::default(), dropped: Arc::default() },
+                CallbackModel::Immediate,
+            )
+            .unwrap();
+        link.push_callback(announce("first"));
+        // Close, in the drop, waits for the callback, which waits for what is held.
+        let early = over_after_close.recv_timeout(Duration::from_millis(400));
+        assert_eq!(early, Err(mpsc::RecvTimeoutError::Timeout), "{by:?}: Close did not wait");
+        released.store(true, Ordering::SeqCst);
+        assert_eq!(over_after_close.recv_timeout(LONG), Ok(true), "{by:?}");
+        one.close();
+    }
+}
+
 /// A Connect that succeeds while another thread ends the last connection has a federate ambassador.
 #[test]
 fn close_does_not_take_the_federate_ambassador_of_the_next_connection() {

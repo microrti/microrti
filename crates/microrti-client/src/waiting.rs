@@ -45,18 +45,35 @@ impl Drop for InCallback {
     }
 }
 
+/// What a thread waits for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Until {
+    /// The callback in progress has returned.
+    Returned,
+    /// It has, and the federate ambassador it leaves behind when its connection has ended is dropped: also
+    /// code of the federate, which may wait in turn.
+    Dropped,
+}
+
 /// Something whose callback in progress a thread may wait for.
 pub(crate) trait Awaited: Send + Sync {
-    /// The threads that run the code of its federate now. Called with the list of the waits locked: takes
-    /// no lock that is ever held while a wait begins or ends.
-    fn busy_threads(&self) -> Vec<ThreadMark>;
+    /// The threads that keep waiting now who waits for `until`. Called with the list of the waits locked:
+    /// takes no lock that is ever held while a wait begins or ends.
+    fn busy_threads(&self, until: Until) -> Vec<ThreadMark>;
+}
+
+/// What a thread that is inside a callback waits for.
+struct Entry {
+    waiting: ThreadMark,
+    awaited: Arc<dyn Awaited>,
+    until: Until,
 }
 
 /// The waits of the threads that are inside a callback, oldest first. The last one of a thread is what keeps
 /// it now; those before are around it, such as the one of a callback whose Evoke Callback runs another.
-static WAITS: Mutex<Vec<(ThreadMark, Arc<dyn Awaited>)>> = Mutex::new(Vec::new());
+static WAITS: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
 
-fn waits() -> MutexGuard<'static, Vec<(ThreadMark, Arc<dyn Awaited>)>> {
+fn waits() -> MutexGuard<'static, Vec<Entry>> {
     WAITS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -73,17 +90,26 @@ impl Wait {
     /// the waits of all the others.
     ///
     /// Never called, nor the result dropped, with a lock held that [`Awaited::busy_threads`] takes.
-    pub(crate) fn begin<A: Awaited + 'static>(awaited: &Arc<A>) -> Option<Self> {
+    pub(crate) fn begin<A: Awaited + 'static>(awaited: &Arc<A>, until: Until) -> Option<Self> {
         if CALLBACKS.try_with(Cell::get).unwrap_or(0) == 0 {
             return Some(Wait { thread: None });
         }
         let thread = ThreadMark::current();
         let mut waits = waits();
-        if closes_circle(&waits, thread, &**awaited) {
+        if closes_circle(&waits, thread, &**awaited, until) {
             return None;
         }
-        waits.push((thread, Arc::clone(awaited) as Arc<dyn Awaited>));
+        waits.push(Entry { waiting: thread, awaited: Arc::clone(awaited) as Arc<dyn Awaited>, until });
         Some(Wait { thread: Some(thread) })
+    }
+
+    /// Goes on with [`Until::Returned`] alone. Fewer threads keep the calling one waiting than before, so this
+    /// closes no circle.
+    pub(crate) fn no_longer_for_the_drop(&self) {
+        let Some(thread) = self.thread else { return };
+        if let Some(entry) = waits().iter_mut().rev().find(|entry| entry.waiting == thread) {
+            entry.until = Until::Returned;
+        }
     }
 }
 
@@ -91,20 +117,16 @@ impl Drop for Wait {
     fn drop(&mut self) {
         let Some(thread) = self.thread else { return };
         let mut waits = waits();
-        let last = waits.iter().rposition(|(waiting, _)| *waiting == thread);
+        let last = waits.iter().rposition(|entry| entry.waiting == thread);
         let ended = last.map(|last| waits.remove(last));
         drop(waits);
         drop(ended);
     }
 }
 
-fn closes_circle(
-    waits: &[(ThreadMark, Arc<dyn Awaited>)],
-    thread: ThreadMark,
-    awaited: &dyn Awaited,
-) -> bool {
+fn closes_circle(waits: &[Entry], thread: ThreadMark, awaited: &dyn Awaited, until: Until) -> bool {
     let mut seen = Vec::new();
-    let mut busy = awaited.busy_threads();
+    let mut busy = awaited.busy_threads(until);
     busy.retain(|holder| *holder != thread);
     while let Some(holder) = busy.pop() {
         if holder == thread {
@@ -115,8 +137,8 @@ fn closes_circle(
             continue;
         }
         seen.push(holder);
-        if let Some((_, next)) = waits.iter().rev().find(|(waiting, _)| *waiting == holder) {
-            busy.extend(next.busy_threads());
+        if let Some(next) = waits.iter().rev().find(|entry| entry.waiting == holder) {
+            busy.extend(next.awaited.busy_threads(next.until));
         }
     }
     false
@@ -126,45 +148,72 @@ fn closes_circle(
 mod tests {
     use super::*;
 
-    struct Busy(Vec<ThreadMark>);
+    /// The threads that are in a callback, then those that drop a federate ambassador.
+    struct Busy(Vec<ThreadMark>, Vec<ThreadMark>);
 
     impl Awaited for Busy {
-        fn busy_threads(&self) -> Vec<ThreadMark> {
-            self.0.clone()
+        fn busy_threads(&self, until: Until) -> Vec<ThreadMark> {
+            let dropping = if until == Until::Dropped { &self.1[..] } else { &[] };
+            self.0.iter().chain(dropping).copied().collect()
         }
     }
 
-    fn busy(threads: &[usize]) -> Arc<dyn Awaited> {
-        Arc::new(Busy(threads.iter().copied().map(ThreadMark).collect()))
+    fn marks(threads: &[usize]) -> Vec<ThreadMark> {
+        threads.iter().copied().map(ThreadMark).collect()
     }
 
-    fn waits(of: &[(usize, &[usize])]) -> Vec<(ThreadMark, Arc<dyn Awaited>)> {
-        of.iter().map(|(thread, awaited)| (ThreadMark(*thread), busy(awaited))).collect()
+    fn waits(of: &[(usize, &[usize])]) -> Vec<Entry> {
+        let entry = |(thread, awaited): &(usize, &[usize])| Entry {
+            waiting: ThreadMark(*thread),
+            awaited: Arc::new(Busy(marks(awaited), Vec::new())),
+            until: Until::Returned,
+        };
+        of.iter().map(entry).collect()
+    }
+
+    /// Whether thread 1 closes a circle when it waits for `busy`.
+    fn closes(waits: &[Entry], busy: &[usize]) -> bool {
+        closes_circle(waits, ThreadMark(1), &Busy(marks(busy), Vec::new()), Until::Returned)
     }
 
     #[test]
     fn a_circle_is_found_whatever_its_length() {
-        let one = ThreadMark(1);
-        assert!(!closes_circle(&[], one, &*busy(&[1])));
-        assert!(!closes_circle(&[], one, &*busy(&[2])));
-        assert!(closes_circle(&waits(&[(2, &[1])]), one, &*busy(&[2])));
-        assert!(!closes_circle(&waits(&[(2, &[3])]), one, &*busy(&[2])));
-        assert!(closes_circle(&waits(&[(2, &[3]), (3, &[1])]), one, &*busy(&[2])));
+        assert!(!closes(&[], &[1]));
+        assert!(!closes(&[], &[2]));
+        assert!(closes(&waits(&[(2, &[1])]), &[2]));
+        assert!(!closes(&waits(&[(2, &[3])]), &[2]));
+        assert!(closes(&waits(&[(2, &[3]), (3, &[1])]), &[2]));
         // Nobody is inside a callback there.
-        assert!(!closes_circle(&waits(&[(2, &[])]), one, &*busy(&[2])));
+        assert!(!closes(&waits(&[(2, &[])]), &[2]));
     }
 
     #[test]
     fn only_the_innermost_wait_of_a_thread_keeps_it() {
-        assert!(!closes_circle(&waits(&[(2, &[1]), (2, &[])]), ThreadMark(1), &*busy(&[2])));
-        assert!(closes_circle(&waits(&[(2, &[]), (2, &[1])]), ThreadMark(1), &*busy(&[2])));
+        assert!(!closes(&waits(&[(2, &[1]), (2, &[])]), &[2]));
+        assert!(closes(&waits(&[(2, &[]), (2, &[1])]), &[2]));
     }
 
     #[test]
     fn every_thread_of_an_ambassador_counts_and_a_circle_of_others_ends_the_walk() {
-        assert!(closes_circle(&waits(&[(3, &[1])]), ThreadMark(1), &*busy(&[3, 2])));
-        assert!(closes_circle(&waits(&[(3, &[1])]), ThreadMark(1), &*busy(&[2, 3])));
-        assert!(!closes_circle(&waits(&[(2, &[3]), (3, &[2])]), ThreadMark(1), &*busy(&[2])));
+        assert!(closes(&waits(&[(3, &[1])]), &[3, 2]));
+        assert!(closes(&waits(&[(3, &[1])]), &[2, 3]));
+        assert!(!closes(&waits(&[(2, &[3]), (3, &[2])]), &[2]));
+    }
+
+    #[test]
+    fn a_thread_that_drops_a_federate_ambassador_keeps_only_who_waits_for_that() {
+        let one = ThreadMark(1);
+        let dropped_by_2 = || Busy(Vec::new(), marks(&[2]));
+        // Thread 2 drops the federate ambassador, and waits for thread 1 there.
+        let dropping = waits(&[(2, &[1])]);
+        assert!(closes_circle(&dropping, one, &dropped_by_2(), Until::Dropped));
+        assert!(!closes_circle(&dropping, one, &dropped_by_2(), Until::Returned));
+        // The same for a wait further on: thread 3 waits for what thread 2 has to drop, or no longer.
+        for (until, circle) in [(Until::Dropped, true), (Until::Returned, false)] {
+            let mut waits = waits(&[(2, &[1])]);
+            waits.push(Entry { waiting: ThreadMark(3), awaited: Arc::new(dropped_by_2()), until });
+            assert_eq!(closes(&waits, &[3]), circle, "{until:?}");
+        }
     }
 
     #[test]
