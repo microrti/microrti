@@ -16,6 +16,10 @@ for what counts as a breaking change.
 - Client library: a callback that evokes another RTI ambassador, while that one connects again after a loss and
   waits for a callback which in turn waits for the first, no longer waits until the end of the minimum time of
   the Evoke, for ever when it has none.
+- Client library, over the network on Windows: Connect, and the reconnection after a lost connection, try again
+  when the system answers that it has no local port (error 10055), three times at most and within
+  `FED_TIMEOUT_CONNECT`. Windows gives that error now and then with thousands of ports free, at the moment it
+  starts again at the first port of its range.
 
 ## [0.8.2] - 2026-12-29
 

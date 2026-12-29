@@ -15,6 +15,7 @@
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
@@ -39,6 +40,15 @@ type WsSink = Pin<Box<dyn Sink<WsMessage, Error = WsError> + Send>>;
 
 /// Messages up to this size are gathered into one write when several are sent together.
 const COALESCE_LIMIT: usize = 64 * 1024;
+
+/// `WSAENOBUFS`, what `connect` gives on Windows when the system finds no local port. It also gives it now
+/// and then with thousands of ports free, at the moment it has handed out the last port of its range and
+/// starts again at the first; the same `connect` then succeeds. No other system has an error of this number.
+const NO_LOCAL_PORT: i32 = 10055;
+
+/// The wait before each new attempt after [`NO_LOCAL_PORT`]; when they are used up the error is reported.
+const NO_LOCAL_PORT_WAITS: [Duration; 3] =
+    [Duration::from_millis(10), Duration::from_millis(50), Duration::from_millis(100)];
 
 enum ReadHalf {
     Bytes(BoxedRead),
@@ -192,11 +202,12 @@ impl MessageStream {
     /// Opens a connection to `endpoint` (federate side), including the TLS and WebSocket handshakes.
     ///
     /// The call is not bounded in time; wrap it in a timeout. Messages larger than `max_message_size`
-    /// bytes are refused when received.
+    /// bytes are refused when received. A connection that Windows refuses for want of a local port (error
+    /// 10055) is tried again, three times at most, after short waits.
     pub async fn connect(endpoint: &Endpoint, max_message_size: usize) -> Result<MessageStream, FedProError> {
-        let tcp = TcpStream::connect((endpoint.host.as_str(), endpoint.port))
-            .await
-            .map_err(|error| FedProError::Transport(format!("cannot connect to {endpoint}: {error}")))?;
+        let failed = |error| FedProError::Transport(format!("cannot connect to {endpoint}: {error}"));
+        let addrs = tokio::net::lookup_host((endpoint.host.as_str(), endpoint.port)).await.map_err(failed)?;
+        let tcp = connect_first(addrs, TcpStream::connect).await.map_err(failed)?;
         let peer_addr = tcp.peer_addr().ok();
         let local_addr = tcp.local_addr().ok();
         // Messages are small request/response units: never wait for more data before sending.
@@ -264,6 +275,39 @@ impl MessageStream {
     pub fn split(self) -> (MessageReader, MessageWriter) {
         (self.reader, self.writer)
     }
+}
+
+/// Connects with `connect` to the first of `addrs` that accepts, and gives the error of the last one when
+/// none does, as tokio does for a host name.
+///
+/// After [`NO_LOCAL_PORT`], and after no other error, the same address is tried again: with a host name of
+/// several addresses the error of the next one would otherwise hide it. [`NO_LOCAL_PORT_WAITS`] holds for
+/// all the addresses together.
+async fn connect_first<T, F>(
+    addrs: impl Iterator<Item = SocketAddr>,
+    mut connect: impl FnMut(SocketAddr) -> F,
+) -> std::io::Result<T>
+where
+    F: Future<Output = std::io::Result<T>>,
+{
+    let mut waits = NO_LOCAL_PORT_WAITS.into_iter();
+    let mut last_error = None;
+    for addr in addrs {
+        last_error = loop {
+            let error = match connect(addr).await {
+                Ok(connected) => return Ok(connected),
+                Err(error) => error,
+            };
+            if error.raw_os_error() != Some(NO_LOCAL_PORT) {
+                break Some(error);
+            }
+            let Some(wait) = waits.next() else { break Some(error) };
+            tokio::time::sleep(wait).await;
+        };
+    }
+    Err(last_error.unwrap_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "could not resolve to any address")
+    }))
 }
 
 fn split_bytes<S>(io: S) -> (ReadHalf, WriteHalf)
@@ -1152,8 +1196,6 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use super::*;
 
     const MAX: usize = 1 << 20;
@@ -1558,5 +1600,102 @@ mod tests {
             walk(&noise, 0);
             let _ = (is_x509_v1(&noise), has_explicit_curve(&noise));
         }
+    }
+
+    const V6: SocketAddr = SocketAddr::new(std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), 15164);
+    const V4: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 15164);
+    /// `WSAECONNREFUSED`.
+    const REFUSED: i32 = 10061;
+
+    /// What [`connect_first`] gives for `addrs` when its attempts end as `outcomes` says, one after the
+    /// other (an error by its number), and the address of each attempt.
+    async fn scripted(
+        addrs: &[SocketAddr],
+        outcomes: &[Result<(), i32>],
+    ) -> (Result<(), Option<i32>>, Vec<SocketAddr>) {
+        let mut tried = Vec::new();
+        let result = connect_first(addrs.iter().copied(), |addr| {
+            let outcome = outcomes.get(tried.len()).copied().expect("no attempt past the script");
+            tried.push(addr);
+            std::future::ready(outcome.map_err(std::io::Error::from_raw_os_error))
+        })
+        .await;
+        (result.map_err(|error| error.raw_os_error()), tried)
+    }
+
+    #[tokio::test]
+    async fn a_connection_without_a_local_port_is_tried_again_three_times() {
+        const NONE: Result<(), i32> = Err(NO_LOCAL_PORT);
+        for refusals in 1..=3 {
+            let mut outcomes = vec![NONE; refusals];
+            outcomes.push(Ok(()));
+            assert_eq!(scripted(&[V4], &outcomes).await, (Ok(()), vec![V4; refusals + 1]));
+        }
+        // The fourth refusal is the answer, although a fifth attempt would have succeeded.
+        let used_up = [NONE, NONE, NONE, NONE, Ok(())];
+        assert_eq!(scripted(&[V4], &used_up).await, (Err(Some(NO_LOCAL_PORT)), vec![V4; 4]));
+        // Another error ends it at once, on a new attempt too.
+        let then_refused = [NONE, Err(REFUSED), Ok(())];
+        assert_eq!(scripted(&[V4], &then_refused).await, (Err(Some(REFUSED)), vec![V4; 2]));
+    }
+
+    #[tokio::test]
+    async fn any_other_error_of_a_connection_is_reported_at_once() {
+        // Address in use, timed out and refused on Windows; ENOBUFS of macOS and of Linux; refused there.
+        for error in [10048, 10060, REFUSED, 55, 105, 61, 111] {
+            assert_eq!(scripted(&[V4], &[Err(error), Ok(())]).await, (Err(Some(error)), vec![V4]));
+        }
+        // An error that is not one of the system.
+        let mut attempts = 0;
+        let result: std::io::Result<()> = connect_first([V4].into_iter(), |_| {
+            attempts += 1;
+            std::future::ready(Err(std::io::Error::other("not from the system")))
+        })
+        .await;
+        assert_eq!((result.unwrap_err().to_string().as_str(), attempts), ("not from the system", 1));
+    }
+
+    #[tokio::test]
+    async fn each_address_of_a_host_is_tried_and_the_last_error_reported() {
+        const NONE: Result<(), i32> = Err(NO_LOCAL_PORT);
+        let both = [V6, V4];
+        assert_eq!(scripted(&both, &[Err(REFUSED), Ok(())]).await, (Ok(()), vec![V6, V4]));
+        assert_eq!(scripted(&both, &[Err(10060), Err(REFUSED)]).await, (Err(Some(REFUSED)), vec![V6, V4]));
+        // The address that found no local port is tried again before the next one, which would refuse.
+        assert_eq!(scripted(&both, &[NONE, Ok(())]).await, (Ok(()), vec![V6, V6]));
+        assert_eq!(scripted(&both, &[Err(REFUSED), NONE, Ok(())]).await, (Ok(()), vec![V6, V4, V4]));
+        // Three new attempts for the host, not for each address.
+        let used_up = [NONE; 5];
+        let expected = (Err(Some(NO_LOCAL_PORT)), vec![V6, V6, V6, V6, V4]);
+        assert_eq!(scripted(&both, &used_up).await, expected);
+        // No address at all: an error, as with tokio.
+        assert_eq!(scripted(&[], &[]).await, (Err(None), vec![]));
+    }
+
+    #[tokio::test]
+    async fn the_wait_for_a_local_port_ends_with_the_bound_of_the_connection() {
+        let mut attempts = 0;
+        let endless = connect_first([V4].into_iter(), |_| {
+            attempts += 1;
+            std::future::ready(Err::<(), _>(std::io::Error::from_raw_os_error(NO_LOCAL_PORT)))
+        });
+        // The first wait is longer than the bound: the caller gets its hand back during a wait.
+        let bounded = tokio::time::timeout(Duration::from_millis(1), endless).await;
+        assert!(bounded.is_err(), "the bound did not end the attempts: {bounded:?}");
+        assert!((1..4).contains(&attempts), "{attempts} attempts");
+    }
+
+    #[tokio::test]
+    async fn a_host_name_is_resolved_and_a_refused_connection_named() {
+        let listener = Listener::bind(&ListenerConfig::tcp(([127, 0, 0, 1], 0).into())).await.unwrap();
+        let endpoint = Endpoint::tcp("localhost", listener.local_addr().port());
+        let peer = async { drop(MessageStream::connect(&endpoint, MAX).await.unwrap()) };
+        assert!(accepted(&listener, peer).await.is_none());
+        // A socket that holds its port and does not listen: nobody else can answer there.
+        let silent = tokio::net::TcpSocket::new_v4().unwrap();
+        silent.bind(([127, 0, 0, 1], 0).into()).unwrap();
+        let endpoint = Endpoint::tcp("127.0.0.1", silent.local_addr().unwrap().port());
+        let error = MessageStream::connect(&endpoint, MAX).await.unwrap_err().to_string();
+        assert!(error.contains(&format!("cannot connect to {endpoint}: ")), "{error}");
     }
 }
