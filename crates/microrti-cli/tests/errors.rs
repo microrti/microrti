@@ -5,7 +5,7 @@ use crate::common;
 
 use std::time::Duration;
 
-use common::{ApiServer, Options, Reply, closed_port, error, json, ok, run, run_with};
+use common::{ApiServer, ClosedPort, Options, Reply, error, json, ok, run, run_with};
 use serde_json::json;
 
 #[test]
@@ -132,7 +132,8 @@ fn answers_that_are_not_the_api_fail_with_1_and_a_clear_message() {
 
 #[test]
 fn a_server_that_cannot_be_reached_gives_5() {
-    let url = format!("http://127.0.0.1:{}", closed_port());
+    let closed = ClosedPort::new();
+    let url = format!("http://127.0.0.1:{}", closed.number());
     let output = run(&["--rti", &url, "federations", "list"]).exit(5);
     assert!(output.stderr.contains("connection refused"), "{output:#?}");
     assert!(output.stderr.contains("hint: is the server running"), "{output:#?}");
@@ -277,7 +278,8 @@ fn a_federate_name_that_does_not_exist_gives_3() {
 fn a_tool_whose_output_nobody_reads_ends_without_a_panic() {
     use std::process::Stdio;
     // `tool 2>&1 | head -0`: an error to report, and both outputs closed.
-    let url = format!("http://127.0.0.1:{}", closed_port());
+    let closed = ClosedPort::new();
+    let url = format!("http://127.0.0.1:{}", closed.number());
     let mut child = common::command(&["--rti", &url, "federations", "list"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

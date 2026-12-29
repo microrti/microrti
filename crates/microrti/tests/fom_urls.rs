@@ -567,7 +567,12 @@ fn by_default_what_cannot_be_read_has_its_exception() {
     fs::create_dir(base.path.join("sub")).unwrap();
     let huge = fs::File::create(base.path.join("huge.xml")).unwrap();
     huge.set_len(MAX_MODULE_SIZE + 1).unwrap();
-    let closed = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    // Nothing listens on the port of the client side of a connection, and no other test is given it.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let _server = listener.accept().unwrap();
+    drop(listener);
+    let closed = client.local_addr().unwrap();
     let restaurant = fs::canonicalize(RESTAURANT).unwrap();
     use ExceptionKind::{CouldNotOpenFOM, CouldNotOpenMIM, ErrorReadingFOM, ErrorReadingMIM};
     let cases: Vec<(String, ExceptionKind, &str)> = vec![

@@ -3,7 +3,7 @@
 
 use crate::common;
 
-use common::{ApiServer, Options, closed_port, envelope, json, run};
+use common::{ApiServer, ClosedPort, Options, envelope, json, run};
 use serde_json::Value;
 
 /// Every command of the contract (ADMIN-API.md § 4.2), by its path.
@@ -184,7 +184,8 @@ fn the_openapi_document_of_the_server_is_included() {
 
 #[test]
 fn without_the_server_the_tree_is_still_described() {
-    let url = format!("http://127.0.0.1:{}", closed_port());
+    let closed = ClosedPort::new();
+    let url = format!("http://127.0.0.1:{}", closed.number());
     let description = run(&["--rti", &url, "--json", "describe"]).success().json();
     assert_eq!(description["openapi"], Value::Null);
     assert_eq!(description["openapi_error"]["code"], "unreachable");

@@ -6,7 +6,7 @@ use crate::common;
 
 use std::time::{Duration, Instant};
 
-use common::{closed_port, run, run_with};
+use common::{ClosedPort, run, run_with};
 use microrti::{RtiConfig, RtiServer, RunningServer, ServerSettings, TransportKind};
 use microrti_client::{CallbackModel, FomModule, NullFederateAmbassador, RtiAmbassador, RtiConfiguration};
 
@@ -82,7 +82,8 @@ fn ping_fedpro_connects_and_disconnects_without_joining() {
 
 #[test]
 fn ping_fedpro_fails_with_5_when_no_rti_answers() {
-    let address = format!("tcp://127.0.0.1:{}", closed_port());
+    let closed = ClosedPort::new();
+    let address = format!("tcp://127.0.0.1:{}", closed.number());
     let started = Instant::now();
     let output = run(&["ping", "--fedpro", &address, "--timeout", "2"]).exit(5);
     assert!(output.stderr.contains(&format!("cannot connect to the RTI at {address}")), "{output:#?}");
@@ -115,7 +116,8 @@ fn a_password_for_an_rti_without_authorization_is_refused_with_4_and_explained()
     // Without a password the same RTI answers.
     run(&["ping", "--fedpro", &address]).success();
     // The password is only for --fedpro: a ping of the API with MICRORTI_PASSWORD set does not mind it.
-    let url = format!("http://127.0.0.1:{}", closed_port());
+    let closed = ClosedPort::new();
+    let url = format!("http://127.0.0.1:{}", closed.number());
     run_with(&["--rti", &url, "ping"], &[("MICRORTI_PASSWORD", "left over")]).exit(5);
     wait_for_no_session(&server);
 }

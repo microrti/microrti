@@ -639,12 +639,24 @@ impl Options {
     }
 }
 
-/// A port of the loopback interface where nothing listens (bound, then released).
-pub fn closed_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let port = listener.local_addr().expect("address").port();
-    drop(listener);
-    port
+/// A port of the loopback interface where nothing listens, as long as this lives. It is the port of the client
+/// side of a connection: one that is bound and released may be given to the server of another test.
+pub struct ClosedPort {
+    client: TcpStream,
+    _server: TcpStream,
+}
+
+impl ClosedPort {
+    pub fn new() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let client = TcpStream::connect(listener.local_addr().expect("address")).expect("connect");
+        let (server, _) = listener.accept().expect("accept");
+        ClosedPort { client, _server: server }
+    }
+
+    pub fn number(&self) -> u16 {
+        self.client.local_addr().expect("address").port()
+    }
 }
 
 /// Connects to `address` and closes at once: whether something listens.

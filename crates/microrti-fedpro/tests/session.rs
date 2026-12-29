@@ -619,10 +619,13 @@ async fn session_limit_is_reported_as_out_of_resources() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn connection_refused_is_reported() {
     bounded(async {
-        // Bind and release a port so that nothing listens on it.
+        // Nothing listens on the port of the client side of a connection, and no other test is given it.
         let listener = tokio::net::TcpListener::bind(loopback()).await.expect("bind");
-        let port = listener.local_addr().expect("address").port();
+        let address = listener.local_addr().expect("address");
+        let client = tokio::net::TcpStream::connect(address).await.expect("connect");
+        let _server = listener.accept().await.expect("accept");
         drop(listener);
+        let port = client.local_addr().expect("address").port();
         let result = ClientSession::connect(client_config(Endpoint::tcp("127.0.0.1", port))).await;
         assert!(
             matches!(result.err(), Some(FedProError::Transport(text)) if text.contains("cannot connect"))
