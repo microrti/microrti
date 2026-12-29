@@ -474,13 +474,15 @@ mod tests {
             .collect();
         // Six sessions find four look-ups running: their address at once; four wait.
         eventually("six sessions are answered", || finished.load(Ordering::SeqCst) == 6);
-        assert_eq!(table.calls.lock().unwrap().len(), MAX_LOOKUPS);
+        // A look-up counts as running before its thread has asked the source.
+        eventually("four look-ups run", || table.calls.lock().unwrap().len() == MAX_LOOKUPS);
         for _ in 0..MAX_LOOKUPS {
             release.send(()).unwrap();
         }
         for session in sessions {
             assert!(session.join().unwrap().starts_with("10.0.1."));
         }
+        assert_eq!(table.calls.lock().unwrap().len(), MAX_LOOKUPS, "nobody else was looked up");
     }
 
     #[test]
