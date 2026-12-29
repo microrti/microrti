@@ -7,6 +7,16 @@ for what counts as a breaking change.
 
 ## [Unreleased]
 
+### Fixed
+
+- Client library: `close` and `disconnect` no longer wait for an Evoke Callback or an Evoke Multiple Callbacks
+  that another thread began at the same moment and that finds no connection. They lasted as long as its
+  minimum time, and had no end when it had none, until another Connect: a federate with a thread that evokes
+  in a loop met it now and then.
+- Client library: a callback that evokes another RTI ambassador, while that one connects again after a loss and
+  waits for a callback which in turn waits for the first, no longer waits until the end of the minimum time of
+  the Evoke, for ever when it has none.
+
 ## [0.8.2] - 2026-12-29
 
 ### Fixed

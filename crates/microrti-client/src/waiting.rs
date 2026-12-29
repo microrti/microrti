@@ -53,6 +53,9 @@ pub(crate) enum Until {
     /// It has, and the federate ambassador it leaves behind when its connection has ended is dropped: also
     /// code of the federate, which may wait in turn.
     Dropped,
+    /// The callback in progress has returned, if it is one of the connections made so far, as many as told:
+    /// none of a later one is waited for.
+    Replaced(u64),
 }
 
 /// Something whose callback in progress a thread may wait for.

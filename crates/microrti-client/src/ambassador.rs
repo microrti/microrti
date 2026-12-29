@@ -144,6 +144,8 @@ struct State {
     link: Option<Arc<dyn RtiLink>>,
     /// A Connect invocation is in progress.
     connecting: bool,
+    /// Number of threads that are ending a connection and have not got the delivery lock yet.
+    ending: usize,
     /// Incremented when a connection is established or released; waiting threads of an older connection
     /// notice it and stop.
     generation: u64,
@@ -185,6 +187,12 @@ struct State {
 impl State {
     fn within_callback(&self) -> bool {
         self.in_callback == Some(ThreadMark::current())
+    }
+
+    /// There is no connection, and a thread that makes or ends one needs the delivery lock: an Evoke, which has
+    /// nothing to deliver, must not keep it.
+    fn needs_delivery_lock(&self) -> bool {
+        self.link.is_none() && (self.connecting || self.ending > 0)
     }
 
     /// Forgets everything tied to a federation execution membership.
@@ -318,6 +326,7 @@ impl Shared {
             state: Mutex::new(State {
                 link: None,
                 connecting: false,
+                ending: 0,
                 generation: 0,
                 model: CallbackModel::Evoked,
                 callbacks_enabled: true,
@@ -386,9 +395,9 @@ impl Shared {
     ///
     /// Waits for the callback in progress, unless that callback waits for the calling thread
     /// ([`Wait::begin`]): it then drops the federate ambassador once it has returned, as it does when it has
-    /// ended the connection itself (`Shared::deliver`).
+    /// ended the connection itself (`Shared::deliver`). Waits for no Evoke that has nothing to deliver.
     fn release(self: &Arc<Self>) {
-        let (link, thread, connection, ends, within_callback) = {
+        let (link, thread, connection, ends, ending) = {
             let mut state = self.lock();
             state.generation += 1;
             state.lost = None;
@@ -396,15 +405,18 @@ impl Shared {
             let ends = std::mem::take(&mut state.unreleased);
             let link = state.leave_connection();
             let thread = state.thread.take();
+            let ending = (!state.within_callback()).then(|| {
+                state.ending += 1;
+                Ending(self)
+            });
             self.changed.notify_all();
-            (link, thread, state.connections, ends, state.within_callback())
+            (link, thread, state.connections, ends, ending)
         };
         if let Some(link) = link {
             link.close();
         }
-        if within_callback {
-            return;
-        }
+        // Within a callback, the delivery lock is the caller's.
+        let Some(ending) = ending else { return };
         let Some(wait) = Wait::begin(self, Until::Dropped) else { return };
         if let Some(thread) = thread {
             thread.join();
@@ -415,6 +427,7 @@ impl Shared {
             // connection.
             if self.lock().connections == connection { federate.take() } else { None }
         };
+        drop(ending);
         // Over before the federate ambassador is dropped, which may take long: a callback of a new connection
         // that ends the one of the calling thread meanwhile closes no circle.
         drop(wait);
@@ -427,6 +440,38 @@ impl Shared {
             let mut state = self.lock();
             while state.connections == connection && state.retiring.iter().any(|thread| *thread != current) {
                 state = self.changed.wait(state).unwrap_or_else(PoisonError::into_inner);
+            }
+        }
+    }
+
+    /// Before an Evoke takes the delivery lock: waits while there is no connection and another thread needs that
+    /// lock to make one or to end the last one, no later than `deadline` (10.57). False when that thread waits
+    /// for a callback which waits for the calling thread: the Evoke then delivers nothing, as in any circle.
+    fn give_way(self: &Arc<Self>, deadline: Option<Instant>) -> bool {
+        loop {
+            let until = {
+                let state = self.lock();
+                if !state.needs_delivery_lock() {
+                    return true;
+                }
+                Until::Replaced(state.connections)
+            };
+            let Some(_wait) = Wait::begin(self, until) else { return false };
+            let mut state = self.lock();
+            while state.needs_delivery_lock() {
+                state = match deadline {
+                    Some(deadline) => {
+                        let now = Instant::now();
+                        if now >= deadline {
+                            return true;
+                        }
+                        self.changed
+                            .wait_timeout(state, deadline - now)
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .0
+                    }
+                    None => self.changed.wait(state).unwrap_or_else(PoisonError::into_inner),
+                };
             }
         }
     }
@@ -456,9 +501,9 @@ impl Shared {
                             break (link, state.joins_started);
                         }
                     }
-                    // Without a connection, a Connect in progress needs the delivery lock this thread
-                    // holds: give up the wait, nothing can be delivered before that Connect is done.
-                    if state.link.is_none() && state.connecting {
+                    // The delivery lock, which this thread holds, is needed to make a connection or to end
+                    // the last one: give up the wait, nothing can be delivered before that is done.
+                    if state.needs_delivery_lock() {
                         return None;
                     }
                     // Callbacks are disabled or there is no connection: wait for that to change.
@@ -494,10 +539,10 @@ impl Shared {
     }
 
     /// An Evoke Multiple Callbacks with nothing to deliver stops early: its connection is gone, or there is
-    /// none and a Connect in progress waits for the delivery lock.
+    /// none and another thread needs the delivery lock.
     fn evoke_over(&self, generation: u64) -> bool {
         let state = self.lock();
-        state.generation != generation || (state.link.is_none() && state.connecting)
+        state.generation != generation || state.needs_delivery_lock()
     }
 
     /// Queues a callback just taken from the link of the connection `generation`, with its membership:
@@ -722,6 +767,9 @@ impl Shared {
 impl Awaited for Shared {
     fn busy_threads(&self, until: Until) -> Vec<ThreadMark> {
         let state = self.lock();
+        if matches!(until, Until::Replaced(connections) if connections != state.connections) {
+            return Vec::new();
+        }
         let retiring = if until == Until::Dropped { &state.retiring[..] } else { &[] };
         state.in_callback.iter().chain(retiring).copied().collect()
     }
@@ -805,6 +853,16 @@ pub struct EvokeOutcome {
     pub delivered: usize,
     /// The pending callback indicator of 10.57 and 10.58: what the services of the standard return.
     pub pending: bool,
+}
+
+/// A thread ends a connection and is about to take the delivery lock, until this is dropped.
+struct Ending<'a>(&'a Shared);
+
+impl Drop for Ending<'_> {
+    fn drop(&mut self) {
+        self.0.lock().ending -= 1;
+        self.0.changed.notify_all();
+    }
 }
 
 /// Releases the connection when the last [`RtiAmbassador`] clone goes away.
@@ -1805,7 +1863,9 @@ impl RtiAmbassador {
     /// Lost of a fault not reported yet. The standard does not say how it meets a Connect invoked on
     /// another thread, which needs what a waiting Evoke holds to install its federate ambassador: a Connect
     /// ends the wait of an Evoke already waiting without a connection, and an Evoke invoked while a Connect
-    /// is in progress waits for it, no longer than its minimum time, then serves the new connection.
+    /// is in progress waits for it, no longer than its minimum time, then serves the new connection. Nor does
+    /// an Evoke hold back Disconnect or [`RtiAmbassador::close`]: one invoked meanwhile waits for it in the same
+    /// way, then goes on without a connection.
     /// Invocations on several threads at once are served one after the other: callbacks are never
     /// concurrent (12.8). Invoked by a callback of another ambassador that the callback in progress of this
     /// one waits for (see [`RtiAmbassador::close`]), it delivers nothing and returns false at once.
@@ -1875,29 +1935,14 @@ impl RtiAmbassador {
         let shared = self.shared();
         let start = Instant::now();
         let minimum_deadline = start.checked_add(minimum);
+        if shared.lock().within_callback() {
+            return Err(not_allowed("Evoke Callback"));
+        }
+        if !shared.give_way(minimum_deadline) {
+            return Ok(EvokeOutcome::default());
+        }
         let generation = {
-            let mut state = shared.lock();
-            if state.within_callback() {
-                return Err(not_allowed("Evoke Callback"));
-            }
-            // A Connect in progress needs the delivery lock to install its federate ambassador: wait for it
-            // without that lock, no longer than the minimum time (10.57), then serve its connection.
-            while state.link.is_none() && state.connecting {
-                state = match minimum_deadline {
-                    Some(deadline) => {
-                        let now = Instant::now();
-                        if now >= deadline {
-                            break;
-                        }
-                        shared
-                            .changed
-                            .wait_timeout(state, deadline - now)
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .0
-                    }
-                    None => shared.changed.wait(state).unwrap_or_else(PoisonError::into_inner),
-                };
-            }
+            let state = shared.lock();
             if state.link.is_some() && state.model == CallbackModel::Immediate {
                 return Ok(EvokeOutcome::default());
             }

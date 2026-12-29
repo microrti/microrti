@@ -10,6 +10,7 @@ mod callback_models;
 mod circles;
 mod close;
 mod connect;
+mod evoke_waits;
 mod foreign_times;
 mod generated_callbacks;
 mod generated_services;
