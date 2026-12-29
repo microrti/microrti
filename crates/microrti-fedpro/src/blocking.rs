@@ -181,7 +181,9 @@ impl ClientSession {
 /// of the two the runtime has there is destroyed, and it tells of one alone: a session kept in a thread-local
 /// variable is used and dropped there.
 fn block_until<F: Future>(deadline: Option<Instant>, future: F) -> Option<F::Output> {
-    let mut future = pin!(future);
+    // Inside a task the channels answer a limited number of times before the task has to give its thread back,
+    // which it does not do here: without that limit.
+    let mut future = pin!(tokio::task::unconstrained(future));
     let sleeper = Arc::new(Sleeper::default());
     let waker = Waker::from(sleeper.clone());
     let mut context = Context::from_waker(&waker);

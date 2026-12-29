@@ -1096,6 +1096,33 @@ fn a_blocking_session_ends_with_the_thread_that_keeps_it() {
     }
 }
 
+/// The documentation rules it out, and it works all the same while the runtime of the task has nothing to do with
+/// the RTI: the calls of a task block its thread, more of them than a task may make without giving it back.
+#[test]
+fn a_blocking_session_used_inside_a_task_goes_on() {
+    const LONG: Duration = Duration::from_secs(20);
+    let runtime =
+        tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("runtime");
+    let server = runtime.block_on(TestServer::start(tcp_server_config()));
+    let session = blocking::ClientSession::connect(client_config(server.endpoint())).expect("connect");
+    let of_the_task = tokio::runtime::Builder::new_current_thread().build().expect("runtime");
+    let task = of_the_task.spawn(async move {
+        for index in 0..300 {
+            let name = format!("in-task-{index}");
+            assert_eq!(session.call_timeout(echo_request(&name), LONG), Ok(Some(echo_response(&name))));
+            session.call(reserve_request(&name)).expect("response");
+            let callback = session.next_callback(LONG).expect("session alive").expect("callback");
+            assert_eq!(callback_name(&callback.request), name);
+            callback.succeed();
+        }
+        session.terminate()
+    });
+    assert_eq!(of_the_task.block_on(task).expect("the task"), Ok(()));
+    let service = runtime.block_on(server.stop());
+    assert_eq!(service.close_reasons(), vec![CloseReason::Terminated]);
+    assert_eq!(service.violations(), Vec::<String>::new());
+}
+
 #[test]
 fn blocking_facade_reports_a_lost_session() {
     let runtime =
