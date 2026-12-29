@@ -25,6 +25,12 @@ for what counts as a breaking change.
   `FED_TIMEOUT_CONNECT`. Windows gives that error now and then with thousands of ports free, at the moment it
   starts again at the first port of its range.
 
+### Known limit
+
+- Client library, since 0.8.2: `close` and `disconnect` can return just before a callback begins, in one rare
+  circle, which goes through the drop of the federate ambassador of an earlier connection while the ambassador is
+  connected again and receives callbacks. The documentation of `close` says so.
+
 ## [0.8.2] - 2026-12-29
 
 ### Fixed

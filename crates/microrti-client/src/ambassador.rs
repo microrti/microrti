@@ -1652,7 +1652,9 @@ impl RtiAmbassador {
     /// progress waits for the first one, directly or through others (two callbacks that close the
     /// ambassador of each other). The last to call then returns at once. The connection is ended all the
     /// same, no other callback is delivered, and the federate ambassador is dropped when its callback in
-    /// progress has returned.
+    /// progress has returned. When the circle goes through the drop of the federate ambassador of an earlier
+    /// connection of this ambassador, a callback of the last connection that the library has already taken may
+    /// still begin.
     pub fn close(&self) {
         self.shared().release();
     }
