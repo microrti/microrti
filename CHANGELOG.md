@@ -7,6 +7,8 @@ for what counts as a breaking change.
 
 ## [Unreleased]
 
+## [0.8.3] - 2026-12-29
+
 ### Fixed
 
 - Client library: `close` and `disconnect` no longer wait for an Evoke Callback or an Evoke Multiple Callbacks
