@@ -7,6 +7,8 @@ for what counts as a breaking change.
 
 ## [Unreleased]
 
+## [0.8.2] - 2026-12-29
+
 ### Fixed
 
 - Client library: callbacks in progress on several threads that close, disconnect or drop the RTI ambassador
