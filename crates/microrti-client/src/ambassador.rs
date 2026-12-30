@@ -1361,6 +1361,11 @@ impl RtiAmbassador {
     ///
     /// `federate_ambassador` receives the callbacks of this connection according to `callback_model`. The
     /// link is opened for the default (empty) RTI address.
+    ///
+    /// After a connection in the IMMEDIATE model that was lost, Connect waits for its delivery thread to end, the
+    /// destructors of the thread-local variables of that thread included. Such a destructor must not close the
+    /// ambassador of a callback that evokes the callbacks of this one: the library does not see that circle, and
+    /// neither call returns.
     pub fn connect(
         &self,
         federate_ambassador: impl FederateAmbassador + Send + 'static,
