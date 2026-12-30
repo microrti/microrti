@@ -439,8 +439,11 @@ impl Shared {
     ///
     /// Waits for the callback in progress, unless that callback waits for the calling thread
     /// ([`Wait::begin`]): it then drops the federate ambassador once it has returned, as it does when it has
-    /// ended the connection itself (`Shared::deliver`). Waits for no Evoke that has nothing to deliver, nor for
-    /// anything of a connection that another thread makes meanwhile.
+    /// ended the connection itself (`Shared::deliver`). A callback that waits has begun, so that none begins
+    /// after this has returned. When only the drop of a federate ambassador waits for the calling thread, the
+    /// callback in progress is still waited for: the library may have taken it without having begun it. Waits
+    /// for no Evoke that has nothing to deliver, nor for anything of a connection that another thread makes
+    /// meanwhile.
     fn release(self: &Arc<Self>) {
         let (link, thread, connection, ends, ending) = {
             let mut state = self.lock();
@@ -463,7 +466,13 @@ impl Shared {
         }
         // Within a callback, the delivery lock is the caller's.
         let Some(ending) = ending else { return };
-        let Some(wait) = Wait::begin(self, Until::Dropped(connection)) else { return };
+        let (wait, drops) = match Wait::begin(self, Until::Dropped(connection)) {
+            Some(wait) => (wait, true),
+            None => match Wait::begin(self, Until::Replaced(connection)) {
+                Some(wait) => (wait, false),
+                None => return,
+            },
+        };
         // Another thread may connect meanwhile: the federate ambassador is then the one of its connection.
         let federate = self
             .lock_federate_unless(|state| state.connections != connection)
@@ -471,7 +480,7 @@ impl Shared {
         // Before the thread is waited for, which may be dropping the federate ambassador: that may take long, and
         // needs no delivery lock.
         drop(ending);
-        if let Some(thread) = thread {
+        if let Some(thread) = thread.filter(|_| drops) {
             thread.join();
         }
         // Over before the federate ambassador is dropped, which may take long: a callback of a new connection
@@ -480,7 +489,7 @@ impl Shared {
         drop(federate);
         // The thread that evoked the last callback may be dropping the federate ambassador. Only who ended the
         // connection waits for that: the drop may itself be waiting for a thread that calls Close again.
-        if ends {
+        if ends && drops {
             let Some(_wait) = Wait::begin(self, Until::Dropped(connection)) else { return };
             let current = ThreadMark::current();
             let mut state = self.lock();
@@ -1652,9 +1661,9 @@ impl RtiAmbassador {
     /// progress waits for the first one, directly or through others (two callbacks that close the
     /// ambassador of each other). The last to call then returns at once. The connection is ended all the
     /// same, no other callback is delivered, and the federate ambassador is dropped when its callback in
-    /// progress has returned. When the circle goes through the drop of the federate ambassador of an earlier
-    /// connection of this ambassador, a callback of the last connection that the library has already taken may
-    /// still begin.
+    /// progress has returned. When it is not that callback which waits for the first one, but the drop of a
+    /// federate ambassador that an ended connection of the other ambassador has left, `close` waits for the
+    /// callback and not for the drop.
     pub fn close(&self) {
         self.shared().release();
     }

@@ -1,0 +1,189 @@
+//! What is left of a connection when Close or Disconnect has returned, in a circle too: no callback begins any
+//! more, and the federate ambassador is not kept.
+//!
+//! The circle here goes through the drop of a federate ambassador. The first connection of `a` ends in its own
+//! callback, and the thread of that callback then drops the federate ambassador, which closes `b` and so waits for
+//! the callback of `b`. That callback ends the second connection of `a`: it cannot wait for the drop, but the
+//! second connection is in no circle.
+
+use crate::common;
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::thread;
+
+use common::acting::*;
+use common::*;
+
+const LONG: Duration = Duration::from_secs(20);
+
+#[derive(Clone, Copy, Debug)]
+enum End {
+    Close,
+    Disconnect,
+}
+
+/// Runs an action in its first callback, another when it is dropped.
+struct Leaving(Acting, Option<Action>);
+
+impl FederateAmbassador for Leaving {
+    fn handle_callback(&mut self, callback: Callback) -> CallbackResult {
+        self.0.handle_callback(callback)
+    }
+}
+
+impl Drop for Leaving {
+    fn drop(&mut self) {
+        if let Some(action) = self.1.take() {
+            action();
+        }
+    }
+}
+
+fn setting(flag: &Arc<AtomicBool>) -> Action {
+    let flag = flag.clone();
+    Box::new(move || flag.store(true, Ordering::SeqCst))
+}
+
+/// What the callback of `b` saw when the end of the second connection of `a` had returned.
+#[derive(Clone, Copy, Debug)]
+struct Seen {
+    /// The federate ambassador of the first connection was still being dropped: that drop waits for the callback of
+    /// `b`, which has not waited for it. It was in the circle.
+    circle: bool,
+    /// The callback of the second connection had begun.
+    begun: bool,
+    /// The federate ambassador of the second connection was dropped.
+    dropped: bool,
+}
+
+/// The circle, with the callback of `b` about to end the second connection of `a`.
+struct Stage {
+    a: RtiAmbassador,
+    b: RtiAmbassador,
+    /// The link of the second connection of `a`.
+    link: Arc<MockLink>,
+    begun: Arc<AtomicBool>,
+    go: mpsc::Sender<()>,
+    returned: mpsc::Receiver<Seen>,
+}
+
+/// `moment` is the time given to a thread that has just said what it is about to do to be doing it.
+fn stage(end: End, model: CallbackModel, moment: Duration) -> Stage {
+    let (links_of_a, links_of_b) = (links(2), links(1));
+    let (a, _) = ambassador(links_of_a.clone());
+    let (b, _) = ambassador(links_of_b.clone());
+    let [first_dropped, begun, dropped] = [(); 3].map(|()| Arc::new(AtomicBool::new(false)));
+
+    let (inside, enters) = mpsc::channel();
+    let (go, goes) = mpsc::channel::<()>();
+    let (returns, returned) = mpsc::channel();
+    let ends_a: Action = {
+        let (a, first_dropped, begun, dropped) =
+            (a.clone(), first_dropped.clone(), begun.clone(), dropped.clone());
+        Box::new(move || {
+            inside.send(()).unwrap();
+            let _ = goes.recv();
+            match end {
+                End::Close => a.close(),
+                End::Disconnect => a.disconnect().unwrap(),
+            }
+            let seen = Seen {
+                circle: !first_dropped.load(Ordering::SeqCst),
+                begun: begun.load(Ordering::SeqCst),
+                dropped: dropped.load(Ordering::SeqCst),
+            };
+            let _ = returns.send(seen);
+        })
+    };
+    b.connect(Acting(Some(ends_a)), CallbackModel::Immediate).unwrap();
+    links_of_b[0].inner.push_callback(announce());
+    enters.recv_timeout(LONG).expect("the callback of `b` begins");
+
+    let (closing, closes) = mpsc::channel();
+    *links_of_b[0].when_closed.lock().unwrap() = Some(Box::new(move || closing.send(()).unwrap()));
+    let (own, other) = (a.downgrade(), b.clone());
+    let ends_itself: Action = Box::new(move || own.upgrade().expect("the test holds `a`").close());
+    let closes_b: Action = Box::new(move || {
+        other.close();
+        first_dropped.store(true, Ordering::SeqCst);
+    });
+    a.connect(Leaving(Acting(Some(ends_itself)), Some(closes_b)), CallbackModel::Immediate).unwrap();
+    links_of_a[0].inner.push_callback(announce());
+    closes.recv_timeout(LONG).expect("the federate ambassador of the first connection is dropped");
+    thread::sleep(moment);
+
+    a.connect(Leaving(Acting(Some(setting(&begun))), Some(setting(&dropped))), model).unwrap();
+    Stage { a, b, link: links_of_a[1].inner.clone(), begun, go, returned }
+}
+
+/// The time given to the other threads doubles until a round has met what it is about.
+fn rounds(round: impl Fn(Duration) -> bool) {
+    let met = (0..7).map(|n| Duration::from_millis(20 << n)).any(round);
+    assert!(met, "no round met the circle");
+}
+
+/// The library has taken a callback of the second connection when that is ended, and has not begun it yet: it waits
+/// for the outcome of a Join, which decides how the callback is decoded.
+#[test]
+fn no_callback_begins_after_the_end_of_the_connection_in_a_circle_through_a_drop() {
+    for end in [End::Close, End::Disconnect] {
+        for &model in CallbackModel::ALL {
+            rounds(|moment| {
+                let Stage { a, b, link, begun, go, returned } = stage(end, model, moment);
+                let (asked, asks) = mpsc::channel();
+                let (answer, answers) = mpsc::channel::<()>();
+                let channels = Mutex::new((asked, answers));
+                link.set_responder(move |request| {
+                    if let Call::JoinFederationExecutionRequest(_) = request {
+                        let channels = channels.lock().unwrap();
+                        channels.0.send(()).unwrap();
+                        let _ = channels.1.recv();
+                    }
+                    None
+                });
+                let joining = a.clone();
+                let join = thread::spawn(move || drop(joining.join_federation_execution("type", "name")));
+                asks.recv_timeout(LONG).expect("the Join is in flight");
+                link.push_callback(announce());
+                if model == CallbackModel::Evoked {
+                    let a = a.clone();
+                    thread::spawn(move || a.evoke_callback(LONG));
+                }
+                assert!(wait_until(LONG, || link.queued_callbacks() == 0));
+                thread::sleep(moment);
+
+                go.send(()).unwrap();
+                let early = returned.recv_timeout(moment).ok();
+                drop(answer);
+                let seen = early.or_else(|| returned.recv_timeout(LONG).ok()).expect("the end returns");
+                join.join().unwrap();
+                // Waits for a callback that has been taken.
+                a.close();
+                b.close();
+                let begun = begun.load(Ordering::SeqCst);
+                assert!(!begun || seen.begun, "{end:?}, {model:?}: a callback began after the end: {seen:?}");
+                begun && seen.circle
+            });
+        }
+    }
+}
+
+/// Nothing keeps the federate ambassador of the second connection, which is in no callback.
+#[test]
+fn the_federate_ambassador_is_dropped_in_a_circle_through_the_drop_of_an_older_one() {
+    for end in [End::Close, End::Disconnect] {
+        for &model in CallbackModel::ALL {
+            rounds(|moment| {
+                let Stage { a, b, link, go, returned, .. } = stage(end, model, moment);
+                go.send(()).unwrap();
+                let seen = returned.recv_timeout(LONG).expect("the end returns");
+                assert!(link.is_closed());
+                assert!(seen.dropped, "{end:?}, {model:?}: the federate ambassador is still there: {seen:?}");
+                a.close();
+                b.close();
+                seen.circle
+            });
+        }
+    }
+}

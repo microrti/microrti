@@ -19,6 +19,12 @@ for what counts as a breaking change.
 
 ### Fixed
 
+- Client library: no callback begins any more once `close` or `disconnect` has returned. Since 0.8.2 one could,
+  in the rare circle that the notes of 0.8.3 describe as a known limit: a callback ends the connection of another
+  ambassador, while a federate ambassador that an earlier connection of that one has left is being dropped and
+  waits for the first callback. The call still does not wait for that drop, but it waits for the callback in
+  progress. It also drops the federate ambassador of the connection it ends when no callback is in progress; that
+  one stayed until the next Connect.
 - The watchdog thread of the C++ interoperability scenario ends before the object it reads: a process slow to
   end could abort after a passing run.
 
