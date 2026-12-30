@@ -15,6 +15,7 @@ mod evoke_waits;
 mod foreign_times;
 mod generated_callbacks;
 mod generated_services;
+mod random_rounds;
 mod services;
 
 /// The files of `tests/` with an executable of their own (see `Cargo.toml`).
