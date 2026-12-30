@@ -36,6 +36,8 @@ for what counts as a breaking change.
 - Client library: a second `close` in a callback, while another thread is still ending the connection, is no longer
   taken to wait for the drop of a federate ambassador. A `close` in that drop could return before the callback in
   progress had, as if there were a circle.
+- `microrti-cli` on Windows: a connection to the administration API is tried again when the system answers that it
+  has no local port (error 10055), three times at most, as the client library has done since 0.8.3.
 - The watchdog thread of the C++ interoperability scenario ends before the object it reads: a process slow to
   end could abort after a passing run.
 

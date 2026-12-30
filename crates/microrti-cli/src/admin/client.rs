@@ -11,8 +11,8 @@ use std::time::Duration;
 use ureq::config::Config;
 use ureq::http;
 use ureq::tls::{Certificate, RootCerts, TlsConfig, TlsProvider};
-use ureq::unversioned::resolver::{ResolvedSocketAddrs, Resolver};
-use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
+use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
+use ureq::unversioned::transport::{ConnectionDetails, Connector, DefaultConnector, NextTimeout};
 use ureq::{Agent, Body};
 
 use super::failure::{Exit, Failure};
@@ -29,6 +29,15 @@ const BODY_LIMIT: u64 = 1 << 30;
 
 /// The page size asked for when every page of a list is wanted: the largest the API serves.
 const PAGE: u32 = 1000;
+
+/// `WSAENOBUFS`, what `connect` gives on Windows when the system finds no local port. It also gives it now and
+/// then with thousands of ports free, and the same `connect` then succeeds. No other system has an error of
+/// this number. The Federate Protocol client of this workspace tries again in the same way.
+const NO_LOCAL_PORT: i32 = 10055;
+
+/// The wait before each new attempt after [`NO_LOCAL_PORT`]; when they are used up the error is reported.
+const NO_LOCAL_PORT_WAITS: [Duration; 3] =
+    [Duration::from_millis(10), Duration::from_millis(50), Duration::from_millis(100)];
 
 /// The media types the client asks for.
 pub mod accept {
@@ -506,9 +515,38 @@ impl AdminClient {
 
 /// An HTTP client that connects to `address` only, or, without one, wherever its requests go.
 fn connecting_to(address: Option<SocketAddr>, config: Config) -> Agent {
+    let connector = TryingAgain(DefaultConnector::default());
     match address {
-        Some(address) => Agent::with_parts(config, DefaultConnector::default(), Only(address)),
-        None => Agent::new_with_config(config),
+        Some(address) => Agent::with_parts(config, connector, Only(address)),
+        None => Agent::with_parts(config, connector, DefaultResolver::default()),
+    }
+}
+
+/// A connector that tries again after [`NO_LOCAL_PORT`]: nothing of a request is sent before there is a
+/// connection, so that no action is asked for twice.
+#[derive(Debug)]
+struct TryingAgain<C>(C);
+
+impl<C: Connector> Connector for TryingAgain<C> {
+    type Out = C::Out;
+
+    fn connect(
+        &self,
+        details: &ConnectionDetails,
+        chained: Option<()>,
+    ) -> Result<Option<Self::Out>, ureq::Error> {
+        let mut waits = NO_LOCAL_PORT_WAITS.into_iter();
+        loop {
+            let result = self.0.connect(details, chained);
+            let no_local_port = matches!(
+                &result,
+                Err(ureq::Error::Io(error)) if error.raw_os_error() == Some(NO_LOCAL_PORT)
+            );
+            match waits.next() {
+                Some(wait) if no_local_port => std::thread::sleep(wait),
+                _ => return result,
+            }
+        }
     }
 }
 
@@ -622,6 +660,10 @@ fn spawn_reader(body: Body, format: StreamFormat, url: String) -> Stream {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{Read, Write};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
 
     #[test]
@@ -633,6 +675,68 @@ mod tests {
         query.push("class", "Food.Drink").push("class", "A B").push_opt("limit", None::<u32>);
         assert_eq!(query.to_query_string(), "?class=Food.Drink&class=A%20B");
         assert_eq!(Query::new().to_query_string(), "");
+    }
+
+    /// Fails with these errors of the system, one for each attempt, then connects.
+    #[derive(Debug)]
+    struct Failing {
+        errors: Mutex<Vec<i32>>,
+        attempts: Arc<AtomicUsize>,
+        connector: DefaultConnector,
+    }
+
+    impl Connector for Failing {
+        type Out = <DefaultConnector as Connector>::Out;
+
+        fn connect(
+            &self,
+            details: &ConnectionDetails,
+            chained: Option<()>,
+        ) -> Result<Option<Self::Out>, ureq::Error> {
+            self.attempts.fetch_add(1, Ordering::SeqCst);
+            match self.errors.lock().expect("no panic").pop() {
+                Some(error) => Err(ureq::Error::Io(std::io::Error::from_raw_os_error(error))),
+                None => self.connector.connect(details, chained),
+            }
+        }
+    }
+
+    /// The status of a request to a server that answers once, or the error of the system, and the number of
+    /// attempts to connect.
+    fn request_after(errors: &[i32]) -> (Result<u16, Option<i32>>, usize) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+        let url = format!("http://{}/", listener.local_addr().expect("an address"));
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("a connection");
+            let _ = stream.read(&mut [0; 1024]);
+            let _ = stream.write_all(b"HTTP/1.1 204 No Content\r\n\r\n");
+        });
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let connector = Failing {
+            errors: Mutex::new(errors.to_vec()),
+            attempts: attempts.clone(),
+            connector: DefaultConnector::default(),
+        };
+        let config = Agent::config_builder().proxy(None).build();
+        let agent = Agent::with_parts(config, TryingAgain(connector), DefaultResolver::default());
+        let status = match agent.get(&url).call() {
+            Ok(response) => Ok(response.status().as_u16()),
+            Err(ureq::Error::Io(error)) => Err(error.raw_os_error()),
+            Err(error) => panic!("{error}"),
+        };
+        (status, attempts.load(Ordering::SeqCst))
+    }
+
+    #[test]
+    fn a_connection_without_a_local_port_is_tried_again() {
+        assert_eq!(request_after(&[]), (Ok(204), 1));
+        assert_eq!(request_after(&[NO_LOCAL_PORT]), (Ok(204), 2));
+        assert_eq!(request_after(&[NO_LOCAL_PORT; 3]), (Ok(204), 4));
+        assert_eq!(request_after(&[NO_LOCAL_PORT; 4]), (Err(Some(NO_LOCAL_PORT)), 4));
+        // Address in use, reset and refused on Windows; ENOBUFS of macOS and of Linux.
+        for error in [10048, 10054, 10061, 55, 105] {
+            assert_eq!(request_after(&[error]), (Err(Some(error)), 1));
+        }
     }
 
     #[test]
