@@ -1362,10 +1362,8 @@ impl RtiAmbassador {
     /// `federate_ambassador` receives the callbacks of this connection according to `callback_model`. The
     /// link is opened for the default (empty) RTI address.
     ///
-    /// After a connection in the IMMEDIATE model that was lost, Connect waits for its delivery thread to end, the
-    /// destructors of the thread-local variables of that thread included. Such a destructor must not close the
-    /// ambassador of a callback that evokes the callbacks of this one: the library does not see that circle, and
-    /// neither call returns.
+    /// After a connection in the IMMEDIATE model that was lost, Connect waits for its delivery thread to end; see
+    /// [`RtiAmbassador::close`] for what the destructors of the thread-local variables of that thread must not do.
     pub fn connect(
         &self,
         federate_ambassador: impl FederateAmbassador + Send + 'static,
@@ -1626,8 +1624,9 @@ impl RtiAmbassador {
     ///
     /// On success the link is closed, the delivery thread of the IMMEDIATE model has ended and the
     /// federate ambassador is dropped, except where it cannot wait for the callback in progress (see
-    /// [`RtiAmbassador::close`]). Does nothing when not connected. A connection that another thread makes
-    /// after it has ended this one meanwhile stays.
+    /// [`RtiAmbassador::close`], also for what the destructor of a thread-local variable must not do). Does
+    /// nothing when not connected. A connection that another thread makes after it has ended this one meanwhile
+    /// stays.
     pub fn disconnect(&self) -> RtiResult<()> {
         let shared = self.shared();
         let (link, connection) = {
@@ -1691,6 +1690,15 @@ impl RtiAmbassador {
     /// federate ambassador that an ended connection of the other ambassador has left, `close` waits for the
     /// callback, but for no drop: neither for that one nor for the one of the federate ambassador of the
     /// connection it ends, which the thread of the callback may still be dropping when `close` returns.
+    ///
+    /// Between two ambassadors whose callbacks end or disable each other, the last to call may also not wait
+    /// when the other wait has only just ended: it then returns although a callback of the other ambassador is
+    /// still in progress. This is rare, and goes for [`RtiAmbassador::disable_callbacks`] too.
+    ///
+    /// The delivery thread of the IMMEDIATE model is waited for until it has ended, the destructors of its
+    /// thread-local variables included. Such a destructor must not call another ambassador: when a callback of
+    /// that one is ending this connection or connecting again, the library does not see the circle, and neither
+    /// call returns.
     pub fn close(&self) {
         self.shared().release(None);
     }
