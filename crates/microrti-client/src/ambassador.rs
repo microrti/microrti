@@ -1663,7 +1663,8 @@ impl RtiAmbassador {
     /// same, no other callback is delivered, and the federate ambassador is dropped when its callback in
     /// progress has returned. When it is not that callback which waits for the first one, but the drop of a
     /// federate ambassador that an ended connection of the other ambassador has left, `close` waits for the
-    /// callback and not for the drop.
+    /// callback, but for no drop: neither for that one nor for the one of the federate ambassador of the
+    /// connection it ends, which the thread of the callback may still be dropping when `close` returns.
     pub fn close(&self) {
         self.shared().release();
     }

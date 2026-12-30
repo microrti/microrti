@@ -40,9 +40,25 @@ impl Drop for Leaving {
     }
 }
 
-fn setting(flag: &Arc<AtomicBool>) -> Action {
-    let flag = flag.clone();
-    Box::new(move || flag.store(true, Ordering::SeqCst))
+/// Sets the flag, then closes the ambassador if there is one.
+fn setting(flag: &Arc<AtomicBool>, closed: Option<&RtiAmbassador>) -> Action {
+    let (flag, closed) = (flag.clone(), closed.cloned());
+    Box::new(move || {
+        flag.store(true, Ordering::SeqCst);
+        if let Some(closed) = closed {
+            closed.close();
+        }
+    })
+}
+
+/// Which code of the federate of the second connection of `a` closes `b` too, and so waits for the callback of `b`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClosesB {
+    Nothing,
+    /// The callback: it is in the circle as well, once it has begun.
+    TheCallback,
+    /// The drop of the federate ambassador, which the thread of the callback does when that one has returned.
+    TheDrop,
 }
 
 /// What the callback of `b` saw when the end of the second connection of `a` had returned.
@@ -69,7 +85,7 @@ struct Stage {
 }
 
 /// `moment` is the time given to a thread that has just said what it is about to do to be doing it.
-fn stage(end: End, model: CallbackModel, moment: Duration) -> Stage {
+fn stage(end: End, model: CallbackModel, second: ClosesB, moment: Duration) -> Stage {
     let (links_of_a, links_of_b) = (links(2), links(1));
     let (a, _) = ambassador(links_of_a.clone());
     let (b, _) = ambassador(links_of_b.clone());
@@ -113,7 +129,9 @@ fn stage(end: End, model: CallbackModel, moment: Duration) -> Stage {
     closes.recv_timeout(LONG).expect("the federate ambassador of the first connection is dropped");
     thread::sleep(moment);
 
-    a.connect(Leaving(Acting(Some(setting(&begun))), Some(setting(&dropped))), model).unwrap();
+    let callback = setting(&begun, (second == ClosesB::TheCallback).then_some(&b));
+    let last = setting(&dropped, (second == ClosesB::TheDrop).then_some(&b));
+    a.connect(Leaving(Acting(Some(callback)), Some(last)), model).unwrap();
     Stage { a, b, link: links_of_a[1].inner.clone(), begun, go, returned }
 }
 
@@ -125,46 +143,75 @@ fn rounds(round: impl Fn(Duration) -> bool) {
 
 /// The library has taken a callback of the second connection when that is ended, and has not begun it yet: it waits
 /// for the outcome of a Join, which decides how the callback is decoded.
+fn end_with_a_callback_taken(end: End, model: CallbackModel, second: ClosesB) {
+    let case = format!("{end:?}, {model:?}, closes `b`: {second:?}");
+    rounds(|moment| {
+        let Stage { a, b, link, begun, go, returned } = stage(end, model, second, moment);
+        let (asked, asks) = mpsc::channel();
+        let (answer, answers) = mpsc::channel::<()>();
+        let channels = Mutex::new((asked, answers));
+        link.set_responder(move |request| {
+            if let Call::JoinFederationExecutionRequest(_) = request {
+                let channels = channels.lock().unwrap();
+                channels.0.send(()).unwrap();
+                let _ = channels.1.recv();
+            }
+            None
+        });
+        let joining = a.clone();
+        let join = thread::spawn(move || drop(joining.join_federation_execution("type", "name")));
+        asks.recv_timeout(LONG).expect("the Join is in flight");
+        link.push_callback(announce());
+        if model == CallbackModel::Evoked {
+            let a = a.clone();
+            thread::spawn(move || a.evoke_callback(LONG));
+        }
+        assert!(wait_until(LONG, || link.queued_callbacks() == 0));
+        thread::sleep(moment);
+
+        go.send(()).unwrap();
+        let early = returned.recv_timeout(moment).ok();
+        drop(answer);
+        let seen = early
+            .or_else(|| returned.recv_timeout(LONG).ok())
+            .unwrap_or_else(|| panic!("{case}: the end of the connection does not return"));
+        join.join().unwrap();
+        // Waits for a callback that has been taken.
+        a.close();
+        b.close();
+        let begun = begun.load(Ordering::SeqCst);
+        assert!(!begun || seen.begun, "{case}: a callback began after the end: {seen:?}");
+        begun && seen.circle
+    });
+}
+
 #[test]
 fn no_callback_begins_after_the_end_of_the_connection_in_a_circle_through_a_drop() {
     for end in [End::Close, End::Disconnect] {
         for &model in CallbackModel::ALL {
-            rounds(|moment| {
-                let Stage { a, b, link, begun, go, returned } = stage(end, model, moment);
-                let (asked, asks) = mpsc::channel();
-                let (answer, answers) = mpsc::channel::<()>();
-                let channels = Mutex::new((asked, answers));
-                link.set_responder(move |request| {
-                    if let Call::JoinFederationExecutionRequest(_) = request {
-                        let channels = channels.lock().unwrap();
-                        channels.0.send(()).unwrap();
-                        let _ = channels.1.recv();
-                    }
-                    None
-                });
-                let joining = a.clone();
-                let join = thread::spawn(move || drop(joining.join_federation_execution("type", "name")));
-                asks.recv_timeout(LONG).expect("the Join is in flight");
-                link.push_callback(announce());
-                if model == CallbackModel::Evoked {
-                    let a = a.clone();
-                    thread::spawn(move || a.evoke_callback(LONG));
-                }
-                assert!(wait_until(LONG, || link.queued_callbacks() == 0));
-                thread::sleep(moment);
+            end_with_a_callback_taken(end, model, ClosesB::Nothing);
+        }
+    }
+}
 
-                go.send(()).unwrap();
-                let early = returned.recv_timeout(moment).ok();
-                drop(answer);
-                let seen = early.or_else(|| returned.recv_timeout(LONG).ok()).expect("the end returns");
-                join.join().unwrap();
-                // Waits for a callback that has been taken.
-                a.close();
-                b.close();
-                let begun = begun.load(Ordering::SeqCst);
-                assert!(!begun || seen.begun, "{end:?}, {model:?}: a callback began after the end: {seen:?}");
-                begun && seen.circle
-            });
+/// The end of the connection waits for the callback that had been taken. That one then closes `b`, whose callback
+/// waits for it: a second circle, and one of the two does not wait.
+#[test]
+fn a_callback_waited_for_in_place_of_a_drop_may_wait_in_turn() {
+    for end in [End::Close, End::Disconnect] {
+        for &model in CallbackModel::ALL {
+            end_with_a_callback_taken(end, model, ClosesB::TheCallback);
+        }
+    }
+}
+
+/// It does not wait for what comes after that callback: the thread that delivered it drops the federate ambassador,
+/// and that drop waits for the callback of `b`.
+#[test]
+fn the_drop_that_follows_the_callback_waited_for_may_wait_for_the_caller() {
+    for end in [End::Close, End::Disconnect] {
+        for &model in CallbackModel::ALL {
+            end_with_a_callback_taken(end, model, ClosesB::TheDrop);
         }
     }
 }
@@ -175,7 +222,7 @@ fn the_federate_ambassador_is_dropped_in_a_circle_through_the_drop_of_an_older_o
     for end in [End::Close, End::Disconnect] {
         for &model in CallbackModel::ALL {
             rounds(|moment| {
-                let Stage { a, b, link, go, returned, .. } = stage(end, model, moment);
+                let Stage { a, b, link, go, returned, .. } = stage(end, model, ClosesB::Nothing, moment);
                 go.send(()).unwrap();
                 let seen = returned.recv_timeout(LONG).expect("the end returns");
                 assert!(link.is_closed());
