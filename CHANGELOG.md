@@ -7,6 +7,8 @@ for what counts as a breaking change.
 
 ## [Unreleased]
 
+## [0.8.4] - 2026-12-30
+
 ### Added
 
 - The interoperability scenario of `interop/pitch-fedpro-cpp` also runs with MicroRTI for C++ (`microrti-cpp`,
@@ -40,6 +42,16 @@ for what counts as a breaking change.
   has no local port (error 10055), three times at most, as the client library has done since 0.8.3.
 - The watchdog thread of the C++ interoperability scenario ends before the object it reads: a process slow to
   end could abort after a passing run.
+
+### Known limits
+
+- Client library, as in 0.8.3: a `close` or a `disable_callbacks` made in a callback can, rarely, return although
+  the callback in progress of the other ambassador has not. It takes a callback of that one that disables the
+  callbacks of the first, and whose `disable_callbacks` is just returning. In a test that does nothing else, it
+  happened about once in 100 000 rounds. The documentation of `close` says so.
+- Client library, not new either: the end of a connection and Connect wait for the destructors of the thread-local
+  variables of the delivery thread. Such a destructor must not call another ambassador: the library does not see a
+  circle that goes through it. The documentation of `close` says so.
 
 ## [0.8.3] - 2026-12-29
 
