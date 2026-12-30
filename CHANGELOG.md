@@ -25,6 +25,12 @@ for what counts as a breaking change.
   waits for the first callback. The call still does not wait for that drop, but it waits for the callback in
   progress. When none is in progress, it also drops the federate ambassador of the connection it ends;
   that one stayed until the next `close`, `disconnect` or Connect, or the end of the last clone.
+- Client library: no deadlock any more when a callback evokes another RTI ambassador while a thread connects that
+  one again after a loss, and the federate ambassador of the lost connection, which Connect waits for, is being
+  dropped and closes the ambassador of that callback, or evokes its own. The Evoke, or the `close`, that would
+  close the circle does not wait.
+- Client library: Connect no longer fails with `RTIinternalError`, as in a circle, because of the drop of a
+  federate ambassador that an older connection than the last one has left: it does not wait for that drop.
 - The watchdog thread of the C++ interoperability scenario ends before the object it reads: a process slow to
   end could abort after a passing run.
 

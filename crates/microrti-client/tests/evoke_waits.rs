@@ -433,3 +433,122 @@ fn who_ends_a_connection_is_in_no_circle_with_the_next_one() {
         assert_eq!(tells.recv_timeout(LONG), Ok(true), "in the drop: {in_the_drop}");
     }
 }
+
+/// Connects `a` in the IMMEDIATE model and brings it into a callback, during which the connection is lost and another
+/// thread connects again: that Connect waits for the delivery thread. The callback then ends the lost connection and
+/// returns, so that the thread drops the federate ambassador, which does `last`.
+fn connect_during_a_drop(
+    a: &RtiAmbassador,
+    link: &MockLink,
+    model: CallbackModel,
+    last: Action,
+    returned: &mpsc::Sender<&'static str>,
+) {
+    let (inside, enters) = mpsc::channel();
+    let (go, goes) = mpsc::channel::<()>();
+    let own = a.downgrade();
+    let ends_itself: Action = Box::new(move || {
+        inside.send(()).unwrap();
+        let _ = goes.recv();
+        own.upgrade().expect("the test holds `a`").close();
+    });
+    a.connect(Leaving(Acting(Some(ends_itself)), Some(last)), model).unwrap();
+    link.push_callback(announce());
+    if model == CallbackModel::Evoked {
+        let a = a.clone();
+        thread::spawn(move || a.evoke_callback(LONG));
+    }
+    enters.recv_timeout(LONG).expect("the callback of `a` begins");
+    link.lose_connection("cut");
+    assert!(!a.is_connected());
+    let (again, returned) = (a.clone(), returned.clone());
+    thread::spawn(move || {
+        again.connect(NullFederateAmbassador, CallbackModel::Evoked).unwrap();
+        returned.send("Connect").unwrap();
+    });
+    thread::sleep(MOMENT);
+    go.send(()).unwrap();
+}
+
+fn all_return(returns: &mpsc::Receiver<&'static str>, mut expected: Vec<&'static str>) {
+    while !expected.is_empty() {
+        let returned = returns
+            .recv_timeout(LONG)
+            .unwrap_or_else(|_| panic!("{expected:?} wait for each other: a circle nobody has seen"));
+        expected.retain(|what| *what != returned);
+    }
+}
+
+/// The Connect of another thread waits for the delivery thread of the lost connection of `a`, which drops the federate
+/// ambassador. That drop closes `x`, and the callback of `x` evokes `a`, which waits for the Connect: a circle,
+/// whichever of the two comes last.
+#[test]
+fn an_evoke_that_waits_for_a_connect_is_seen_in_a_circle_through_a_drop() {
+    for evoke_first in [false, true] {
+        let (links_of_a, links_of_x) = (links(2), links(1));
+        let (a, _) = ambassador(links_of_a.clone());
+        let (x, _) = ambassador(links_of_x.clone());
+        let (returned, returns) = mpsc::channel();
+        let (inside, enters) = mpsc::channel();
+        let (go, goes) = mpsc::channel::<()>();
+        let (evoked, tell) = (a.clone(), returned.clone());
+        let evokes: Action = Box::new(move || {
+            inside.send(()).unwrap();
+            let _ = goes.recv();
+            evoked.evoke_callback(Duration::MAX).unwrap();
+            tell.send("Evoke").unwrap();
+        });
+        x.connect(Acting(Some(evokes)), CallbackModel::Immediate).unwrap();
+        links_of_x[0].inner.push_callback(announce());
+        enters.recv_timeout(LONG).expect("the callback of `x` begins");
+
+        let (closed, tell, go_on) = (x.clone(), returned.clone(), go.clone());
+        let (closing, closes) = mpsc::channel();
+        *links_of_x[0].when_closed.lock().unwrap() = Some(Box::new(move || closing.send(()).unwrap()));
+        let last: Action = Box::new(move || {
+            if evoke_first {
+                go_on.send(()).unwrap();
+                thread::sleep(MOMENT);
+            }
+            closed.close();
+            tell.send("Close").unwrap();
+        });
+        connect_during_a_drop(&a, &links_of_a[0].inner, CallbackModel::Immediate, last, &returned);
+        closes.recv_timeout(LONG).expect("the federate ambassador of `a` closes `x`");
+        if !evoke_first {
+            thread::sleep(MOMENT);
+            go.send(()).unwrap();
+        }
+        // For an Evoke that has waited for the connection.
+        links_of_a[1].inner.push_callback(announce());
+        all_return(&returns, vec!["Connect", "Close", "Evoke"]);
+        a.close();
+        x.close();
+    }
+}
+
+/// The federate ambassador that the Connect waits for evokes its own ambassador while it is dropped. In the EVOKED
+/// model that Connect waits for no thread, and the Evoke waits for the connection.
+#[test]
+fn a_federate_ambassador_may_evoke_while_it_is_dropped_and_another_thread_connects() {
+    for &model in CallbackModel::ALL {
+        let links = links(2);
+        let (a, _) = ambassador(links.clone());
+        links[1].inner.push_callback(announce());
+        let (returned, returns) = mpsc::channel();
+        let (tell, delivered) = (returned.clone(), Arc::new(Mutex::new(None)));
+        let (own, count) = (a.downgrade(), delivered.clone());
+        let last: Action = Box::new(move || {
+            let own = own.upgrade().expect("the test holds `a`");
+            let outcome = own.evoke_callback_counted(Duration::MAX).unwrap();
+            *count.lock().unwrap() = Some(outcome.delivered);
+            tell.send("Evoke").unwrap();
+        });
+        connect_during_a_drop(&a, &links[0].inner, model, last, &returned);
+        all_return(&returns, vec!["Connect", "Evoke"]);
+        if model == CallbackModel::Evoked {
+            assert_eq!(*delivered.lock().unwrap(), Some(1), "the Evoke did not wait for the connection");
+        }
+        a.close();
+    }
+}

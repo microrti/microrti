@@ -21,6 +21,19 @@ const LONG: Duration = Duration::from_secs(20);
 enum End {
     Close,
     Disconnect,
+    /// Connect, once the connection is lost.
+    Connect,
+}
+
+impl End {
+    fn run(self, a: &RtiAmbassador) -> RtiResult<()> {
+        match self {
+            End::Close => a.close(),
+            End::Disconnect => a.disconnect()?,
+            End::Connect => drop(a.connect(NullFederateAmbassador, CallbackModel::Evoked)?),
+        }
+        Ok(())
+    }
 }
 
 /// Runs an action in its first callback, another when it is dropped.
@@ -62,8 +75,9 @@ enum ClosesB {
 }
 
 /// What the callback of `b` saw when the end of the second connection of `a` had returned.
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 struct Seen {
+    result: RtiResult<()>,
     /// The federate ambassador of the first connection was still being dropped: that drop waits for the callback of
     /// `b`, which has not waited for it. It was in the circle.
     circle: bool,
@@ -86,7 +100,7 @@ struct Stage {
 
 /// `moment` is the time given to a thread that has just said what it is about to do to be doing it.
 fn stage(end: End, model: CallbackModel, second: ClosesB, moment: Duration) -> Stage {
-    let (links_of_a, links_of_b) = (links(2), links(1));
+    let (links_of_a, links_of_b) = (links(3), links(1));
     let (a, _) = ambassador(links_of_a.clone());
     let (b, _) = ambassador(links_of_b.clone());
     let [first_dropped, begun, dropped] = [(); 3].map(|()| Arc::new(AtomicBool::new(false)));
@@ -100,11 +114,9 @@ fn stage(end: End, model: CallbackModel, second: ClosesB, moment: Duration) -> S
         Box::new(move || {
             inside.send(()).unwrap();
             let _ = goes.recv();
-            match end {
-                End::Close => a.close(),
-                End::Disconnect => a.disconnect().unwrap(),
-            }
+            let result = end.run(&a);
             let seen = Seen {
+                result,
                 circle: !first_dropped.load(Ordering::SeqCst),
                 begun: begun.load(Ordering::SeqCst),
                 dropped: dropped.load(Ordering::SeqCst),
@@ -180,6 +192,7 @@ fn end_with_a_callback_taken(end: End, model: CallbackModel, second: ClosesB) {
         a.close();
         b.close();
         let begun = begun.load(Ordering::SeqCst);
+        assert!(seen.result.is_ok(), "{case}: {seen:?}");
         assert!(!begun || seen.begun, "{case}: a callback began after the end: {seen:?}");
         begun && seen.circle
     });
@@ -233,4 +246,22 @@ fn the_federate_ambassador_is_dropped_in_a_circle_through_the_drop_of_an_older_o
             });
         }
     }
+}
+
+/// The second connection is lost, and the callback of `b` connects `a` again. Connect waits for what the second
+/// connection has left, not the first one: it is in no circle, and is not refused.
+#[test]
+fn connect_waits_for_no_drop_of_an_older_connection() {
+    rounds(|moment| {
+        let Stage { a, b, link, go, returned, .. } =
+            stage(End::Connect, CallbackModel::Immediate, ClosesB::Nothing, moment);
+        link.lose_connection("cut");
+        assert!(wait_until(LONG, || !a.is_connected()));
+        go.send(()).unwrap();
+        let seen = returned.recv_timeout(LONG).expect("Connect returns");
+        assert!(seen.result.is_ok(), "{seen:?}");
+        a.close();
+        b.close();
+        seen.circle
+    });
 }

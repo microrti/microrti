@@ -144,6 +144,8 @@ struct State {
     link: Option<Arc<dyn RtiLink>>,
     /// A Connect invocation is in progress.
     connecting: bool,
+    /// The delivery thread of the last connection, by its mark, while the Connect in progress waits for its end.
+    joined: Option<Arc<OnceLock<ThreadMark>>>,
     /// The connections that threads are ending, by number, one for each thread that still wants the delivery lock.
     ending: Vec<u64>,
     /// Incremented when a connection is established or released; waiting threads of an older connection
@@ -200,6 +202,12 @@ impl State {
     /// nothing to deliver, must not keep it. Who ends an older connection than the last one needs it no more.
     fn needs_delivery_lock(&self) -> bool {
         self.link.is_none() && (self.connecting || self.ending.contains(&self.connections))
+    }
+
+    /// The delivery thread of the last connection when it was lost, which the next Connect waits for.
+    fn stale_thread(&self) -> Option<ThreadMark> {
+        let mark = self.thread.as_ref().map(|thread| &thread.mark).or(self.joined.as_ref())?;
+        mark.get().copied()
     }
 
     /// Forgets everything tied to a federation execution membership.
@@ -330,6 +338,7 @@ impl Shared {
             state: Mutex::new(State {
                 link: None,
                 connecting: false,
+                joined: None,
                 ending: Vec::new(),
                 generation: 0,
                 model: CallbackModel::Evoked,
@@ -503,7 +512,7 @@ impl Shared {
 
     /// Before an Evoke takes the delivery lock: waits while there is no connection and another thread needs that
     /// lock to make one or to end the last one, no later than `deadline` (10.57). False when that thread waits
-    /// for a callback which waits for the calling thread: the Evoke then delivers nothing, as in any circle.
+    /// for the calling one, directly or through others: the Evoke then delivers nothing, as in any circle.
     fn give_way(self: &Arc<Self>, deadline: Option<Instant>) -> bool {
         loop {
             let connections = {
@@ -511,9 +520,14 @@ impl Shared {
                 if !state.needs_delivery_lock() {
                     return true;
                 }
+                if state.stale_thread() == Some(ThreadMark::current()) {
+                    // The federate ambassador of the last connection evokes while it is dropped: the Connect waits
+                    // for the end of this thread.
+                    return false;
+                }
                 state.connections
             };
-            let Some(_wait) = Wait::begin(self, Until::Replaced(connections)) else { return false };
+            let Some(_wait) = Wait::begin(self, Until::Connected(connections)) else { return false };
             let mut state = self.lock();
             // Another thread may need the lock again after a connection made and lost meanwhile, whose callback it
             // waits for: that is another wait, to be announced.
@@ -824,14 +838,18 @@ impl Shared {
 impl Awaited for Shared {
     fn busy_threads(&self, until: Until) -> Vec<ThreadMark> {
         let state = self.lock();
-        let connections = match until {
+        let last = match until {
             Until::Returned => u64::MAX,
-            Until::Dropped(connections) | Until::Replaced(connections) => connections,
+            Until::Dropped(last) | Until::Replaced(last) | Until::Connected(last) => last,
         };
         // The callback in progress is one of the last connection: a Connect needs the delivery lock.
-        let callback = state.in_callback.filter(|_| state.connections <= connections);
-        let drops = matches!(until, Until::Dropped(_));
-        let retiring = state.retiring.iter().filter(|(_, connection)| drops && *connection <= connections);
+        let callback = state.in_callback.filter(|_| state.connections <= last);
+        let stale = state.stale_thread().filter(|_| state.connections <= last);
+        let retiring = state.retiring.iter().filter(|(thread, connection)| match until {
+            Until::Dropped(_) => *connection <= last,
+            Until::Connected(_) => stale == Some(*thread),
+            Until::Returned | Until::Replaced(_) => false,
+        });
         callback.into_iter().chain(retiring.map(|(thread, _)| *thread)).collect()
     }
 }
@@ -1438,41 +1456,39 @@ impl RtiAmbassador {
             }
             Ok(())
         };
-        // The last callback of the previous connection may still be in progress; and the delivery thread of a
-        // connection that was lost, which has nothing left to do, may be dropping its federate ambassador.
-        let awaited = |state: &State| match &state.thread {
-            Some(_) => Until::Dropped(state.connections),
-            None => Until::Returned,
-        };
         let (wait, stale_thread) = loop {
-            let until = {
+            let connections = {
                 let state = shared.lock();
                 allowed(&state)?;
-                awaited(&state)
+                state.connections
             };
-            let Some(wait) = Wait::begin(shared, until) else {
+            // The last callback of the previous connection may still be in progress; and the delivery thread of a
+            // connection that was lost, which has nothing left to do, may be dropping its federate ambassador.
+            let Some(wait) = Wait::begin(shared, Until::Connected(connections)) else {
                 return Err(RtiError::internal(
                     "the callback in progress of the previous connection waits for the one that invokes Connect",
                 ));
             };
             let mut state = shared.lock();
             allowed(&state)?;
-            if awaited(&state) != until {
+            if state.connections != connections {
                 // Another thread connected meanwhile, and that connection was lost or ended: announce the wait for
                 // what is there now. Nothing changes any more once `connecting` is set.
                 continue;
             }
             state.connecting = true;
             state.lost = None;
+            let thread = state.thread.take();
+            state.joined = thread.as_ref().map(|thread| Arc::clone(&thread.mark));
             // An Evoke waiting without a connection holds the delivery lock this Connect needs: wake it.
             shared.changed.notify_all();
-            break (wait, state.thread.take());
+            break (wait, thread);
         };
         if let Some(thread) = stale_thread {
             thread.join();
+            // What is left to wait for is the delivery lock, which nobody holds who drops a federate ambassador.
+            shared.lock().joined = None;
         }
-        // What is left to wait for is the delivery lock, which nobody holds who drops a federate ambassador.
-        wait.no_longer_for_the_drop();
         let opened = self.open(configuration, credentials);
         let mut delivery = shared.lock_federate();
         // No callback is in progress any more. The next ones are those of the new connection, for which nobody
