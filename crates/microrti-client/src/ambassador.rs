@@ -452,10 +452,16 @@ impl Shared {
     /// after this has returned. When only the drop of a federate ambassador waits for the calling thread, the
     /// callback in progress is still waited for: the library may have taken it without having begun it. Waits
     /// for no Evoke that has nothing to deliver, nor for anything of a connection that another thread makes
-    /// meanwhile.
-    fn release(self: &Arc<Self>) {
+    /// meanwhile. Only who ends the connection waits for the drops that follow.
+    ///
+    /// Does nothing when `only` is the number of an older connection: another thread has ended that one, and what
+    /// is there now is none of the caller's business.
+    fn release(self: &Arc<Self>, only: Option<u64>) {
         let (link, thread, connection, ends, ending) = {
             let mut state = self.lock();
+            if only.is_some_and(|connection| connection != state.connections) {
+                return;
+            }
             state.generation += 1;
             state.lost = None;
             state.callbacks_enabled = true;
@@ -475,12 +481,10 @@ impl Shared {
         }
         // Within a callback, the delivery lock is the caller's.
         let Some(ending) = ending else { return };
-        let (wait, drops) = match Wait::begin(self, Until::Dropped(connection)) {
-            Some(wait) => (wait, true),
-            None => match Wait::begin(self, Until::Replaced(connection)) {
-                Some(wait) => (wait, false),
-                None => return,
-            },
+        let for_the_drops = if ends { Wait::begin(self, Until::Dropped(connection)) } else { None };
+        let drops = for_the_drops.is_some();
+        let Some(wait) = for_the_drops.or_else(|| Wait::begin(self, Until::Replaced(connection))) else {
+            return;
         };
         // Another thread may connect meanwhile: the federate ambassador is then the one of its connection.
         let federate = self
@@ -498,7 +502,7 @@ impl Shared {
         drop(federate);
         // The thread that evoked the last callback may be dropping the federate ambassador. Only who ended the
         // connection waits for that: the drop may itself be waiting for a thread that calls Close again.
-        if ends && drops {
+        if drops {
             let Some(_wait) = Wait::begin(self, Until::Dropped(connection)) else { return };
             let current = ThreadMark::current();
             let mut state = self.lock();
@@ -969,7 +973,7 @@ struct Owner {
 
 impl Drop for Owner {
     fn drop(&mut self) {
-        self.shared.release();
+        self.shared.release(None);
     }
 }
 
@@ -1617,15 +1621,16 @@ impl RtiAmbassador {
     ///
     /// On success the link is closed, the delivery thread of the IMMEDIATE model has ended and the
     /// federate ambassador is dropped, except where it cannot wait for the callback in progress (see
-    /// [`RtiAmbassador::close`]). Does nothing when not connected.
+    /// [`RtiAmbassador::close`]). Does nothing when not connected. A connection that another thread makes
+    /// after it has ended this one meanwhile stays.
     pub fn disconnect(&self) -> RtiResult<()> {
         let shared = self.shared();
-        let link = {
+        let (link, connection) = {
             let state = shared.lock();
             if state.within_callback() {
                 return Err(not_allowed("Disconnect"));
             }
-            state.link.clone()
+            (state.link.clone(), state.connections)
         };
         if let Some(link) = &link {
             let request = Call::DisconnectRequest(proto::DisconnectRequest {});
@@ -1644,7 +1649,7 @@ impl RtiAmbassador {
                 Err(error) => return Err(RtiError::internal(error.to_string())),
             }
         }
-        shared.release();
+        shared.release(Some(connection));
         Ok(())
     }
 
@@ -1682,7 +1687,7 @@ impl RtiAmbassador {
     /// callback, but for no drop: neither for that one nor for the one of the federate ambassador of the
     /// connection it ends, which the thread of the callback may still be dropping when `close` returns.
     pub fn close(&self) {
-        self.shared().release();
+        self.shared().release(None);
     }
 
     // ---- Join and Resign (4.11, 4.12) ----

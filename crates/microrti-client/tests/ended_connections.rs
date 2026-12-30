@@ -16,6 +16,9 @@ use common::acting::*;
 use common::*;
 
 const LONG: Duration = Duration::from_secs(20);
+/// For a thread that has just said what it is about to do to be doing it. When this is not enough, a test
+/// may miss a fault, but does not fail without one.
+const MOMENT: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Copy, Debug)]
 enum End {
@@ -264,4 +267,95 @@ fn connect_waits_for_no_drop_of_an_older_connection() {
         b.close();
         seen.circle
     });
+}
+
+/// The RTI answers Disconnect when another thread has ended that connection and made the next one, which stays.
+#[test]
+fn disconnect_does_not_end_the_connection_that_another_thread_makes_meanwhile() {
+    let links = links(2);
+    let (a, _) = ambassador(links.clone());
+    a.connect(NullFederateAmbassador, CallbackModel::Immediate).unwrap();
+    let (entered, enters) = mpsc::channel();
+    let other = Mutex::new(Some((a.clone(), entered)));
+    links[0].inner.set_responder(move |request| {
+        if let Call::DisconnectRequest(_) = request {
+            let (a, entered) = other.lock().unwrap().take().expect("one Disconnect");
+            a.close();
+            let callback: Action = Box::new(move || entered.send(()).unwrap());
+            a.connect(Acting(Some(callback)), CallbackModel::Immediate).unwrap();
+        }
+        None
+    });
+    a.disconnect().unwrap();
+    assert!(a.is_connected(), "Disconnect has ended the next connection");
+    assert!(!links[1].inner.is_closed());
+    links[1].inner.push_callback(announce());
+    enters.recv_timeout(LONG).expect("the callbacks of the next connection come");
+    a.disconnect().unwrap();
+    assert!(links[1].inner.is_closed());
+}
+
+/// Only who ends a connection waits for the drops. A callback of `b` that closes `a` once more waits for the callback
+/// of `a` in progress, not for the federate ambassador of an earlier connection, whose drop closes `b`: that is no
+/// circle, and the drop waits for the callback of `b`.
+#[test]
+fn who_closes_once_more_is_in_no_circle_with_a_drop() {
+    let (links_of_a, links_of_b) = (links(2), links(1));
+    let (a, _) = ambassador(links_of_a.clone());
+    let (b, _) = ambassador(links_of_b.clone());
+    let over = Arc::new(AtomicBool::new(false));
+
+    let (inside, enters) = mpsc::channel();
+    let (go, goes) = mpsc::channel::<()>();
+    let closes_a: Action = {
+        let (a, over) = (a.clone(), over.clone());
+        Box::new(move || {
+            inside.send(()).unwrap();
+            let _ = goes.recv();
+            a.close();
+            // For a drop that has not waited to be seen.
+            thread::sleep(MOMENT);
+            over.store(true, Ordering::SeqCst);
+        })
+    };
+    b.connect(Acting(Some(closes_a)), CallbackModel::Immediate).unwrap();
+    links_of_b[0].inner.push_callback(announce());
+    enters.recv_timeout(LONG).expect("the callback of `b` begins");
+
+    let (dropping, drops) = mpsc::channel();
+    let (go_on, goes_on) = mpsc::channel::<()>();
+    let (closed, closes) = mpsc::channel();
+    let (own, other) = (a.downgrade(), b.clone());
+    let ends_itself: Action = Box::new(move || own.upgrade().expect("the test holds `a`").close());
+    let closes_b: Action = Box::new(move || {
+        dropping.send(()).unwrap();
+        let _ = goes_on.recv();
+        other.close();
+        closed.send(over.load(Ordering::SeqCst)).unwrap();
+    });
+    a.connect(Leaving(Acting(Some(ends_itself)), Some(closes_b)), CallbackModel::Immediate).unwrap();
+    links_of_a[0].inner.push_callback(announce());
+    drops.recv_timeout(LONG).expect("the first federate ambassador is dropped");
+
+    let (inside, enters) = mpsc::channel();
+    let (finish, finishes) = mpsc::channel::<()>();
+    let callback: Action = Box::new(move || {
+        inside.send(()).unwrap();
+        let _ = finishes.recv();
+    });
+    a.connect(Acting(Some(callback)), CallbackModel::Immediate).unwrap();
+    links_of_a[1].inner.push_callback(announce());
+    enters.recv_timeout(LONG).expect("the callback of the second connection begins");
+    let first = a.clone();
+    let first = thread::spawn(move || first.close());
+    assert!(wait_until(LONG, || !a.is_connected()));
+    // The second Close, then the drop that closes `b`, then the end of the callback that the second Close waits for.
+    go.send(()).unwrap();
+    thread::sleep(MOMENT);
+    go_on.send(()).unwrap();
+    thread::sleep(MOMENT);
+    finish.send(()).unwrap();
+    assert_eq!(closes.recv_timeout(LONG), Ok(true), "Close in the drop did not wait for the callback of `b`");
+    first.join().unwrap();
+    b.close();
 }

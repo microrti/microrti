@@ -31,6 +31,11 @@ for what counts as a breaking change.
   close the circle does not wait.
 - Client library: Connect no longer fails with `RTIinternalError`, as in a circle, because of the drop of a
   federate ambassador that an older connection than the last one has left: it does not wait for that drop.
+- Client library: `disconnect` ends the connection it was invoked on and no other. When another thread ended that
+  one and connected again before the RTI had answered, the new connection was ended as well.
+- Client library: a second `close` in a callback, while another thread is still ending the connection, is no longer
+  taken to wait for the drop of a federate ambassador. A `close` in that drop could return before the callback in
+  progress had, as if there were a circle.
 - The watchdog thread of the C++ interoperability scenario ends before the object it reads: a process slow to
   end could abort after a passing run.
 
